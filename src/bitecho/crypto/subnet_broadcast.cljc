@@ -16,6 +16,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -70,9 +71,7 @@
   "Map lookup resilient to non-maps and mismatched-comparator `sorted-map`s."
   [m k]
   (when (map? m)
-    (try
-      (get m k)
-      (catch #?(:clj Exception :cljs :default) _ nil))))
+    (platform/safe-try #(get m k))))
 
 (defn- safe-int64?
   "True only when `x` is an integer fitting in signed 64-bit integer without BigInt overflow."
@@ -165,8 +164,7 @@
   [pk]
   (let [bs (cond
              (fressian/bytes? pk) pk
-             (valid-even-hex? pk) (try (basalt/hex->bytes (schema/lower-trim pk))
-                                       (catch #?(:clj Exception :cljs :default) _ nil))
+             (valid-even-hex? pk) (platform/safe-try #(basalt/hex->bytes (schema/lower-trim pk)))
              :else nil)]
     (if-not (fressian/bytes? bs)
       (fx/fail-diag :invalid-kem-keys {:field :x25519-pub})
@@ -187,8 +185,7 @@
   [ek]
   (let [bs (cond
              (fressian/bytes? ek) ek
-             (valid-even-hex? ek) (try (basalt/hex->bytes (schema/lower-trim ek))
-                                       (catch #?(:clj Exception :cljs :default) _ nil))
+             (valid-even-hex? ek) (platform/safe-try #(basalt/hex->bytes (schema/lower-trim ek)))
              :else nil)]
     (if-not (fressian/bytes? bs)
       (fx/fail-diag :pqc-kem-invalid-key {:field :mlkem768-ek})
@@ -531,7 +528,7 @@
                           (<= (count (str/trim (str ct-hex))) max-ciphertext-hex-chars))
                  (str/trim (str ct-hex)))
         ct-bytes (when ct-str
-                   (try (basalt/hex->bytes ct-str) (catch #?(:clj Exception :cljs :default) _ nil)))
+                   (platform/safe-try #(basalt/hex->bytes ct-str)))
         ct-hash (when (fressian/bytes? ct-bytes) (str/lower-case (basalt/bytes->hex (crypto/sha256 ct-bytes))))
         dac (safe-get envelope :dac)
         dac-id (when (map? dac)
@@ -669,16 +666,14 @@
     :else nil))
 
 (defn- aead-open [suite-id msg-key msg-nonce ct-bytes aad-bytes]
-  (try
-    (cond
-      (= suite-id mti-cipher-suite)
-      (sealed/chacha-poly-open msg-key msg-nonce ct-bytes aad-bytes)
+  (platform/safe-try #(cond
+                        (= suite-id mti-cipher-suite)
+                        (sealed/chacha-poly-open msg-key msg-nonce ct-bytes aad-bytes)
 
-      (= suite-id secondary-cipher-suite)
-      (sealed/aes-gcm-open msg-key msg-nonce ct-bytes aad-bytes)
+                        (= suite-id secondary-cipher-suite)
+                        (sealed/aes-gcm-open msg-key msg-nonce ct-bytes aad-bytes)
 
-      :else nil)
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+                        :else nil)))
 
 (defn seal-subnet-broadcast
   "Pure BIP B §4–§5 Encrypt-Then-Sign builder for `:p2p-encrypted-broadcast`.
@@ -971,8 +966,8 @@
                     mk (or epoch-master-key (when (fn? key-resolver) (key-resolver norm-sub ep-k)))]
                 (if-not (and (fressian/bytes? mk) (= 32 (fressian/count-bytes mk)))
                   (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key})
-                  (let [salt-bytes (try (basalt/hex->bytes salt-hex) (catch #?(:clj Exception :cljs :default) _ nil))
-                        ct-bytes (try (basalt/hex->bytes ct-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
+                  (let [salt-bytes (platform/safe-try #(basalt/hex->bytes salt-hex))
+                        ct-bytes (platform/safe-try #(basalt/hex->bytes ct-hex))]
                     (if-not (and (fressian/bytes? salt-bytes) (= 16 (fressian/count-bytes salt-bytes)) (fressian/bytes? ct-bytes))
                       (fx/fail-diag :encrypted-broadcast-decrypt-failed {:detail :invalid-hex-encoding})
                       (let [sender-key (derive-sender-epoch-key mk norm-sub norm-sender ep-k)
@@ -987,8 +982,7 @@
                               (let [raw (:raw unpad)
                                     inner (:value (fressian/decode-wire-bounded raw :cas-chunk))
                                     exact? (and (map? inner)
-                                                (try (bytes-equal? raw (fressian/encode-canonical inner))
-                                                     (catch #?(:clj Exception :cljs :default) _ false)))
+                                                (platform/safe-try #(bytes-equal? raw (fressian/encode-canonical inner)) false))
                                     in-seq (safe-get inner :seq)]
                                 (if-not (and exact?
                                              (= :p2p-encrypted-broadcast-inner (safe-get inner :bitecho/type))
@@ -1042,11 +1036,9 @@
   [bundle]
   (let [raw-boxes (safe-get bundle :member-keyboxes)
         member-boxes (if (map? raw-boxes) raw-boxes {})
-        boxes-cid (try
-                    (str/lower-case
-                     (basalt/bytes->hex
-                      (crypto/sha256 (fressian/encode-canonical member-boxes))))
-                    (catch #?(:clj Exception :cljs :default) _ ""))]
+        boxes-cid (platform/safe-try #(str/lower-case
+                                       (basalt/bytes->hex
+                                        (crypto/sha256 (fressian/encode-canonical member-boxes)))) "")]
     ["bitecho-subnet-keybox-manifest-v1"
      (normalize-subnet-id (safe-get bundle :subnet-id))
      (schema/safe-long (safe-get bundle :key-epoch) 0)
@@ -1070,13 +1062,11 @@
   "Computes the deterministic 64-char SHA-256 CID of an epoch keybox manifest over canonical allowed non-signature fields."
   [bundle]
   (when (map? bundle)
-    (try
-      (let [clean (normalize-canonical-ints
-                   (select-keys bundle (disj allowed-keybox-bundle-keys :steward-signatures)))]
-        (str/lower-case
-         (basalt/bytes->hex
-          (crypto/sha256 (fressian/encode-canonical clean)))))
-      (catch #?(:clj Exception :cljs :default) _ nil))))
+    (platform/safe-try #(let [clean (normalize-canonical-ints
+                                     (select-keys bundle (disj allowed-keybox-bundle-keys :steward-signatures)))]
+                          (str/lower-case
+                           (basalt/bytes->hex
+                            (crypto/sha256 (fressian/encode-canonical clean))))))))
 
 (defn sign-epoch-keybox-bundle
   "Co-signs a `:subnet/epoch-key-bundle` manifest with `stewards` (preserving existing `:steward-signatures`).
@@ -1538,7 +1528,7 @@
                                 (<= (count (str/trim (str raw-ct))) max-ciphertext-hex-chars))
                        (str/trim (str raw-ct)))
               ct-bytes (when ct-str
-                         (try (basalt/hex->bytes ct-str) (catch #?(:clj Exception :cljs :default) _ nil)))
+                         (platform/safe-try #(basalt/hex->bytes ct-str)))
               ct-hash (if (fressian/bytes? ct-bytes)
                         (str/lower-case (basalt/bytes->hex (crypto/sha256 ct-bytes)))
                         (str raw-ct))
@@ -1546,7 +1536,7 @@
               seen (or (safe-get st :seen) #{})]
           (if (contains? seen k)
             {:duplicate? true
-             :state (update-in st [:diagnostics :broadcast-duplicates-dropped] (fnil inc 0))
+             :state (update-in st [:diagnostics :broadcast-duplicates-dropped] schema/inc0)
              :diagnose {:fx/type :fx/diagnose
                         :reason :broadcast-duplicates-dropped
                         :sender norm-sender
@@ -2058,7 +2048,7 @@
                             :key-epoch ep-k
                             :scope (if global-exceeded? :global :per-epoch)
                             :now-ms t}
-                      st' (update-in kr [:diagnostics :keybox-fetch-rate-limited] (fnil inc 0))]
+                      st' (update-in kr [:diagnostics :keybox-fetch-rate-limited] schema/inc0)]
                   {:ok? false
                    :admitted? false
                    :error :keybox-fetch-rate-limited

@@ -101,16 +101,16 @@
           bad-js "document.body.innerHTML = x; eval('1+1'); const k = keystore.privateKey; window.parent.postMessage(m, '*');"
           bad-css "@import url('https://fonts.googleapis.com/css2?family=Inter');"
           res (td/validate-tracker-app-csp bad-html bad-js bad-css)]
-      (is (false? (:ok? res)))
-      (is (= #{:missing-strict-csp-meta
-               :external-cdn-url-detected
-               :inline-script-detected
-               :unsafe-js-sink-or-secret-ref
-               :missing-readonly-mcp-bridge
-               :wildcard-postmessage-origin
-               :missing-bridge-auth-or-edn-bounds}
-             (set (:violations res))))
-      (is (every? #(= :fx/diagnose (:fx/type %)) (:diagnostics res))))))
+      (is (and (false? (:ok? res))
+               (= #{:missing-strict-csp-meta
+                    :external-cdn-url-detected
+                    :inline-script-detected
+                    :unsafe-js-sink-or-secret-ref
+                    :missing-readonly-mcp-bridge
+                    :wildcard-postmessage-origin
+                    :missing-bridge-auth-or-edn-bounds}
+                  (set (:violations res)))
+               (every? #(= :fx/diagnose (:fx/type %)) (:diagnostics res)))))))
 
 #?(:clj
    (deftest live-web-app-tracker-bundle-security-and-csp-test
@@ -233,9 +233,9 @@
       (is (:pass? res) (pr-str res)))
     (testing "malformed snapshot fails closed with counted :diagnose"
       (let [bad (td/compute-soak-and-roll-summary {:schema "bad"} {:now-ms base-now-ms})]
-        (is (false? (:ok? bad)))
-        (is (= :invalid-tracker-snapshot (:error bad)))
-        (is (= :fx/diagnose (:fx/type (first (:diagnostics bad)))))))))
+        (is (and (false? (:ok? bad))
+                 (= :invalid-tracker-snapshot (:error bad))
+                 (= :fx/diagnose (:fx/type (first (:diagnostics bad))))))))))
 
 (deftest prop-soak-safe-filter-invariants-test
   (testing "FEAT-TRACKER-SOAK-SAFE-FILTER: conservation, transitive dependency propagation, title non-false-positive, and fail-closed mode validation"

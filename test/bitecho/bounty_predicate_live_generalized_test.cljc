@@ -240,9 +240,9 @@
                              "traces" [{:trace/id "tr-1" :trace/actor-pubkey (:pubkey other-claimant) :trace/deliverable-cid "cid-1"}]}
                             (:priv payer)
                             (:opts payer))]
-            (is (false? (hub-common/fx-reply bad-settle "ok")))
-            (is (empty? (hub-common/fx-envelopes bad-settle)))
-            (is (pos? (get-in (:state bad-settle) [:diagnostics :bounty-predicate-settle-rejected] 0))))
+            (is (and (false? (hub-common/fx-reply bad-settle "ok"))
+                     (empty? (hub-common/fx-envelopes bad-settle))
+                     (pos? (get-in (:state bad-settle) [:diagnostics :bounty-predicate-settle-rejected] 0)))))
           ;; Malformed/missing :take-bps and non-positive amount must fail closed
           (let [missing-tb (escrow/eval-bounty-escrow-settlement
                             (:predicate-src pred)

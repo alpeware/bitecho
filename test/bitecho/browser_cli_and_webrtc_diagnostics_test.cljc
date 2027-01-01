@@ -516,9 +516,9 @@
       (is (= ["https://custom.bitecho.org/hive/voicepacks/en.bin"] (:urls sub-plan))))
     ;; BIP-017a CLI verbs & flags inventory check (Rule 6)
     (doseq [v ["artifact-put-chunked" "artifact-get-chunked" "artifact-manifest-verify"]]
-      (is (contains? cli/all-recognized-cli-verbs-set v))
-      (is (contains? browser-cli/browser-cli-verb-inventory v))
-      (is (= :supported (get-in browser-cli/browser-cli-verb-inventory [v :support]))))
+      (is (and (contains? cli/all-recognized-cli-verbs-set v)
+               (contains? browser-cli/browser-cli-verb-inventory v)
+               (= :supported (get-in browser-cli/browser-cli-verb-inventory [v :support])))))
     (doseq [f ["--chunk-size" "--concurrency" "--resume-dir" "--grace-epochs" "--max-bytes"]]
       (is (some #{f} cli/known-command-flags)))
     (let [put-cmd (cli/build-cmd-map "artifact-put-chunked"
@@ -610,17 +610,17 @@
 
 (deftest accept-offer-and-query-chain-state-regression-test
   (testing "classify-accept-offer-target handles string session-id, nil, and mesh counter-offers without x25519"
-    (is (= {:mode :invalid :error "invalid-offer"}
-           (browser/classify-accept-offer-target nil {})))
-    (is (= {:mode :mesh-channel :session-id "15dacb0f"}
-           (browser/classify-accept-offer-target "15dacb0f" {"15dacb0f" {:session-id "15dacb0f"}})))
-    (is (= {:mode :mesh-channel :session-id "15dacb0f"}
-           (browser/classify-accept-offer-target
-            {:sessionId "15dacb0f" :offerHash "abc" :signature "def" :caller-x25519 nil}
-            {"15dacb0f" {:session-id "15dacb0f"}})))
-    (is (= :invalid (:mode (browser/classify-accept-offer-target
-                            {:offerHash "abc" :signature "def" :caller-x25519 nil}
-                            {})))))
+    (is (and (= {:mode :invalid :error "invalid-offer"}
+                (browser/classify-accept-offer-target nil {}))
+             (= {:mode :mesh-channel :session-id "15dacb0f"}
+                (browser/classify-accept-offer-target "15dacb0f" {"15dacb0f" {:session-id "15dacb0f"}}))
+             (= {:mode :mesh-channel :session-id "15dacb0f"}
+                (browser/classify-accept-offer-target
+                 {:sessionId "15dacb0f" :offerHash "abc" :signature "def" :caller-x25519 nil}
+                 {"15dacb0f" {:session-id "15dacb0f"}}))
+             (= :invalid (:mode (browser/classify-accept-offer-target
+                                 {:offerHash "abc" :signature "def" :caller-x25519 nil}
+                                 {}))))))
   (testing "inbound :query-chain-state with epoch 0 does not emit spurious epoch-skew-dropped diagnostic"
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public-key kp))

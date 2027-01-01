@@ -88,7 +88,7 @@
                               :ice-ufrag "testufrag"
                               :ice-pwd "testpwd"}}}
         signed (bootstrap-codec/sign-bootstrap-descriptor (:private kp) desc)
-        txt-content (hub-fed/format-bootstrap-txt-pure signed)
+        txt-content (bootstrap-codec/format-bootstrap-txt-pure signed)
         edn-content (pr-str signed)]
     (spit fixture-edn edn-content)
     (spit fixture-txt txt-content)
@@ -379,9 +379,9 @@
       (let [ack-env (first (hub-common/fx-envelopes bob-reveal-res))]
         (is (some? ack-env) "Session-ack envelope MUST be emitted for replayed message")
         (let [ack-payload (hub-wire/unwrap-wire-message ack-env)]
-          (is (= :session-ack (:bitecho/type ack-payload)))
-          (is (= 1 (:acked-seq ack-payload)))
-          (is (= "devnet.bitecho.org" (:subnet-id ack-payload))))))))
+          (is (and (= :session-ack (:bitecho/type ack-payload))
+                   (= 1 (:acked-seq ack-payload))
+                   (= "devnet.bitecho.org" (:subnet-id ack-payload)))))))))
 
 ;; =============================================================================
 ;; Scenario S4: Wall-Clock now_ms Injection & Offline Shuttle Exemption (Items 8 & 9)
@@ -398,9 +398,9 @@
           now (get cli-map "now_ms")
           res (hub-dispatch/handle-command st cli-map (:privkey-bytes id))
           poll-req (hub-common/fx-reply res "poll_request")]
-      (is (true? (hub-common/fx-reply res "ok")))
-      (is (some? poll-req))
-      (is (true? (:ok? (relay/verify-poll-request poll-req now))))))
+      (is (and (true? (hub-common/fx-reply res "ok"))
+               (some? poll-req)
+               (true? (:ok? (relay/verify-poll-request poll-req now)))))))
 
   (testing "export-offer executes offline by default without dialing network"
     (let [tmp-dir (str (env2-h/make-tmp-dir!))
@@ -478,9 +478,9 @@
                               (.build))
                 valid-resp (.send client valid-req (HttpResponse$BodyHandlers/ofString))
                 valid-body (json/read-str (.body valid-resp))]
-            (is (= 200 (.statusCode valid-resp)))
-            (is (true? (get valid-body "ok")))
-            (is (= 1 (get-in @relay-atom [:diagnostics :unauthorized-replication])))))
+            (is (and (= 200 (.statusCode valid-resp))
+                     (true? (get valid-body "ok"))
+                     (= 1 (get-in @relay-atom [:diagnostics :unauthorized-replication]))))))
         (finally
           (http/stop-http-servers! srv)))))
 
@@ -547,14 +547,14 @@
   (testing "split-jsonl-commands splits concatenated JSON objects without newlines"
     (let [text "{\"cmd\":\"status\"}{\"cmd\":\"identity\"}"
           chunks (cli/split-jsonl-commands text)]
-      (is (= 2 (count chunks)))
-      (is (= "{\"cmd\":\"status\"}" (first chunks)))
-      (is (= "{\"cmd\":\"identity\"}" (second chunks))))
+      (is (and (= 2 (count chunks))
+               (= "{\"cmd\":\"status\"}" (first chunks))
+               (= "{\"cmd\":\"identity\"}" (second chunks)))))
     (let [text-with-nl "{\"cmd\":\"status\"}\n{\"cmd\":\"wait\",\"peek\":true}"
           chunks (cli/split-jsonl-commands text-with-nl)]
-      (is (= 2 (count chunks)))
-      (is (= "{\"cmd\":\"status\"}" (first chunks)))
-      (is (= "{\"cmd\":\"wait\",\"peek\":true}" (second chunks)))))
+      (is (and (= 2 (count chunks))
+               (= "{\"cmd\":\"status\"}" (first chunks))
+               (= "{\"cmd\":\"wait\",\"peek\":true}" (second chunks))))))
 
   (testing "read-new-cmd-file-lines! reads trailing bytes without newline if complete balanced JSON"
     (let [tmp-file (File/createTempFile "bitecho-cmd-" ".jsonl")]
@@ -993,9 +993,9 @@
                (= 1 (count (hub-common/fx-reply poll-alpha "broadcasts")))
                (= "chat/alpha" (get-in (hub-common/fx-reply poll-alpha) ["broadcasts" 0 :subnet-id]))))
       (is (= 2 (hub-common/fx-reply poll-alpha "last_broadcast_seq")) "last_broadcast_seq advances to max broadcast sequence")
-      (is (true? (:ok? poll-beta)))
-      (is (= 1 (count (hub-common/fx-reply poll-beta "broadcasts"))))
-      (is (= "chat/beta" (get-in (hub-common/fx-reply poll-beta) ["broadcasts" 0 :subnet-id])))))
+      (is (and (true? (:ok? poll-beta))
+               (= 1 (count (hub-common/fx-reply poll-beta "broadcasts")))
+               (= "chat/beta" (get-in (hub-common/fx-reply poll-beta) ["broadcasts" 0 :subnet-id]))))))
 
   (testing "handle-wire-payload filters out unsubscribed subnets"
     (let [tmp-dir (env2-h/make-tmp-dir!)
@@ -1156,9 +1156,9 @@
                            {:account {:balance 5000 :seq 1 :deps []} :spendable 5000 :finalized-epoch 1})
             res (light-shell/maybe-sync-account-state! state-atom bootstrap (or (:pubkey-hex id) (:pubkey id)) (:privkey-bytes id)
                                                        {:accountz-fetcher mock-fetcher :inband-snapshot-fetcher no-inband})]
-        (is (true? @fetcher-called))
-        (is (true? (:ok? res)))
-        (is (= 5000 (get-in @state-atom [:account :balance])))))))
+        (is (and (true? @fetcher-called)
+                 (true? (:ok? res))
+                 (= 5000 (get-in @state-atom [:account :balance]))))))))
 
 ;; =============================================================================
 ;; Scenario S17: Second p2p-answer State & Response Preservation
@@ -1255,9 +1255,9 @@
                  (seq (:defspec-vars inv))))
         (doseq [k [:sans-io-pure? :diagnose-coverage? :co-committed-spec-and-flags?]] (is (true? (get inv k))))
         (doseq [k [:four-way-golden-oracle :vopr-jepsen-non-vacuity :bwrap-civilization-regression]] (is (true? (get-in rec [k :passed?]))))
-        (is (string? (:deterministic-bundle-sha256 rec)))
-        (is (not= "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" (:deterministic-bundle-sha256 rec)))
-        (is (true? (:ok? (gov/verify-bip-admission-gates bip)))))))
+        (is (and (string? (:deterministic-bundle-sha256 rec))
+                 (not= "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" (:deterministic-bundle-sha256 rec))
+                 (true? (:ok? (gov/verify-bip-admission-gates bip))))))))
 
   (testing "exec-bip-submit has zero fabricated passing defaults and admits BIP-000 with explicit spec"
     (let [{:keys [id st]} (fresh-d26-node 10000)
@@ -1331,11 +1331,11 @@
   (testing "handle-command enforces --min-balance pre-transition guard on burn commands"
     (let [{:keys [id st]} (fresh-d26-node 150)
           res (hub-dispatch/handle-command st {"cmd" "broadcast" "text" "test min balance guard" "burn" 100 "min_balance" 100} (:privkey-bytes id))]
-      (is (= {"ok" false "error" "below-min-balance" "spendable" 150 "required_burn" 100 "min_balance" 100}
-             (select-keys (hub-common/fx-reply res) ["ok" "error" "spendable" "required_burn" "min_balance"])))
-      (is (= 150 (get-in res [:state :account :spendable])))
-      (is (pos? (long (get-in res [:state :diagnostics :below-min-balance-rejected] 0))))
-      (is (some #(= "budget-floor-reached" (get % "event")) (hub-common/fx-stdout-events res)))))
+      (is (and (= {"ok" false "error" "below-min-balance" "spendable" 150 "required_burn" 100 "min_balance" 100}
+                  (select-keys (hub-common/fx-reply res) ["ok" "error" "spendable" "required_burn" "min_balance"]))
+               (= 150 (get-in res [:state :account :spendable]))
+               (pos? (long (get-in res [:state :diagnostics :below-min-balance-rejected] 0)))
+               (some #(= "budget-floor-reached" (get % "event")) (hub-common/fx-stdout-events res))))))
 
   (testing "handle-command allows burn command when spendable minus burn >= min-balance"
     (let [{:keys [id st]} (fresh-d26-node 250)
@@ -1367,9 +1367,9 @@
                      :claimant-pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                      :credential-id-hash "cred-hash-001"}
           res (faucet/reduce-faucet-claim st' claim-req 1060001)] ;; 1ms after expiry!
-      (is (false? (:ok? res)))
-      (is (= :faucet-challenge-expired (:error res)))
-      (is (pos? (long (get-in res [:state :diagnostics :faucet-challenge-expired] 0))))))
+      (is (and (false? (:ok? res))
+               (= :faucet-challenge-expired (:error res))
+               (pos? (long (get-in res [:state :diagnostics :faucet-challenge-expired] 0)))))))
 
   (testing "faucet/reduce-faucet-claim rejects duplicate claims for same credential id"
     (let [treasury-kp (crypto/generate-keypair)
@@ -1614,9 +1614,9 @@
                     :deps ["tx-hash-alpha" "tx-hash-beta"]
                     :escrows []}
           st-applied (hub-sync/apply-verified-chain-state-snapshot initial-state snapshot)]
-      (is (contains? (:credited-tx-ids st-applied) "tx-hash-alpha"))
-      (is (contains? (:credited-tx-ids st-applied) "tx-hash-beta"))
-      (is (= 25000 (get-in st-applied [:account :balance])))))
+      (is (and (contains? (:credited-tx-ids st-applied) "tx-hash-alpha")
+               (contains? (:credited-tx-ids st-applied) "tx-hash-beta")
+               (= 25000 (get-in st-applied [:account :balance]))))))
 
   (testing "handle-wire-transfer ignores transfer already in :credited-tx-ids"
     (let [sender-kp (test-keypair)
@@ -1845,9 +1845,9 @@
                      :request/uri {:path "/bip"}
                      :request/headers {:header/accept ["application/edn"]}}
                 resp (http/serve-subnet-request config shell-atom rt req now-ms)]
-            (is (= 200 (:response/status resp)))
-            (is (str/includes? (get-in resp [:response/headers "Content-Type"]) "application/edn"))
-            (is (str/includes? (str (:response/body resp)) "BIP-000"))))
+            (is (and (= 200 (:response/status resp))
+                     (str/includes? (get-in resp [:response/headers "Content-Type"]) "application/edn")
+                     (str/includes? (str (:response/body resp)) "BIP-000")))))
 
         (testing "GET /bip/BIP-000 returns body and cryptographic authenticity headers"
           (let [req {:request/method :GET
@@ -1964,14 +1964,14 @@
                   :keypair (first kps)}
           rebound (core-mesh/rebind-restored-state loaded-state static-cfg id-map)
           via-build (core-mesh/build-initial-node-state static-cfg id-map loaded-state)]
-      (is (and (= pks (:validators rebound))
-               (= pks (get-in rebound [:config :validators]))
-               (= 6 (count (:mesh-nodes rebound)))
-               (= 6 (count (get-in rebound [:config :mesh-nodes])))))
-      (is (= [{:receipt-id "r-still-pending" :type :burn :amount 100}]
-             (:pending-receipts rebound)))
-      (is (= pks (:validators via-build)))
-      (is (= pks (get-in via-build [:config :validators])))
+      (is (and (and (= pks (:validators rebound))
+                    (= pks (get-in rebound [:config :validators]))
+                    (= 6 (count (:mesh-nodes rebound)))
+                    (= 6 (count (get-in rebound [:config :mesh-nodes]))))
+               (= [{:receipt-id "r-still-pending" :type :burn :amount 100}]
+                  (:pending-receipts rebound))
+               (= pks (:validators via-build))
+               (= pks (get-in via-build [:config :validators]))))
 
       (testing "When [:cluster :force-config-validators? true] is set, static config validators take precedence"
         (let [forced-cfg (assoc-in static-cfg [:cluster :force-config-validators?] true)
@@ -2178,9 +2178,9 @@
           ((:on-message cbs) {:channel-id 1 :payload signed-wire})
           (is (= 1 (count @sent-payloads)))
           (let [snap (first @sent-payloads)]
-            (is (= 41 (:finalized-epoch snap)))
-            (is (= 777000 (:balance snap)))
-            (is (= ["tx-a"] (:deps snap)))))
+            (is (and (= 41 (:finalized-epoch snap))
+                     (= 777000 (:balance snap))
+                     (= ["tx-a"] (:deps snap))))))
 
         ;; Case 2: shell-node :state-atom is empty {} -> must NOT sign or send a bogus 0-balance snapshot!
         (reset! sent-payloads [])
@@ -2817,9 +2817,9 @@
                                                                     "subnet_id" "bitecho.org/infra"
                                                                     "path" "web/SKILL.md"}
                                                                    (env2-h/kp->sk nexus-kp))]
-                    (is (true? (hub-common/fx-reply rev-res "ok")))
-                    (is (true? (hub-common/fx-reply rev-res "tombstoned")))
-                    (is (false? (hub-common/fx-reply get-after-rev "ok")))))
+                    (is (and (true? (hub-common/fx-reply rev-res "ok"))
+                             (true? (hub-common/fx-reply rev-res "tombstoned"))
+                             (false? (hub-common/fx-reply get-after-rev "ok"))))))
                 (finally
                   (http/stop-http-servers! servers))))))
         (finally
@@ -2888,9 +2888,9 @@
             ;; K_axiom succeeds on pkg/*, fails closed on dist/*
             (let [r-pkg (attempt-publish! axiom-kp "pkg/mealy-0.1.0.jar" "jar-bytes")
                   r-dist-ax (attempt-publish! axiom-kp "dist/bitecho-light-node.cjs" "ax-bundle")]
-              (is (true? (:applied? r-pkg)))
-              (is (false? (:applied? r-dist-ax)))
-              (is (= :unauthorized-pointer-authority (:error r-dist-ax))))))
+              (is (and (true? (:applied? r-pkg))
+                       (false? (:applied? r-dist-ax))
+                       (= :unauthorized-pointer-authority (:error r-dist-ax)))))))
         (finally
           (env2-h/delete-dir-recursively! tmp-dir))))))
 
@@ -3043,9 +3043,9 @@
             ;; Client fetches first half of v1 (bytes 0-15)
             (let [r-chunk1 (http/serve-dist-request "/dist/bitecho-light-node.cjs"
                                                     (assoc ctx :headers {:header/range ["bytes=0-15"]}))]
-              (is (= 206 (:status r-chunk1)))
-              (is (= "0123456789abcdef" (body->string (:body r-chunk1))))
-              (is (= (str "\"" cid-v1 "\"") (get-in r-chunk1 [:headers "ETag"]))))
+              (is (and (= 206 (:status r-chunk1))
+                       (= "0123456789abcdef" (body->string (:body r-chunk1)))
+                       (= (str "\"" cid-v1 "\"") (get-in r-chunk1 [:headers "ETag"])))))
 
             ;; Pointer advances to v2 at seq 2 mid-download!
             (infra/publish-blob-and-pointer! rt {:blob blob-v2

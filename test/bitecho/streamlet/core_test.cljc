@@ -33,9 +33,9 @@
 
   (testing "Vote record can be instantiated"
     (let [vote (core/->Vote "block-hash-abc" 2 "signature-123")]
-      (is (= "block-hash-abc" (:block-hash vote)))
-      (is (= 2 (:epoch vote)))
-      (is (= "signature-123" (:voter-signature vote))))))
+      (is (and (= "block-hash-abc" (:block-hash vote))
+               (= 2 (:epoch vote))
+               (= "signature-123" (:voter-signature vote)))))))
 
 (deftest test-propose-block
   (testing "propose-block uses correct state defaults and leaves signature nil without private key"
@@ -109,9 +109,9 @@
       (let [state {:voted-epochs #{} :keypair keypair :blocks {} :notarized-blocks #{}}
             block (core/->Block 1 "genesis" [] "p")
             vote (core/cast-vote state block)]
-        (is (some? vote))
-        (is (= 1 (:epoch vote)))
-        (is (true? (core/longest-notarized-parent? state "genesis")))))
+        (is (and (some? vote)
+                 (= 1 (:epoch vote))
+                 (true? (core/longest-notarized-parent? state "genesis"))))))
 
     (testing "when no blocks are notarized, extending a non-genesis block fails"
       (let [state {:voted-epochs #{} :keypair keypair :blocks {} :notarized-blocks #{}}
@@ -138,9 +138,9 @@
       (let [state {:voted-epochs #{} :keypair keypair :blocks blocks :notarized-blocks #{h1 h2}}
             block (core/->Block 3 h2 [] "p")
             vote (core/cast-vote state block)]
-        (is (some? vote))
-        (is (= 3 (:epoch vote)))
-        (is (true? (core/longest-notarized-parent? state h2)))))
+        (is (and (some? vote)
+                 (= 3 (:epoch vote))
+                 (true? (core/longest-notarized-parent? state h2))))))
 
     (testing "when there are two notarized chains of equal length (fork), extending either head succeeds"
       (let [state {:voted-epochs #{} :keypair keypair :blocks blocks :notarized-blocks #{h1 h1-alt}}
@@ -339,9 +339,9 @@
       (let [block-hashes (keys (:blocks new-state))]
         (is (= 1 (count block-hashes)))
         (let [b (first (vals (:blocks new-state)))]
-          (is (= 1 (:epoch b)))
-          (is (= "genesis" (:parent-hash b)))
-          (is (= proposer-hex (:proposer b))))))
+          (is (and (= 1 (:epoch b))
+                   (= "genesis" (:parent-hash b))
+                   (= proposer-hex (:proposer b)))))))
     (testing "proposer votes for own block and accumulates its vote"
       (is (contains? (:voted-epochs new-state) 1))
       (let [b-hash (first (keys (:blocks new-state)))]
@@ -410,11 +410,11 @@
                  (contains? (get-in new-state [:block-votes b-hash]) hex0)
                  (= 1 (count commands))))
         (let [cmd (first commands)]
-          (is (= :send-vote (:type cmd)))
-          (is (= b-hash (:block-hash (:vote cmd))))
-          (is (true? (crypto/verify (:public kp0)
-                                    (fressian/utf8->bytes b-hash)
-                                    (basalt/hex->bytes (:voter-signature (:vote cmd)))))))))
+          (is (and (= :send-vote (:type cmd))
+                   (= b-hash (:block-hash (:vote cmd)))
+                   (true? (crypto/verify (:public kp0)
+                                         (fressian/utf8->bytes b-hash)
+                                         (basalt/hex->bytes (:voter-signature (:vote cmd))))))))))
 
     (testing "proposal with unknown parent buffers into future-blocks"
       (let [raw-orphan (core/->Block 1 "unknown-parent-hash" ["tx2"] hex1)
@@ -423,9 +423,9 @@
             result (core/handle-streamlet-event state event)
             new-state (:state result)
             commands (:commands result)]
-        (is (empty? commands))
-        (is (= 1 (count (:future-blocks new-state))))
-        (is (= orphan-block (:block (first (:future-blocks new-state)))))))
+        (is (and (empty? commands)
+                 (= 1 (count (:future-blocks new-state)))
+                 (= orphan-block (:block (first (:future-blocks new-state))))))))
 
     (testing "duplicate proposal for already voted epoch does not vote again"
       (let [already-voted-state (assoc state :voted-epochs #{1})
@@ -531,9 +531,9 @@
             sybil-vote (core/->Vote unknown-hash 1 sybil-sig)
             event {:type :receive-vote :vote sybil-vote :sender sybil-hex}
             result (core/handle-streamlet-event state event)]
-        (is (= state (:state result)))
-        (is (nil? (get-in (:state result) [:future-votes unknown-hash])))
-        (is (empty? (:commands result)))))
+        (is (and (= state (:state result))
+                 (nil? (get-in (:state result) [:future-votes unknown-hash]))
+                 (empty? (:commands result))))))
 
     (testing "receiving malformed vote (missing voter-signature or block-hash) is rejected fail-closed"
       (let [malformed-vote {:epoch 1}
@@ -720,18 +720,18 @@
       (is (= -1 (core/chain-length multi-cycle-blocks "block-leaf"))))
 
     (testing "get-ancestors terminates safely on cyclic chains"
-      (is (= [] (core/get-ancestors self-loop-blocks "block-self")))
-      (is (= ["block-b"] (core/get-ancestors cycle-2-blocks "block-a")))
-      (is (= ["block-3" "block-2" "block-1"] (core/get-ancestors multi-cycle-blocks "block-leaf"))))
+      (is (and (= [] (core/get-ancestors self-loop-blocks "block-self"))
+               (= ["block-b"] (core/get-ancestors cycle-2-blocks "block-a"))
+               (= ["block-3" "block-2" "block-1"] (core/get-ancestors multi-cycle-blocks "block-leaf")))))
 
     (testing "longest-notarized-parent? rejects cyclic parents"
       (let [state-self {:notarized-blocks #{"block-self"}
                         :blocks self-loop-blocks}
             state-2cycle {:notarized-blocks #{"block-a" "block-b"}
                           :blocks cycle-2-blocks}]
-        (is (false? (core/longest-notarized-parent? state-self "block-self")))
-        (is (false? (core/longest-notarized-parent? state-2cycle "block-a")))
-        (is (false? (core/longest-notarized-parent? state-2cycle "block-b")))))
+        (is (and (false? (core/longest-notarized-parent? state-self "block-self"))
+                 (false? (core/longest-notarized-parent? state-2cycle "block-a"))
+                 (false? (core/longest-notarized-parent? state-2cycle "block-b"))))))
 
     (testing "cast-vote refuses to vote for blocks with cyclic parents"
       (let [state {:voted-epochs #{}
@@ -935,9 +935,9 @@
     (testing "child epoch > parent epoch is allowed"
       (is (true? (core/longest-notarized-parent? state h2 7))))
     (testing "child epoch <= parent epoch is rejected"
-      (is (false? (core/longest-notarized-parent? state h2 6)))
-      (is (false? (core/longest-notarized-parent? state h2 5)))
-      (is (false? (core/longest-notarized-parent? state h2 4))))
+      (is (and (false? (core/longest-notarized-parent? state h2 6))
+               (false? (core/longest-notarized-parent? state h2 5))
+               (false? (core/longest-notarized-parent? state h2 4)))))
     (testing "genesis parent allows any positive child epoch"
       (is (true? (core/longest-notarized-parent? {:notarized-blocks #{}} "genesis" 1))))))
 
@@ -1018,9 +1018,9 @@
         nodes-8 (step-consensus-round nodes-7 peer-hexes 8)]
 
     (testing "all nodes catch up to epoch 8"
-      (is (= 8 (:epoch (get nodes-8 hex1))))
-      (is (= 8 (:epoch (get nodes-8 hex2))))
-      (is (= 8 (:epoch (get nodes-8 hex3)))))
+      (is (and (= 8 (:epoch (get nodes-8 hex1)))
+               (= 8 (:epoch (get nodes-8 hex2)))
+               (= 8 (:epoch (get nodes-8 hex3))))))
 
     (testing "node3 ingested missing ancestors 1..5"
       (doseq [h (take 5 h1-h5)]
@@ -1188,9 +1188,9 @@
                  :block-vote-proofs {h1 (:vote-proofs q-votes)}
                  :notarized-blocks #{h1}}
           ancestors (core/extract-notarized-ancestors state h1 5)]
-      (is (= 1 (count ancestors)))
-      (is (= b1 (:block (first ancestors))))
-      (is (= (:vote-proofs q-votes) (:votes (first ancestors)))))))
+      (is (and (= 1 (count ancestors))
+               (= b1 (:block (first ancestors)))
+               (= (:vote-proofs q-votes) (:votes (first ancestors))))))))
 
 (deftest test-ancestor-quorum-verification
   (let [{:keys [pairs peer-hexes peers-map]} (setup-test-nodes 3)
@@ -1402,9 +1402,9 @@
                        (assoc-in [:blocks h5] b5)
                        (update :notarized-blocks conj h4 h5))
             state2-finalized (core/finalize-prefix state2)]
-        (is (contains? (:finalized-blocks state2-finalized) h3))
-        (is (contains? (:finalized-blocks state2-finalized) h4))
-        (is (= h4 (:latest-finalized-block-hash state2-finalized)))))))
+        (is (and (contains? (:finalized-blocks state2-finalized) h3)
+                 (contains? (:finalized-blocks state2-finalized) h4)
+                 (= h4 (:latest-finalized-block-hash state2-finalized))))))))
 
 (defspec ^{:doc "Property (H-3): When consensus state tracks :executed-finalized-blocks, prune-streamlet-state never prunes unexecuted ancestors of :head-hash or :latest-finalized-block-hash back to the executed root, even during and after a > 256-epoch stall."}
   prop-prune-streamlet-state-preserves-unexecuted-ancestor-chain 50
@@ -1620,9 +1620,9 @@
                                          "orphan-hash" {:fp [:orphan] :wire-bytes 700}}}
           pruned (core/prune-streamlet-state st)
           cache (:ancestor-wire-size-cache pruned)]
-      (is (not (contains? cache old-hash)))
-      (is (not (contains? cache "orphan-hash")))
-      (is (contains? cache fresh-hash))))
+      (is (and (not (contains? cache old-hash))
+               (not (contains? cache "orphan-hash"))
+               (contains? cache fresh-hash)))))
 
   (testing "core-mesh/strip-unserializable-state strips :ancestor-wire-size-cache for 0-byte snapshot impact"
     (let [st {:epoch 200
@@ -1676,9 +1676,9 @@
               res (core/truncate-ancestors-to-wire-budget-with-cache base-cmd [anc] 65536 poisoned-cache)
               unc (core/truncate-ancestors-to-wire-budget base-cmd [anc] 65536)]
           (is (zero? (:hits res)) (str "poisoned wire-bytes=" bad-bytes " must not hit"))
-          (is (= 1 (:misses res)))
-          (is (= real-bytes (get-in res [:cache b-hash :wire-bytes])))
-          (is (= unc (:ancestors res))))))))
+          (is (and (= 1 (:misses res))
+                   (= real-bytes (get-in res [:cache b-hash :wire-bytes]))
+                   (= unc (:ancestors res)))))))))
 
 ;; Graduated from test/bitecho/wave9a_ancestor_ingest_shortcircuit_test.cljc (Wave 9B)
 
@@ -1828,14 +1828,14 @@
                        [{:block block :votes extra-forged-votes}]
                        2000)
           extracted (core/extract-notarized-ancestors re-ingested b-hash 4)]
-      (is (= 1 (get-in re-ingested [:diagnostics :ancestor-ingest-skipped-notarized])))
-      (is (= (get-in warm [:block-votes b-hash])
-             (get-in re-ingested [:block-votes b-hash])))
-      (is (= (get-in warm [:block-vote-proofs b-hash])
-             (get-in re-ingested [:block-vote-proofs b-hash])))
-      (is (>= (count (get-in re-ingested [:block-vote-proofs b-hash])) threshold))
-      (is (= 1 (count extracted)))
-      (is (>= (count (:votes (first extracted))) threshold)))))
+      (is (and (= 1 (get-in re-ingested [:diagnostics :ancestor-ingest-skipped-notarized]))
+               (= (get-in warm [:block-votes b-hash])
+                  (get-in re-ingested [:block-votes b-hash]))
+               (= (get-in warm [:block-vote-proofs b-hash])
+                  (get-in re-ingested [:block-vote-proofs b-hash]))
+               (>= (count (get-in re-ingested [:block-vote-proofs b-hash])) threshold)
+               (= 1 (count extracted))
+               (>= (count (:votes (first extracted))) threshold))))))
 
 (deftest shortcircuit-miss-and-fail-closed-adversarial-test
   (let [anc (make-signed-ancestor 10 "genesis" [{:ok true}])
@@ -1848,9 +1848,9 @@
                  warm
                  [{:block tampered :hash b-hash :votes votes}]
                  2000)]
-        (is (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0)))
-        (is (= block (get-in res [:blocks b-hash])))
-        (is (= 1 (count (:blocks res))))))
+        (is (and (zero? (get-in res [:diagnostics :ancestor-ingest-skipped-notarized] 0))
+                 (= block (get-in res [:blocks b-hash]))
+                 (= 1 (count (:blocks res)))))))
 
     (testing "Unnotarized block in :blocks misses short-circuit"
       (let [unnotarized (update warm :notarized-blocks disj b-hash)

@@ -48,24 +48,24 @@
     (let [desc {:nodes {:node-c {:id :node-c :host "c"}
                         :node-a {:id :node-a :host "a"}
                         :node-b {:id :node-b :host "b"}}}]
-      (is (= [] (ln-shared/ordered-validator-candidates {} [] 0)))
-      (is (= [:node-a :node-b :node-c]
-             (mapv :node-id (ln-shared/ordered-validator-candidates desc [] 0))))
-      (is (= [:node-b :node-a :node-c]
-             (mapv :node-id (ln-shared/ordered-validator-candidates desc ["node-b" {:node-id :unknown}] 0))))
-      (is (= [:node-a :node-c :node-b]
-             (mapv :node-id (ln-shared/ordered-validator-candidates desc [:node-b] 1))))
-      (is (= [:node-b :node-a :node-c]
-             (mapv :node-id (ln-shared/ordered-validator-candidates desc [:node-b] 3)))))))
+      (is (and (= [] (light-rt/ordered-validator-candidates {} [] 0))
+               (= [:node-a :node-b :node-c]
+                  (mapv :node-id (light-rt/ordered-validator-candidates desc [] 0)))
+               (= [:node-b :node-a :node-c]
+                  (mapv :node-id (light-rt/ordered-validator-candidates desc ["node-b" {:node-id :unknown}] 0)))
+               (= [:node-a :node-c :node-b]
+                  (mapv :node-id (light-rt/ordered-validator-candidates desc [:node-b] 1)))
+               (= [:node-b :node-a :node-c]
+                  (mapv :node-id (light-rt/ordered-validator-candidates desc [:node-b] 3))))))))
 
 (deftest wave8-validate-node-fingerprints-test
   (testing "accepts normalized SHA-256 DTLS fingerprints and rejects missing/malformed ones"
     (let [fp (apply str (interpose ":" (repeat 32 "aa")))]
-      (is (nil? (ln-shared/validate-node-fingerprints {:nodes {:v1 {:fingerprint (str "sha-256: " fp)}}})))
-      (is (= {:ok? false :error "bad-fingerprint"}
-             (ln-shared/validate-node-fingerprints {:nodes {:v1 {:fingerprint "not-a-fp"}}})))
-      (is (= {:ok? false :error "bad-fingerprint"}
-             (ln-shared/validate-node-fingerprints {:nodes {:v1 {}}}))))))
+      (is (and (nil? (ln-shared/validate-node-fingerprints {:nodes {:v1 {:fingerprint (str "sha-256: " fp)}}}))
+               (= {:ok? false :error "bad-fingerprint"}
+                  (ln-shared/validate-node-fingerprints {:nodes {:v1 {:fingerprint "not-a-fp"}}}))
+               (= {:ok? false :error "bad-fingerprint"}
+                  (ln-shared/validate-node-fingerprints {:nodes {:v1 {}}})))))))
 
 (deftest wave8-build-reconnect-recovery-envelopes-test
   (testing "builds home-set + unacked replay envelopes when privkey is present and [] when nil"
@@ -79,9 +79,9 @@
                     :ice-creds {:ufrag "u1" :pwd "p1"})]
       (is (= [] (ln-shared/build-reconnect-recovery-envelopes st nil)))
       (let [envs (ln-shared/build-reconnect-recovery-envelopes st sk)]
-        (is (= 2 (count envs)))
-        (is (= #{:register-home-set} (set (map #(get-in % [:event :type]) envs))))
-        (is (= #{42 nil} (set (map #(get-in % [:event :epoch]) envs))))))))
+        (is (and (= 2 (count envs))
+                 (= #{:register-home-set} (set (map #(get-in % [:event :type]) envs)))
+                 (= #{42 nil} (set (map #(get-in % [:event :epoch]) envs)))))))))
 
 (deftest wave8-conn-diagnostics-summary-test
   (testing "aggregates conn fields and reads DTLS version/group"
@@ -146,13 +146,13 @@
 
 (deftest wave8-artifact-helpers-test
   (testing "artifact URL normalization, effective domain verbs, cmd enrichment, and atomic --out handling"
-    (is (nil? (ln-shared/artifact-endpoint-base-url "   ")))
-    (is (= "https://ns1.bitecho.org"
-           (ln-shared/artifact-endpoint-base-url " https://ns1.bitecho.org/relay/v1/ ")))
-    (is (= "https://ns2.bitecho.org"
-           (ln-shared/artifact-endpoint-base-url "https://ns2.bitecho.org/artifact/v1")))
-    (is (= "artifact-put"
-           (cli/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"})))
+    (is (and (nil? (ln-shared/artifact-endpoint-base-url "   "))
+             (= "https://ns1.bitecho.org"
+                (ln-shared/artifact-endpoint-base-url " https://ns1.bitecho.org/relay/v1/ "))
+             (= "https://ns2.bitecho.org"
+                (ln-shared/artifact-endpoint-base-url "https://ns2.bitecho.org/artifact/v1"))
+             (= "artifact-put"
+                (cli/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"}))))
     (let [files {"payload.bin" "616263" "dac.json" "{\"ok\":true}"}
           seq-calls (atom [])
           io {:file-exists? #(contains? files %)
@@ -177,19 +177,19 @@
           written (atom nil)
           sa (atom {})
           io {:write-bytes-atomic! (fn [p bs] (reset! written [p (fressian/bytes->hex bs)]))}
-          ok-res (cli/maybe-write-artifact-out-file!
+          ok-res (ln-shared/maybe-write-artifact-out-file!
                   "get"
                   {"cmd" "get" "path" "docs/a.txt" "out_file" "/tmp/out.bin"}
                   {"ok" true "cid" cid "hex" hex "path" "docs/a.txt"}
                   sa
                   io)
-          bad-res (cli/maybe-write-artifact-out-file!
+          bad-res (ln-shared/maybe-write-artifact-out-file!
                    "get"
                    {"cmd" "get" "path" "docs/a.txt" "out_file" "/tmp/out.bin"}
                    {"ok" true "cid" "0000000000000000000000000000000000000000000000000000000000000000" "hex" hex}
                    sa
                    io)
-          pass-res (cli/maybe-write-artifact-out-file!
+          pass-res (ln-shared/maybe-write-artifact-out-file!
                     "artifact-list"
                     {"cmd" "artifact-list"}
                     {"ok" true}
@@ -330,9 +330,9 @@
                      :yubikey-unlocked? false
                      :epoch 42}]]
         (let [r (kp/validate-browser-mldsa65-rotation-preconditions opts)]
-          (is (false? (:ok? r)) (pr-str r))
-          (is (= :yubikey-prf-required (:error r)))
-          (is (= :yubikey-prf-required (get-in r [:diagnose :reason])))
+          (is (and (false? (:ok? r)) (pr-str r)
+                   (= :yubikey-prf-required (:error r))
+                   (= :yubikey-prf-required (get-in r [:diagnose :reason]))))
           (is (string? (:message r))))))
 
     (testing "Unsynced epoch (<= 0 or nil) fails closed with :epoch-not-synced"
@@ -343,9 +343,9 @@
                   :keystore-tier :ephemeral-memory
                   :yubikey-unlocked? true
                   :epoch bad-epoch})]
-          (is (false? (:ok? r)))
-          (is (= :epoch-not-synced (:error r)))
-          (is (= :epoch-not-synced (get-in r [:diagnose :reason]))))))
+          (is (and (false? (:ok? r))
+                   (= :epoch-not-synced (:error r))
+                   (= :epoch-not-synced (get-in r [:diagnose :reason])))))))
 
     (testing "Missing or failed PRF derivation fails closed with :prf-output-missing"
       (doseq [bad-prf [nil {:ok? false :error :prf-output-missing} {}]]
@@ -355,9 +355,9 @@
                   :prf-derived bad-prf
                   :yubikey-unlocked? true
                   :epoch 10})]
-          (is (false? (:ok? r)))
-          (is (= :prf-output-missing (:error r)))
-          (is (= :prf-output-missing (get-in r [:diagnose :reason]))))))
+          (is (and (false? (:ok? r))
+                   (= :prf-output-missing (:error r))
+                   (= :prf-output-missing (get-in r [:diagnose :reason])))))))
 
     (testing "Tampered async :prev-sig-bytes is rejected fail-closed by verify-rotation-record"
       (let [bad-sig #?(:clj (byte-array 64) :cljs (js/Uint8Array. 64))
@@ -692,14 +692,15 @@
                                "text" "plaintext-payload"}
                               (:privkey-bytes id)
                               "devnet.bitecho.org")
-                        out (hub-dispatch/commit-artifact-put-compat
-                             st0
-                             (:publish-intent prep)
-                             {:ok? false
-                              :error upload-err
-                              :status status
-                              :detail (if (= :other path-kind) "unauthorized-pointer-authority" "not-in-allowlist")
-                              :confirmed-replicas []})
+                        out (hub-common/fx-ok
+                             (hub-storage/commit-artifact-put-outcome
+                              st0
+                              (:publish-intent prep)
+                              {:ok? false
+                               :error upload-err
+                               :status status
+                               :detail (if (= :other path-kind) "unauthorized-pointer-authority" "not-in-allowlist")
+                               :confirmed-replicas []}))
                         resp (hub-common/fx-reply out)
                         top-hint (get resp "hint")
                         diag-hint (get-in resp ["diagnose" "hint"])
@@ -1127,16 +1128,16 @@
 (deftest serve-flags-in-inventory-and-canonical-status-no-legacy-count-test
   (testing "Rule 6: --foreground, --no-stdio, and --keep-alive-eof are registered in cli/known-command-flags"
     (let [known (set cli/known-command-flags)]
-      (is (contains? known "--foreground"))
-      (is (contains? known "--no-stdio"))
-      (is (contains? known "--keep-alive-eof"))))
+      (is (and (contains? known "--foreground")
+               (contains? known "--no-stdio")
+               (contains? known "--keep-alive-eof")))))
   (testing "Canonical `get` status probe does not increment :legacy-verb-used"
     (let [id (make-id "ultra-p1-serve-status")
           st0 (hub-pers/init-light-state id {})
           res (hub-dispatch/handle-command st0 {"cmd" "get"} (:privkey-bytes id))]
-      (is (true? (hub-common/fx-reply res "ok")))
-      (is (nil? (get-in res [:state :diagnostics :legacy-verb-used])))
-      (is (not-any? #(= :legacy-verb-used (:reason %)) (:effects res))))))
+      (is (and (true? (hub-common/fx-reply res "ok"))
+               (nil? (get-in res [:state :diagnostics :legacy-verb-used]))
+               (not-any? #(= :legacy-verb-used (:reason %)) (:effects res)))))))
 
 ;; =============================================================================
 ;; 2. ctl wait --after-ts + --until-event + --min-broadcast-seq + --cursor
@@ -1264,7 +1265,7 @@
                                             :status status
                                             :detail (str "http-" status)
                                             :confirmed-replicas []}
-                                   out (hub-dispatch/commit-artifact-put-compat st0 (:publish-intent prep) receipt)
+                                   out (hub-common/fx-ok (hub-storage/commit-artifact-put-outcome st0 (:publish-intent prep) receipt))
                                    resp (hub-common/fx-reply out)
                                    auth-rejected? (contains? #{401 403} status)]
                                (and (false? (:ok? out))
@@ -1291,14 +1292,16 @@
                 {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "reports/m.json" "text" "multi"}
                 (:privkey-bytes id)
                 "bitecho.org/dev")
-          all-403 (hub-dispatch/commit-artifact-put-compat
-                   st0 (:publish-intent prep)
-                   {:ok? false :status 403 :confirmed-replicas []
-                    :replica-errors [{:status 403} {:status 403}]})
-          mixed (hub-dispatch/commit-artifact-put-compat
-                 st0 (:publish-intent prep)
-                 {:ok? false :status 403 :confirmed-replicas []
-                  :replica-errors [{:status 403} {:status 503}]})]
+          all-403 (hub-common/fx-ok
+                   (hub-storage/commit-artifact-put-outcome
+                    st0 (:publish-intent prep)
+                    {:ok? false :status 403 :confirmed-replicas []
+                     :replica-errors [{:status 403} {:status 403}]}))
+          mixed (hub-common/fx-ok
+                 (hub-storage/commit-artifact-put-outcome
+                  st0 (:publish-intent prep)
+                  {:ok? false :status 403 :confirmed-replicas []
+                   :replica-errors [{:status 403} {:status 503}]}))]
       (is (= "artifact-pointer-upload-rejected" (hub-common/fx-reply all-403 "error")))
       (is (= "artifact-replica-quorum-unmet" (hub-common/fx-reply mixed "error"))))))
 
@@ -1404,9 +1407,9 @@
                               block? gen/boolean]
                              (let [cm (cond-> {"cmd" subverb "timeout_ms" timeout-ms}
                                         block? (assoc "block" true))
-                                   t-wait (ln-shared/compute-ctl-timeout-ms "wait" (assoc cm "cmd" "wait"))
-                                   t-we (ln-shared/compute-ctl-timeout-ms subverb cm)
-                                   t-cmd (ln-shared/compute-ctl-timeout-ms nil cm)
+                                   t-wait (light-rt/compute-ctl-timeout-ms "wait" (assoc cm "cmd" "wait"))
+                                   t-we (light-rt/compute-ctl-timeout-ms subverb cm)
+                                   t-cmd (light-rt/compute-ctl-timeout-ms nil cm)
                                    r-wait (cli/compute-ctl-request-timeout-ms "wait" (assoc cm "cmd" "wait"))
                                    r-we (cli/compute-ctl-request-timeout-ms subverb cm)]
                                (and (= t-wait t-we t-cmd)
@@ -1462,7 +1465,7 @@
                            block? (assoc "block" true)
                            (some? until-ev) (assoc "until_event" until-ev))
                       expected (max 0 (long timeout-val))]
-                  (= expected (ln-shared/compute-ctl-wait-server-timeout-ms cm)))))
+                  (= expected (light-rt/compute-ctl-wait-server-timeout-ms cm)))))
 
 (defspec ^{:doc "Generative (Rule 1): omitted timeout_ms returns 365d when --block or non-blank --until-event is set, else 30000ms"}
   prop-ctl-wait-server-timeout-ms-test-2
@@ -1480,47 +1483,47 @@
                                        (= "true" block-val)
                                        (and (string? until-val) (not (str/blank? until-val))))
                         expected (if eff-block? year-ms 30000)]
-                    (= expected (ln-shared/compute-ctl-wait-server-timeout-ms cm))))))
+                    (= expected (light-rt/compute-ctl-wait-server-timeout-ms cm))))))
 
 (deftest ctl-wait-server-timeout-unit-and-wiring-test
   (let [year-ms (* 365 24 3600 1000)]
     (testing "Unit edge cases for compute-ctl-wait-server-timeout-ms"
-      (is (and (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true}))
-               (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait-event" "until_event" "broadcast-received"}))
-               (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" :until-event "message-received"}))
-               (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait"}))
-               (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" false}))
-               (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "until_event" "   "}))
-               (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms nil))
-               (= 15000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 15000}))
-               (= 0 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 0}))
-               (= 0 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" -50}))
-               (= 45000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" "45000"}))))
-      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" "not-a-num"})))))
+      (is (and (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true}))
+               (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait-event" "until_event" "broadcast-received"}))
+               (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" :until-event "message-received"}))
+               (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait"}))
+               (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" false}))
+               (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "until_event" "   "}))
+               (= 30000 (light-rt/compute-ctl-wait-server-timeout-ms nil))
+               (= 15000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 15000}))
+               (= 0 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 0}))
+               (= 0 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" -50}))
+               (= 45000 (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" "45000"}))))
+      (is (= year-ms (light-rt/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" "not-a-num"})))))
 
   #?(:clj
      (testing "Both JVM light_node.clj and Node node_main.cljs wire ln-shared wait loops delegating to compute-ctl-wait-server-timeout-ms"
        (let [shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
              clj-src (slurp "src/bitecho/shell/light_node.clj")
              cljs-src (slurp "src/bitecho/node_main.cljs")]
-         (is (str/includes? shared-src "(compute-ctl-wait-server-timeout-ms cmd-map)"))
-         (is (str/includes? clj-src "ln-shared/run-ctl-wait-sync!"))
-         (is (str/includes? cljs-src "ln-shared/run-ctl-wait-async!"))))))
+         (is (and (str/includes? shared-src "(conn-core/parse-ctl-wait-request cmd-map)")
+                  (str/includes? clj-src "ln-shared/run-ctl-wait-sync!")
+                  (str/includes? cljs-src "ln-shared/run-ctl-wait-async!")))))))
 
 (deftest ctl-non-wait-explicit-timeout-test
   (testing "Non-wait ctl verbs honor explicit timeout_ms/timeout-ms while preserving transfer floors and defaults"
-    (is (and (= 10000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send"}))
-             (= 10000 (ln-shared/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout_ms" "not-a-num"}))
-             (= 60000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"}))
-             (= 26000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" "timeout_ms" 25000}))
-             (= 46000 (ln-shared/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout-ms" "45000"}))
-             (= 60000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"}))
-             (= 121000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "120000"}))
-             (= 6000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" :timeout_ms 5000}))
-             (= 60000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put"}))
-             (= 121000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put" "timeout_ms" 120000}))
-             (= 30000 (ln-shared/compute-ctl-timeout-ms "export-state" {"cmd" "export-state"}))))
-    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "import-state" {"cmd" "import-state" "timeout-ms" 45000})))))
+    (is (and (= 10000 (light-rt/compute-ctl-timeout-ms "send" {"cmd" "send"}))
+             (= 10000 (light-rt/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout_ms" "not-a-num"}))
+             (= 60000 (light-rt/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"}))
+             (= 26000 (light-rt/compute-ctl-timeout-ms "send" {"cmd" "send" "timeout_ms" 25000}))
+             (= 46000 (light-rt/compute-ctl-timeout-ms "status" {"cmd" "status" "timeout-ms" "45000"}))
+             (= 60000 (light-rt/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"}))
+             (= 121000 (light-rt/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "120000"}))
+             (= 6000 (light-rt/compute-ctl-timeout-ms "send" {"cmd" "send" :timeout_ms 5000}))
+             (= 60000 (light-rt/compute-ctl-timeout-ms "put" {"cmd" "put"}))
+             (= 121000 (light-rt/compute-ctl-timeout-ms "put" {"cmd" "put" "timeout_ms" 120000}))
+             (= 30000 (light-rt/compute-ctl-timeout-ms "export-state" {"cmd" "export-state"}))))
+    (is (= 46000 (light-rt/compute-ctl-timeout-ms "import-state" {"cmd" "import-state" "timeout-ms" 45000})))))
 
 ;; =============================================================================
 ;; Section: v02322_hotfix

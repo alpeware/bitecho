@@ -27,13 +27,13 @@
 
 (deftest precomputed-puzzle-cids-match-edamame-ast-test
   (testing "Precomputed standard HTLC & bounty CIDs in puzzle-ops match Edamame AST-canonical puzzle-cid"
-    (is (= (puzzle/puzzle-cid puzzle-ops/standard-htlc-puzzle-source)
-           (puzzle-ops/standard-htlc-cid)))
-    (is (= (puzzle/puzzle-cid puzzle-ops/canonical-bounty-puzzle-source)
-           (puzzle-ops/canonical-bounty-cid)))
-    (is (= (puzzle/puzzle-cid witness/witness-slash-puzzle-source)
-           (witness/slash-puzzle-cid)))
-    (is (true? (puzzle-ops/sci-loaded?)))))
+    (is (and (= (puzzle/puzzle-cid puzzle-ops/standard-htlc-puzzle-source)
+                (puzzle-ops/standard-htlc-cid))
+             (= (puzzle/puzzle-cid puzzle-ops/canonical-bounty-puzzle-source)
+                (puzzle-ops/canonical-bounty-cid))
+             (= (puzzle/puzzle-cid witness/witness-slash-puzzle-source)
+                (witness/slash-puzzle-cid))
+             (true? (puzzle-ops/sci-loaded?))))))
 
 (defspec ^{:doc "Generative classification: SCI verbs and puzzle_source locks require SCI; status/storage/tracker do not"}
   prop-command-requires-sci-classification-test

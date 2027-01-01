@@ -7,7 +7,8 @@
    - Canonical signing-byte construction and legacy v1 `pr-str` fallback helpers.
    - Legacy Nippy payload detection and transparent JVM rolling-upgrade decoding."
   (:refer-clojure :exclude [bytes?])
-  (:require [clojure.edn :as edn]
+  (:require [bitecho.util.platform :as platform]
+            [clojure.edn :as edn]
             [clojure.string :as str]
             [fressian.core :as fcore]
             [fressian.lz4 :as flz4]))
@@ -574,10 +575,7 @@
 (defn decode-wire
   "Decodes wire bytes into Clojure persistent data structures."
   [ba]
-  (try
-    (decode-wire-strict ba)
-    (catch #?(:clj Throwable :cljs :default) _
-      nil)))
+  (platform/safe-try #(decode-wire-strict ba)))
 
 ;; =============================================================================
 ;; Bounded Iterative Fressian Wire Pre-Scanner & Decoder (BIP-059 S5-1a, Axiom M1)
@@ -1641,9 +1639,7 @@
         (let [body-start (+ start-idx (count begin-marker))
               end-idx (str/index-of pem-str end-marker body-start)]
           (when end-idx
-            (try
-              (decode-base64url (subs pem-str body-start end-idx))
-              (catch #?(:clj Exception :cljs :default) _ nil))))))))
+            (platform/safe-try #(decode-base64url (subs pem-str body-start end-idx)))))))))
 
 (defn extract-pem-cert-der
   "Extracts the leaf X.509 certificate DER byte array from a PEM chain string."

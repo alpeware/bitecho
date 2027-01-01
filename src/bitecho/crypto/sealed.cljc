@@ -9,6 +9,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str])
   #?(:clj (:import [java.nio ByteBuffer]
                    [java.security KeyFactory KeyPairGenerator]
@@ -851,7 +852,7 @@
                      (catch #?(:clj Throwable :cljs :default) t
                        {:ok? false
                         :error :pqc-x25519-failed
-                        :message #?(:clj (.getMessage t) :cljs (.-message t))
+                        :message (schema/err-msg t)
                         :diagnose {:fx/type :fx/diagnose :reason :pqc-x25519-failed}}))]
     (if-not (:ok? x25519-res)
       x25519-res
@@ -901,21 +902,19 @@
 (defn- sealed-aead-open
   #?(:clj [clj-alg key-alg spec-fn _ _ rx-key nonce ciphertext aad]
      :cljs [_ _ _ node-alg pure-fn rx-key nonce ciphertext aad])
-  (try
-    #?(:clj (let [cipher (Cipher/getInstance clj-alg)]
-              (.init cipher Cipher/DECRYPT_MODE (SecretKeySpec. rx-key key-alg) (spec-fn nonce))
-              (when (and aad (pos? (alength ^bytes aad))) (.updateAAD cipher ^bytes aad))
-              (.doFinal cipher ^bytes ciphertext))
-       :cljs (if node-crypto
-               (let [ct-buf (js/Buffer.from ciphertext)
-                     payload-len (- (.-length ct-buf) 16)]
-                 (when (>= payload-len 0)
-                   (let [decipher (.createDecipheriv node-crypto node-alg (js/Buffer.from rx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
-                     (when (and aad (pos? (fressian/count-bytes aad))) (.setAAD decipher (js/Buffer.from aad)))
-                     (.setAuthTag decipher (.subarray ct-buf payload-len))
-                     (js/Uint8Array. (js/Buffer.concat #js [(.update decipher (.subarray ct-buf 0 payload-len)) (.final decipher)])))))
-               (pure-fn rx-key nonce ciphertext aad)))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try (fn [] #?(:clj (let [cipher (Cipher/getInstance clj-alg)]
+                                      (.init cipher Cipher/DECRYPT_MODE (SecretKeySpec. rx-key key-alg) (spec-fn nonce))
+                                      (when (and aad (pos? (alength ^bytes aad))) (.updateAAD cipher ^bytes aad))
+                                      (.doFinal cipher ^bytes ciphertext))
+                               :cljs (if node-crypto
+                                       (let [ct-buf (js/Buffer.from ciphertext)
+                                             payload-len (- (.-length ct-buf) 16)]
+                                         (when (>= payload-len 0)
+                                           (let [decipher (.createDecipheriv node-crypto node-alg (js/Buffer.from rx-key) (js/Buffer.from nonce) #js {:authTagLength 16})]
+                                             (when (and aad (pos? (fressian/count-bytes aad))) (.setAAD decipher (js/Buffer.from aad)))
+                                             (.setAuthTag decipher (.subarray ct-buf payload-len))
+                                             (js/Uint8Array. (js/Buffer.concat #js [(.update decipher (.subarray ct-buf 0 payload-len)) (.final decipher)])))))
+                                       (pure-fn rx-key nonce ciphertext aad))))))
 
 (defn chacha-poly-seal
   "Encrypts and authenticates plaintext using ChaCha20-Poly1305 AEAD."

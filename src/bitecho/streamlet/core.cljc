@@ -10,6 +10,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -107,20 +108,16 @@
                           (string? pk-sig-hex)
                           (= 128 (count pk-sig-hex))
                           (valid-hex-string? pk-sig-hex)
-                          (try
-                            (boolean (:ok? (principal/verify pk-bytes
-                                                             (pqc/mldsa65-pk-binding-bytes norm-ed64 dsa-pk-hex)
-                                                             (basalt/hex->bytes pk-sig-hex))))
-                            (catch #?(:clj Throwable :cljs :default) _ false)))
+                          (platform/safe-try #(boolean (:ok? (principal/verify pk-bytes
+                                                                               (pqc/mldsa65-pk-binding-bytes norm-ed64 dsa-pk-hex)
+                                                                               (basalt/hex->bytes pk-sig-hex)))) false))
             dsa-pk-b (when bind-ok?
-                       (try (basalt/hex->bytes dsa-pk-hex)
-                            (catch #?(:clj Throwable :cljs :default) _ nil)))
+                       (platform/safe-try #(basalt/hex->bytes dsa-pk-hex)))
             dsa-sig-b (when (and bind-ok?
                                  (string? dsa-sig-hex)
                                  (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex))
                                  (valid-hex-string? dsa-sig-hex))
-                        (try (basalt/hex->bytes dsa-sig-hex)
-                             (catch #?(:clj Throwable :cljs :default) _ nil)))
+                        (platform/safe-try #(basalt/hex->bytes dsa-sig-hex)))
             res (when (and dsa-pk-b dsa-sig-b)
                   (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
                                       dsa-pk-b
@@ -197,26 +194,24 @@
     (when (and (map? block)
                (valid-hex-string? (:signature block))
                (fressian/bytes? proposer-pubkey-bytes))
-      (try
-        (let [proposer-id (:proposer block)
-              msg-bytes (block-signing-bytes block)
-              kdesc (lookup-validator-kdesc proposer-id opts)
-              proof (:principal-proof block)
-              strict-pqc? (boolean (:require-pqc-validator-qc? opts))
-              pqc-ok? (cond
-                        strict-pqc?
-                        (verify-validator-principal-proof proposer-id kdesc msg-bytes proof opts)
+      (platform/safe-try #(let [proposer-id (:proposer block)
+                                msg-bytes (block-signing-bytes block)
+                                kdesc (lookup-validator-kdesc proposer-id opts)
+                                proof (:principal-proof block)
+                                strict-pqc? (boolean (:require-pqc-validator-qc? opts))
+                                pqc-ok? (cond
+                                          strict-pqc?
+                                          (verify-validator-principal-proof proposer-id kdesc msg-bytes proof opts)
 
-                        (and kdesc (some? proof))
-                        (verify-validator-principal-proof proposer-id kdesc msg-bytes proof opts)
+                                          (and kdesc (some? proof))
+                                          (verify-validator-principal-proof proposer-id kdesc msg-bytes proof opts)
 
-                        :else true)]
-          (and pqc-ok?
-               (:ok? (principal/verify proposer-pubkey-bytes
-                                       [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
-                                       (basalt/hex->bytes (:signature block))))
-               (verify-hybrid-signature-fields block proposer-pubkey-bytes msg-bytes opts)))
-        (catch #?(:clj Exception :cljs :default) _ false))))))
+                                          :else true)]
+                            (and pqc-ok?
+                                 (:ok? (principal/verify proposer-pubkey-bytes
+                                                         [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
+                                                         (basalt/hex->bytes (:signature block))))
+                                 (verify-hybrid-signature-fields block proposer-pubkey-bytes msg-bytes opts))) false)))))
 
 (defn verify-vote-signature
   "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid OR Step 2b ML-DSA-65
@@ -244,18 +239,16 @@
 
                             :else nil)]
         (if compact-kdesc
-          (try
-            (let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
-                  msg-bytes (fressian/utf8->bytes (:block-hash vote))
-                  dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-                  derived (principal/derive-principal-id :mldsa65 (:pk-bytes compact-kdesc))
-                  ctx-res (principal/wrap-context-bytes :vote msg-bytes)]
-              (and (= :mldsa65 (:alg compact-kdesc))
-                   (:ok? derived)
-                   (:ok? ctx-res)
-                   (or (nil? v-id) (= (:principal-id derived) (str/lower-case (str v-id))))
-                   (true? (:ok? (pqc/mldsa65-verify dsa-prov (:pk-bytes compact-kdesc) (:bytes ctx-res) sig-bytes)))))
-            (catch #?(:clj Exception :cljs :default) _ false))
+          (platform/safe-try #(let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
+                                    msg-bytes (fressian/utf8->bytes (:block-hash vote))
+                                    dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                                    derived (principal/derive-principal-id :mldsa65 (:pk-bytes compact-kdesc))
+                                    ctx-res (principal/wrap-context-bytes :vote msg-bytes)]
+                                (and (= :mldsa65 (:alg compact-kdesc))
+                                     (:ok? derived)
+                                     (:ok? ctx-res)
+                                     (or (nil? v-id) (= (:principal-id derived) (str/lower-case (str v-id))))
+                                     (true? (:ok? (pqc/mldsa65-verify dsa-prov (:pk-bytes compact-kdesc) (:bytes ctx-res) sig-bytes))))) false)
           (let [pk-bytes (if (string? voter-pubkey-bytes)
                            (basalt/hex->bytes voter-pubkey-bytes)
                            voter-pubkey-bytes)
@@ -264,23 +257,21 @@
                 proof (:principal-proof vote)
                 strict-pqc? (boolean (:require-pqc-validator-qc? opts))]
             (when (fressian/bytes? pk-bytes)
-              (try
-                (let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
-                      msg-bytes (fressian/utf8->bytes (:block-hash vote))
-                      pqc-ok? (cond
-                                strict-pqc?
-                                (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
+              (platform/safe-try #(let [sig-bytes (basalt/hex->bytes (:voter-signature vote))
+                                        msg-bytes (fressian/utf8->bytes (:block-hash vote))
+                                        pqc-ok? (cond
+                                                  strict-pqc?
+                                                  (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
 
-                                (and kdesc (some? proof))
-                                (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
+                                                  (and kdesc (some? proof))
+                                                  (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
 
-                                :else true)
-                      ed-ok? (or (:ok? (principal/verify pk-bytes msg-bytes sig-bytes))
-                                 (:ok? (principal/verify pk-bytes (fressian/encode-canonical (:block-hash vote)) sig-bytes)))]
-                  (and pqc-ok?
-                       ed-ok?
-                       (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts)))
-                (catch #?(:clj Exception :cljs :default) _ false))))))))))
+                                                  :else true)
+                                        ed-ok? (or (:ok? (principal/verify pk-bytes msg-bytes sig-bytes))
+                                                   (:ok? (principal/verify pk-bytes (fressian/encode-canonical (:block-hash vote)) sig-bytes)))]
+                                    (and pqc-ok?
+                                         ed-ok?
+                                         (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts))) false)))))))))
 
 (defn hash-block
   "Serializes a block to canonical bytes, hashes via SHA-256, and returns a hex string."
@@ -594,7 +585,7 @@
 (defn quorum-threshold
   "Calculates the 2n/3 quorum threshold for a network of size n."
   [n]
-  (int #?(:clj (Math/ceil (/ (* 2.0 n) 3)) :cljs (js/Math.ceil (/ (* 2.0 n) 3)))))
+  (int (platform/ceil (/ (* 2.0 n) 3))))
 
 (defn- state-pqc-opts
   "Extracts optional BIP-047 Phase 2C PQC pinning, Wave 1 epoch `:validator-keys`,
@@ -1055,7 +1046,7 @@
                   :else nil)]
       (cond
         (fressian/bytes? entry) entry
-        (string? entry) (try (basalt/hex->bytes entry) (catch #?(:clj Exception :cljs :default) _ nil))
+        (string? entry) (platform/safe-try #(basalt/hex->bytes entry))
         :else nil))))
 
 (defn committee-at-epoch
@@ -1164,7 +1155,7 @@
   (or (get-in state [:keypair :public])
       (get-in state [:keys :public])
       (when-let [hex (:node-pubkey state)]
-        (try (basalt/hex->bytes hex) (catch #?(:clj Exception :cljs :default) _ nil)))))
+        (platform/safe-try #(basalt/hex->bytes hex)))))
 
 (defn- extract-sender-pubkey-bytes
   "Resolves the sender's public key bytes strictly from :peers-map in state.
@@ -1490,7 +1481,7 @@
      (reduce (fn [s entry]
                (if (already-notarized-ancestor-hit? s entry)
                  (-> s
-                     (update :diagnostics update :ancestor-ingest-skipped-notarized (fnil inc 0))
+                     (update :diagnostics update :ancestor-ingest-skipped-notarized schema/inc0)
                      (advance-epoch (get-in entry [:block :epoch]) now-ms))
                  (let [res (verify-ancestor-quorum s entry)]
                    (if (:valid? res)

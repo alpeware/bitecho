@@ -133,16 +133,16 @@
   (testing "Valid manifest passes"
     (let [m (make-valid-manifest {})
           res (cc/validate-manifest m)]
-      (is (true? (:ok? res)))
-      (is (= 64 (count (:manifest-cid res))))
-      (is (empty? (:effects res)))))
+      (is (and (true? (:ok? res))
+               (= 64 (count (:manifest-cid res)))
+               (empty? (:effects res))))))
 
   (testing "Missing state_owner emits :missing-state-owner"
     (let [m (dissoc (make-valid-manifest {}) "state_owner")
           res (cc/validate-manifest m)]
-      (is (false? (:ok? res)))
-      (is (= :missing-state-owner (:error res)))
-      (is (= :missing-state-owner (get-in res [:effects 0 :kind])))))
+      (is (and (false? (:ok? res))
+               (= :missing-state-owner (:error res))
+               (= :missing-state-owner (get-in res [:effects 0 :kind]))))))
 
   (testing "Missing or undersized retention_policy emits :missing-retention-policy"
     (let [m1 (dissoc (make-valid-manifest {}) "retention_policy")
@@ -157,16 +157,16 @@
   (testing "Sum of chunk sizes != total_bytes emits :storage-accounting-mismatch"
     (let [m (assoc (make-valid-manifest {}) "total_bytes" 999999)
           res (cc/validate-manifest m)]
-      (is (false? (:ok? res)))
-      (is (= :storage-accounting-mismatch (:error res)))
-      (is (= :storage-accounting-mismatch (get-in res [:effects 0 :kind])))))
+      (is (and (false? (:ok? res))
+               (= :storage-accounting-mismatch (:error res))
+               (= :storage-accounting-mismatch (get-in res [:effects 0 :kind]))))))
 
   (testing "total_bytes exceeding configured :max-bytes emits :max-bytes-exceeded"
     (let [m (make-valid-manifest {:total-bytes 523264})
           res (cc/validate-manifest m {:max-bytes 100000})]
-      (is (false? (:ok? res)))
-      (is (= :max-bytes-exceeded (:error res)))
-      (is (= :max-bytes-exceeded (get-in res [:effects 0 :kind]))))))
+      (is (and (false? (:ok? res))
+               (= :max-bytes-exceeded (:error res))
+               (= :max-bytes-exceeded (get-in res [:effects 0 :kind])))))))
 
 (deftest test-detached-owner-envelope-verification
   (let [kp1 (crypto/generate-keypair 101)
@@ -188,9 +188,9 @@
 
     (testing "Missing state_owner or owner-pubkey fails closed with :missing-state-owner"
       (let [res (cc/verify-detached-owner-envelope (dissoc manifest "state_owner") valid-env)]
-        (is (false? (:ok? res)))
-        (is (= :missing-state-owner (:error res)))
-        (is (= :missing-state-owner (get-in res [:effects 0 :kind])))))
+        (is (and (false? (:ok? res))
+                 (= :missing-state-owner (:error res))
+                 (= :missing-state-owner (get-in res [:effects 0 :kind]))))))
 
     (testing "Tampered signature or wrong signer fails closed with :owner-signature-invalid"
       (let [bad-env (assoc valid-env :sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
@@ -205,9 +205,9 @@
     (testing "Multiple (>1) verifying owner signatures fail closed with :owner-signature-ambiguous"
       (let [env2 (cc/sign-detached-owner-envelope mcid pub1 priv1)
             res (cc/verify-detached-owner-envelope manifest [valid-env env2])]
-        (is (false? (:ok? res)))
-        (is (= :owner-signature-ambiguous (:error res)))
-        (is (= :owner-signature-ambiguous (get-in res [:effects 0 :kind])))))))
+        (is (and (false? (:ok? res))
+                 (= :owner-signature-ambiguous (:error res))
+                 (= :owner-signature-ambiguous (get-in res [:effects 0 :kind]))))))))
 
 ;; =============================================================================
 ;; 3. Quota Accounting (Including Staged-But-Unhashed Bytes) & Refcounted GC
@@ -356,9 +356,9 @@
           (is (= :complete (:phase st-done)))
           (is (= 8 (:hash-cursor st-done)))
           ;; ZERO redundant network fetches for cached chunks 0..3 during resume
-          (is (= [4 5 6 7] (vec (sort resumed-fetched-indices))))
-          (is (= 4 (- (:network-fetches st-done) fetches-before-resume)))
-          (is (= (get-in st-done [:diagnostics :dropped]) (causes-sum st-done))))))))
+          (is (and (= [4 5 6 7] (vec (sort resumed-fetched-indices)))
+                   (= 4 (- (:network-fetches st-done) fetches-before-resume))
+                   (= (get-in st-done [:diagnostics :dropped]) (causes-sum st-done)))))))))
 
 (deftest test-fault-injection-and-diagnostics-invariants
   (let [manifest (make-valid-manifest {:total-bytes 131072 :chunk-size 65536})
@@ -388,9 +388,9 @@
                                           :mirror (:mirror retry-eff)
                                           :cid (get (nth chunks (:index retry-eff)) "cid")
                                           :size 1234})]
-          (is (= :failed (:phase st3)))
-          (is (= 1 (get-in st3 [:diagnostics :causes :chunk-size-mismatch])))
-          (is (= (get-in st3 [:diagnostics :dropped]) (causes-sum st3))))))
+          (is (and (= :failed (:phase st3))
+                   (= 1 (get-in st3 [:diagnostics :causes :chunk-size-mismatch]))
+                   (= (get-in st3 [:diagnostics :dropped]) (causes-sum st3)))))))
 
     (testing "HTTP 410 emits :chunk-gone and :grace-expired, NEVER blacklists mirror, NEVER counts :chunk-fetch-failed"
       (let [[st1 effs1] (cf/transition st0 {:type :start :generation 1})

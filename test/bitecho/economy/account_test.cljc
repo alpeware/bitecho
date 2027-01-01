@@ -46,9 +46,9 @@
     (let [state (account/map->AccountState {:balance 100
                                             :seq 5
                                             :deps ["hash1" "hash2"]})]
-      (is (= 100 (:balance state)))
-      (is (= 5 (:seq state)))
-      (is (= ["hash1" "hash2"] (:deps state)))))
+      (is (and (= 100 (:balance state))
+               (= 5 (:seq state))
+               (= ["hash1" "hash2"] (:deps state))))))
 
   (testing "Transfer record creation"
     (let [transfer (account/map->Transfer {:sender "pubkey1"
@@ -355,16 +355,16 @@
   (testing "apply-mint credits receiver without requiring a funded sender"
     (let [ledger {}
           res (account/apply-mint ledger "recv1" 500)]
-      (is (= 500 (:balance (get res "recv1"))))
-      (is (= 0 (:seq (get res "recv1"))))
-      (is (= [] (:deps (get res "recv1"))))))
+      (is (and (= 500 (:balance (get res "recv1")))
+               (= 0 (:seq (get res "recv1")))
+               (= [] (:deps (get res "recv1")))))))
 
   (testing "apply-mint increments existing account balance without altering seq or deps"
     (let [ledger {"recv1" (account/map->AccountState {:balance 300 :seq 2 :deps ["tx-1"]})}
           res (account/apply-mint ledger "recv1" 200)]
-      (is (= 500 (:balance (get res "recv1"))))
-      (is (= 2 (:seq (get res "recv1"))))
-      (is (= ["tx-1"] (:deps (get res "recv1"))))))
+      (is (and (= 500 (:balance (get res "recv1")))
+               (= 2 (:seq (get res "recv1")))
+               (= ["tx-1"] (:deps (get res "recv1")))))))
 
   (testing "apply-mint accepts multi-recipient allocation map"
     (let [ledger {"recv1" (account/map->AccountState {:balance 100 :seq 0 :deps []})}
@@ -832,24 +832,20 @@
           r-attach (cli/build-cmd-map "put" ["--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
           r-list (cli/build-cmd-map "list" ["--dacs"])
           r-spend (cli/build-cmd-map "spend" ["--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
-      (is (and (= "spend-dac-issue" (get r-issue "cmd"))
-               (= "put" (get r-issue "canonical_cmd"))
-               (= "v-1" (get r-issue "vault_id"))
-               (= 500 (get r-issue "cap"))))
-
-      (is (= "spend-dac-revoke" (get r-revoke "cmd")))
-      (is (= "v-1" (get r-revoke "vault_id")))
-
-      (is (= "dac-attach" (get r-attach "cmd")))
-      (is (= "/tmp/my-dac.json" (get r-attach "dac_file")))
-
-      (is (= "spend-dac-list" (get r-list "cmd")))
-      (is (= "list" (get r-list "canonical_cmd")))
-
-      (is (and (= "spend-dac-spend" (get r-spend "cmd"))
-               (= "spend" (get r-spend "canonical_cmd"))
-               (= "v-1" (get r-spend "vault_id"))))
-      (is (= 100 (get r-spend "amount"))))))
+      (is (and (and (= "spend-dac-issue" (get r-issue "cmd"))
+                    (= "put" (get r-issue "canonical_cmd"))
+                    (= "v-1" (get r-issue "vault_id"))
+                    (= 500 (get r-issue "cap")))
+               (= "spend-dac-revoke" (get r-revoke "cmd"))
+               (= "v-1" (get r-revoke "vault_id"))
+               (= "dac-attach" (get r-attach "cmd"))
+               (= "/tmp/my-dac.json" (get r-attach "dac_file"))
+               (= "spend-dac-list" (get r-list "cmd"))
+               (= "list" (get r-list "canonical_cmd"))
+               (and (= "spend-dac-spend" (get r-spend "cmd"))
+                    (= "spend" (get r-spend "canonical_cmd"))
+                    (= "v-1" (get r-spend "vault_id")))
+               (= 100 (get r-spend "amount")))))))
 
 #?(:clj
    (deftest bip038-gate1-dac-attach-json-and-schema-separation-test
@@ -1117,9 +1113,9 @@
     (is (contains? core-mesh/allowed-agent-events :vault-create))
     (is (contains? core-mesh/allowed-network-events :vault-create))
     (let [cli-res (cli/build-cmd-map "lock" ["--vault" "--vault-id" "v-gate3" "--amount" "10000"])]
-      (is (= "vault-create" (get cli-res "cmd")))
-      (is (= "v-gate3" (get cli-res "vault_id")))
-      (is (= 10000 (get cli-res "amount"))))
+      (is (and (= "vault-create" (get cli-res "cmd"))
+               (= "v-gate3" (get cli-res "vault_id"))
+               (= 10000 (get cli-res "amount")))))
     (let [owner (env2-h/gen-kp-hex)
           st0 (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex owner)}
                                              {:epoch 100
@@ -1198,10 +1194,10 @@
           holder-st0 (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {})
           holder-st1 (hub-sync/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
           list-res (hub-common/fx-reply (hub-dispatch/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
-      (is (true? (:ok? v1)) (pr-str v1))
-      (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
-      (is (false? (:ok? v-tampered)))
-      (is (true? (:ok? q-res)) (pr-str q-res))
+      (is (and (true? (:ok? v1)) (pr-str v1)
+               (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs])))
+               (false? (:ok? v-tampered))
+               (true? (:ok? q-res)) (pr-str q-res)))
       (is (and (= 1 (count (get list-res "vault_spend_dacs")))
                (= "vdac-sync-1" (get-in list-res ["vault_spend_dacs" 0 "dac_id"]))
                (false? (get-in list-res ["vault_spend_dacs" 0 "revoked"]))))
@@ -1287,9 +1283,9 @@
           blk-v {:epoch 104 :parent-hash bh-s :payload (:pending-receipts sm-v)}
           bh-v (streamlet/hash-block blk-v)
           sm-after-v (-> sm-v (assoc :epoch 104) (assoc-in [:blocks bh-v] blk-v) (assoc :latest-finalized-block-hash bh-v :finalized-blocks #{bh-c bh-i bh-s bh-v}) sm/execute-finalized-blocks)]
-      (is (= 9800 (:balance (cell-shadow/get-vault sm-after-v "v-fres"))))
-      (is (= 199 (get-in sm-after-v [:ledger (:pubkey-hex recip) :balance])))
-      (is (true? (get-in sm-after-v [:vault-spend-dacs "vd-fres" :revoked?]))))))
+      (is (and (= 9800 (:balance (cell-shadow/get-vault sm-after-v "v-fres")))
+               (= 199 (get-in sm-after-v [:ledger (:pubkey-hex recip) :balance]))
+               (true? (get-in sm-after-v [:vault-spend-dacs "vd-fres" :revoked?])))))))
 
 (deftest bip038-gate3-vault-resolves-network-uri-from-config-network-keyword-test
   (testing "Gate 3 live bugfix: vault.cljc resolves :network-uri from [:config :network :devnet] when :network-uri is absent on persisted validator state (ns1..ns3)"
@@ -1316,9 +1312,9 @@
           r-s (when (:ok? r-i) (vault/spend-via-vault-dac (:state r-i) s-env))
           v-env (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-ns1" "vault_id" "v-ns1"} (:privkey-bytes owner)))))
           r-v (when (:ok? r-s) (vault/revoke-vault-spend-dac (:state r-s) v-env))]
-      (is (true? (:ok? r-c)) (pr-str (dissoc r-c :state)))
-      (is (true? (:ok? r-i)) (pr-str (dissoc r-i :state)))
-      (is (true? (:ok? r-s)) (pr-str (dissoc r-s :state)))
+      (is (and (true? (:ok? r-c)) (pr-str (dissoc r-c :state))
+               (true? (:ok? r-i)) (pr-str (dissoc r-i :state))
+               (true? (:ok? r-s)) (pr-str (dissoc r-s :state))))
       (is (true? (:ok? r-v)) (pr-str (dissoc r-v :state))))))
 
 (deftest bip038-gate3-sm-passes-state-network-uri-on-legacy-snapshot-test
@@ -1676,20 +1672,20 @@
           r3 (valid-direct-claim! (:state r2) "e23-3" 12000 23)
           ;; Day 1 (exact boundary epoch 24): daily counter resets cleanly -> claim 4 succeeds!
           r4 (valid-direct-claim! (:state r3) "e24-1" 13000 24)]
-      (is (and (true? (:ok? r1))
-               (true? (:ok? r2))
-               (= 50000 (get-in r2 [:state :daily-dripped 0]))
-               (= 50000 (get-in r2 [:state :total-issued-ech]))
-               (false? (:ok? r3))
-               (= :faucet-daily-cap-exceeded (:error r3))
-               (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded]))))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :faucet-daily-cap-exceeded (:reason %)))
-                (:effects r3)))
-      (is (and (= 50000 (get-in r3 [:state :total-issued-ech]))
-               (true? (:ok? r4))
-               (= 25000 (get-in r4 [:state :daily-dripped 1]))))
-      (is (= 75000 (get-in r4 [:state :total-issued-ech])))))
+      (is (and (and (true? (:ok? r1))
+                    (true? (:ok? r2))
+                    (= 50000 (get-in r2 [:state :daily-dripped 0]))
+                    (= 50000 (get-in r2 [:state :total-issued-ech]))
+                    (false? (:ok? r3))
+                    (= :faucet-daily-cap-exceeded (:error r3))
+                    (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
+               (some #(and (= :fx/diagnose (:fx/type %))
+                           (= :faucet-daily-cap-exceeded (:reason %)))
+                     (:effects r3))
+               (and (= 50000 (get-in r3 [:state :total-issued-ech]))
+                    (true? (:ok? r4))
+                    (= 25000 (get-in r4 [:state :daily-dripped 1])))
+               (= 75000 (get-in r4 [:state :total-issued-ech]))))))
 
   (testing "Liquid drip fallback now-ms rollover boundary (epoch absent): rejects at 86399999ms, resets at 86400000ms"
     (let [t-kp (crypto/generate-keypair "w3-ms-treasury")
@@ -1729,20 +1725,20 @@
           r2 (valid-spend-dac-claim! (:state r1) "sd-2" 11000 23 25000)
           r3 (valid-spend-dac-claim! (:state r2) "sd-3" 12000 23 25000)
           r4 (valid-spend-dac-claim! (:state r3) "sd-4" 13000 24 25000)]
-      (is (and (true? (:ok? r1))
-               (true? (:ok? r2))
-               (= 50000 (get-in r2 [:state :daily-spend-dac-issued 0]))
-               (= 50000 (get-in r2 [:state :total-issued-ech]))
-               (false? (:ok? r3))
-               (= :faucet-daily-cap-exceeded (:error r3))
-               (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded]))))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :faucet-daily-cap-exceeded (:reason %)))
-                (:effects r3)))
-      (is (and (= 50000 (get-in r3 [:state :total-issued-ech]))
-               (true? (:ok? r4))
-               (= 25000 (get-in r4 [:state :daily-spend-dac-issued 1]))))
-      (is (= 75000 (get-in r4 [:state :total-issued-ech])))))
+      (is (and (and (true? (:ok? r1))
+                    (true? (:ok? r2))
+                    (= 50000 (get-in r2 [:state :daily-spend-dac-issued 0]))
+                    (= 50000 (get-in r2 [:state :total-issued-ech]))
+                    (false? (:ok? r3))
+                    (= :faucet-daily-cap-exceeded (:error r3))
+                    (= 1 (get-in r3 [:state :diagnostics :faucet-daily-cap-exceeded])))
+               (some #(and (= :fx/diagnose (:fx/type %))
+                           (= :faucet-daily-cap-exceeded (:reason %)))
+                     (:effects r3))
+               (and (= 50000 (get-in r3 [:state :total-issued-ech]))
+                    (true? (:ok? r4))
+                    (= 25000 (get-in r4 [:state :daily-spend-dac-issued 1])))
+               (= 75000 (get-in r4 [:state :total-issued-ech]))))))
 
   (testing "Enforcing BIP-058 [10k..50k] bounds fail-closed on liquid and Spend-DAC claims"
     (let [t-kp (crypto/generate-keypair "w3-bounds-treasury")
@@ -1952,14 +1948,14 @@
                       :pricing-model :flat
                       :recipient-principal prov-pk
                       :split-policy receipt/default-paid-rpc-split-policy})]
-      (is (nil? (get-in gw1 [:registry :services "paid-20-5"])))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :paid-rpc-validator-diversion-forbidden (:code %)))
-                fx1))
-      (is (some? (get-in gw2 [:registry :services "paid-25-0"])))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :rpc-service-registered (:code %)))
-                fx2)))))
+      (is (and (nil? (get-in gw1 [:registry :services "paid-20-5"]))
+               (some #(and (= :fx/diagnose (:fx/type %))
+                           (= :paid-rpc-validator-diversion-forbidden (:code %)))
+                     fx1)
+               (some? (get-in gw2 [:registry :services "paid-25-0"]))
+               (some #(and (= :fx/diagnose (:fx/type %))
+                           (= :rpc-service-registered (:code %)))
+                     fx2))))))
 
 ;; =============================================================================
 ;; Graduated from d81_escrow_canonical_and_refund_guard_test.cljc (BIP-071 Wave 1)
@@ -2058,6 +2054,6 @@
     (let [payer-id (d81-test-id)
           st (hub-pers/init-light-state {:pubkey (:pubkey-hex payer-id)} {:epoch 10})
           res (hub-dispatch/handle-command st {"cmd" "refund-intent" "escrow_id" "esc-unknown-1"} (:privkey-bytes payer-id))]
-      (is (true? (hub-common/fx-reply res "ok")))
-      (is (= "refund-submitted" (hub-common/fx-reply res "status")))
-      (is (= 1 (count (hub-common/fx-envelopes res)))))))
+      (is (and (true? (hub-common/fx-reply res "ok"))
+               (= "refund-submitted" (hub-common/fx-reply res "status"))
+               (= 1 (count (hub-common/fx-envelopes res))))))))

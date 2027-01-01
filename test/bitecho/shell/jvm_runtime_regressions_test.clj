@@ -217,9 +217,10 @@
                                                               (:privkey n)
                                                               "bitecho.org/dev")
                       commit (when (:ok? prep)
-                               (hub-dispatch/commit-artifact-put-compat (:state n)
-                                                                        (:publish-intent prep)
-                                                                        {:ok? true :confirmed-replicas ["ns1"]}))
+                               (hub-common/fx-ok
+                                (hub-storage/commit-artifact-put-outcome (:state n)
+                                                                         (:publish-intent prep)
+                                                                         {:ok? true :confirmed-replicas ["ns1"]})))
                       reported-burn (long (or (hub-common/fx-reply commit "burn") 0))
                       bal-after (get-in (:state commit) [:account :balance])]
                   (and (true? (:ok? prep))
@@ -414,9 +415,10 @@
                                                          (:privkey holder)
                                                          "bitecho.org/infra")
           prep-anchor-ptr (get-in prep-anchor [:publish-intent :pointer])
-          commit-anchor (hub-dispatch/commit-artifact-put-compat (:state prep-anchor)
-                                                                 (:publish-intent prep-anchor)
-                                                                 {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
+          commit-anchor (hub-common/fx-ok
+                         (hub-storage/commit-artifact-put-outcome (:state prep-anchor)
+                                                                  (:publish-intent prep-anchor)
+                                                                  {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]}))
           committed-ptr (record/state-resolve-pointer (:state commit-anchor) "bitecho.org/infra" "anchor/bitecho.org/lab-01/probe-2phase")
           prep-other (hub-dispatch/prepare-artifact-put (:state att-res)
                                                         {"cmd" "artifact-put"

@@ -421,9 +421,9 @@
       (let [r-send (hub-dispatch/handle-command st3
                                                 {"cmd" "send" "session_id" sid "text" "hello zero-burn"}
                                                 (:private-key alice-kp))]
-        (is (true? (hub-common/fx-reply r-send "ok")))
-        (is (= 0 (long (or (hub-common/fx-reply r-send "burn") -1))))
-        (is (true? (:p2p-direct? (first (hub-common/fx-envelopes r-send)))))))))
+        (is (and (true? (hub-common/fx-reply r-send "ok"))
+                 (= 0 (long (or (hub-common/fx-reply r-send "burn") -1)))
+                 (true? (:p2p-direct? (first (hub-common/fx-envelopes r-send))))))))))
 
 (deftest test-empty-candidates-answer-preserves-open-even-if-force-redial-and-nonempty-disconnected-still-dials
   (testing "Defense-in-depth: empty-candidates :p2p-answer preserves open leg even if :force-redial? is true; non-empty on disconnected leg still dials"
@@ -512,17 +512,17 @@
           ingress-peers (atom {})
           state-atom (atom alice)]
       ;; Pure decision checks
-      (is (= {:action :ignore-stale :reason :session-id-mismatch}
-             (ln-shared/decide-p2p-peer-close {:session-id sid :generation 2}
-                                              {:peer norm-bob :session-id other-sid :generation 2})))
-      (is (= {:action :ignore-stale :reason :stale-generation}
-             (ln-shared/decide-p2p-peer-close {:session-id sid :generation 2}
-                                              {:peer norm-bob :session-id sid :generation 1})))
-      (is (= {:action :close}
-             (ln-shared/decide-p2p-peer-close {:session-id sid :generation 2}
-                                              {:peer norm-bob :session-id sid :generation 2})))
-      (is (= {:action :missing}
-             (ln-shared/decide-p2p-peer-close nil {:peer norm-bob :session-id sid :generation 2})))
+      (is (and (= {:action :ignore-stale :reason :session-id-mismatch}
+                  (light-rt/decide-p2p-peer-close {:session-id sid :generation 2}
+                                                  {:peer norm-bob :session-id other-sid :generation 2}))
+               (= {:action :ignore-stale :reason :stale-generation}
+                  (light-rt/decide-p2p-peer-close {:session-id sid :generation 2}
+                                                  {:peer norm-bob :session-id sid :generation 1}))
+               (= {:action :close}
+                  (light-rt/decide-p2p-peer-close {:session-id sid :generation 2}
+                                                  {:peer norm-bob :session-id sid :generation 2}))
+               (= {:action :missing}
+                  (light-rt/decide-p2p-peer-close nil {:peer norm-bob :session-id sid :generation 2}))))
       ;; Delayed close for OLD session must NOT tear down active peer handle
       (let [res-old-sid (ln-shared/close-p2p-peer-entry!
                          state-atom p2p-peers ingress-peers
@@ -579,9 +579,9 @@
     (let [r-err (browser/close-p2p-channel-and-transport!
                  {:channel-close! (fn [] nil)
                   :transport-close! (fn [] (throw (ex-info "pc-close-boom" {})))})]
-      (is (true? (:dc-closed? r-err)))
-      (is (false? (:pc-closed? r-err)))
-      (is (some? (:error r-err))))))
+      (is (and (true? (:dc-closed? r-err))
+               (false? (:pc-closed? r-err))
+               (some? (:error r-err)))))))
 
 (defspec ^{:doc "Rule 1 / Axiom L1 generative corpus: answer-before-offer-ack, connected-before-answer, duplicate answer, close-after-reconnect, stale-gen callbacks"}
   prop-out-of-order-p2p-signaling-corpus
@@ -1314,9 +1314,9 @@
     (let [j1 (browser/deterministic-redial-jitter-ms "ns1" 1 2000)
           j2 (browser/deterministic-redial-jitter-ms "ns1" 1 2000)
           j3 (browser/deterministic-redial-jitter-ms "ns2" 3 2000)]
-      (is (= j1 j2))
-      (is (<= 0 j1 1000))
-      (is (<= 0 j3 1000)))
+      (is (and (= j1 j2)
+               (<= 0 j1 1000)
+               (<= 0 j3 1000))))
     (let [st0 (browser/initial-redial-state {:peers ["ns1"]
                                              :max-backoff-ms browser/browser-mesh-redial-max-backoff-ms
                                              :max-attempts 10})
@@ -1855,9 +1855,9 @@
                (= 503 (:status paced-int))
                (= :artifact-http-shed-peer-replication-paced (get-in paced-int [:diagnose :reason]))))
       ;; Fail closed on unverified spoofed replicated? header
-      (is (false? (:admitted? spoofed)))
-      (is (= 503 (:status spoofed)))
-      (is (= :artifact-http-shed-pressure (get-in spoofed [:diagnose :reason])))))
+      (is (and (false? (:admitted? spoofed))
+               (= 503 (:status spoofed))
+               (= :artifact-http-shed-pressure (get-in spoofed [:diagnose :reason]))))))
 
   (testing "Prism M1 / Vector L2: atomic slot acquire/release never wedges or goes negative"
     (let [m0 {:peer-repl-in-flight 0 :peer-repl-last-admitted-ms 0}
@@ -2240,18 +2240,17 @@
 
 (deftest test-home-vs-light-node-taxonomy
   (testing "Item #4: Hosting ingress relay + UPnP are home-node capabilities; connecting via ingress + direct UDP are light-node capabilities"
-    (is (and (true? (stun/role-supports? :home-node :host-ingress-relay))
-             (true? (stun/role-supports? :home-node :upnp-port-mapping))
-             (true? (stun/role-supports? :home-node :stun-responder))
-             (true? (stun/role-supports? :home-node :connect-ingress-relay))
-             (true? (stun/role-supports? :home-node :direct-udp-p2p))))
-
-    (is (and (false? (stun/role-supports? :light-node :host-ingress-relay))
-             (false? (stun/role-supports? :light-node :upnp-port-mapping))
-             (true? (stun/role-supports? :light-node :connect-ingress-relay))
-             (true? (stun/role-supports? :light-node :direct-udp-p2p))
-             (true? (stun/role-supports? :light-node :stun-srflx-gather))))
-    (is (true? (stun/role-supports? :light-node :mdns-lan-p2p)))))
+    (is (and (and (true? (stun/role-supports? :home-node :host-ingress-relay))
+                  (true? (stun/role-supports? :home-node :upnp-port-mapping))
+                  (true? (stun/role-supports? :home-node :stun-responder))
+                  (true? (stun/role-supports? :home-node :connect-ingress-relay))
+                  (true? (stun/role-supports? :home-node :direct-udp-p2p)))
+             (and (false? (stun/role-supports? :light-node :host-ingress-relay))
+                  (false? (stun/role-supports? :light-node :upnp-port-mapping))
+                  (true? (stun/role-supports? :light-node :connect-ingress-relay))
+                  (true? (stun/role-supports? :light-node :direct-udp-p2p))
+                  (true? (stun/role-supports? :light-node :stun-srflx-gather)))
+             (true? (stun/role-supports? :light-node :mdns-lan-p2p))))))
 
 (defspec ^{:doc "Global dns-proto/check-and-consume enforces strict <= :max-buckets LRU bound under arbitrary subnet arrivals."}
   prop-dns-limiter-strictly-bounded-lru
@@ -2306,9 +2305,9 @@
                    _ (.receive client recv-pkt)
                    resp-bytes (java.util.Arrays/copyOf recv-buf (.getLength recv-pkt))
                    decoded (stun/decode-binding-response resp-bytes tx-id)]
-               (is (true? (:ok? decoded)))
-               (is (= "127.0.0.1" (:ip decoded)))
-               (is (= (.getLocalPort client) (:port decoded)))))
+               (is (and (true? (:ok? decoded))
+                        (= "127.0.0.1" (:ip decoded))
+                        (= (.getLocalPort client) (:port decoded))))))
            (finally
              ((:stop! srv))))))))
 
@@ -2382,9 +2381,9 @@
       ;; 64 tombstones retained + 2 live = 66 total entries in map
       (is (= 66 total-cnt))
       ;; Live count excludes all 64 tombstones
-      (is (= 2 live-cnt))
-      (is (= 2 (:relay-legs-active summary)))
-      (is (= :nominal (:pressure-state summary))))))
+      (is (and (= 2 live-cnt)
+               (= 2 (:relay-legs-active summary))
+               (= :nominal (:pressure-state summary)))))))
 
 (defspec ^{:doc "Generative invariant: authenticated connections refresh `:last-rx-at` on ephemeral RPCs while anonymous connections do not."}
   auth-ephemeral-rpc-touches-conn-while-anon-does-not-prop 50

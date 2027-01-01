@@ -25,6 +25,7 @@
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
             [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]
             [edamame.core :as edamame]))
@@ -163,7 +164,7 @@
        (catch #?(:clj Throwable :cljs :default) e
          (plugin-fail-diag :plugin-reader-rejected
                            {:message (peer-rpc/sanitize-error-detail
-                                      #?(:clj (.getMessage e) :cljs (.-message e)))}))))))
+                                      (schema/err-msg e))}))))))
 
 (def ^:private reserved-binding-symbols
   "Symbols that MUST NOT be shadowed by `defn` names or local `defn`/`let` bindings (`Lumen L1` / `Axiom L1`)."
@@ -500,7 +501,7 @@
 (defn meter-stats
   "Returns a snapshot map `{:steps :depth :alloc-bytes}` from `meter`."
   [meter]
-  @(:state meter))
+  (vswap! (:state meter) identity))
 
 (defn meter-step!
   "Synchronously increments step count and enforces `:max-steps` (and optional `:now-ms` deadline)."
@@ -666,8 +667,7 @@
       (plugin-fail-diag :plugin-source-missing {})
 
       :else
-      (let [mstr (try (fressian/bytes->utf8 manifest-bytes)
-                      (catch #?(:clj Throwable :cljs :default) _ nil))
+      (let [mstr (platform/safe-try #(fressian/bytes->utf8 manifest-bytes))
             read-res (safe-read-forms mstr max-manifest-bytes)]
         (if-not (and (:ok? read-res) (= 1 (count (:forms read-res))) (map? (first (:forms read-res))))
           (plugin-fail-diag :plugin-manifest-invalid {:detail (:error read-res)})
@@ -710,8 +710,7 @@
               (plugin-fail-diag :plugin-source-cid-mismatch {:expected src-cid :actual actual-scid})
 
               :else
-              (let [src-str (try (fressian/bytes->utf8 source-bytes)
-                                 (catch #?(:clj Throwable :cljs :default) _ nil))
+              (let [src-str (platform/safe-try #(fressian/bytes->utf8 source-bytes))
                     ast-res (validate-plugin-source src-str handler-sym)]
                 (if-not (:ok? ast-res)
                   ast-res
@@ -933,7 +932,7 @@
 (defn- inc-diag
   [state reason]
   (-> state
-      (update-in [:diagnostics reason] (fnil inc 0))
+      (update-in [:diagnostics reason] schema/inc0)
       (assoc-in [:diagnostics :last-error] reason)))
 
 (defn- build-durable-pins
@@ -1518,7 +1517,7 @@
              d1 (diags-of fx1)]
          (if (seq d1)
            {:registry reg1 :sources sources :diagnostics (into diagnostics d1)}
-           (let [sstr (try (fressian/bytes->utf8 sbytes) (catch #?(:clj Throwable :cljs :default) _ nil))
+           (let [sstr (platform/safe-try #(fressian/bytes->utf8 sbytes))
                  [reg2 fx2] (if (true? (:enabled? pin))
                               (transition-plugin-registry
                                reg1 {:type :enable-plugin :service-id svc

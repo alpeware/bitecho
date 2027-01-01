@@ -275,7 +275,7 @@
 (defn- bridge-diag
   [conn code detail]
   (let [dropped' (inc (long (get-in conn [:diagnostics :dropped] 0)))
-        conn' (update conn :diagnostics #(-> % (assoc :dropped dropped' :last-error code) (update-in [:causes code] (fnil inc 0))))]
+        conn' (update conn :diagnostics #(-> % (assoc :dropped dropped' :last-error code) (update-in [:causes code] schema/inc0)))]
     [conn' [(merge {:fx/type :fx/diagnose :code code :phase (:phase conn) :generation (:generation conn) :last-error code :dropped dropped'} detail)]]))
 
 (defn transition

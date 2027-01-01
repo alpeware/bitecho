@@ -2,7 +2,8 @@
   "Core logic for Basalt peer sampling protocol.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:require [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]))
+            [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]))
 
 (defrecord ^{:doc "Represents a sampled network peer."} Peer [ip port pubkey hash])
 
@@ -85,7 +86,7 @@
      (init-view initial-peers view-size epoch-entropy node-pubkey)"
   ([initial-peers view-size rng]
    (let [slots (vec (repeatedly view-size
-                                #(let [seed-bytes #?(:clj (byte-array 32) :cljs (js/Uint8Array. 32))]
+                                #(let [seed-bytes (platform/make-bytes 32)]
                                    (crypto/next-bytes rng seed-bytes)
                                    {:seed (bytes->hex seed-bytes) :peer nil})))]
      (if (empty? initial-peers)
@@ -123,7 +124,7 @@
         indices (map #(mod (+ r %) size) (range k))
         samples (keep :peer (map #(get view %) indices))
         cleared-view (reduce (fn [v idx]
-                               (let [seed-bytes #?(:clj (byte-array 32) :cljs (js/Uint8Array. 32))]
+                               (let [seed-bytes (platform/make-bytes 32)]
                                  (crypto/next-bytes rng seed-bytes)
                                  (assoc v idx {:seed (bytes->hex seed-bytes) :peer nil})))
                              view

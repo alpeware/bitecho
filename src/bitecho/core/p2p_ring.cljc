@@ -6,6 +6,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand."
   (:require [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def ^:const default-max-ring-peers
@@ -340,22 +341,19 @@
    Rejects partial strings (`\"2abc\"`), non-digits, negatives, zero, and huge integers
    without throwing (`Wave 13C` / Axiom 2958 L1)."
   [v]
-  (try
-    (cond
-      (integer? v)
-      (when (and (pos? v) (<= v max-safe-pos-int))
-        (long v))
+  (platform/safe-try #(cond
+                        (integer? v)
+                        (when (and (pos? v) (<= v max-safe-pos-int))
+                          (long v))
 
-      (string? v)
-      (let [t (str/trim v)]
-        (when (re-matches #"^[0-9]{1,15}$" t)
-          (let [n #?(:clj (Long/parseLong t)
-                     :cljs (js/Number t))]
-            (when (and (integer? n) (pos? n) (<= n max-safe-pos-int))
-              (long n)))))
+                        (string? v)
+                        (let [t (str/trim v)]
+                          (when (re-matches #"^[0-9]{1,15}$" t)
+                            (let [n (platform/parse-long t 10)]
+                              (when (and (integer? n) (pos? n) (<= n max-safe-pos-int))
+                                (long n)))))
 
-      :else nil)
-    (catch #?(:clj Throwable :cljs :default) _ nil)))
+                        :else nil)))
 
 (defn project-subnet-keybox-status
   "Wave 12C (`Axiom 2954 M2`): Pure, secret-free per-subnet keybox presence map for

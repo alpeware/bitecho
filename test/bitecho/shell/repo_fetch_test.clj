@@ -108,10 +108,10 @@
 
               ;; Clone from hydrated bare mirror and confirm identical commit & tree to tarball
               (let [clone-res (sh/sh "git" "clone" "--quiet" (:mirror-dir fetched) (str checkout-dir))]
-                (is (zero? (:exit clone-res)))
-                (is (= c2-sha (run-git! checkout-dir "rev-parse" "HEAD")))
-                (is (= (slurp (io/file checkout-dir "src/hello.cljc"))
-                       (slurp (io/file unpack-dir "src/hello.cljc"))))))))
+                (is (and (zero? (:exit clone-res))
+                         (= c2-sha (run-git! checkout-dir "rev-parse" "HEAD"))
+                         (= (slurp (io/file checkout-dir "src/hello.cljc"))
+                            (slurp (io/file unpack-dir "src/hello.cljc")))))))))
         (finally
           (delete-tree! tmp))))))
 

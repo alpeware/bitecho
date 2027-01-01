@@ -19,6 +19,7 @@
             [bitecho.hub.common :as common]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn resolve-now-ms
@@ -854,7 +855,7 @@
                    (let [resolved (resolve-artifact-get-blob-payload state blob cid p)
                          bs (:bs resolved)
                          hex (basalt/bytes->hex bs)
-                         text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))]
+                         text (platform/safe-try #(fressian/bytes->utf8 bs))]
                      (common/hub-ok state
                                     (cond-> {"ok" true
                                              "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
@@ -1752,8 +1753,7 @@
             (= kind :anchor)
             (let [cid (:pointer/target norm-ptr)
                   actual-cid (when (and (some? blob-bytes) (fressian/bytes? blob-bytes))
-                               (try (data/compute-cid blob-bytes)
-                                    (catch #?(:clj Exception :cljs :default) _ nil)))]
+                               (platform/safe-try #(data/compute-cid blob-bytes)))]
               (if (or (nil? actual-cid) (not= actual-cid cid))
                 {:ok? false :error :remote-blob-cid-mismatch}
                 (let [blob-map {:blob/cid cid
@@ -1786,8 +1786,7 @@
       (let [ptr (:pointer v)
             cid (:pointer/target ptr)
             actual-cid (when (and (some? blob-bytes) (fressian/bytes? blob-bytes))
-                         (try (data/compute-cid blob-bytes)
-                              (catch #?(:clj Exception :cljs :default) _ nil)))]
+                         (platform/safe-try #(data/compute-cid blob-bytes)))]
         (if (or (nil? actual-cid) (not= actual-cid cid))
           {:ok? false
            :state state
@@ -1920,8 +1919,8 @@
                            :kind kind :subnet subnet})]
              (cond
                (:ok? hyd) (-> acc (assoc :state (:state hyd)) (update :hydrated-count inc))
-               (= :stale-remote-pointer err) (-> acc (assoc :state (:state hyd)) (update :stale-ignored-count (fnil inc 0)) (update :effects conj diag))
-               (= :remote-pointer-equivocation err) (-> acc (assoc :state (:state hyd)) (update :equivocation-count (fnil inc 0)) (update :failed-count inc) (update :effects conj diag))
+               (= :stale-remote-pointer err) (-> acc (assoc :state (:state hyd)) (update :stale-ignored-count schema/inc0) (update :effects conj diag))
+               (= :remote-pointer-equivocation err) (-> acc (assoc :state (:state hyd)) (update :equivocation-count schema/inc0) (update :failed-count inc) (update :effects conj diag))
                :else (-> acc (assoc :state (:state hyd)) (update :failed-count inc) (update :effects conj diag)))))))
      {:state st0 :hydrated-count 0 :failed-count 0 :stale-ignored-count 0
       :equivocation-count 0 :truncated? truncated? :total-entries total :effects eff0}

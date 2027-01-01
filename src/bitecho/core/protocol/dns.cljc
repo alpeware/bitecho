@@ -11,6 +11,7 @@
   (:require [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- u8
@@ -20,8 +21,7 @@
 
 (defn- parse-int-radix
   [s radix]
-  #?(:clj  (try (Integer/parseInt s (int radix)) (catch Exception _ nil))
-     :cljs (let [n (js/parseInt s radix)] (when-not (js/isNaN n) n))))
+  (platform/parse-long s radix))
 
 ;; =============================================================================
 ;; 1. Pure IPv4 / IPv6 Literal Parser & Formatter (RFC 5952)
@@ -938,8 +938,7 @@
   ([config state query-pkt]
    (resolve-query config state query-pkt nil))
   ([config state query-pkt now-ms]
-   (let [st #?(:clj (if (instance? clojure.lang.IDeref state) @state state)
-               :cljs (if (satisfies? IDeref state) @state state))
+   (let [st (if (map? state) state {})
          questions (or (:questions query-pkt) [])]
      (if (empty? questions)
        {:id (:id query-pkt)
@@ -1355,39 +1354,37 @@
    - RFC 4571 STUN (`0x00 0x01` + magic cookie `0x2112A442` after 2-byte frame length)
    - TLS ClientHello SNI matching `ingress.<domain>` or `*.ingress.<domain>`."
   [buf ^long len domain]
-  (try
-    (cond
-      (or (not (fressian/bytes? buf)) (< len 4))
-      false
+  (platform/safe-try #(cond
+                        (or (not (fressian/bytes? buf)) (< len 4))
+                        false
 
-      (and (>= len 4)
-           (= (u8 buf 2) 0x16)
-           (= (u8 buf 3) 0xfe))
-      true
+                        (and (>= len 4)
+                             (= (u8 buf 2) 0x16)
+                             (= (u8 buf 3) 0xfe))
+                        true
 
-      (and (>= len 10)
-           (= (u8 buf 2) 0x00)
-           (= (u8 buf 3) 0x01)
-           (= (u8 buf 6) 0x21)
-           (= (u8 buf 7) 0x12)
-           (= (u8 buf 8) 0xa4)
-           (= (u8 buf 9) 0x42))
-      true
+                        (and (>= len 10)
+                             (= (u8 buf 2) 0x00)
+                             (= (u8 buf 3) 0x01)
+                             (= (u8 buf 6) 0x21)
+                             (= (u8 buf 7) 0x12)
+                             (= (u8 buf 8) 0xa4)
+                             (= (u8 buf 9) 0x42))
+                        true
 
-      (and (>= len 5)
-           (= (u8 buf 0) 0x16)
-           (= (u8 buf 1) 0x03)
-           (<= 0 (u8 buf 2) 4))
-      (if-let [sni (extract-tls-sni buf len)]
-        (let [clean-dom (when domain (str/lower-case (str/trim (str domain))))]
-          (boolean
-           (or (= sni "ingress")
-               (str/ends-with? sni ".ingress")
-               (when (seq clean-dom)
-                 (or (= sni (str "ingress." clean-dom))
-                     (str/ends-with? sni (str ".ingress." clean-dom)))))))
-        false)
+                        (and (>= len 5)
+                             (= (u8 buf 0) 0x16)
+                             (= (u8 buf 1) 0x03)
+                             (<= 0 (u8 buf 2) 4))
+                        (if-let [sni (extract-tls-sni buf len)]
+                          (let [clean-dom (when domain (str/lower-case (str/trim (str domain))))]
+                            (boolean
+                             (or (= sni "ingress")
+                                 (str/ends-with? sni ".ingress")
+                                 (when (seq clean-dom)
+                                   (or (= sni (str "ingress." clean-dom))
+                                       (str/ends-with? sni (str ".ingress." clean-dom)))))))
+                          false)
 
-      :else
-      false)
-    (catch #?(:clj Exception :cljs :default) _ false)))
+                        :else
+                        false) false))

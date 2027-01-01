@@ -149,14 +149,14 @@
           [st-sub fx-sub] (mealy-rpc/transition (enabled-state) (assoc launch-ev :member-subnets ["bitecho.org/welcome-01"]))
           r-unsb (reply-of (mealy-rpc/transition (enabled-state {:sandbox-mode :none :allow-unsandboxed? false}) (assoc-in launch-ev [:payload :harness] :agy)))
           clean-env (mealy-rpc/scrub-child-env {"PATH" "/usr/bin:/bin" "HOME" "/home/simonpure" "XDG_RUNTIME_DIR" "/run/user/1000" "DBUS_SESSION_BUS_ADDRESS" "unix:path=/run/user/1000/bus" "BITECHO_KEYSTORE_PASS" "s" "GEMINI_API_KEY" "k" "AWS_SECRET_ACCESS_KEY" "a"})]
-      (is (and (= [:mealy-rpc-disabled 1] [(:error (first (filter #(= :mealy-rpc-reply (:kind %)) fx-off))) (get-in st-off [:diagnostics :denied])])
-               (= [:mealy-rpc-subnet-denied 1] [(:error (first (filter #(= :mealy-rpc-reply (:kind %)) fx-sub))) (get-in st-sub [:diagnostics :subnet-denied])])
-               (= :mealy-unsandboxed-opt-in-required (:error r-unsb))))
-      (is (= ["/usr/bin:/bin" "/home/simonpure" "/run/user/1000" nil nil nil]
-             (mapv #(get clean-env %) ["PATH" "HOME" "XDG_RUNTIME_DIR" "BITECHO_KEYSTORE_PASS" "GEMINI_API_KEY" "AWS_SECRET_ACCESS_KEY"])))
-      (is (= :mealy-invalid-model (:error (mealy-rpc/build-harness-argv {:harness :agy :model "--malicious" :prompt "hi"}))))
-      (is (= ["agy" false ["--model" "gemini-2.5-pro" "--output-format" "json" "--print=--version -rf"]]
-             ((juxt :bin :shell? :args) (mealy-rpc/build-harness-argv {:harness :agy :model "gemini-2.5-pro" :prompt "--version -rf"}))))))
+      (is (and (and (= [:mealy-rpc-disabled 1] [(:error (first (filter #(= :mealy-rpc-reply (:kind %)) fx-off))) (get-in st-off [:diagnostics :denied])])
+                    (= [:mealy-rpc-subnet-denied 1] [(:error (first (filter #(= :mealy-rpc-reply (:kind %)) fx-sub))) (get-in st-sub [:diagnostics :subnet-denied])])
+                    (= :mealy-unsandboxed-opt-in-required (:error r-unsb)))
+               (= ["/usr/bin:/bin" "/home/simonpure" "/run/user/1000" nil nil nil]
+                  (mapv #(get clean-env %) ["PATH" "HOME" "XDG_RUNTIME_DIR" "BITECHO_KEYSTORE_PASS" "GEMINI_API_KEY" "AWS_SECRET_ACCESS_KEY"]))
+               (= :mealy-invalid-model (:error (mealy-rpc/build-harness-argv {:harness :agy :model "--malicious" :prompt "hi"})))
+               (= ["agy" false ["--model" "gemini-2.5-pro" "--output-format" "json" "--print=--version -rf"]]
+                  ((juxt :bin :shell? :args) (mealy-rpc/build-harness-argv {:harness :agy :model "gemini-2.5-pro" :prompt "--version -rf"})))))))
 
   (testing "Owner isolation, single in-flight turn, secret redaction, quotas, non-int guards & reply truncation"
     (let [st-clamped (mealy-rpc/init-state {:enabled? true :max-sessions 999999 :max-sessions-per-owner 0 :max-message-bytes 1 :max-reply-bytes 50})
@@ -192,14 +192,14 @@
           [_ fx-ok] (peer-rpc/reduce-peer-rpc-server (:peer-rpc-state st1) {:type :admit-req :req-id "m-ok" :authenticated-sender alice-pk :op :mealy/launch :member-subnets (hub-ops/verified-member-subnets-for-peer st1 alice-pk) :now-ms 5000 :req-ts-ms 5000})
           [_ fx-no] (peer-rpc/reduce-peer-rpc-server (:peer-rpc-state st1) {:type :admit-req :req-id "m-no" :authenticated-sender bob-pk :op :mealy/launch :member-subnets (hub-ops/verified-member-subnets-for-peer st1 bob-pk) :now-ms 5000 :req-ts-ms 5000})
           disp (browser-cli/dispatch-browser-cli {:pubkey bob-pk :peer-rpc-responses {"rpc-1" {:ok? true :result {:session-id valid-sid-1 :privkey_hex "secret"}}}} "rpc-responses" {:req_id "rpc-1"} nil)]
-      (is (= [true true ["/home/simonpure/src/alpeware" "/tmp/ws"] [alice-pk bob-pk]]
-             [(:enable-mealy-rpc? parsed) (:mealy-allow-unsandboxed? parsed) (:mealy-workspace-roots parsed) (:mealy-dev-members parsed)]))
-      (is (and (true? (get-in rt [:mealy-rpc :state :enabled?]))
-               (= [["bitecho.org/dev"] []] [(hub-ops/verified-member-subnets-for-peer st1 alice-pk) (hub-ops/verified-member-subnets-for-peer st1 bob-pk)])
-               (some #(= :execute-peer-rpc (:kind %)) fx-ok)
-               (not (some #(= :execute-peer-rpc (:kind %)) fx-no))
-               (contains? mcp-bridge/read-only-ctl-cmds "rpc-responses")))
-      (is (= [true true valid-sid-1 false] [(hub-common/fx-reply disp "ok") (hub-common/fx-reply disp "found") (get-in (hub-common/fx-reply disp) ["response" :result :session-id]) (contains? (get-in (hub-common/fx-reply disp) ["response" :result]) :privkey_hex)])))))
+      (is (and (= [true true ["/home/simonpure/src/alpeware" "/tmp/ws"] [alice-pk bob-pk]]
+                  [(:enable-mealy-rpc? parsed) (:mealy-allow-unsandboxed? parsed) (:mealy-workspace-roots parsed) (:mealy-dev-members parsed)])
+               (and (true? (get-in rt [:mealy-rpc :state :enabled?]))
+                    (= [["bitecho.org/dev"] []] [(hub-ops/verified-member-subnets-for-peer st1 alice-pk) (hub-ops/verified-member-subnets-for-peer st1 bob-pk)])
+                    (some #(= :execute-peer-rpc (:kind %)) fx-ok)
+                    (not (some #(= :execute-peer-rpc (:kind %)) fx-no))
+                    (contains? mcp-bridge/read-only-ctl-cmds "rpc-responses"))
+               (= [true true valid-sid-1 false] [(hub-common/fx-reply disp "ok") (hub-common/fx-reply disp "found") (get-in (hub-common/fx-reply disp) ["response" :result :session-id]) (contains? (get-in (hub-common/fx-reply disp) ["response" :result]) :privkey_hex)]))))))
 
 ;; =============================================================================
 ;; 3. Hosted HTML App Bridge, SID-Smuggle Defense & Artifact Browser Core
@@ -235,15 +235,15 @@
                (= :mcp-bridge-op-not-permitted (:error (eval-req base-pol nonce {"cmd" "rpc" "args" {"peer" bob-pk "op" "sci-eval"}})))))
       (doseq [sa [{"peer" bob-pk "session_id" "s" "op" "mealy/launch"} {"peer" bob-pk "session-id" "s" "op" "mealy/launch"} {"peer" bob-pk "to" alice-pk "op" "mealy/launch"}]]
         (is (= :mcp-bridge-session-smuggle-rejected (:error (eval-req base-pol nonce {"cmd" "rpc" "args" sa})))))
-      (is (and (= :mcp-bridge-peer-not-permitted (:error (eval-req base-pol nonce {"cmd" "rpc" "peer" alice-pk "args" {"peer" bob-pk "op" "mealy/launch"}})))
-               (= :mcp-bridge-op-not-permitted (:error (eval-req base-pol nonce {"cmd" "rpc" "op" "sci-eval" "args" {"peer" bob-pk "op" "mealy/launch"}})))
-               (= :mcp-bridge-peer-not-permitted (:error (eval-req (dissoc base-pol :allowed-peers :allowed-ops) nonce {"cmd" "rpc" "args" {"peer" bob-pk "op" "mealy/launch"}})))))
-      (is (= [true :confirm-and-execute [app-origin sample-cid] nil bob-pk app-origin sample-cid "bitecho.org/dev:mealy"]
-             [(:ok? dec-ok) (:action dec-ok) (:grant-key dec-ok) (get-in dec-ok [:rpc-req "params" "arguments" "app_origin"])
-              (get-in dec-ok [:rpc-req "params" "arguments" "args" "peer"]) (get-in dec-ok [:rpc-req "params" "arguments" "args" "app_origin"])
-              (get-in dec-ok [:rpc-req "params" "arguments" "args" "app_cid"]) (get-in dec-ok [:rpc-req "params" "arguments" "args" "capability_scope"])]))
-      (is (= ["text/html" "text/html; charset=utf-8" "text/html"]
-             [(get-in cmd-put [:cmd-map "media_type"]) (hub-storage/infer-artifact-media-type "apps/studio/index.html" nil) (hub-storage/infer-artifact-media-type "apps/studio/index.html" "text/html")])))
+      (is (and (and (= :mcp-bridge-peer-not-permitted (:error (eval-req base-pol nonce {"cmd" "rpc" "peer" alice-pk "args" {"peer" bob-pk "op" "mealy/launch"}})))
+                    (= :mcp-bridge-op-not-permitted (:error (eval-req base-pol nonce {"cmd" "rpc" "op" "sci-eval" "args" {"peer" bob-pk "op" "mealy/launch"}})))
+                    (= :mcp-bridge-peer-not-permitted (:error (eval-req (dissoc base-pol :allowed-peers :allowed-ops) nonce {"cmd" "rpc" "args" {"peer" bob-pk "op" "mealy/launch"}}))))
+               (= [true :confirm-and-execute [app-origin sample-cid] nil bob-pk app-origin sample-cid "bitecho.org/dev:mealy"]
+                  [(:ok? dec-ok) (:action dec-ok) (:grant-key dec-ok) (get-in dec-ok [:rpc-req "params" "arguments" "app_origin"])
+                   (get-in dec-ok [:rpc-req "params" "arguments" "args" "peer"]) (get-in dec-ok [:rpc-req "params" "arguments" "args" "app_origin"])
+                   (get-in dec-ok [:rpc-req "params" "arguments" "args" "app_cid"]) (get-in dec-ok [:rpc-req "params" "arguments" "args" "capability_scope"])])
+               (= ["text/html" "text/html; charset=utf-8" "text/html"]
+                  [(get-in cmd-put [:cmd-map "media_type"]) (hub-storage/infer-artifact-media-type "apps/studio/index.html" nil) (hub-storage/infer-artifact-media-type "apps/studio/index.html" "text/html")]))))
     #?(:clj
        (let [html (slurp "resources/apps/mealy-studio.html")
              cid (crypto/sha256-hex (.getBytes ^String html "UTF-8"))

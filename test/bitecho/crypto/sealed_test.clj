@@ -22,9 +22,9 @@
           prk (sealed/hkdf-extract salt ikm)
           okm (sealed/hkdf-expand prk info 42)
           okm-full (sealed/hkdf-sha256 ikm salt info 42)]
-      (is (= expected-prk (basalt/bytes->hex prk)))
-      (is (= expected-okm (basalt/bytes->hex okm)))
-      (is (= expected-okm (basalt/bytes->hex okm-full))))))
+      (is (and (= expected-prk (basalt/bytes->hex prk))
+               (= expected-okm (basalt/bytes->hex okm))
+               (= expected-okm (basalt/bytes->hex okm-full)))))))
 
 (deftest rfc5869-test-case-2
   (testing "RFC 5869 Test Case 2 (SHA-256, longer inputs and outputs)"
@@ -44,9 +44,9 @@
           prk (sealed/hkdf-extract salt ikm)
           okm (sealed/hkdf-expand prk info 82)
           okm-full (sealed/hkdf-sha256 ikm salt info 82)]
-      (is (= expected-prk (basalt/bytes->hex prk)))
-      (is (= expected-okm (basalt/bytes->hex okm)))
-      (is (= expected-okm (basalt/bytes->hex okm-full))))))
+      (is (and (= expected-prk (basalt/bytes->hex prk))
+               (= expected-okm (basalt/bytes->hex okm))
+               (= expected-okm (basalt/bytes->hex okm-full)))))))
 
 (deftest rfc5869-test-case-3
   (testing "RFC 5869 Test Case 3 (SHA-256, zero-length salt and info)"
@@ -58,9 +58,9 @@
           prk (sealed/hkdf-extract salt ikm)
           okm (sealed/hkdf-expand prk info 42)
           okm-full (sealed/hkdf-sha256 ikm salt info 42)]
-      (is (= expected-prk (basalt/bytes->hex prk)))
-      (is (= expected-okm (basalt/bytes->hex okm)))
-      (is (= expected-okm (basalt/bytes->hex okm-full))))))
+      (is (and (= expected-prk (basalt/bytes->hex prk))
+               (= expected-okm (basalt/bytes->hex okm))
+               (= expected-okm (basalt/bytes->hex okm-full)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Generative Invariant Tests
@@ -122,9 +122,9 @@
           offer-hash "offer-hash-abc-123"
           caller-keys (sealed/derive-session-keys (:private kp-caller) (:public kp-callee) caller-pub callee-pub offer-hash :initiator)
           callee-keys (sealed/derive-session-keys (:private kp-callee) (:public kp-caller) caller-pub callee-pub offer-hash :responder)]
-      (is (= (basalt/bytes->hex (:tx-key caller-keys)) (basalt/bytes->hex (:rx-key callee-keys))))
-      (is (= (basalt/bytes->hex (:rx-key caller-keys)) (basalt/bytes->hex (:tx-key callee-keys))))
-      (is (not= (basalt/bytes->hex (:tx-key caller-keys)) (basalt/bytes->hex (:rx-key caller-keys)))))))
+      (is (and (= (basalt/bytes->hex (:tx-key caller-keys)) (basalt/bytes->hex (:rx-key callee-keys)))
+               (= (basalt/bytes->hex (:rx-key caller-keys)) (basalt/bytes->hex (:tx-key callee-keys)))
+               (not= (basalt/bytes->hex (:tx-key caller-keys)) (basalt/bytes->hex (:rx-key caller-keys))))))))
 
 (defspec ^{:doc "Property: Sealed channel fail-closed on tampered ciphertext, tampered AAD, wrong sequence, or third-party key"}
   prop-sealed-channel-tamper-resistance 50

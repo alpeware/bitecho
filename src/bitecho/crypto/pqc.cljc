@@ -4,10 +4,11 @@
    additive envelope `:suite-id` plumbing, and cross-runtime FIPS 203 ML-KEM-768 providers
    (JDK 25+ native JCA, BouncyCastle JDK 21 fallback, and @noble/post-quantum CLJS bridge)
    (Rules 1, 2, 5)."
-  (:require [bitecho.fressian :as fressian]
-            [clojure.string :as str]
+  (:require #?(:cljs [bitecho.crypto.noble-mldsa65])
             #?(:cljs [bitecho.crypto.noble-mlkem768])
-            #?(:cljs [bitecho.crypto.noble-mldsa65]))
+            [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
+            [clojure.string :as str])
   #?(:clj (:import [java.security KeyFactory KeyPairGenerator PrivateKey PublicKey SecureRandom Signature]
                    [java.security.spec PKCS8EncodedKeySpec X509EncodedKeySpec]
                    [java.util Arrays]
@@ -1216,7 +1217,7 @@
    (def ^:private delayed-default-mldsa65-provider
      (delay
        (let [bc (make-bc-mldsa65-provider)]
-         (if @delayed-jdk-mldsa65-available?
+         (if (force delayed-jdk-mldsa65-available?)
            (let [jdk (make-jdk-mldsa65-provider)]
              (reify IPqcDsa
                (mldsa65-keygen [_] (mldsa65-keygen jdk))
@@ -1235,7 +1236,7 @@
    - JVM (`:clj`): native JDK 25+ JCA keygen + raw BouncyCastle verify/sign fallback (0 per-call JCA KeyFactory overhead).
    - CLJS (`:cljs`): vendored `@noble/post-quantum` ML-DSA-65."
   []
-  #?(:clj @delayed-default-mldsa65-provider
+  #?(:clj (force delayed-default-mldsa65-provider)
      :cljs (make-noble-mldsa65-provider)))
 
 (defn mldsa65-keygen-deterministic
@@ -1418,8 +1419,7 @@
      {:ok? false
       :error :pqc-dsa-invalid-key
       :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-key}}
-     (let [ed-sig (try (ed25519-sign-fn (:ed25519-sk hybrid-sk) msg-bytes)
-                       (catch #?(:clj Throwable :cljs :default) _ nil))
+     (let [ed-sig (platform/safe-try #(ed25519-sign-fn (:ed25519-sk hybrid-sk) msg-bytes))
            dsa-res (mldsa65-sign dsa-provider (:mldsa65-sk hybrid-sk) msg-bytes)]
        (cond
          (or (not (fressian/bytes? ed-sig))
@@ -1466,8 +1466,7 @@
       :diagnose {:fx/type :fx/diagnose :reason :pqc-dsa-invalid-message}}
 
      :else
-     (let [ed-ok? (try (boolean (ed25519-verify-fn (:ed25519-pk hybrid-pk) msg-bytes (:ed25519-sig sig-map)))
-                       (catch #?(:clj Throwable :cljs :default) _ false))
+     (let [ed-ok? (platform/safe-try #(boolean (ed25519-verify-fn (:ed25519-pk hybrid-pk) msg-bytes (:ed25519-sig sig-map))) false)
            dsa-res (mldsa65-verify dsa-provider (:mldsa65-pk hybrid-pk) msg-bytes (:mldsa65-sig sig-map))]
        (cond
          (not ed-ok?)
@@ -1495,14 +1494,13 @@
                     (cond
                       (fressian/bytes? v) v
                       (and (string? v) (not (str/blank? v)))
-                      (try (fressian/hex->bytes v) (catch #?(:clj Throwable :cljs :default) _ nil))
+                      (platform/safe-try #(fressian/hex->bytes v))
                       :else nil))]
      (cond
        (or (string? sig-entry) (fressian/bytes? sig-entry))
        (let [sig-b (as-bytes sig-entry)
              ed-pk (:ed25519-pk pubkey-map)]
-         (if (and sig-b ed-pk (try (boolean (ed25519-verify-fn ed-pk msg-bytes sig-b))
-                                   (catch #?(:clj Throwable :cljs :default) _ false)))
+         (if (and sig-b ed-pk (platform/safe-try #(boolean (ed25519-verify-fn ed-pk msg-bytes sig-b)) false))
            {:ok? true :sig-alg :ed25519}
            {:ok? false
             :error :pqc-ed25519-verify-failed

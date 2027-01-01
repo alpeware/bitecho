@@ -52,9 +52,9 @@
                         (.build))
                 resp (.send client req (HttpResponse$BodyHandlers/ofString))
                 body (json/read-str (.body resp))]
-            (is (= 413 (.statusCode resp)))
-            (is (false? (get body "ok")))
-            (is (= "payload-too-large" (get body "error"))))))
+            (is (and (= 413 (.statusCode resp))
+                     (false? (get body "ok"))
+                     (= "payload-too-large" (get body "error")))))))
       (finally
         ((:stop-fn srv))))))
 
@@ -94,9 +94,9 @@
         (testing "Proof-of-possession failure returns 403 on poll"
           (let [bogus-kp (crypto/generate-keypair)
                 res (light-node/poll-relay-envelopes! relay-url (:pubkey-hex bob-id) (:private-key bogus-kp))]
-            (is (= 403 (get res "status" 403)))
-            (is (false? (get res "ok")))
-            (is (= "poll-auth-failed" (get res "error")))))
+            (is (and (= 403 (get res "status" 403))
+                     (false? (get res "ok"))
+                     (= "poll-auth-failed" (get res "error"))))))
 
         (testing "End-to-end session offer -> poll -> accept -> ack -> sealed message"
           ;; 1. Alice creates offer
@@ -381,9 +381,9 @@
                         (.build))
                 resp (.send client req (HttpResponse$BodyHandlers/ofString))
                 body (json/read-str (.body resp))]
-            (is (= 403 (.statusCode resp)))
-            (is (false? (get body "ok")))
-            (is (= "missing-pop-headers" (get body "error")))))
+            (is (and (= 403 (.statusCode resp))
+                     (false? (get body "ok"))
+                     (= "missing-pop-headers" (get body "error"))))))
 
         (testing "Test 2: Per-client waiter cap returns 429 too-many-client-waiters on 5th poll"
           (let [threads (atom [])
@@ -419,9 +419,9 @@
                           (.build))
                   resp (.send client req (HttpResponse$BodyHandlers/ofString))
                   body (json/read-str (.body resp))]
-              (is (= 429 (.statusCode resp)))
-              (is (false? (get body "ok")))
-              (is (= "too-many-client-waiters" (get body "error"))))
+              (is (and (= 429 (.statusCode resp))
+                       (false? (get body "ok"))
+                       (= "too-many-client-waiters" (get body "error")))))
             ;; Wake up the parked threads so test completes cleanly
             (doseq [p (get @relay-waiters-atom alice-pk #{})]
               (deliver p :done))

@@ -16,14 +16,14 @@
   (:require [bitecho.fressian :as fressian]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [clojure.walk :as walk]
             [sci.core :as sci]))
 
 (defn- now-ms-default
   []
-  #?(:clj (System/currentTimeMillis)
-     :cljs (.now js/Date)))
+  (platform/wall-clock-ms))
 
 (def ^:private defense-in-depth-deny
   "Defense-in-depth `:deny` list in `sci/init` complementing static AST validation."

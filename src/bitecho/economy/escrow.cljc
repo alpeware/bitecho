@@ -12,6 +12,7 @@
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn valid-deliverable-hash?
@@ -121,10 +122,8 @@
   ([privkey-bytes escrow-id deliverable-hash verdict]
    (when (and (canonical-escrow-verdict-str escrow-id deliverable-hash verdict)
               (or (fressian/bytes? privkey-bytes) (schema/non-blank-str? privkey-bytes)))
-     (try
-       (let [sk (if (string? privkey-bytes) (basalt/hex->bytes (str/trim privkey-bytes)) privkey-bytes)]
-         (:sig (principal/prove-wire sk "bitecho-escrow-verdict-v1" (escrow-verdict-payload escrow-id deliverable-hash verdict))))
-       (catch #?(:clj Exception :cljs :default) _ nil)))))
+     (platform/safe-try #(let [sk (if (string? privkey-bytes) (basalt/hex->bytes (str/trim privkey-bytes)) privkey-bytes)]
+                           (:sig (principal/prove-wire sk "bitecho-escrow-verdict-v1" (escrow-verdict-payload escrow-id deliverable-hash verdict))))))))
 
 (defn verify-escrow-verdict-sig
   "Verifies a verifier signature strictly against the canonical `escrow-id`-bound
@@ -161,27 +160,23 @@
   "Verifies payer's Ed25519 signature over canonical outcome release string or canonical
    Fressian `[domain payload]` (BIP-070 N-1 Dual-Verify)."
   [payer-pubkey escrow-id deliverable-hash sig-bytes-or-hex]
-  (try
-    (let [s (canonical-escrow-release-str escrow-id deliverable-hash)
-          canon-payload {:escrow-id (schema/normalize-hex escrow-id)
-                         :deliverable-hash (schema/normalize-hex deliverable-hash)}]
-      (boolean
-       (and (some? payer-pubkey) (some? sig-bytes-or-hex)
-            (:ok? (principal/verify-dual-wire
-                   payer-pubkey s "bitecho-escrow-release-v1"
-                   canon-payload sig-bytes-or-hex)))))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  (platform/safe-try #(let [s (canonical-escrow-release-str escrow-id deliverable-hash)
+                            canon-payload {:escrow-id (schema/normalize-hex escrow-id)
+                                           :deliverable-hash (schema/normalize-hex deliverable-hash)}]
+                        (boolean
+                         (and (some? payer-pubkey) (some? sig-bytes-or-hex)
+                              (:ok? (principal/verify-dual-wire
+                                     payer-pubkey s "bitecho-escrow-release-v1"
+                                     canon-payload sig-bytes-or-hex))))) false))
 
 (defn verify-deliverable-preimage
   "Verifies whether SHA-256(preimage) equals deliverable-hash."
   [preimage deliverable-hash]
-  (try
-    (and (string? preimage)
-         (valid-deliverable-hash? deliverable-hash)
-         (let [b (fressian/utf8->bytes preimage)
-               h (basalt/bytes->hex (crypto/sha256 b))]
-           (= (schema/normalize-hex h) (schema/normalize-hex deliverable-hash))))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  (platform/safe-try #(and (string? preimage)
+                           (valid-deliverable-hash? deliverable-hash)
+                           (let [b (fressian/utf8->bytes preimage)
+                                 h (basalt/bytes->hex (crypto/sha256 b))]
+                             (= (schema/normalize-hex h) (schema/normalize-hex deliverable-hash)))) false))
 
 (defn calculate-escrow-settlement-take
   "Computes mandatory tau = 0.5% protocol settlement take via (burn/calculate-settlement-take amount take-bps)
@@ -197,19 +192,10 @@
        0))))
 
 (defn mul-div-quot-rem
-  "Exact overflow-safe `[quot-long rem-bigint]` for non-negative `a * b / d` across JVM and CLJS
+  "Exact overflow-safe `[quot-long rem]` for non-negative `a * b / d` across JVM and CLJS
    (BIP-059-CELL-SHADOW D2: prevents overflow at BIP-058 `4.2e15` sub-unit scale)."
   [a b d]
-  #?(:clj (let [prod (* (bigint a) (bigint b))
-                bd (bigint d)]
-            [(long (quot prod bd)) (rem prod bd)])
-     :cljs (let [ba (js/BigInt (js/Math.trunc a))
-                 bb (js/BigInt (js/Math.trunc b))
-                 bd (js/BigInt (js/Math.trunc d))
-                 prod (js* "(~{} * ~{})" ba bb)
-                 q (js* "~{} / ~{}" prod bd)
-                 r (js* "~{} % ~{}" prod bd)]
-             [(js/Number q) r])))
+  (platform/mul-div-rem a b d))
 
 (defn compare-bigint-desc
   "Descending comparator for bigint remainders."
@@ -290,8 +276,7 @@
 (defn- parse-decimal-long
   [s]
   (when (and (string? s) (re-matches #"\d+" s))
-    #?(:clj (Long/parseLong s)
-       :cljs (js/parseInt s 10))))
+    (platform/parse-long s 10)))
 
 (defn- extract-embedded-take-bps
   [predicate-src]

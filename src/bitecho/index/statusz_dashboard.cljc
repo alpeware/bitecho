@@ -2,7 +2,8 @@
   "Pure Sans-IO Fleet & Local Light-Node Telemetry Projection and Strict CSP/Security
    Validator for the Bitecho Statusz Dashboard (`FEAT-APP-STATUSZ-DASHBOARD`, Rules 1-6).
    100% pure `.cljc` portable across JVM and ClojureScript."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.util.platform :as platform]
+            [clojure.string :as str]))
 
 (def statusz-dashboard-schema
   "Canonical schema identifier for summarized Bitecho statusz telemetry."
@@ -31,16 +32,13 @@
   [raw]
   (let [parsed (cond
                  (number? raw)
-                 (when #?(:clj (Double/isFinite (double raw))
-                          :cljs (js/Number.isFinite raw))
+                 (when (platform/finite? raw)
                    (long raw))
 
                  (string? raw)
                  (let [s (str/trim raw)]
                    (when (re-matches #"-?\d+" s)
-                     #?(:clj (try (Long/parseLong s) (catch Throwable _ nil))
-                        :cljs (let [n (js/parseInt s 10)]
-                                (when (js/Number.isFinite n) n)))))
+                     (platform/parse-long s 10)))
 
                  :else nil)]
     (if (some? parsed)
@@ -62,10 +60,8 @@
 
 (defn- num-or-nil
   [v]
-  (when (number? v)
-    (when-not #?(:clj (Double/isNaN (double v))
-                 :cljs (js/isNaN v))
-      v)))
+  (when (and (number? v) (not (platform/nan? v)))
+    v))
 
 (defn- nonneg-long
   [v]

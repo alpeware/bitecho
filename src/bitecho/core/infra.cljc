@@ -19,10 +19,9 @@
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
-            [clojure.string :as str])
-  #?(:clj (:import [java.net URLDecoder]
-                   [java.nio.charset StandardCharsets])))
+            [clojure.string :as str]))
 
 (defn- norm-lower-str [x] (when (and (some? x) (not (str/blank? (str x)))) (schema/lower-trim (str x))))
 
@@ -424,10 +423,7 @@
 
 (defn- url-decode-safe
   [s]
-  (try
-    #?(:clj (URLDecoder/decode (str s) StandardCharsets/UTF_8)
-       :cljs (js/decodeURIComponent (str/replace (str s) #"\+" " ")))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(platform/url-decode (str/replace (str s) #"\+" " "))))
 
 (def extension->media-type
   "Canonical ordered extension-to-MIME-type table."
@@ -502,8 +498,7 @@
   "Parses an RFC 9110 q-value string (`0`..`1.000`). Returns double or `nil` if invalid."
   [s]
   (when (and (string? s) (re-matches #"^(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$" s))
-    #?(:clj (Double/parseDouble s)
-       :cljs (js/parseFloat s))))
+    (platform/parse-double s)))
 
 (defn- parse-accept-encoding
   "Parses an `Accept-Encoding` header into `{coding-str q-double}` (fail-closed on malformed tokens)."
@@ -1858,8 +1853,7 @@
     (not (number? v)) 100.0
     :else
     (let [d (double v)
-          finite? #?(:clj (Double/isFinite d)
-                     :cljs (js/Number.isFinite d))]
+          finite? (platform/finite? d)]
       (cond
         (not finite?) 100.0
         (< d 0.0) 100.0
@@ -2024,12 +2018,9 @@
       (when (and (not (str/blank? trimmed))
                  (<= (count trimmed) 16)
                  (re-matches #"^[0-9]+$" trimmed))
-        (try
-          (let [v #?(:clj (Long/parseLong trimmed)
-                     :cljs (js/parseInt trimmed 10))]
-            (when (and (integer? v) (pos? v) (<= v max-safe-auth-epoch))
-              v))
-          (catch #?(:clj Exception :cljs :default) _ nil))))))
+        (platform/safe-try #(let [v (platform/parse-long trimmed 10)]
+                              (when (and (integer? v) (pos? v) (<= v max-safe-auth-epoch))
+                                v)))))))
 
 (defn- positive-bounded-epoch
   "Returns `v` as a long iff `v` is a positive integer within `[1, max-safe-auth-epoch]`, else nil."
@@ -2349,15 +2340,12 @@
                       :manifest-cids (into manifest-cids (:manifest-cids entry))
                       :cache cache})
                    (let [parsed-entry
-                         (try
-                           (let [raw (read-blob-utf8-fn cfg-cid)]
-                             (when (schema/non-blank-str? raw)
-                               (let [m (fressian/read-edn-bounded raw)]
-                                 (when (map? m)
-                                   {:cids (extract-config-pointer-public-cids m)
-                                    :manifest-cids (extract-cids-for-keys m chunk-const/manifest-cid-keys)}))))
-                           (catch #?(:clj Exception :cljs :default) _
-                             nil))]
+                         (platform/safe-try #(let [raw (read-blob-utf8-fn cfg-cid)]
+                                               (when (schema/non-blank-str? raw)
+                                                 (let [m (fressian/read-edn-bounded raw)]
+                                                   (when (map? m)
+                                                     {:cids (extract-config-pointer-public-cids m)
+                                                      :manifest-cids (extract-cids-for-keys m chunk-const/manifest-cid-keys)})))))]
                      (if (some? parsed-entry)
                        {:cids (into cids (:cids parsed-entry))
                         :manifest-cids (into manifest-cids (:manifest-cids parsed-entry))
@@ -2372,8 +2360,7 @@
              (if (contains? cache mk)
                {:cids (into cids (get cache mk))
                 :cache cache}
-               (let [raw (try (read-blob-utf8-fn man-cid)
-                              (catch #?(:clj Exception :cljs :default) _ nil))]
+               (let [raw (platform/safe-try #(read-blob-utf8-fn man-cid))]
                  (if (string? raw)
                    (let [chunk-cids (extract-chunk-manifest-public-cids raw)]
                      {:cids (into cids chunk-cids)
@@ -2743,9 +2730,7 @@
                               (not (str/blank? (str retry-after-header))))
                      (let [s (str/trim (str retry-after-header))]
                        (when (re-matches #"^\d+$" s)
-                         #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
-                            :cljs (let [n (js/parseInt s 10)]
-                                    (when-not (js/isNaN n) n))))))
+                         (platform/parse-long s 10))))
         raw-ms (if (some? parsed-sec)
                  (* 1000 (long parsed-sec))
                  (* 250 (inc (max 0 (schema/long0 attempt)))))]
@@ -3001,7 +2986,7 @@
   "Shared cross-platform (`shell/http.clj` & `full_node_main.cljs`) `GET /artifact/v1/blob/<cid>`
    read-auth, ACL, metering enforcement, and pressure gate evaluator."
   [{:keys [req-cid inst q-subnet method clean-path now-ms srv-ep header-fn nonce-atom
-           record-nonce-diag-fn rot-reg relay-atom config meter-policy cache-atom read-cfg-fn
+           record-nonce-diag-fn rot-reg subnet-policies config meter-policy cache-atom read-cfg-fn
            check-read-acl-gate? on-read-acl-diag! check-pressure-fn on-pressure-diag!
            verify-read-auth-fn effective-pub-cids-fn eval-enf-fn]}]
   (let [ncid (schema/normalize-cid req-cid)
@@ -3010,7 +2995,7 @@
                    {:header-fn header-fn :method (name method) :clean-path clean-path
                     :subnet-id (or q-subnet "") :now-ms now-ms :server-epoch srv-ep
                     :nonce-atom nonce-atom :record-nonce-diag-fn record-nonce-diag-fn})
-        sub-pols (when relay-atom (:subnet-policies @relay-atom))
+        sub-pols subnet-policies
         pub-blob-cids (effective-pub-cids-fn
                        inst (or (:public-blob-cids config) (:public-blob-cids meter-policy))
                        cache-atom read-cfg-fn)

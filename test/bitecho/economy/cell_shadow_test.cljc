@@ -124,9 +124,9 @@
     ;; Existing pinned CIDs MUST remain bit-identical
     (let [htlc-res (puzzle/puzzle-cid-strict puzzle-ops/standard-htlc-puzzle-source)
           bounty-res (puzzle/puzzle-cid-strict puzzle-ops/canonical-bounty-puzzle-source)]
-      (is (true? (:ok? htlc-res)))
-      (is (= puzzle-ops/standard-htlc-cid-hex (:cid htlc-res)))
-      (is (true? (:ok? bounty-res)))
+      (is (and (true? (:ok? htlc-res))
+               (= puzzle-ops/standard-htlc-cid-hex (:cid htlc-res))
+               (true? (:ok? bounty-res))))
       (is (= puzzle-ops/canonical-bounty-cid-hex (:cid bounty-res))))
 
     ;; Comment + "; fn*" + whitespace + map/set reordering invariance
@@ -219,10 +219,10 @@
                   :total-minted 30000000000} ;; cumulative = 50B > 42B, live = 20B <= 42B
           r-legacy (vault/verify-8-bucket-conservation st-rec {:emission-mode :legacy-cap})
           r-recycle (vault/verify-8-bucket-conservation st-rec {:emission-mode :burn-and-recycle})]
-      (is (false? (:ok? r-legacy)))
-      (is (= :supply-cap-exceeded (:error r-legacy)))
-      (is (true? (:ok? r-recycle)) (pr-str r-recycle))
-      (is (= 20000000000 (:live-supply r-recycle)))
+      (is (and (false? (:ok? r-legacy))
+               (= :supply-cap-exceeded (:error r-legacy))
+               (true? (:ok? r-recycle)) (pr-str r-recycle)
+               (= 20000000000 (:live-supply r-recycle))))
       ;; Live supply > cap STILL fails closed under :burn-and-recycle!
       (let [st-over (assoc-in st-rec [:ledger "a" :balance] (+ cap 1))
             st-over (assoc st-over :total-minted (+ 30000000000 (- (+ cap 1) 10000000000)))
@@ -384,15 +384,15 @@
           ;; Consensus rehydration detects corrupt cell tampering loudly
           [s-tamper fx-tamper] (cell/rehydrate-shadow-from-consensus-cells
                                 {:cells {"bad-id" {:cell-id "mismatch" :status :live :origin-kind :escrow :origin-id "e1" :amount 10}}})]
-      (is (false? (:healthy? sh-bad-id)))
-      (is (some #(and (= :fx/diagnose (:fx/type %)) (= :cell-invalid-origin-id (:code %))) fx-bad-id))
-      (is (every? schema/valid-effect? fx-bad-id))
-      (is (some #(= :cell-meta-bound-exceeded (:code %)) fx-meta))
-      (is (false? (:healthy? s3)))
-      (is (some #(= :cell-active-cap-exceeded (:code %)) fx-cap))
-      (is (true? (:healthy? s2d)))
-      (is (some #(= :cell-nullifier-evicted (:code %)) fx-null-sat))
-      (is (false? (:healthy? s-tamper)))
+      (is (and (false? (:healthy? sh-bad-id))
+               (some #(and (= :fx/diagnose (:fx/type %)) (= :cell-invalid-origin-id (:code %))) fx-bad-id)
+               (every? schema/valid-effect? fx-bad-id)
+               (some #(= :cell-meta-bound-exceeded (:code %)) fx-meta)
+               (false? (:healthy? s3))
+               (some #(= :cell-active-cap-exceeded (:code %)) fx-cap)
+               (true? (:healthy? s2d))
+               (some #(= :cell-nullifier-evicted (:code %)) fx-null-sat)
+               (false? (:healthy? s-tamper))))
       (is (seq fx-tamper)))))
 
 (defspec ^{:doc "Identical string ID across all 5 origin-kinds yields 5 distinct Cell IDs; pruning bounds settled cells & protects replay window >= 168 epochs"}
@@ -516,12 +516,12 @@
                                                      :spend-kind :voucher-settle :new-amount big-rem
                                                      :released-net (inc big-net) :burn-amount (dec big-burn)
                                                      :gross-delta nil :seq 1 :epoch 2})]
-      (is (true? (:healthy? sh-ok)))
-      (is (empty? fx-ok))
-      (is (= big-burn (get-in sh-ok [:burn-totals :commercial-burn])))
-      (is (false? (:healthy? sh-under)))
-      (is (= :cell-voucher-burn-floor-violated (:code (first fx-under))))
-      (is (false? (:healthy? sh-nil)))
+      (is (and (true? (:healthy? sh-ok))
+               (empty? fx-ok)
+               (= big-burn (get-in sh-ok [:burn-totals :commercial-burn]))
+               (false? (:healthy? sh-under))
+               (= :cell-voucher-burn-floor-violated (:code (first fx-under)))
+               (false? (:healthy? sh-nil))))
       (is (= :cell-voucher-burn-floor-violated (:code (first fx-nil))))))
 
   (testing "M2 & L1: negative burn-amount/released-net rejected; non-nil malformed next-puzzle-cid latches drift"
@@ -538,11 +538,11 @@
                                                          :spend-kind :spend :new-amount 500
                                                          :released-net 400 :burn-amount 100
                                                          :next-puzzle-cid "not-a-64-hex-cid" :epoch 2})]
-      (is (false? (:healthy? sh-c-neg)))
-      (is (= :cell-invalid-amount (:code (first fx-c-neg))))
-      (is (false? (:healthy? sh-r-neg)))
-      (is (= :cell-invalid-amount (:code (first fx-r-neg))))
-      (is (false? (:healthy? sh-bad-p)))
+      (is (and (false? (:healthy? sh-c-neg))
+               (= :cell-invalid-amount (:code (first fx-c-neg)))
+               (false? (:healthy? sh-r-neg))
+               (= :cell-invalid-amount (:code (first fx-r-neg)))
+               (false? (:healthy? sh-bad-p))))
       (is (= :cell-shadow-puzzle-cid-drift (:code (first fx-bad-p)))))))
 
 ;; =============================================================================
@@ -625,9 +625,9 @@
                                           (+ fcore/tag-list-packed-length-start 2)
                                           1 2])
           scan (fressian/prescan-fressian-bounds container-cache-bomb fressian/default-bounded-decode-opts)]
-      (is (false? (:ok? scan)))
-      (is (= :env2-forbidden-wire-backref (:error scan)))
-      (is (nil? (fressian/decode-wire container-cache-bomb)))
+      (is (and (false? (:ok? scan))
+               (= :env2-forbidden-wire-backref (:error scan))
+               (nil? (fressian/decode-wire container-cache-bomb))))
       (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
                             #"wire|bounds|backref"
                             (fressian/decode-wire-strict container-cache-bomb)))))
@@ -683,13 +683,13 @@
                 :nested {"dtls_attestation" {:forged true}}}]
     (testing "Signed PQC ML-DSA-65 Envelope v2 decodes v2-natively without :v1-message projection (Axiom M4, P6-B)"
       (let [res (env2/decode-envelope-v2-wire v2-bytes {:net-uri env2/default-net-uri})]
-        (is (true? (:ok? res)))
-        (is (= 2 (:wire-version res)))
-        (is (= :rpc/call (:type res)))
-        (is (= (:principal-id pqc-signer) (:verified-sender res)))
-        (is (not (contains? res :v1-message)))
-        (is (= :rpc/call (get-in res [:envelope :t])))
-        (is (= :chain-state (get-in res [:envelope :body :op])))
+        (is (and (true? (:ok? res))
+                 (= 2 (:wire-version res))
+                 (= :rpc/call (:type res))
+                 (= (:principal-id pqc-signer) (:verified-sender res))
+                 (not (contains? res :v1-message))
+                 (= :rpc/call (get-in res [:envelope :t]))
+                 (= :chain-state (get-in res [:envelope :body :op]))))
         (is (= "req-s5-1b-1" (get-in res [:envelope :body :id])))))
 
     (testing "Axiom M4: classical Ed25519 Envelope v2 fails closed by default (:allow-v0? false) unless explicitly opted in"
@@ -700,9 +700,9 @@
 
     (testing "Signed Envelope v2 fails closed when :envelope-v2-read? false"
       (let [res (env2/decode-envelope-v2-wire v2-bytes {:envelope-v2-read? false})]
-        (is (false? (:ok? res)))
-        (is (= :env2-read-disabled (:error res)))
-        (is (seq (:effects res)))))
+        (is (and (false? (:ok? res))
+                 (= :env2-read-disabled (:error res))
+                 (seq (:effects res))))))
 
     (testing "Polyglot map (:v 2 + :agent-pubkey) rejected fail-closed"
       (let [poly (assoc v2-rpc :agent-pubkey (:pubkey-hex pqc-signer))
@@ -716,12 +716,12 @@
                        :nested {"dtls_attestation" {:forged true}}}
             res-na (env2/decode-envelope-v2-wire non-agent {})
             stripped (env2/strip-forged-dtls-attestation non-agent)]
-        (is (false? (:ok? res-v1)))
-        (is (= :env2-v1-wire-retired (:error res-v1)))
-        (is (seq (:effects res-v1)))
-        (is (false? (:ok? res-na)))
-        (is (= :env2-v1-wire-retired (:error res-na)))
-        (is (not (contains? stripped :dtls-attestation)))
+        (is (and (false? (:ok? res-v1))
+                 (= :env2-v1-wire-retired (:error res-v1))
+                 (seq (:effects res-v1))
+                 (false? (:ok? res-na))
+                 (= :env2-v1-wire-retired (:error res-na))
+                 (not (contains? stripped :dtls-attestation))))
         (is (not (contains? (:nested stripped) "dtls_attestation")))))
 
     (testing "BIP-060 Wave 3A: Raw non-v2 frames fail closed on strict v2 decode-inbound-wire-v1-or-v2"
@@ -734,9 +734,9 @@
                      :snapshot (u8-bytes (repeat 204800 9))}
             r-chunk (env2/decode-envelope-v2-wire (fressian/encode-canonical chunk-v1) {})
             r-snap (env2/decode-envelope-v2-wire (fressian/encode-canonical snap-v1) {})]
-        (is (false? (:ok? r-chunk)))
-        (is (= :env2-v1-wire-retired (:error r-chunk)))
-        (is (false? (:ok? r-snap)))
+        (is (and (false? (:ok? r-chunk))
+                 (= :env2-v1-wire-retired (:error r-chunk))
+                 (false? (:ok? r-snap))))
         (is (= :env2-v1-wire-retired (:error r-snap)))))
 
     (testing "Lumen M3: :v 2 frame with 1200-element vector (> max-collection-len 1024) fails closed"
@@ -754,22 +754,22 @@
             r-down (env2/decode-envelope-v2-wire
                     {:version 1 :type :rpc-req :agent-pubkey (:pubkey-hex pqc-signer) :op :chain-state}
                     {:net-uri env2/default-net-uri})]
-        (is (true? (:ok? r1)))
-        (is (false? (:ok? r-unauth)))
-        (is (= :env2-v1-wire-retired (:error r-unauth)))
-        (is (false? (:ok? r-down)))
-        (is (= :env2-v1-wire-retired (:error r-down)))
+        (is (and (true? (:ok? r1))
+                 (false? (:ok? r-unauth))
+                 (= :env2-v1-wire-retired (:error r-unauth))
+                 (false? (:ok? r-down))
+                 (= :env2-v1-wire-retired (:error r-down))))
         (is (seq (:effects r-down)))))
 
     (testing "Gate G-A: Default status summary reports unconditional :v 2 defaults & survives malformed config (Axiom L2)"
       (let [st (env2/envelope-v2-status-summary {})
             st-bad (env2/envelope-v2-status-summary {:env2-tx "bad" :env2-rx -1})]
-        (is (true? (:env2_read st)))
-        (is (true? (:env2_emit st)))
-        (is (true? (:env2_pin_enforce st)))
-        (is (= 0 (:env2_tx st)))
-        (is (= 0 (:env2_tx st-bad)))
-        (is (= 0 (:env2_rx st-bad)))
+        (is (and (true? (:env2_read st))
+                 (true? (:env2_emit st))
+                 (true? (:env2_pin_enforce st))
+                 (= 0 (:env2_tx st))
+                 (= 0 (:env2_tx st-bad))
+                 (= 0 (:env2_rx st-bad))))
         (is (not (contains? st-bad :env2_unpin_epoch)))))
 
     (testing "Axiom L2: v2-native agent ingress allowlists :session/msg :kind and fails closed with :diagnose"
@@ -785,9 +785,9 @@
                              :ciphertext (u8-bytes [1 2 3])
                              :kind :reconfigure-membership}}
             res (core-mesh/unwrap-authenticated-agent-event-detailed (fressian/encode-canonical bad-sess))]
-        (is (false? (:ok? res)))
-        (is (= :env2-invalid-body (:error res)))
-        (is (some? (:diagnose res)))
+        (is (and (false? (:ok? res))
+                 (= :env2-invalid-body (:error res))
+                 (some? (:diagnose res))))
         (is (seq (:effects res)))))))
 
 (deftest core-mesh-and-rpc-dual-read-adapters-test
@@ -797,12 +797,12 @@
         v2-bytes (fressian/encode-canonical v2-rpc)]
     (testing "core-mesh/unwrap-authenticated-agent-event accepts signed PQC v2 :rpc/call and binds verified :sender"
       (let [ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed v2-bytes))]
-        (is (map? ev))
-        (is (= :rpc-req (:type ev)))
-        (is (= :chain-state (:op ev)))
-        (is (= "req-dual-mesh-1" (:req-id ev)))
-        (is (= (:principal-id pqc-signer) (:sender ev)))
-        (is (= 2 (:envelope-version ev)))))
+        (is (and (and (map? ev)
+                      (= :rpc-req (:type ev))
+                      (= :chain-state (:op ev)))
+                 (= "req-dual-mesh-1" (:req-id ev))
+                 (= (:principal-id pqc-signer) (:sender ev))
+                 (= 2 (:envelope-version ev))))))
 
     (testing "Axiom M4: core-mesh/unwrap-authenticated-agent-event rejects Ed25519 v2 by default"
       (let [ed-v2 (fressian/encode-canonical (build-signed-v2-rpc-call ed-signer {}))]
@@ -836,11 +836,11 @@
                                                (reset! seen-sender (:sender auth-ctx))
                                                {:ok? true :data {:finalized-epoch 332100}})}}
             res (rpc/try-dispatch-relay-rpc-envelope v2-bytes rpc-ctx)]
-        (is (true? (:handled? res)))
-        (is (false? (:replicate? res)))
-        (is (= 200 (:status res)))
-        (is (= (:principal-id pqc-signer) (:sender res)))
-        (is (= (:principal-id pqc-signer) @seen-sender))
+        (is (and (true? (:handled? res))
+                 (false? (:replicate? res))
+                 (= 200 (:status res))
+                 (= (:principal-id pqc-signer) (:sender res))
+                 (= (:principal-id pqc-signer) @seen-sender)))
         (is (= 332100 (get-in res [:rpc-res :data :finalized-epoch])))))
 
     (testing "Vector M1: relay rejects v2 :rpc/call with wrong :net, Fressian backrefs, or E2EE-only :sci-eval on :http"
@@ -874,17 +874,17 @@
         (is (contains? reg-map f) (str "Missing from flags/flag-registry: " f))
         (is (true? (:security-relevant? (get reg-map f))) (str f " must be :security-relevant? true"))
         (is (contains? known-set f) (str "Missing from cli/known-command-flags: " f)))
-      (is (not (contains? reg-map "--envelope-v2-emit")))
-      (is (not (contains? known-set "--envelope-v2-emit")))
-      (is (not (contains? reg-map "--envelope-v2-unpin-epoch")))
-      (is (not (contains? known-set "--envelope-v2-unpin-epoch")))
+      (is (and (not (contains? reg-map "--envelope-v2-emit"))
+               (not (contains? known-set "--envelope-v2-emit"))
+               (not (contains? reg-map "--envelope-v2-unpin-epoch"))
+               (not (contains? known-set "--envelope-v2-unpin-epoch"))))
       (is (contains? known-set "--envelope-v2-pin-persist")))
 
     (testing "Gate G-A / N4: Defaults unconditionally enable :v 2 (read=true, emit=true, pin-enforce=true)"
       (let [d (flags/parse-envelope-v2-flags [])]
-        (is (true? (:ok? d)))
-        (is (true? (:envelope-v2-read? d)))
-        (is (true? (:envelope-v2-emit? d)))
+        (is (and (true? (:ok? d))
+                 (true? (:envelope-v2-read? d))
+                 (true? (:envelope-v2-emit? d))))
         (is (true? (:envelope-v2-pin-enforce? d)))))
 
     (testing "Explicit overrides and light-args/parse-light-node-args integration (including deprecated --envelope-v2-pin-persist=true no-op)"
@@ -892,16 +892,16 @@
                ["serve" "--envelope-v2-read=false"
                 "--envelope-v2-pin-enforce=false" "--envelope-v2-pin-persist=true"]
                {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
-        (is (false? (:envelope-v2-read? p)))
-        (is (true? (:envelope-v2-emit? p)))
-        (is (false? (:envelope-v2-pin-enforce? p)))))
+        (is (and (false? (:envelope-v2-read? p))
+                 (true? (:envelope-v2-emit? p))
+                 (false? (:envelope-v2-pin-enforce? p))))))
 
     (testing "Retired --envelope-v2-emit and malformed flag values fail closed (N4 + Vector M2 + Lumen M2b)"
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=yes"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "fasle"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "0"]))))
-      (is (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-pin-enforce" "no"]))))
+      (is (and (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"])))
+               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=yes"])))
+               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "fasle"])))
+               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "0"])))
+               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-pin-enforce" "no"])))))
       (let [bad2 (light-args/parse-light-node-args
                   ["serve" "--envelope-v2-read" "fasle"]
                   {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
@@ -994,13 +994,13 @@
           valid-env (build-signed-v2-rpc-call mldsa {:args {:ok true}})
           valid-res (env2/decode-envelope-v2-wire valid-env {:envelope-v2-read? true
                                                              :net-uri env2/default-net-uri})]
-      (is (false? (:ok? deep-res)))
-      (is (= :wire-bounds-exceeded (:error deep-res)))
-      (is (false? (:ok? wide-res)))
-      (is (= :wire-bounds-exceeded (:error wide-res)))
-      (is (false? (:ok? big-res)))
-      (is (= :wire-bounds-exceeded (:error big-res)))
-      (is (true? (:ok? valid-res)))
+      (is (and (false? (:ok? deep-res))
+               (= :wire-bounds-exceeded (:error deep-res))
+               (false? (:ok? wide-res))
+               (= :wire-bounds-exceeded (:error wide-res))
+               (false? (:ok? big-res))
+               (= :wire-bounds-exceeded (:error big-res))
+               (true? (:ok? valid-res))))
       (is (= 2 (:wire-version valid-res))))))
 
 #?(:clj
@@ -1016,9 +1016,9 @@
                                               (apply orig-decode args))]
            (let [ev (:event (core-mesh/unwrap-authenticated-agent-event-detailed raw-bytes {:envelope-v2-read? true
                                                                                             :net-uri env2/default-net-uri}))]
-             (is (map? ev))
-             (is (= 2 (:envelope-version ev)))
-             (is (= :rpc-req (:type ev)))
+             (is (and (map? ev)
+                      (= 2 (:envelope-version ev))
+                      (= :rpc-req (:type ev))))
              (is (zero? @unbounded-calls)
                  "unwrap-authenticated-agent-event must decode raw bytes in a single bounded pass via decode-inbound-wire-v1-or-v2 without calling unbounded fressian/decode-wire")))))))
 
@@ -1048,14 +1048,14 @@
             r2 (rc/sign-record-pointer (:private kp) with-ret)
             canon1 (data/canonical-pointer-map (:pointer r1))
             canon2 (data/canonical-pointer-map (:pointer r2))]
-        (is (true? (:ok? r1)))
-        (is (true? (:ok? r2)))
-        (is (not (contains? canon1 :pointer/retention-policy)))
-        (is (not (contains? canon2 :pointer/retention-policy)))
-        (is (not (contains? (:pointer r2) :pointer/retention-policy)))
-        (is (= canon1 canon2))
-        (is (= (:pointer/sig (:pointer r1)) (:pointer/sig (:pointer r2))))
-        (is (true? (:ok? (data/verify-pointer (:pointer r1)))))
+        (is (and (true? (:ok? r1))
+                 (true? (:ok? r2))
+                 (not (contains? canon1 :pointer/retention-policy))
+                 (not (contains? canon2 :pointer/retention-policy))
+                 (not (contains? (:pointer r2) :pointer/retention-policy))
+                 (= canon1 canon2)
+                 (= (:pointer/sig (:pointer r1)) (:pointer/sig (:pointer r2)))
+                 (true? (:ok? (data/verify-pointer (:pointer r1))))))
         (is (true? (:ok? (data/verify-pointer (:pointer r2)))))))
 
     (testing "Explicit :pointer/leader-term defaults to 0 and rejects negative/non-integer values"
@@ -1069,20 +1069,20 @@
             r-opt (rc/sign-record-pointer (:private kp) no-term {:leader-term 4})
             r-neg (rc/sign-record-pointer (:private kp) (assoc no-term :pointer/leader-term -1))
             r-str (rc/sign-record-pointer (:private kp) no-term {:leader-term "4"})]
-        (is (true? (:ok? r-def)))
-        (is (= 0 (get-in r-def [:pointer :pointer/leader-term])))
-        (is (true? (:ok? (data/verify-pointer (:pointer r-def)))))
-        (is (true? (:ok? r-opt)))
-        (is (= 4 (get-in r-opt [:pointer :pointer/leader-term])))
-        (is (false? (:ok? r-neg)))
-        (is (= :invalid-leader-term (:error r-neg)))
-        (is (false? (:ok? r-str)))
+        (is (and (true? (:ok? r-def))
+                 (= 0 (get-in r-def [:pointer :pointer/leader-term]))
+                 (true? (:ok? (data/verify-pointer (:pointer r-def))))
+                 (true? (:ok? r-opt))
+                 (= 4 (get-in r-opt [:pointer :pointer/leader-term]))
+                 (false? (:ok? r-neg))
+                 (= :invalid-leader-term (:error r-neg))
+                 (false? (:ok? r-str))))
         (is (= :invalid-leader-term (:error r-str)))))
 
     (testing "Durable subnet policy strictly governs effective-retention-policy"
-      (is (= :retention/archive (rc/effective-retention-policy :retention/archive :retention/latest)))
-      (is (= :retention/latest (rc/effective-retention-policy :retention/latest :retention/archive)))
-      (is (= :retention/archive (rc/effective-retention-policy nil :retention/archive)))
+      (is (and (= :retention/archive (rc/effective-retention-policy :retention/archive :retention/latest))
+               (= :retention/latest (rc/effective-retention-policy :retention/latest :retention/archive))
+               (= :retention/archive (rc/effective-retention-policy nil :retention/archive))))
       (is (= :retention/latest (rc/effective-retention-policy nil :invalid-policy))))))
 
 (deftest pointer-record-put-roundtrip-and-validation-test
@@ -1124,50 +1124,50 @@
                 back-res (rc/record-put->pointer rp)
                 _ (is (true? (:ok? back-res)))
                 back (:pointer back-res)]
-            (is (= :retention/archive (:retention-policy rp)))
-            (is (not (contains? back :pointer/retention-policy)))
-            (is (= (:pointer/subnet p) (:pointer/subnet back)))
-            (is (= (:pointer/path p) (:pointer/path back)))
-            (is (= (:pointer/seq p) (:pointer/seq back)))
-            (is (= (:pointer/target p) (:pointer/target back)))
-            (is (= (or (:pointer/mode p) :full) (:pointer/mode back)))
-            (is (= (:pointer/leader-term p) (:pointer/leader-term back)))
+            (is (and (= :retention/archive (:retention-policy rp))
+                     (not (contains? back :pointer/retention-policy))
+                     (= (:pointer/subnet p) (:pointer/subnet back))
+                     (= (:pointer/path p) (:pointer/path back))
+                     (= (:pointer/seq p) (:pointer/seq back))
+                     (= (:pointer/target p) (:pointer/target back))
+                     (= (or (:pointer/mode p) :full) (:pointer/mode back))
+                     (= (:pointer/leader-term p) (:pointer/leader-term back))))
             (when (= :delta (:pointer/mode p))
-              (is (= (:pointer/prev-cid p) (:pointer/prev-cid back)))
-              (is (= (:pointer/anchor-cid p) (:pointer/anchor-cid back)))
-              (is (= (:pointer/chain-depth p) (:pointer/chain-depth back))))))))
+              (is (and (= (:pointer/prev-cid p) (:pointer/prev-cid back))
+                       (= (:pointer/anchor-cid p) (:pointer/anchor-cid back))
+                       (= (:pointer/chain-depth p) (:pointer/chain-depth back)))))))))
 
     (testing "Invalid path, mode, retention-policy, or leader-term fail closed"
-      (is (false? (:ok? (rc/sign-record-pointer (:private kp)
-                                                {:pointer/authority (:pub-hex kp)
-                                                 :pointer/subnet subnet-id
-                                                 :pointer/path "../escape"
-                                                 :pointer/seq 1
-                                                 :pointer/target cid-a}))))
-      (is (= :invalid-record-mode
-             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                              :target-cid cid-a :mode :put}))))
-      (is (= :invalid-retention-policy
-             (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
-                                              :pointer/seq 1 :pointer/target cid-a}
-                                             {:retention-policy :forever}))))
-      (is (= :invalid-pointer-numeric-field
-             (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
-                                              :pointer/seq 1 :pointer/target cid-a
-                                              :size-bytes "not-an-int"}))))
-      (is (= :invalid-pointer-numeric-field
-             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                              :target-cid cid-a :expires "soon"}))))
-      (is (= :invalid-pointer-target
-             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                              :target-cid 12345}))))
-      (is (= :invalid-pointer-authority
-             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                              :target-cid cid-a :authority "not-a-principal"}))))
-      (is (= :invalid-pointer-prev-cid
-             (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 2
-                                              :target-cid cid-a :mode :delta
-                                              :prev-cid "short" :anchor-cid cid-a :chain-depth 1})))))))
+      (is (and (false? (:ok? (rc/sign-record-pointer (:private kp)
+                                                     {:pointer/authority (:pub-hex kp)
+                                                      :pointer/subnet subnet-id
+                                                      :pointer/path "../escape"
+                                                      :pointer/seq 1
+                                                      :pointer/target cid-a})))
+               (= :invalid-record-mode
+                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                   :target-cid cid-a :mode :put})))
+               (= :invalid-retention-policy
+                  (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
+                                                   :pointer/seq 1 :pointer/target cid-a}
+                                                  {:retention-policy :forever})))
+               (= :invalid-pointer-numeric-field
+                  (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
+                                                   :pointer/seq 1 :pointer/target cid-a
+                                                   :size-bytes "not-an-int"})))
+               (= :invalid-pointer-numeric-field
+                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                   :target-cid cid-a :expires "soon"})))
+               (= :invalid-pointer-target
+                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                   :target-cid 12345})))
+               (= :invalid-pointer-authority
+                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                   :target-cid cid-a :authority "not-a-principal"})))
+               (= :invalid-pointer-prev-cid
+                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 2
+                                                   :target-cid cid-a :mode :delta
+                                                   :prev-cid "short" :anchor-cid cid-a :chain-depth 1}))))))))
 
 (defspec ^{:doc "test.check: sign-record-pointer -> verify -> apply-record & omitted leader-term never beats higher term"}
   prop-record-codec-roundtrip-and-term-ordering-test
@@ -1259,9 +1259,9 @@
             log {:schema "bitecho/tracker-actor-log-v1" :actor :lumen :seq 1
                  :epoch-marker m :events (into pre post)}
             res (tracker/fold-actor-logs [log] {:pinned-pubkeys {:lumen ed-pk} :finalized-epoch 510})]
-        (is (= :ed25519 (:sig-alg m)))
-        (is (empty? (:diagnostics res)))
-        (is (= :implementing (:state (first (get-in res [:snapshot :items])))))))
+        (is (and (= :ed25519 (:sig-alg m))
+                 (empty? (:diagnostics res))
+                 (= :implementing (:state (first (get-in res [:snapshot :items]))))))))
 
     (testing "ML-DSA-65 marker derives echp1 authority, roundtrips strict pin, and rejects tampered digest/wrong pin"
       (let [pre (make-era0-events "v" "ITEM-PQC" 1000)
@@ -1282,15 +1282,15 @@
             bad-dig (tracker/fold-actor-logs [bad-pre] {:pinned-pubkeys {:vector dsa-pid} :finalized-epoch 510 :dsa-provider dsa-prov})
             bad-sig (assoc-in log [:epoch-marker :marker-epoch] 2)
             bad-sig-res (tracker/fold-actor-logs [bad-sig] {:pinned-pubkeys {:vector dsa-pid} :finalized-epoch 510 :dsa-provider dsa-prov})]
-        (is (= :mldsa65 (:sig-alg m)))
-        (is (= dsa-pid (:authority m)))
-        (is (map? (:principal-proof m)))
-        (is (string? (get-in m [:principal-proof :signer-pk])))
-        (is (string? (get-in m [:principal-proof :sig])))
-        (is (empty? (:diagnostics ok-res)))
-        (is (= :review (:state (first (get-in ok-res [:snapshot :items])))))
-        (is (some #(= :tracker-epoch-marker-authority-mismatch (:reason %)) (:diagnostics bad-pin)))
-        (is (some #(= :tracker-grandfathered-digest-mismatch (:reason %)) (:diagnostics bad-dig)))
+        (is (and (= :mldsa65 (:sig-alg m))
+                 (= dsa-pid (:authority m))
+                 (map? (:principal-proof m))
+                 (string? (get-in m [:principal-proof :signer-pk]))
+                 (string? (get-in m [:principal-proof :sig]))
+                 (empty? (:diagnostics ok-res))
+                 (= :review (:state (first (get-in ok-res [:snapshot :items]))))
+                 (some #(= :tracker-epoch-marker-authority-mismatch (:reason %)) (:diagnostics bad-pin))
+                 (some #(= :tracker-grandfathered-digest-mismatch (:reason %)) (:diagnostics bad-dig))))
         (is (some #(= :tracker-epoch-marker-sig-invalid (:reason %)) (:diagnostics bad-sig-res)))))
 
     (testing "Hybrid Ed25519+ML-DSA-65 marker roundtrips and rejects tampered pk-binding"
@@ -1311,10 +1311,10 @@
             ok-res (tracker/fold-actor-logs [log] {:pinned-pubkeys {:nexus hyb-ed-pk} :finalized-epoch 510 :dsa-provider dsa-prov})
             tampered-bind (update-in log [:epoch-marker :mldsa65-pk-sig] #(str (if (= \a (first %)) "b" "a") (subs % 1)))
             bad-bind (tracker/fold-actor-logs [tampered-bind] {:pinned-pubkeys {:nexus hyb-ed-pk} :finalized-epoch 510 :dsa-provider dsa-prov})]
-        (is (= :hybrid-ed25519-mldsa65 (:sig-alg m)))
-        (is (= 128 (count (:mldsa65-pk-sig m))))
-        (is (empty? (:diagnostics ok-res)))
-        (is (= :merged (:state (first (get-in ok-res [:snapshot :items])))))
+        (is (and (= :hybrid-ed25519-mldsa65 (:sig-alg m))
+                 (= 128 (count (:mldsa65-pk-sig m)))
+                 (empty? (:diagnostics ok-res))
+                 (= :merged (:state (first (get-in ok-res [:snapshot :items]))))))
         (is (some #(= :tracker-epoch-marker-sig-invalid (:reason %)) (:diagnostics bad-bind)))))
 
     (testing "Unsupported :sig-alg and mismatched ML-DSA-65 authority fail closed"
@@ -1340,9 +1340,9 @@
                  {:sig-alg :mldsa65 :marker-epoch 1 :cutover-ts-ms 3000
                   :cutover-chain-epoch 500 :finalized-epoch 510 :seq-start 1}
                  {:dsa-provider dsa-prov})]
-        (is (true? (:ok? res)))
-        (is (= pre (:events (:log res))))
-        (is (= dsa-pid (get-in res [:marker :authority])))
+        (is (and (true? (:ok? res))
+                 (= pre (:events (:log res)))
+                 (= dsa-pid (get-in res [:marker :authority]))))
         (let [log-rt (edn/read-string (pr-str (:log res)))
               folded (tracker/fold-actor-logs [log-rt]
                                               {:pinned-pubkeys {:lumen dsa-pid}
@@ -1351,27 +1351,27 @@
           (is (empty? (:diagnostics folded))))))
 
     (testing "Fail-closed guardrails"
-      (is (= :tracker-epoch-marker-invalid (:error (tracker/mint-actor-epoch-marker "not-a-map" dsa-kp {:cutover-ts-ms 3000 :cutover-chain-epoch 500}))))
-      (is (= :tracker-pre-marker-ts-exceeds-cutover
-             (:error (tracker/mint-actor-epoch-marker era0-log dsa-kp
-                                                      {:sig-alg :mldsa65 :cutover-ts-ms 2000 :cutover-chain-epoch 500}
-                                                      {:dsa-provider dsa-prov}))))
-      (is (= :tracker-future-chain-epoch
-             (:error (tracker/mint-actor-epoch-marker era0-log dsa-kp
-                                                      {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 999 :finalized-epoch 500}
-                                                      {:dsa-provider dsa-prov}))))
-      (is (= :tracker-existing-era1-events
-             (:error (tracker/mint-actor-epoch-marker
-                      (update era0-log :events conj {:event-id "e1" :ts-ms 3000 :event-seq 1 :chain-epoch 501 :op :upsert :item-id "I1" :fields {:state :review}})
-                      dsa-kp
-                      {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 500}
-                      {:dsa-provider dsa-prov}))))
-      (is (= :tracker-epoch-marker-invalid
-             (:error (tracker/mint-actor-epoch-marker
-                      (assoc-in era0-log [:events 0 :ts-ms] "bad")
-                      dsa-kp
-                      {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 500}
-                      {:dsa-provider dsa-prov})))))))
+      (is (and (= :tracker-epoch-marker-invalid (:error (tracker/mint-actor-epoch-marker "not-a-map" dsa-kp {:cutover-ts-ms 3000 :cutover-chain-epoch 500})))
+               (= :tracker-pre-marker-ts-exceeds-cutover
+                  (:error (tracker/mint-actor-epoch-marker era0-log dsa-kp
+                                                           {:sig-alg :mldsa65 :cutover-ts-ms 2000 :cutover-chain-epoch 500}
+                                                           {:dsa-provider dsa-prov})))
+               (= :tracker-future-chain-epoch
+                  (:error (tracker/mint-actor-epoch-marker era0-log dsa-kp
+                                                           {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 999 :finalized-epoch 500}
+                                                           {:dsa-provider dsa-prov})))
+               (= :tracker-existing-era1-events
+                  (:error (tracker/mint-actor-epoch-marker
+                           (update era0-log :events conj {:event-id "e1" :ts-ms 3000 :event-seq 1 :chain-epoch 501 :op :upsert :item-id "I1" :fields {:state :review}})
+                           dsa-kp
+                           {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 500}
+                           {:dsa-provider dsa-prov})))
+               (= :tracker-epoch-marker-invalid
+                  (:error (tracker/mint-actor-epoch-marker
+                           (assoc-in era0-log [:events 0 :ts-ms] "bad")
+                           dsa-kp
+                           {:sig-alg :mldsa65 :cutover-ts-ms 3000 :cutover-chain-epoch 500}
+                           {:dsa-provider dsa-prov}))))))))
 
 (defspec ^{:doc "Ed25519 + ML-DSA-65 + Hybrid + unmigrated Era-0 logs fold byte-identically under random permutations"}
   prop-s5b3-mixed-pqc-permutation-confluence
@@ -1427,10 +1427,10 @@
                                             "--prev-marker-epochs" "{:axiom 2 \"lumen\" 1}"
                                             "--burn" "0"
                                             "--dry-run"])]
-         (is (= 520 (:finalized-epoch opts)))
-         (is (= 584 (:max-chain-epoch opts)))
-         (is (= {:axiom 2 :lumen 1} (:prev-marker-epochs opts)))
-         (is (= 0 (:burn opts)))
+         (is (and (= 520 (:finalized-epoch opts))
+                  (= 584 (:max-chain-epoch opts))
+                  (= {:axiom 2 :lumen 1} (:prev-marker-epochs opts))
+                  (= 0 (:burn opts))))
          (is (true? (:dry-run? opts)))))
 
      (testing "parse-args fails closed on negative, non-integer, malformed EDN, and missing values"
@@ -1540,9 +1540,9 @@
             p1 (make-signed-ptr kp subnet path 5 1 (:blob/cid b1))
             v-leader (core-infra/verify-fetched-artifact-pointer p1 subnet path leader-ctx)
             v-self (core-infra/verify-fetched-artifact-pointer p1 subnet path self-ctx)]
-        (is (true? (:ok? v-leader)))
-        (is (= :leader (:principal-type v-leader)))
-        (is (true? (:ok? v-self)))
+        (is (and (true? (:ok? v-leader))
+                 (= :leader (:principal-type v-leader))
+                 (true? (:ok? v-self))))
         (is (= :self-path-owner (:principal-type v-self)))))
 
     (testing "Generative: :leader advances on higher term while non-leader forged term fails closed"
@@ -1632,9 +1632,9 @@
                                      :pointer/anchor-cid (:blob/cid b0)
                                      :pointer/chain-depth 17})
             r-deep (wire-storage st1 {:subnet-id subnet :path path :pointer p-deep :blob b2})]
-        (is (= (:blob/cid b0) (:target (record/resolve-record (:record-table st0) subnet path))))
-        (is (= (:blob/cid b1) (:target (record/resolve-record (:record-table st1) subnet path))))
-        (is (= [(:blob/cid b0) (:blob/cid b1)] (:chain-cids (record/state-chain-info st1 subnet path))))
+        (is (and (= (:blob/cid b0) (:target (record/resolve-record (:record-table st0) subnet path)))
+                 (= (:blob/cid b1) (:target (record/resolve-record (:record-table st1) subnet path)))
+                 (= [(:blob/cid b0) (:blob/cid b1)] (:chain-cids (record/state-chain-info st1 subnet path)))))
         (doseq [[label res expected-kw]
                 [[:prev r-bad-prev :delta-prev-mismatch]
                  [:auth r-bad-auth :delta-authority-mismatch]
@@ -1718,9 +1718,9 @@
             legacy-st {:blobs {}
                        :pointers {[subnet (str "storage/" pub-hex "/a")] p1
                                   [subnet (str "storage/" pub-hex "/b")] p2}}]
-        (is (= p1 (data/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/a"))))
-        (is (= p2 (data/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/b"))))
-        (is (= [p1 p2] (data/list-pointers legacy-st {:subnet subnet})))
+        (is (and (= p1 (data/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/a")))
+                 (= p2 (data/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/b")))
+                 (= [p1 p2] (data/list-pointers legacy-st {:subnet subnet}))))
         (is (= [p1 p2] (data/active-subnet-pointers legacy-st subnet)))))))
 
 (deftest multisig-vault-dac-signer-issuance-and-nonvault-conflict-test
@@ -1780,14 +1780,14 @@
                       {:grant self-sdac
                        :request {:subnet "global" :actor s1-pk :op :transfer :amount 100}
                        :policy {:current-epoch 10}})]
-        (is (false? (:ok? auth-res)))
-        (is (= :grant-issuer-subject-conflict (:error auth-res)))
-        (is (= :grant-legacy-adapter-forbidden
-               (:error (grant/authorized?
-                        {:grant (assoc self-sdac :legacy-adapter? true)
-                         :request {:subnet "global" :actor s1-pk :op :transfer :amount 100}
-                         :policy {:allow-self-signed-root? true
-                                  :current-epoch 10}}))))))))
+        (is (and (false? (:ok? auth-res))
+                 (= :grant-issuer-subject-conflict (:error auth-res))
+                 (= :grant-legacy-adapter-forbidden
+                    (:error (grant/authorized?
+                             {:grant (assoc self-sdac :legacy-adapter? true)
+                              :request {:subnet "global" :actor s1-pk :op :transfer :amount 100}
+                              :policy {:allow-self-signed-root? true
+                                       :current-epoch 10}})))))))))
 
 (defspec ^{:doc "H5: Vault without any identifiable owner fails closed with counted :vault-missing-owner diagnostic (no synthetic zero payer)."}
   prop-h5-vault-without-owner-fails-closed 20
@@ -2402,9 +2402,9 @@
                       (update :config dissoc :cell-shadow-mode))]
       (testing "omitted flag in direct config derives :active-cutover automatically"
         (let [booted (core-mesh/rebind-restored-state disk-st {:node/id :ns1 :network :devnet} ident)]
-          (is (= :active-cutover (:cell-shadow-mode booted)))
-          (is (= :active-cutover (get-in booted [:config :cell-shadow-mode])))
-          (is (= 1 (count (:cells booted))))
+          (is (and (= :active-cutover (:cell-shadow-mode booted))
+                   (= :active-cutover (get-in booted [:config :cell-shadow-mode]))
+                   (= 1 (count (:cells booted)))))
           (is (= 5000 (treasury/total-supply-ech booted)))))
 
       (testing "omitted BITECHO_CELL_SHADOW_MODE via parse-window1-pqc-cli-flags [] derives :active-cutover automatically"
@@ -2419,9 +2419,9 @@
                          nil
                          (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
                            (ex-data e)))]
-          (is (map? err-data))
-          (is (= :invalid-cell-shadow-flag (:error err-data)))
-          (is (= "disabled" (:value err-data)))))
+          (is (and (map? err-data)
+                   (= :invalid-cell-shadow-flag (:error err-data))
+                   (= "disabled" (:value err-data))))))
 
       (testing "explicit conflicting :disabled / :shadow-read-only / :genesis-reserved in direct config fails closed"
         (doseq [bad-mode [:disabled :shadow-read-only :genesis-reserved]]
@@ -2558,9 +2558,9 @@
                                     :expiry-epoch 100})]
       (is (= 5000 (get-in (:state res) [:ledger pk-alice :balance]))
           "Pre-debit ledger balance MUST be preserved when Cell lock fails")
-      (is (= 1 (get-in (:state res) [:diagnostics :cell-lock-failed])))
-      (is (some #(= :cell-lock-failed (:reason %)) (:commands res)))
-      (is (:ok? (vault/verify-8-bucket-conservation (:state res))))))
+      (is (and (= 1 (get-in (:state res) [:diagnostics :cell-lock-failed]))
+               (some #(= :cell-lock-failed (:reason %)) (:commands res))
+               (:ok? (vault/verify-8-bucket-conservation (:state res)))))))
 
   (testing "N2: circle/dissolve-circle fails atomically when parent vault Cell credit fails (no silent dissolution)"
     (let [kp (crypto/generate-keypair)
@@ -2605,9 +2605,9 @@
                    :amount 500 :asset-id :ECHO :custody-bucket :bootstrap :epoch 1})
           st1 (:state lr)
           sr (cell/direct-sunset-bootstrap-cells st1 30000)]
-      (is (map? sr))
-      (is (true? (:ok? sr)))
-      (is (= 500 (:burned sr)))
+      (is (and (map? sr)
+               (true? (:ok? sr))
+               (= 500 (:burned sr))))
       (is (nil? (cell/cell-by-origin (:state sr) :vault "v-boot"))))))
 
 (defspec ^{:doc "N3: 9-bucket conservation includes :htlc ECHO Cells and matches treasury/total-supply-ech."}
@@ -2646,9 +2646,9 @@
           ;; Perturb supply by inflating ledger without minting
           bad-st (assoc-in st0 [:ledger pk-alice :balance] 1500)
           res (sm/check-cell-conservation bad-st)]
-      (is (false? (:ok? res)))
-      (is (= 1 (get-in (:state res) [:diagnostics :cell-conservation-mismatch])))
-      (is (some #(= :cell-conservation-mismatch (:reason %)) (:commands res))))
+      (is (and (false? (:ok? res))
+               (= 1 (get-in (:state res) [:diagnostics :cell-conservation-mismatch]))
+               (some #(= :cell-conservation-mismatch (:reason %)) (:commands res)))))
     (let [st0 (make-cutover-state {:balances {pk-alice 1000} :genesis-supply 1000})
           res (sm/check-cell-conservation st0)]
       (is (true? (:ok? res)))
@@ -2659,9 +2659,9 @@
      (testing "N3a: docs/bips/BIP-059.md status line reflects Gen-2 :active-cutover, Safety Gate 0, and retroactive Circle consent"
        (let [doc (slurp "docs/bips/BIP-059.md")
              status-line (first (filter #(str/starts-with? % "- **Status:**") (str/split-lines doc)))]
-         (is (string? status-line))
-         (is (str/includes? status-line ":active-cutover"))
-         (is (str/includes? status-line "Safety Gate 0"))
+         (is (and (string? status-line)
+                  (str/includes? status-line ":active-cutover")
+                  (str/includes? status-line "Safety Gate 0")))
          (is (str/includes? (str/lower-case status-line) "retroactive"))))))
 
 (defspec ^{:doc "BIP-072A R2 / BIP-078B: :active-cutover is locked unconditionally; boot guards reject schema<2, bad genesis-cid, and downgraded/unknown :cell-shadow-mode; <=0 amount Cell locks are rejected."}

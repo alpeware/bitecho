@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.memento.constants :as mem-const]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -578,7 +579,7 @@
   ([descriptor group-key-bytes opts]
    (let [plaintext (fressian/encode-canonical (select-keys descriptor [:members :home-set :allocation-ech :purpose-cid :policy :lease-holder-uri]))
          nonce-24 (or (:nonce-bytes opts)
-                      (when-let [r (:rng opts)] (crypto/next-bytes r #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))))
+                      (when-let [r (:rng opts)] (crypto/next-bytes r (platform/make-bytes 24)))
                       (throw (ex-info "missing nonce" {:error :missing-nonce-bytes})))
          ciphertext (crypto/secretbox group-key-bytes nonce-24 plaintext)
          norm-ms (circle-norm-owner-multisig (:owner-multisig descriptor))
@@ -642,12 +643,10 @@
    CLJS where `clj-fressian` may return partial/tagged garbage on corrupted
    trailing bytes instead of throwing."
   [pt]
-  (try
-    (let [res (fressian/decode-wire-bounded pt)
-          decoded (when (:ok? res) (:value res))]
-      (when (and (map? decoded) (= (fressian/bytes->hex (fressian/encode-canonical decoded)) (fressian/bytes->hex pt)))
-        decoded))
-    (catch #?(:clj Throwable :cljs :default) _ nil)))
+  (platform/safe-try #(let [res (fressian/decode-wire-bounded pt)
+                            decoded (when (:ok? res) (:value res))]
+                        (when (and (map? decoded) (= (fressian/bytes->hex (fressian/encode-canonical decoded)) (fressian/bytes->hex pt)))
+                          decoded))))
 
 (defn decrypt-shared-descriptor
   "Decrypts a `:directory/encrypted-entity-envelope` using `group-key-bytes`.
@@ -805,7 +804,7 @@
             st' (-> state
                     (assoc-in [:validator-set-history rec-seq] entry)
                     (assoc :validators (:committee v-res))
-                    (update-in [:diagnostics :cold-root-recovery-activated] (fnil inc 0)))]
+                    (update-in [:diagnostics :cold-root-recovery-activated] schema/inc0))]
         {:ok? true :state st' :effects [diag]}))))
 
 (defn verify-and-apply-cold-root-recovery-by-cid
@@ -965,9 +964,9 @@
   [s code detail]
   (let [s' (-> s
                (assoc :last-error code)
-               (update :dropped (fnil inc 0))
-               (update-in [:diagnostics :total] (fnil inc 0))
-               (update-in [:diagnostics :by-code code] (fnil inc 0)))]
+               (update :dropped schema/inc0)
+               (update-in [:diagnostics :total] schema/inc0)
+               (update-in [:diagnostics :by-code code] schema/inc0))]
     [s' [(merge {:fx/type :fx/diagnose :code code} detail)]]))
 
 (defn- verify-distinct-crypto-signers
@@ -1284,7 +1283,7 @@
                 (let [rec-res (record/apply-pointer-record s {:subnet "vcs/gate" :path ptr-path :seq ptr-seq :target norm-rb})
                       s' (-> (:state rec-res)
                              (update :consumed-receipts conj rid)
-                             (update :consecutive-unratified-rollbacks (fnil inc 0))
+                             (update :consecutive-unratified-rollbacks schema/inc0)
                              (cond-> (map? target-cfg)
                                (assoc :active-config (assoc target-cfg
                                                             :config-cid (vcs-gate-config-cid target-cfg)

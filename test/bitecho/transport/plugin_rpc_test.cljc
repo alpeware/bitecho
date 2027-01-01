@@ -388,17 +388,17 @@
           m-depth (prpc/make-meter {:max-steps 20000 :max-call-depth 32 :max-alloc-bytes 524288})
           m-step (prpc/make-meter {:max-steps 5 :max-call-depth 32 :max-alloc-bytes 524288})
           m-ok (prpc/make-meter {:max-steps 1000 :max-call-depth 32 :max-alloc-bytes 65536})]
-      (is (= :plugin-alloc-limit
-             (catch-err #(loop [i 0 s "abcdefghij"]
-                           (if (= i 30) s (recur (inc i) (prpc/metered-str m-alloc s s)))))))
-      (is (= :plugin-call-depth-limit
-             (catch-err #((fn dive [n]
-                            (prpc/with-metered-call m-depth (fn [] (if (zero? n) :ok (dive (dec n))))))
-                          40))))
-      (is (and (= :plugin-step-limit (catch-err #(prpc/metered-mapv m-step inc (vec (range 20)))))
-               (= ["a" "b" "c"] (prpc/metered-split m-ok "a.b.c" "."))
-               (= ["x" "y"] (prpc/metered-split m-ok "x(a+)+$y" "(a+)+$"))
-               (= :plugin-split-literal-delimiter-required (catch-err #(prpc/metered-split m-ok "a,b" #",")))))
+      (is (and (= :plugin-alloc-limit
+                  (catch-err #(loop [i 0 s "abcdefghij"]
+                                (if (= i 30) s (recur (inc i) (prpc/metered-str m-alloc s s))))))
+               (= :plugin-call-depth-limit
+                  (catch-err #((fn dive [n]
+                                 (prpc/with-metered-call m-depth (fn [] (if (zero? n) :ok (dive (dec n))))))
+                               40)))
+               (and (= :plugin-step-limit (catch-err #(prpc/metered-mapv m-step inc (vec (range 20)))))
+                    (= ["a" "b" "c"] (prpc/metered-split m-ok "a.b.c" "."))
+                    (= ["x" "y"] (prpc/metered-split m-ok "x(a+)+$y" "(a+)+$"))
+                    (= :plugin-split-literal-delimiter-required (catch-err #(prpc/metered-split m-ok "a,b" #","))))))
       (let [c (prpc/metered-concat m-ok [1 2] [3 4])
             ks (prpc/metered-keys m-ok {:a 1 :b 2})
             vs (prpc/metered-vals m-ok {:a 1 :b 2})]
@@ -562,32 +562,32 @@
           san (prpc/sanitize-plugin-snapshot
                {:status {:finalized-epoch 100 :lan-ip "192.168.1.5"}
                 :peers {"p1" {:phase :open :ip "10.0.0.1" :hostname "box.local" :endpoint "udp://1.2.3.4:5011"}}})]
-      (is (and (= :plugin-capability-denied (:error r-denied))
-               (true? (:ok? r-ok))
-               (= 800 (get-in r-ok [:effective-bounds :max-eval-ms]))
-               (= 5000 (get-in r-ok [:effective-bounds :max-steps]))
-               (= 131072 (get-in r-ok [:effective-bounds :max-alloc-bytes]))
-               (= #{pk-caller-1} (get-in r-ok [:effective-caller-policy :allowed-peers]))
-               (false? (get-in r-ok [:effective-caller-policy :allow-dac-scope?]))))
-      (is (= :plugin-artifact-ro-ambiguous-ref
-             (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :cid cid64 :path "plans/x.edn"}))))
-      (is (= :plugin-artifact-ro-subnet-denied
-             (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/ops" :cid cid64}))))
-      (is (= :plugin-artifact-ro-prefix-denied
-             (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "secrets/k.edn"}))))
-      (is (= :plugin-artifact-ro-prefix-denied
-             (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans-evil/secret.edn"}))))
-      (is (= :plugin-artifact-ro-invalid-path
-             (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/../secrets/k.edn"}))))
-      (is (= :plugin-artifact-ro-prefix-denied
-             (:error (prpc/scope-artifact-ro-request {:allowed-subnets #{"bitecho.org/dev"} :allowed-prefixes []}
-                                                     #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/x.edn"}))))
-      (is (true? (:ok? (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/ok.edn"}))))
+      (is (and (and (= :plugin-capability-denied (:error r-denied))
+                    (true? (:ok? r-ok))
+                    (= 800 (get-in r-ok [:effective-bounds :max-eval-ms]))
+                    (= 5000 (get-in r-ok [:effective-bounds :max-steps]))
+                    (= 131072 (get-in r-ok [:effective-bounds :max-alloc-bytes]))
+                    (= #{pk-caller-1} (get-in r-ok [:effective-caller-policy :allowed-peers]))
+                    (false? (get-in r-ok [:effective-caller-policy :allow-dac-scope?])))
+               (= :plugin-artifact-ro-ambiguous-ref
+                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :cid cid64 :path "plans/x.edn"})))
+               (= :plugin-artifact-ro-subnet-denied
+                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/ops" :cid cid64})))
+               (= :plugin-artifact-ro-prefix-denied
+                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "secrets/k.edn"})))
+               (= :plugin-artifact-ro-prefix-denied
+                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans-evil/secret.edn"})))
+               (= :plugin-artifact-ro-invalid-path
+                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/../secrets/k.edn"})))
+               (= :plugin-artifact-ro-prefix-denied
+                  (:error (prpc/scope-artifact-ro-request {:allowed-subnets #{"bitecho.org/dev"} :allowed-prefixes []}
+                                                          #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/x.edn"})))
+               (true? (:ok? (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/ok.edn"})))))
       (let [r-ok-cid (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"}
                                                      {:subnet "bitecho.org/dev" :cid cid64 :max-bytes 999999 :timeout-ms 99999})]
-        (is (true? (:ok? r-ok-cid)))
-        (is (= prpc/max-artifact-ro-bytes (:max-bytes r-ok-cid)))
-        (is (= prpc/max-artifact-ro-timeout-ms (:timeout-ms r-ok-cid))))
+        (is (and (true? (:ok? r-ok-cid))
+                 (= prpc/max-artifact-ro-bytes (:max-bytes r-ok-cid))
+                 (= prpc/max-artifact-ro-timeout-ms (:timeout-ms r-ok-cid)))))
       (is (and (= 100 (get-in san [:status :finalized-epoch]))
                (nil? (get-in san [:status :lan-ip]))
                (nil? (get-in san [:peers "p1" :ip]))
@@ -605,18 +605,18 @@
           [_ fx-desc-off] (prpc/transition-plugin-registry
                            (prpc/init-plugin-registry)
                            {:type :describe-plugins :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"} :now-ms 100})]
-      (is (false? (:ok? (prpc/authorize-plugin-caller pol {:sender pk-caller-1 :member-subnets #{} :service-id "echo-calc" :op :plugin.echo-calc/eval}))))
-      (is (true? (:ok? (prpc/authorize-plugin-caller
-                        pol {:sender pk-caller-1 :member-subnets #{} :service-id "echo-calc" :op :plugin.echo-calc/eval
-                             :dac {:verified? true :subject pk-caller-1 :ops #{:capability-invoke}
-                                   :plugin-scopes #{[:plugin "echo-calc"]}}}))))
-      (is (and (= :plugin-describe-disabled (:reason (first (filter fx/diagnose? fx-desc-off))))
-               (true? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg})))
-               (true? (:ok? (prpc/authorize-plugin-caller pol-v1 {:sender v0-hex :rotation-registry rot-reg})))
-               (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id})))
-               (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender other-id :rotation-registry rot-reg})))))
-      (is (= :plugin-caller-revoked
-             (:error (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg :revocation-ids #{v0-hex}}))))))
+      (is (and (false? (:ok? (prpc/authorize-plugin-caller pol {:sender pk-caller-1 :member-subnets #{} :service-id "echo-calc" :op :plugin.echo-calc/eval})))
+               (true? (:ok? (prpc/authorize-plugin-caller
+                             pol {:sender pk-caller-1 :member-subnets #{} :service-id "echo-calc" :op :plugin.echo-calc/eval
+                                  :dac {:verified? true :subject pk-caller-1 :ops #{:capability-invoke}
+                                        :plugin-scopes #{[:plugin "echo-calc"]}}})))
+               (and (= :plugin-describe-disabled (:reason (first (filter fx/diagnose? fx-desc-off))))
+                    (true? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg})))
+                    (true? (:ok? (prpc/authorize-plugin-caller pol-v1 {:sender v0-hex :rotation-registry rot-reg})))
+                    (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id})))
+                    (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender other-id :rotation-registry rot-reg}))))
+               (= :plugin-caller-revoked
+                  (:error (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg :revocation-ids #{v0-hex}})))))))
 
   (testing "verify-signed-pointer-for-plugin-install checks signature, target, expiry, PQC requirement, and rotation"
     (let [ed-kp (crypto/generate-keypair)
@@ -792,27 +792,27 @@
         (let [entry (get reg-by-flag fl)]
           (is (and (some? entry) (= k (:config-key entry)) (false? (:default entry)) (true? (:security-relevant? entry))))
           (is (some #{fl} light-cli/known-command-flags))))
-      (is (and (and (not (:enable-plugin-rpc? parsed-off)) (not (:plugin-allow-describe? parsed-off)))
-               (and (true? (:enable-plugin-rpc? parsed-on)) (true? (:plugin-allow-describe? parsed-on)))
-               (and (= "plugin" (get cmd-inst "cmd")) (= "install" (get cmd-inst "subcommand")) (= "echo-calc" (get cmd-inst "service_id")))
-               (and (true? (:ok? parsed-cmd)) (= "plugin" (:verb parsed-cmd)) (true? (get help "ok")) (= "plugin" (get help "verb")))))
-      (is (and (false? (get w-off "plugin_rpc_enabled")) (false? (get w-off "plugin_allow_describe"))
-               (true? (get w-on "plugin_rpc_enabled")) (true? (get w-on "plugin_allow_describe"))))
-      (is (and (not (:enable-plugin-rpc? cli-off)) (not (:plugin-allow-describe? cli-off))
-               (true? (:enable-plugin-rpc? cli-on)) (true? (:plugin-allow-describe? cli-on))))
-      (is (and (false? (get-in sz-off [:security_flags "plugin_rpc_enabled"])) (false? (get-in sz-off [:security_flags "plugin_allow_describe"]))
-               (true? (get-in sz-on [:security_flags "plugin_rpc_enabled"])) (true? (get-in sz-on [:security_flags "plugin_allow_describe"]))))
-      (is (and (false? (get-in st-off [:peer-rpc-state :policy :enable-plugin-rpc?]))
-               (true? (get-in st-desc [:peer-rpc-state :policy :plugin-allow-describe?]))))
-      (is (and (= :plugin-rpc-disabled (:reason (first (filter fx/diagnose? fx-deny))))
-               (= 1 (get-in st-deny [:diagnostics :denied]))
-               (= :peer-rpc-op-denied (:reason (first (filter fx/diagnose? fx-unauth))))
-               (= 1 (get-in st-unauth [:diagnostics :denied]))))
-      (is (= [:execute-peer-rpc :execute-peer-rpc :execute-peer-rpc]
-             (mapv #(:kind (first %)) [fx-a1 fx-a2 fx-b1])))
-      (is (and (= :plugin-describe-disabled (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000})))
-               (true? (:ok? (peer-rpc/authorize-peer-rpc pol-desc {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000})))
-               (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant good-grant))))
-               (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :dac good-grant))))
-               (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant (assoc good-grant :grant/expires 999)))))))
-      (is (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :authenticated-sender (:principal-id other) :grant good-grant))))))))
+      (is (and (and (and (not (:enable-plugin-rpc? parsed-off)) (not (:plugin-allow-describe? parsed-off)))
+                    (and (true? (:enable-plugin-rpc? parsed-on)) (true? (:plugin-allow-describe? parsed-on)))
+                    (and (= "plugin" (get cmd-inst "cmd")) (= "install" (get cmd-inst "subcommand")) (= "echo-calc" (get cmd-inst "service_id")))
+                    (and (true? (:ok? parsed-cmd)) (= "plugin" (:verb parsed-cmd)) (true? (get help "ok")) (= "plugin" (get help "verb"))))
+               (and (false? (get w-off "plugin_rpc_enabled")) (false? (get w-off "plugin_allow_describe"))
+                    (true? (get w-on "plugin_rpc_enabled")) (true? (get w-on "plugin_allow_describe")))
+               (and (not (:enable-plugin-rpc? cli-off)) (not (:plugin-allow-describe? cli-off))
+                    (true? (:enable-plugin-rpc? cli-on)) (true? (:plugin-allow-describe? cli-on)))
+               (and (false? (get-in sz-off [:security_flags "plugin_rpc_enabled"])) (false? (get-in sz-off [:security_flags "plugin_allow_describe"]))
+                    (true? (get-in sz-on [:security_flags "plugin_rpc_enabled"])) (true? (get-in sz-on [:security_flags "plugin_allow_describe"])))
+               (and (false? (get-in st-off [:peer-rpc-state :policy :enable-plugin-rpc?]))
+                    (true? (get-in st-desc [:peer-rpc-state :policy :plugin-allow-describe?])))
+               (and (= :plugin-rpc-disabled (:reason (first (filter fx/diagnose? fx-deny))))
+                    (= 1 (get-in st-deny [:diagnostics :denied]))
+                    (= :peer-rpc-op-denied (:reason (first (filter fx/diagnose? fx-unauth))))
+                    (= 1 (get-in st-unauth [:diagnostics :denied])))
+               (= [:execute-peer-rpc :execute-peer-rpc :execute-peer-rpc]
+                  (mapv #(:kind (first %)) [fx-a1 fx-a2 fx-b1]))
+               (and (= :plugin-describe-disabled (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000})))
+                    (true? (:ok? (peer-rpc/authorize-peer-rpc pol-desc {:authenticated-sender pk-caller-1 :op :plugin/describe :now-ms 1000})))
+                    (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant good-grant))))
+                    (true? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :dac good-grant))))
+                    (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :grant (assoc good-grant :grant/expires 999))))))
+               (false? (:ok? (peer-rpc/authorize-peer-rpc pol-on (assoc base-ctx :authenticated-sender (:principal-id other) :grant good-grant)))))))))

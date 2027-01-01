@@ -6,6 +6,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -25,8 +26,7 @@
   (cond
     (string? x) x
     (fressian/bytes? x) (basalt/bytes->hex x)
-    (sequential? x) (basalt/bytes->hex #?(:clj (byte-array (map byte x))
-                                          :cljs (js/Uint8Array. (clj->js x))))
+    (sequential? x) (basalt/bytes->hex (platform/bytes-from x))
     :else (str x)))
 
 (defn canonicalize-message-roles
@@ -107,32 +107,29 @@
   "Verifies that the transcript's digest matches the canonical exchange data,
    sig-a is valid for peer-a, and sig-b (if present) is valid for peer-b."
   [transcript]
-  (try
-    (if (and (map? transcript)
-             (some? (:epoch transcript))
-             (some? (:peer-a transcript))
-             (some? (:peer-b transcript))
-             (some? (:digest transcript))
-             (some? (:sig-a transcript)))
-      (let [expected-digest (compute-exchange-digest (:epoch transcript)
-                                                     (:peer-a transcript)
-                                                     (:peer-b transcript)
-                                                     (:message-roles transcript))]
-        (if (= expected-digest (:digest transcript))
-          (let [digest-bytes (fressian/utf8->bytes (:digest transcript))
-                valid-a? (:ok? (principal/verify (fressian/to-bytes (:peer-a transcript))
-                                                 digest-bytes
-                                                 (fressian/to-bytes (:sig-a transcript))))
-                valid-b? (if-let [sig-b (:sig-b transcript)]
-                           (:ok? (principal/verify (fressian/to-bytes (:peer-b transcript))
-                                                   digest-bytes
-                                                   (fressian/to-bytes sig-b)))
-                           true)]
-            (boolean (and valid-a? valid-b?)))
-          false))
-      false)
-    (catch #?(:clj Exception :cljs :default) _
-      false)))
+  (platform/safe-try #(if (and (map? transcript)
+                               (some? (:epoch transcript))
+                               (some? (:peer-a transcript))
+                               (some? (:peer-b transcript))
+                               (some? (:digest transcript))
+                               (some? (:sig-a transcript)))
+                        (let [expected-digest (compute-exchange-digest (:epoch transcript)
+                                                                       (:peer-a transcript)
+                                                                       (:peer-b transcript)
+                                                                       (:message-roles transcript))]
+                          (if (= expected-digest (:digest transcript))
+                            (let [digest-bytes (fressian/utf8->bytes (:digest transcript))
+                                  valid-a? (:ok? (principal/verify (fressian/to-bytes (:peer-a transcript))
+                                                                   digest-bytes
+                                                                   (fressian/to-bytes (:sig-a transcript))))
+                                  valid-b? (if-let [sig-b (:sig-b transcript)]
+                                             (:ok? (principal/verify (fressian/to-bytes (:peer-b transcript))
+                                                                     digest-bytes
+                                                                     (fressian/to-bytes sig-b)))
+                                             true)]
+                              (boolean (and valid-a? valid-b?)))
+                            false))
+                        false) false))
 
 (defn mutually-signed?
   "Returns true if both peer signatures are present and valid."
@@ -179,16 +176,13 @@
   "Verifies that a transcript is validly signed and that its digest matches
    the recomputed exchange digest derived from the frozen log message roles."
   [transcript frozen-log-roles]
-  (try
-    (if (verify-transcript transcript)
-      (let [expected-digest (compute-exchange-digest (:epoch transcript)
-                                                     (:peer-a transcript)
-                                                     (:peer-b transcript)
-                                                     frozen-log-roles)]
-        (= expected-digest (:digest transcript)))
-      false)
-    (catch #?(:clj Exception :cljs :default) _
-      false)))
+  (platform/safe-try #(if (verify-transcript transcript)
+                        (let [expected-digest (compute-exchange-digest (:epoch transcript)
+                                                                       (:peer-a transcript)
+                                                                       (:peer-b transcript)
+                                                                       frozen-log-roles)]
+                          (= expected-digest (:digest transcript)))
+                        false) false))
 
 (defn evaluate-transcript-dispute
   "Evaluates a bilateral transcript against the local frozen log snapshot.
@@ -230,21 +224,18 @@
    and verifies that the signature matches the canonical payload under peer's public key.
    Supports N/N-1 rolling verification (v2 canonical Fressian with v1 pr-str fallback)."
   [signed-log]
-  (try
-    (if (and (map? signed-log)
-             (integer? (:epoch signed-log))
-             (or (sequential? (:frozen-ids signed-log))
-                 (set? (:frozen-ids signed-log)))
-             (string? (:peer signed-log))
-             (not (str/blank? (:peer signed-log)))
-             (string? (:signature signed-log))
-             (not (str/blank? (:signature signed-log))))
-      (let [peer-hex (to-hex (:peer signed-log))
-            sorted-ids (vec (sort (map str (or (:frozen-ids signed-log) []))))
-            payload [(:epoch signed-log) peer-hex sorted-ids]
-            pub-bytes (fressian/to-bytes peer-hex)
-            sig-bytes (fressian/to-bytes (:signature signed-log))]
-        (boolean (:ok? (principal/verify pub-bytes payload sig-bytes))))
-      false)
-    (catch #?(:clj Exception :cljs :default) _
-      false)))
+  (platform/safe-try #(if (and (map? signed-log)
+                               (integer? (:epoch signed-log))
+                               (or (sequential? (:frozen-ids signed-log))
+                                   (set? (:frozen-ids signed-log)))
+                               (string? (:peer signed-log))
+                               (not (str/blank? (:peer signed-log)))
+                               (string? (:signature signed-log))
+                               (not (str/blank? (:signature signed-log))))
+                        (let [peer-hex (to-hex (:peer signed-log))
+                              sorted-ids (vec (sort (map str (or (:frozen-ids signed-log) []))))
+                              payload [(:epoch signed-log) peer-hex sorted-ids]
+                              pub-bytes (fressian/to-bytes peer-hex)
+                              sig-bytes (fressian/to-bytes (:signature signed-log))]
+                          (boolean (:ok? (principal/verify pub-bytes payload sig-bytes))))
+                        false) false))

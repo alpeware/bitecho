@@ -35,14 +35,14 @@
       ;; local-port = base-local-port + peer-idx = 5006 + 1 = 5007
       ;; remote-port = base-peer-port + my-idx = 5006 + 0 = 5006
       (let [ports (infra/calculate-infra-ports cfg :ns1 :ns2 nodes-cfg)]
-        (is (= {:local-port 5007 :remote-port 5006} ports))
-        (is (<= 5006 (:local-port ports) 5008))
-        (is (<= 5006 (:remote-port ports) 5008)))
+        (is (and (= {:local-port 5007 :remote-port 5006} ports)
+                 (<= 5006 (:local-port ports) 5008)
+                 (<= 5006 (:remote-port ports) 5008))))
       ;; ns2 (idx 1) connecting to ns3 (idx 2):
       (let [ports (infra/calculate-infra-ports cfg :ns2 :ns3 nodes-cfg)]
-        (is (= {:local-port 5008 :remote-port 5007} ports))
-        (is (<= 5006 (:local-port ports) 5008))
-        (is (<= 5006 (:remote-port ports) 5008))))))
+        (is (and (= {:local-port 5008 :remote-port 5007} ports)
+                 (<= 5006 (:local-port ports) 5008)
+                 (<= 5006 (:remote-port ports) 5008)))))))
 
 (deftest test-in-process-validator-state-snapshot-ingestion
   (testing "Infra runtime directly ingests validator chain-state snapshot without UDP network dial"
@@ -74,9 +74,9 @@
         (let [snap (core-mesh/build-validator-chain-state-snapshot
                     @val-state ident (:pubkey-hex ident) "nonce-123")
               ingest-res (infra/ingest-validator-chain-state! rt snap)]
-          (is (:ok? ingest-res))
-          (is (= 42 (:finalized-epoch ingest-res)))
-          (is (= 42 (deref (:epoch-atom rt)))))
+          (is (and (:ok? ingest-res)
+                   (= 42 (:finalized-epoch ingest-res))
+                   (= 42 (deref (:epoch-atom rt))))))
 
         ;; Advance validator state
         (swap! val-state assoc :last-executed-finalized-epoch 55)

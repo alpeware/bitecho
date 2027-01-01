@@ -27,25 +27,17 @@
             [bitecho.fx :as fx]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rpc.envelope-v2 :as env2]
-            #?(:clj [clojure.data.json :as json])
+            [bitecho.util.platform :as platform]
             [clojure.string :as str])
-  #?(:clj (:import [java.nio.charset StandardCharsets]
-                   [java.security Signature]
+  #?(:clj (:import [java.security Signature]
                    [java.security.cert X509Certificate]
-                   [java.util Base64 Date]
+                   [java.util Date]
                    [sun.security.tools.keytool CertAndKeyGen]
                    [sun.security.x509 X500Name X509CertImpl])))
 
 (defn- deterministic-random-hex
   [rng n-bytes]
-  (let [bs #?(:clj (let [arr (byte-array n-bytes)]
-                     (dotimes [i n-bytes]
-                       (aset arr i (unchecked-byte (crypto/next-int rng 256))))
-                     arr)
-              :cljs (let [arr (js/Uint8Array. n-bytes)]
-                      (dotimes [i n-bytes]
-                        (aset arr i (crypto/next-int rng 256)))
-                      arr))]
+  (let [bs (platform/bytes-from (repeatedly n-bytes #(crypto/next-int rng 256)))]
     (str/lower-case (basalt/bytes->hex bs))))
 
 (defn- faucet-u16-be
@@ -77,10 +69,8 @@
   [x]
   (cond
     (fressian/bytes? x) x
-    (string? x) (try (basalt/hex->bytes (str/trim x))
-                     (catch #?(:clj Throwable :cljs :default) _ nil))
-    (sequential? x) #?(:clj (byte-array (map unchecked-byte x))
-                       :cljs (js/Uint8Array. (clj->js x)))
+    (string? x) (platform/safe-try #(basalt/hex->bytes (str/trim x)))
+    (sequential? x) (platform/bytes-from x)
     :else nil))
 
 ;; =============================================================================
@@ -130,8 +120,7 @@
   [cose-map-or-bytes]
   (let [cose-map (if (map? cose-map-or-bytes)
                    cose-map-or-bytes
-                   (try (cbor/decode (coerce-bytes cose-map-or-bytes))
-                        (catch #?(:clj Throwable :cljs :default) _ nil)))]
+                   (platform/safe-try #(cbor/decode (coerce-bytes cose-map-or-bytes))))]
     (when (map? cose-map)
       (let [kty (get cose-map 1)
             crv (get cose-map -1)
@@ -168,12 +157,10 @@
       (boolean (:ok? (principal/verify spki-hex assertion-tuple sig-hex)))
 
       :ec2-p256
-      (try
-        (let [spki-bytes (basalt/hex->bytes (str/lower-case (str/trim spki-hex)))
-              sig-bytes (basalt/hex->bytes (str/lower-case (str/trim sig-hex)))
-              msg-bytes (fressian/encode-canonical assertion-tuple)]
-          (crypto/verify-ec2-p256-der spki-bytes msg-bytes sig-bytes))
-        (catch #?(:clj Throwable :cljs :default) _ false))
+      (platform/safe-try #(let [spki-bytes (basalt/hex->bytes (str/lower-case (str/trim spki-hex)))
+                                sig-bytes (basalt/hex->bytes (str/lower-case (str/trim sig-hex)))
+                                msg-bytes (fressian/encode-canonical assertion-tuple)]
+                            (crypto/verify-ec2-p256-der spki-bytes msg-bytes sig-bytes)) false)
 
       ;; Fail closed on unknown key type
       false)))
@@ -181,16 +168,11 @@
 (defn- base64url-decode
   [s]
   (when (and (string? s) (not (str/blank? s)))
-    (try
-      #?(:clj (.decode (Base64/getUrlDecoder) (str/trim s))
-         :cljs (let [std (-> (str/trim s)
-                             (str/replace #"-" "+")
-                             (str/replace #"_" "/"))
-                     pad (mod (- 4 (mod (count std) 4)) 4)
-                     padded (str std (apply str (repeat pad "=")))
-                     buf (js/Buffer.from padded "base64")]
-                 (js/Uint8Array. (.-buffer buf) (.-byteOffset buf) (.-byteLength buf))))
-      (catch #?(:clj Throwable :cljs :default) _ nil))))
+    (platform/safe-try #(let [std (-> (str/trim s)
+                                      (str/replace #"-" "+")
+                                      (str/replace #"_" "/"))
+                              pad (mod (- 4 (mod (count std) 4)) 4)]
+                          (platform/base64-decode (str std (apply str (repeat pad "="))))))))
 
 (defn verify-webauthn-client-data-json
   "BIP-031 §3.2 (Axiom F2): Verifies standard W3C WebAuthn `clientDataJSON` UTF-8 string/bytes:
@@ -204,14 +186,9 @@
                     (string? client-data-json) (fressian/utf8->bytes client-data-json)
                     (fressian/bytes? client-data-json) client-data-json
                     :else nil)
-        raw-str (when raw-bytes
-                  #?(:clj (String. ^bytes raw-bytes StandardCharsets/UTF_8)
-                     :cljs (.toString (js/Buffer.from raw-bytes) "utf8")))
+        raw-str (when raw-bytes (platform/decode-utf8 raw-bytes))
         parsed (when raw-str
-                 (try
-                   #?(:clj (json/read-str raw-str)
-                      :cljs (js->clj (js/JSON.parse raw-str)))
-                   (catch #?(:clj Throwable :cljs :default) _ nil)))
+                 (platform/safe-try #(platform/json-parse raw-str)))
         cd-type (when (map? parsed) (get parsed "type"))
         cd-origin (when (map? parsed) (get parsed "origin"))
         cd-challenge (when (map? parsed) (get parsed "challenge"))
@@ -266,10 +243,8 @@
               (let [cred-id (fressian/slice-bytes-len bs 55 cred-len)
                     cred-id-hash (str/lower-case (basalt/bytes->hex (crypto/sha256 cred-id)))
                     cose-parsed (when (> n cose-offset)
-                                  (try
-                                    (parse-cose-public-key
-                                     (cbor/decode (fressian/slice-bytes-len bs cose-offset (- n cose-offset))))
-                                    (catch #?(:clj Throwable :cljs :default) _ nil)))]
+                                  (platform/safe-try #(parse-cose-public-key
+                                                       (cbor/decode (fressian/slice-bytes-len bs cose-offset (- n cose-offset))))))]
                 {:ok? true
                  :rp-id-hash-hex (str/lower-case (basalt/bytes->hex rp-id-hash))
                  :flags flags
@@ -357,38 +332,38 @@
    (defn- der-len
      [n]
      (cond
-       (< n 128) (js/Uint8Array. #js [n])
-       (< n 256) (js/Uint8Array. #js [0x81 n])
-       :else (js/Uint8Array. #js [0x82 (bit-shift-right n 8) (bit-and n 0xff)]))))
+       (< n 128) (platform/bytes-from [n])
+       (< n 256) (platform/bytes-from [0x81 n])
+       :else (platform/bytes-from [0x82 (bit-shift-right n 8) (bit-and n 0xff)]))))
 
 #?(:cljs
    (defn- der-tlv
      [tag body]
-     (let [b (if (instance? js/Uint8Array body) body (js/Uint8Array. body))]
-       (reduce fressian/concat-bytes [(js/Uint8Array. #js [tag]) (der-len (.-length b)) b]))))
+     (let [b (platform/array-buffer->bytes body)]
+       (reduce fressian/concat-bytes [(platform/bytes-from [tag]) (der-len (platform/byte-length b)) b]))))
 
 #?(:cljs
    (defn- der-dn-cn
      [cn-str]
-     (let [oid-cn (js/Uint8Array. #js [0x06 0x03 0x55 0x04 0x03])
+     (let [oid-cn (platform/bytes-from [0x06 0x03 0x55 0x04 0x03])
            val-cn (der-tlv 0x0c (fressian/utf8->bytes cn-str))]
        (der-tlv 0x30 (der-tlv 0x31 (der-tlv 0x30 (fressian/concat-bytes oid-cn val-cn)))))))
 
 #?(:cljs
    (defn- sign-x509-der-js
      [nc serial-byte issuer-cn subject-cn spki-der issuer-priv]
-     (let [ver (der-tlv 0xa0 (der-tlv 0x02 (js/Uint8Array. #js [2])))
-           ser (der-tlv 0x02 (js/Uint8Array. #js [serial-byte]))
-           alg (der-tlv 0x30 (js/Uint8Array. #js [0x06 0x08 0x2a 0x86 0x48 0xce 0x3d 0x04 0x03 0x02]))
+     (let [ver (der-tlv 0xa0 (der-tlv 0x02 (platform/bytes-from [2])))
+           ser (der-tlv 0x02 (platform/bytes-from [serial-byte]))
+           alg (der-tlv 0x30 (platform/bytes-from [0x06 0x08 0x2a 0x86 0x48 0xce 0x3d 0x04 0x03 0x02]))
            iss (der-dn-cn issuer-cn)
            val (der-tlv 0x30 (fressian/concat-bytes
                               (der-tlv 0x17 (fressian/utf8->bytes "250101000000Z"))
                               (der-tlv 0x17 (fressian/utf8->bytes "350101000000Z"))))
            sub (der-dn-cn subject-cn)
            tbs (der-tlv 0x30 (reduce fressian/concat-bytes [ver ser alg iss val sub spki-der]))
-           sig-buf (.sign nc "sha256" (js/Buffer.from tbs) issuer-priv)
-           sig-u8 (js/Uint8Array. (.-buffer sig-buf) (.-byteOffset sig-buf) (.-byteLength sig-buf))
-           bit-sig (der-tlv 0x03 (fressian/concat-bytes (js/Uint8Array. #js [0]) sig-u8))]
+           sig-buf (.sign nc "sha256" (platform/bytes->node-buffer tbs) issuer-priv)
+           sig-u8 (platform/array-buffer->bytes sig-buf)
+           bit-sig (der-tlv 0x03 (fressian/concat-bytes (platform/bytes-from [0]) sig-u8))]
        (der-tlv 0x30 (reduce fressian/concat-bytes [tbs alg bit-sig])))))
 
 #?(:cljs
@@ -400,10 +375,8 @@
      (when-let [nc (crypto/node-crypto-module)]
        (let [root-kp (.generateKeyPairSync nc "ec" #js {:namedCurve "prime256v1"})
              leaf-kp (.generateKeyPairSync nc "ec" #js {:namedCurve "prime256v1"})
-             root-spki-buf (.export (.-publicKey root-kp) #js {:type "spki" :format "der"})
-             leaf-spki-buf (.export (.-publicKey leaf-kp) #js {:type "spki" :format "der"})
-             root-spki (js/Uint8Array. (.-buffer root-spki-buf) (.-byteOffset root-spki-buf) (.-byteLength root-spki-buf))
-             leaf-spki (js/Uint8Array. (.-buffer leaf-spki-buf) (.-byteOffset leaf-spki-buf) (.-byteLength leaf-spki-buf))
+             root-spki (platform/array-buffer->bytes (.export (.-publicKey root-kp) #js {:type "spki" :format "der"}))
+             leaf-spki (platform/array-buffer->bytes (.export (.-publicKey leaf-kp) #js {:type "spki" :format "der"}))
              root-der (sign-x509-der-js nc 1 "Bitecho Test Root CA" "Bitecho Test Root CA" root-spki (.-privateKey root-kp))
              leaf-der (sign-x509-der-js nc 2 "Bitecho Test Root CA" "YubiKey Test Leaf" leaf-spki (.-privateKey root-kp))]
          {:root-priv (.-privateKey root-kp)
@@ -418,14 +391,10 @@
    (build-auth-data-bytes rp-id aaguid-str cred-id-bytes nil))
   ([rp-id aaguid-str cred-id-bytes cose-key-bytes]
    (let [rp-hash (crypto/sha256 (fressian/utf8->bytes (str rp-id)))
-         flags-and-sc #?(:clj (byte-array [(unchecked-byte 0x45) 0 0 0 1])
-                         :cljs (js/Uint8Array. #js [0x45 0 0 0 1]))
-         aaguid-bs (or (uuid-str->bytes aaguid-str)
-                       #?(:clj (byte-array 16) :cljs (js/Uint8Array. 16)))
+         flags-and-sc (platform/bytes-from [0x45 0 0 0 1])
+         aaguid-bs (or (uuid-str->bytes aaguid-str) (platform/make-bytes 16))
          clen (fressian/count-bytes cred-id-bytes)
-         clen-bs #?(:clj (byte-array [(unchecked-byte (bit-shift-right clen 8))
-                                      (unchecked-byte (bit-and clen 0xff))])
-                    :cljs (js/Uint8Array. #js [(bit-shift-right clen 8) (bit-and clen 0xff)]))
+         clen-bs (platform/bytes-from [(bit-shift-right clen 8) (bit-and clen 0xff)])
          parts (cond-> [rp-hash flags-and-sc aaguid-bs clen-bs cred-id-bytes]
                  cose-key-bytes (conj cose-key-bytes))]
      (reduce fressian/concat-bytes parts))))
@@ -793,8 +762,8 @@
                    root-der (if chain (:root-der chain) (fressian/utf8->bytes (str "bitecho-cljs-root-ca-" eff-aaguid)))
                    leaf-der (if chain (:leaf-der chain) (basalt/hex->bytes hw-spki))
                    att-sig (if chain
-                             (let [sb (.sign nc "sha256" (js/Buffer.from signed-data) (:leaf-priv chain))]
-                               (js/Uint8Array. (.-buffer sb) (.-byteOffset sb) (.-byteLength sb)))
+                             (platform/array-buffer->bytes
+                              (.sign nc "sha256" (platform/bytes->node-buffer signed-data) (:leaf-priv chain)))
                              (fressian/hex->bytes (:sig (principal/prove hw-privkey signed-data))))
                    x5c-ders [leaf-der root-der]
                    root-fp (cert-sha256-fingerprint root-der)])

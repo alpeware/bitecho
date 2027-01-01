@@ -15,9 +15,9 @@
 
 (deftest negotiate-content-encoding-unit-test
   (testing "prefers br over gzip when both are accepted at equal q-value"
-    (is (= :br (core-infra/negotiate-content-encoding "gzip, deflate, br" [:br :gzip])))
-    (is (= :br (core-infra/negotiate-content-encoding "gzip, br;q=1.0" [:br :gzip])))
-    (is (= :gzip (core-infra/negotiate-content-encoding "gzip, deflate, br" [:gzip]))))
+    (is (and (= :br (core-infra/negotiate-content-encoding "gzip, deflate, br" [:br :gzip]))
+             (= :br (core-infra/negotiate-content-encoding "gzip, br;q=1.0" [:br :gzip]))
+             (= :gzip (core-infra/negotiate-content-encoding "gzip, deflate, br" [:gzip])))))
 
   (testing "respects explicit q-values and q=0 exclusions"
     (is (and (= :gzip (core-infra/negotiate-content-encoding "br;q=0.5, gzip;q=0.9" [:br :gzip]))
@@ -37,43 +37,43 @@
 
 (deftest should-compress-response-policy-test
   (testing "compresses JS/HTML/CSS/JSON/EDN/WASM above min-bytes and below max-bytes"
-    (is (= :br (core-infra/should-compress-response?
-                {:content-type "application/javascript; charset=utf-8"
-                 :size-bytes 2319827
-                 :accept-encoding "gzip, deflate, br"
-                 :supported-encodings [:br :gzip]})))
-    (is (= :gzip (core-infra/should-compress-response?
-                  {:content-type "application/edn; charset=utf-8"
-                   :size-bytes 4096
-                   :accept-encoding "gzip"
-                   :supported-encodings [:br :gzip]})))
-    (is (= :br (core-infra/should-compress-response?
-                {:content-type "application/wasm"
-                 :size-bytes 65536
-                 :accept-encoding "br, gzip"
-                 :supported-encodings [:br :gzip]}))))
+    (is (and (= :br (core-infra/should-compress-response?
+                     {:content-type "application/javascript; charset=utf-8"
+                      :size-bytes 2319827
+                      :accept-encoding "gzip, deflate, br"
+                      :supported-encodings [:br :gzip]}))
+             (= :gzip (core-infra/should-compress-response?
+                       {:content-type "application/edn; charset=utf-8"
+                        :size-bytes 4096
+                        :accept-encoding "gzip"
+                        :supported-encodings [:br :gzip]}))
+             (= :br (core-infra/should-compress-response?
+                     {:content-type "application/wasm"
+                      :size-bytes 65536
+                      :accept-encoding "br, gzip"
+                      :supported-encodings [:br :gzip]})))))
 
   (testing "skips tiny, oversized, or incompressible responses"
-    (is (nil? (core-infra/should-compress-response?
-               {:content-type "application/javascript; charset=utf-8"
-                :size-bytes 124
-                :accept-encoding "br, gzip"
-                :supported-encodings [:br :gzip]})))
-    (is (nil? (core-infra/should-compress-response?
-               {:content-type "application/javascript; charset=utf-8"
-                :size-bytes (* 17 1024 1024)
-                :accept-encoding "br, gzip"
-                :supported-encodings [:br :gzip]})))
-    (is (nil? (core-infra/should-compress-response?
-               {:content-type "image/png"
-                :size-bytes 100000
-                :accept-encoding "br, gzip"
-                :supported-encodings [:br :gzip]})))
-    (is (nil? (core-infra/should-compress-response?
-               {:content-type "application/octet-stream"
-                :size-bytes 100000
-                :accept-encoding "br, gzip"
-                :supported-encodings [:br :gzip]})))))
+    (is (and (nil? (core-infra/should-compress-response?
+                    {:content-type "application/javascript; charset=utf-8"
+                     :size-bytes 124
+                     :accept-encoding "br, gzip"
+                     :supported-encodings [:br :gzip]}))
+             (nil? (core-infra/should-compress-response?
+                    {:content-type "application/javascript; charset=utf-8"
+                     :size-bytes (* 17 1024 1024)
+                     :accept-encoding "br, gzip"
+                     :supported-encodings [:br :gzip]}))
+             (nil? (core-infra/should-compress-response?
+                    {:content-type "image/png"
+                     :size-bytes 100000
+                     :accept-encoding "br, gzip"
+                     :supported-encodings [:br :gzip]}))
+             (nil? (core-infra/should-compress-response?
+                    {:content-type "application/octet-stream"
+                     :size-bytes 100000
+                     :accept-encoding "br, gzip"
+                     :supported-encodings [:br :gzip]}))))))
 
 (deftest etag-matches-and-vary-merge-test
   (testing "ETag matching supports exact, weak W/, comma lists, and *"
@@ -86,14 +86,14 @@
     (is (false? (core-infra/etag-matches? "\"abc123\"" nil))))
 
   (testing "merge-vary-accept-encoding is idempotent and preserves existing Vary tokens"
-    (is (= {"Vary" "Accept-Encoding"}
-           (core-infra/merge-vary-accept-encoding {})))
-    (is (= {"Vary" "Origin, Accept-Encoding"}
-           (core-infra/merge-vary-accept-encoding {"Vary" "Origin"})))
-    (is (= {"Vary" "Origin, Accept-Encoding"}
-           (core-infra/merge-vary-accept-encoding {"Vary" "Origin, Accept-Encoding"})))
-    (is (= {"Vary" "accept-encoding"}
-           (core-infra/merge-vary-accept-encoding {"Vary" "accept-encoding"})))))
+    (is (and (= {"Vary" "Accept-Encoding"}
+                (core-infra/merge-vary-accept-encoding {}))
+             (= {"Vary" "Origin, Accept-Encoding"}
+                (core-infra/merge-vary-accept-encoding {"Vary" "Origin"}))
+             (= {"Vary" "Origin, Accept-Encoding"}
+                (core-infra/merge-vary-accept-encoding {"Vary" "Origin, Accept-Encoding"}))
+             (= {"Vary" "accept-encoding"}
+                (core-infra/merge-vary-accept-encoding {"Vary" "accept-encoding"}))))))
 
 (defspec ^{:doc "generative: negotiate-content-encoding only ever returns a member of supported-encodings or nil"}
   prop-negotiate-content-encoding-always-supported-or-nil-test
@@ -137,9 +137,9 @@
           c1 (core-infra/compression-cache-put
               c0 "cid-huge" :br :huge 1500
               {:max-entries 4 :max-total-bytes 1000})]
-      (is (= :small (core-infra/compression-cache-get c1 "cid-small" :br)))
-      (is (nil? (core-infra/compression-cache-get c1 "cid-huge" :br)))
-      (is (= 500 (:total-bytes c1))))))
+      (is (and (= :small (core-infra/compression-cache-get c1 "cid-small" :br))
+               (nil? (core-infra/compression-cache-get c1 "cid-huge" :br))
+               (= 500 (:total-bytes c1)))))))
 
 #?(:clj
    (deftest jvm-app-release-http-compression-roundtrip-and-304-test

@@ -134,9 +134,9 @@
                (= #{["cap-datalog-query"]} (:rows q-caps))))
       (testing "malformed Datalog query fails closed with :diagnose"
         (let [bad-q (ee/query-entities db "not-a-vector")]
-          (is (false? (:ok? bad-q)))
-          (is (= :invalid-datalog-query (:error bad-q)))
-          (is (= :fx/diagnose (:fx/type (first (:diagnostics bad-q))))))))))
+          (is (and (false? (:ok? bad-q))
+                   (= :invalid-datalog-query (:error bad-q))
+                   (= :fx/diagnose (:fx/type (first (:diagnostics bad-q)))))))))))
 
 (deftest pqc-authority-collection-guards-and-query-bounds-test
   (testing "r2: valid-authority? accepts ML-DSA-65 hex (3904/3948) and checksum-verified echp1, rejects forged echp1"
@@ -284,9 +284,9 @@
           f-strict (ee/fold-envelopes [env-a env-b env-unpinned]
                                       {:require-pinned-authority? true
                                        :pinned-authorities {"bitecho.org/dev" #{pk-a pk-b}}})]
-      (is (= 2 (:entity-count f-strict)))
-      (is (= #{"m1-a" "m1-b"} (set (map :entity/id (:entities f-strict)))))
-      (is (some #(= :entity-authority-pin-required (:reason %)) (:diagnostics f-strict)))))
+      (is (and (= 2 (:entity-count f-strict))
+               (= #{"m1-a" "m1-b"} (set (map :entity/id (:entities f-strict))))
+               (some #(= :entity-authority-pin-required (:reason %)) (:diagnostics f-strict))))))
 
   (testing "Stage-2 L1/L2/L3: keyword :capability-type preserved, mixed-case Bech32m rejected, not-join/or-join bounded"
     (let [cap-env (ee/capability->envelope {:capability-id "cap-kw"

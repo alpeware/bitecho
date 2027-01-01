@@ -864,11 +864,11 @@
 (defn record-bridge-decision-stats
   "Pure reducer updating bridge stats counters and diagnostics from a bridge `decision`."
   [stats decision]
-  (let [st1 (update (or stats {}) :requests (fnil inc 0))]
+  (let [st1 (update (or stats {}) :requests schema/inc0)]
     (if (:ok? decision)
-      (update st1 :allowed (fnil inc 0))
+      (update st1 :allowed schema/inc0)
       (-> st1
-          (update :denied (fnil inc 0))
+          (update :denied schema/inc0)
           (update :diagnostics (fnil into []) (or (:diagnostics decision) []))))))
 
 (defn plan-bridge-decision-action

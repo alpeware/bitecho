@@ -13,7 +13,7 @@
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as cc]
-            #?(:clj [clojure.data.json :as json])
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -38,11 +38,7 @@
 (defn compute-sri-sha384
   "Computes W3C Subresource Integrity string `\"sha384-<base64>\"` for `bytes-or-str`."
   [bytes-or-str]
-  (let [h (crypto/sha384 bytes-or-str)]
-    (str "sha384-"
-         #?(:clj (.encodeToString (java.util.Base64/getEncoder) ^bytes h)
-            :cljs (let [u8 (if (instance? js/Uint8Array h) h (js/Uint8Array. h))]
-                    (js/btoa (.apply js/String.fromCharCode nil u8)))))))
+  (str "sha384-" (platform/base64-encode (crypto/sha384 bytes-or-str))))
 
 (defn executable-asset-path?
   "Returns true if `asset-path` or `content-type` identifies an executable JS/WASM asset."
@@ -66,8 +62,7 @@
 
 (defn- ar-int?
   [x]
-  #?(:clj (integer? x)
-     :cljs (and (number? x) (js/Number.isInteger x) (js/Number.isFinite x))))
+  (platform/int-num? x))
 
 (defn- fail-result
   [kind reason & [extra]]
@@ -78,11 +73,8 @@
 
 (defn- parse-json-map
   [s]
-  (try
-    (let [parsed #?(:clj (json/read-str s)
-                    :cljs (js->clj (js/JSON.parse s)))]
-      (when (map? parsed) parsed))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(let [parsed (platform/json-parse s)]
+                        (when (map? parsed) parsed))))
 
 (defn- get-field
   [m & ks]
@@ -482,8 +474,8 @@
   [state diag]
   (let [kind (or (:kind diag) :unknown)]
     (-> state
-        (update-in [:diagnostics :dropped] (fnil inc 0))
-        (update-in [:diagnostics :causes kind] (fnil inc 0))
+        (update-in [:diagnostics :dropped] schema/inc0)
+        (update-in [:diagnostics :causes kind] schema/inc0)
         (update-in [:diagnostics :events]
                    (fn [evs] (vec (take-last 64 (conj (vec evs) diag))))))))
 
@@ -1225,9 +1217,7 @@
         parts (str/split clean #"\.")
         parse-num (fn [s]
                     (let [digits (re-find #"^\d+" (str (or s "0")))]
-                      (if digits
-                        #?(:clj (Long/parseLong digits) :cljs (js/parseInt digits 10))
-                        0)))]
+                      (or (when digits (platform/parse-long digits 10)) 0)))]
     [(parse-num (nth parts 0 "0"))
      (parse-num (nth parts 1 "0"))
      (parse-num (nth parts 2 "0"))]))
@@ -1280,7 +1270,7 @@
   [header-val]
   (when (schema/non-blank-str? header-val)
     (when-let [[_ & nums] (re-matches #"(?i)\s*bytes\s+(\d+)-(\d+)/(\d+)\s*" (str/trim header-val))]
-      (let [[s e t] (mapv #(#?(:clj Long/parseLong :cljs js/parseInt) % #?@(:cljs [10])) nums)]
+      (let [[s e t] (mapv #(platform/parse-long % 10) nums)]
         (when (and (>= s 0) (>= e s) (> t 0) (< e t))
           {:start s :end e :total-bytes t})))))
 
@@ -1355,23 +1345,8 @@
 
 (defn- concat-byte-chunks
   "Concatenates a vector of byte-array chunks into a single exact-sized compact byte array."
-  [chunks ^long total-len]
-  #?(:clj (let [out (byte-array (int total-len))]
-            (loop [cs chunks
-                   pos 0]
-              (if-let [^bytes c (first cs)]
-                (let [n (alength c)]
-                  (System/arraycopy c 0 out (int pos) n)
-                  (recur (rest cs) (+ pos n)))
-                out)))
-     :cljs (let [out (js/Uint8Array. total-len)]
-             (loop [cs chunks
-                    pos 0]
-               (if-let [c (first cs)]
-                 (do
-                   (.set out c pos)
-                   (recur (rest cs) (+ pos (.-byteLength c))))
-                 out)))))
+  [chunks ^long _total-len]
+  (apply platform/byte-concat chunks))
 
 (defn build-mesh-chunk-request
   "Builds a BIP-017a mesh blob-chunk request frame (`<= 192 KiB` chunk size)."
@@ -1540,9 +1515,9 @@
    `[:diagnostics reason]` (backward-compatible flat key), `[:diagnostics :dropped]`, and `[:dropped]`."
   [st reason]
   (-> st
-      (update :dropped (fnil inc 0))
+      (update :dropped schema/inc0)
       (fx/record-diag :dropped)
-      (update-in [:diagnostics :causes reason] (fnil inc 0))
+      (update-in [:diagnostics :causes reason] schema/inc0)
       (fx/record-diag reason)))
 
 (defn init-light-updater-state
@@ -2555,7 +2530,7 @@
                                        :pending-update nil
                                        :http-fallback (reset-http-fallback state [])
                                        :last-error :light-update-health-check-failed-rollback)
-                                (update :rollback-count (fnil inc 0))
+                                (update :rollback-count schema/inc0)
                                 (cond-> failed-cid (update :quarantined-cids (fnil conj #{}) failed-cid))
                                 (update :generation inc)
                                 (record-light-diag :light-update-health-check-failed-rollback))
@@ -2630,8 +2605,7 @@
   "Pure classifier for `:fetch-pointer` HTTP responses shared across Node light/full and JVM shells."
   [{:keys [res pointer-url trusted-deploy-authorities mesh-connected? epoch generation]}]
   (if (and (:ok? res) (fressian/bytes? (:bytes res)))
-    (let [ptr (try (fressian/read-edn-bounded (fressian/bytes->utf8 (:bytes res)))
-                   (catch #?(:clj Exception :cljs :default) _ nil))]
+    (let [ptr (platform/safe-try #(fressian/read-edn-bounded (fressian/bytes->utf8 (:bytes res))))]
       (if (map? ptr)
         {:ok? true
          :pointer ptr
@@ -2661,8 +2635,7 @@
   (let [fp? (boolean from-poll?)
         with-ep (fn [ev] (cond-> ev (some? epoch) (assoc :epoch epoch)))]
     (if (and (:ok? res) (fressian/bytes? (:bytes res)))
-      (let [crl (try (fressian/read-edn-bounded (fressian/bytes->utf8 (:bytes res)))
-                     (catch #?(:clj Exception :cljs :default) _ nil))]
+      (let [crl (platform/safe-try #(fressian/read-edn-bounded (fressian/bytes->utf8 (:bytes res))))]
         (if (map? crl)
           {:ok? true
            :crl crl

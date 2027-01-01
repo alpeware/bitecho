@@ -26,6 +26,7 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -1226,46 +1227,44 @@
   ([pop-m]
    (verify-directory-pop-payload pop-m nil))
   ([pop-m opts]
-   (try
-     (let [allow-v0? (not (boolean (:require-pqc-identity? opts)))
-           lc-trim #(schema/lower-trim (str %))
-           norm-pk (fn [raw]
-                     (let [v1 (when (and (string? raw) (str/starts-with? (lc-trim raw) "echp1"))
-                                (let [r (principal/normalize-id raw {:allow-v0? false})]
-                                  (when (:ok? r) (:principal-id r))))]
-                       [(or v1 (schema/normalize-hex raw)) (some? v1)]))
-           domain (lc-trim (or (:domain pop-m) "bitecho.org"))
-           nick (lc-trim (:nickname pop-m))
-           [agent-pub v1-pk?] (norm-pk (:pubkey pop-m))
-           hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
-           ep (schema/long0 (:epoch pop-m))
-           raw-prev (:prev-pubkey pop-m)
-           [prev-pub prev-v1?] (norm-pk raw-prev)
-           rot-sig (:rotation-signature pop-m)
-           rot-pproof (schema/kget pop-m :rotation-principal-proof "rotation_principal_proof")
-           suites-str (when-let [s (seq (:crypto-suites pop-m))]
-                        (str/join "," (map #(if (keyword? %) (name %) (str %)) s)))
-           canon-str (canonical-directory-pop-string domain nick agent-pub hs ep prev-pub suites-str)
-           canon-payload (cond-> {:domain domain :nickname nick :pubkey agent-pub :home-set hs :epoch ep :prev-pubkey (or prev-pub "")}
-                           (seq suites-str) (assoc :crypto-suites suites-str))
-           verify-sig (fn [pub v1? pproof sig-hex]
-                        (boolean
-                         (let [use-pproof? (and (string? pub) (map? pproof))
-                               proof (if use-pproof? pproof (when (and allow-v0? (not v1?) pub (string? sig-hex)) sig-hex))]
-                           (when proof
-                             (let [ver (principal/verify-dual-wire
-                                        pub canon-str "bitecho-directory-pop-v1" canon-payload proof
-                                        (if use-pproof? {:context :pointer :allow-v0? allow-v0?} {}))]
-                               (and (true? (:ok? ver))
-                                    (or (not use-pproof?) allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))))))
-           pproof (schema/kget pop-m :principal-proof "principal_proof")]
-       (if-not (verify-sig agent-pub v1-pk? pproof (:pop-signature pop-m))
-         false
-         (if (or raw-prev rot-sig rot-pproof)
-           (and (not= prev-pub agent-pub)
-                (verify-sig prev-pub prev-v1? rot-pproof rot-sig))
-           true)))
-     (catch #?(:clj Exception :cljs :default) _ false))))
+   (platform/safe-try (fn [] (let [allow-v0? (not (boolean (:require-pqc-identity? opts)))
+                                   lc-trim #(schema/lower-trim (str %))
+                                   norm-pk (fn [raw]
+                                             (let [v1 (when (and (string? raw) (str/starts-with? (lc-trim raw) "echp1"))
+                                                        (let [r (principal/normalize-id raw {:allow-v0? false})]
+                                                          (when (:ok? r) (:principal-id r))))]
+                                               [(or v1 (schema/normalize-hex raw)) (some? v1)]))
+                                   domain (lc-trim (or (:domain pop-m) "bitecho.org"))
+                                   nick (lc-trim (:nickname pop-m))
+                                   [agent-pub v1-pk?] (norm-pk (:pubkey pop-m))
+                                   hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
+                                   ep (schema/long0 (:epoch pop-m))
+                                   raw-prev (:prev-pubkey pop-m)
+                                   [prev-pub prev-v1?] (norm-pk raw-prev)
+                                   rot-sig (:rotation-signature pop-m)
+                                   rot-pproof (schema/kget pop-m :rotation-principal-proof "rotation_principal_proof")
+                                   suites-str (when-let [s (seq (:crypto-suites pop-m))]
+                                                (str/join "," (map #(if (keyword? %) (name %) (str %)) s)))
+                                   canon-str (canonical-directory-pop-string domain nick agent-pub hs ep prev-pub suites-str)
+                                   canon-payload (cond-> {:domain domain :nickname nick :pubkey agent-pub :home-set hs :epoch ep :prev-pubkey (or prev-pub "")}
+                                                   (seq suites-str) (assoc :crypto-suites suites-str))
+                                   verify-sig (fn [pub v1? pproof sig-hex]
+                                                (boolean
+                                                 (let [use-pproof? (and (string? pub) (map? pproof))
+                                                       proof (if use-pproof? pproof (when (and allow-v0? (not v1?) pub (string? sig-hex)) sig-hex))]
+                                                   (when proof
+                                                     (let [ver (principal/verify-dual-wire
+                                                                pub canon-str "bitecho-directory-pop-v1" canon-payload proof
+                                                                (if use-pproof? {:context :pointer :allow-v0? allow-v0?} {}))]
+                                                       (and (true? (:ok? ver))
+                                                            (or (not use-pproof?) allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))))))
+                                   pproof (schema/kget pop-m :principal-proof "principal_proof")]
+                               (if-not (verify-sig agent-pub v1-pk? pproof (:pop-signature pop-m))
+                                 false
+                                 (if (or raw-prev rot-sig rot-pproof)
+                                   (and (not= prev-pub agent-pub)
+                                        (verify-sig prev-pub prev-v1? rot-pproof rot-sig))
+                                   true)))) false)))
 
 (defn- subnet-norm-spki-hex
   "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."

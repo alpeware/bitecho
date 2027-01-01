@@ -105,9 +105,9 @@
             rebound-shell-1 (core-mesh/rebind-restored-state pre-fix-snap cfg ident)
             rebound-shell-2 (core-mesh/rebind-restored-state rebound-shell-1 cfg ident)]
         (doseq [st [rebound-core-1 rebound-core-2 rebound-shell-1 rebound-shell-2]]
-          (is (not (contains? (:ledger st) (:ed-pub-hex id))))
-          (is (= 100000 (get-in st [:ledger (:principal-id id) :balance])))
-          (is (= 900000 (get-in st [:ledger custody-pk :balance]))))))))
+          (is (and (not (contains? (:ledger st) (:ed-pub-hex id)))
+                   (= 100000 (get-in st [:ledger (:principal-id id) :balance]))
+                   (= 900000 (get-in st [:ledger custody-pk :balance])))))))))
 
 ;; =============================================================================
 ;; Part 2: Canonical Ledger Resolution Across Verbs & Chain-State Snapshots
@@ -209,11 +209,11 @@
             sender-acct (account/map->AccountState {:balance 50000 :seq 0 :deps []})]
         (is (true? (hub-common/fx-reply res "ok")))
         (is (nil? (:mldsa65-privkey-bytes (:state res))) "private key must NEVER be stored in light-node state")
-        (is (= (:principal-id alice) (:sender tx)))
-        (is (map? (:principal-proof tx)))
-        (is (true? (account/validate-transfer sender-acct tx {:network-uri "devnet.bitecho.org"
-                                                              :rotation-registry reg
-                                                              :dsa-provider stub-dsa})))))))
+        (is (and (= (:principal-id alice) (:sender tx))
+                 (map? (:principal-proof tx))
+                 (true? (account/validate-transfer sender-acct tx {:network-uri "devnet.bitecho.org"
+                                                                   :rotation-registry reg
+                                                                   :dsa-provider stub-dsa}))))))))
 
 ;; =============================================================================
 ;; Part 4: No Orphan Signaling Burn on Rejected Transfer Gossip
@@ -508,11 +508,11 @@
             ;; 5. live :live-mldsa65-atom refresh (HIGH-2)
             live-atom (atom nil)
             ident-live {:pubkey-hex (:ed-pub-hex alice) :live-mldsa65-atom live-atom}
-            before-rot (light-rt/identity->pqc-cmd-opts ident-live)
+            before-rot (ln-shared/identity->pqc-cmd-opts ident-live)
             _ (reset! live-atom {:principal-id (:principal-id alice)
                                  :mldsa65-pk-hex (:mldsa-pk-hex alice)
                                  :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))})
-            after-rot (light-rt/identity->pqc-cmd-opts ident-live)]
+            after-rot (ln-shared/identity->pqc-cmd-opts ident-live)]
         (is (and (true? (sm/validate-gossiped-receipt? cons-st rhs-rcpt))
                  (true? (hub-common/fx-reply ln-rel1 "ok"))
                  (some? rcpt-rel1)

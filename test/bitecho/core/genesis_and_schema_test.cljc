@@ -28,6 +28,7 @@
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
             [bitecho.light-node.conn :as light-rt]
+            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -265,9 +266,9 @@
             ptr-1 (assoc base-spec :principal-proofs {(:principal-id fx-s1) pf1})
             r2 (deploy/execute-balance-preserving-genesis-reset st-base ptr-2 preserved-blob)
             r1 (deploy/execute-balance-preserving-genesis-reset st-base ptr-1 preserved-blob)]
-        (is (true? (:ok? r2)))
-        (is (false? (:ok? r1)))
-        (is (= :insufficient-reset-quorum (:cause r1)))))
+        (is (and (true? (:ok? r2))
+                 (false? (:ok? r1))
+                 (= :insufficient-reset-quorum (:cause r1))))))
 
     (testing "OB-4 FAIL CLOSED: 1-of-3 member proof on 2-of-3 descriptor fails closed"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
@@ -296,35 +297,35 @@
                         (pqc/default-mldsa65-provider)))
             ptr (assoc spec :principal-proof pf)
             res (deploy/execute-balance-preserving-genesis-reset st-base ptr preserved-blob)]
-        (is (false? (:ok? res)))
-        (is (= :genesis-reset-rejected (:error res)))
-        (is (= :insufficient-reset-quorum (:cause res)))))
+        (is (and (false? (:ok? res))
+                 (= :genesis-reset-rejected (:error res))
+                 (= :insufficient-reset-quorum (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: revoked member in W4_MS :member-proofs is rejected"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
             st-revoked (assoc st-base :deploy-authority-revocations #{(:principal-id fx-s2)})
             res (deploy/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
-        (is (false? (:ok? res)))
-        (is (= :genesis-reset-rejected (:error res)))
-        (is (= :revoked-deploy-authority (:cause res)))))
+        (is (and (false? (:ok? res))
+                 (= :genesis-reset-rejected (:error res))
+                 (= :revoked-deploy-authority (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: revoked W4_MS author principal itself is rejected"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
             st-revoked (assoc-in st-base [:config :deploy-authority-revocations] #{(:principal-id fx-ms-2of3)})
             res (deploy/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
-        (is (false? (:ok? res)))
-        (is (= :genesis-reset-rejected (:error res)))
-        (is (= :revoked-deploy-authority (:cause res)))))
+        (is (and (false? (:ok? res))
+                 (= :genesis-reset-rejected (:error res))
+                 (= :revoked-deploy-authority (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: untrusted W4_MS author is rejected"
       (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-untrusted) [fx-s1 fx-s2] base-spec)
             res (deploy/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
-        (is (false? (:ok? res)))
-        (is (= :genesis-reset-rejected (:error res)))
-        (is (= :unauthorized-reset-authority (:cause res)))))
+        (is (and (false? (:ok? res))
+                 (= :genesis-reset-rejected (:error res))
+                 (= :unauthorized-reset-authority (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: invalid :principal-proof NEVER falls back to valid legacy Ed25519 :signatures"
       (let [ed1 (make-ed25519-signer "ob4-ed1")
@@ -388,9 +389,9 @@
                           :trusted-deploy-authorities #{(:pubkey ed1) (:pubkey ed2)})
             legacy-ptr (deploy/build-signed-genesis-reset-pointer [ed1 ed2] base-spec)
             res (deploy/execute-balance-preserving-genesis-reset st-pqc legacy-ptr preserved-blob)]
-        (is (false? (:ok? res)))
-        (is (= :genesis-reset-rejected (:error res)))
-        (is (= :pqc-reset-proof-required (:cause res)))))))
+        (is (and (false? (:ok? res))
+                 (= :genesis-reset-rejected (:error res))
+                 (= :pqc-reset-proof-required (:cause res))))))))
 
 ;; =============================================================================
 ;; OB-5: Clean Gen-1 5-Ledger + bridge/htlc + :cell-shadow + Consensus Reset
@@ -945,9 +946,9 @@
                      "Ed25519 Pubkey: " pk "\n"
                      "DTLS Fingerprint: " fp "\n"
                      "ICE Credentials: ufrag=u1 pwd=p1\n")]
-    (is (= gen-cid (:network-genesis-cid (boot-codec/parse-bootstrap-edn edn-map))))
-    (is (= gen-cid (:network-genesis-cid (boot-codec/parse-bootstrap-txt txt-str))))
-    (is (nil? (:network-genesis-cid (boot-codec/parse-bootstrap-edn (dissoc edn-map :network-genesis-cid)))))))
+    (is (and (= gen-cid (:network-genesis-cid (boot-codec/parse-bootstrap-edn edn-map)))
+             (= gen-cid (:network-genesis-cid (boot-codec/parse-bootstrap-txt txt-str)))
+             (nil? (:network-genesis-cid (boot-codec/parse-bootstrap-edn (dissoc edn-map :network-genesis-cid))))))))
 
 (deftest ^:fast test-browser-normalize-restored-light-state-reconciles-genesis-cid
   (let [old-cid "1111111111111111111111111111111111111111111111111111111111111111"
@@ -957,9 +958,9 @@
         norm-nil (browser/normalize-restored-light-state restored-stale #{"devnet.bitecho.org"} nil)
         norm-reset (browser/normalize-restored-light-state restored-stale #{"devnet.bitecho.org"} new-cid)]
     (testing "Unchanged or nil observed genesis preserves restored epoch"
-      (is (= 371999 (:epoch norm-same)))
-      (is (= 371999 (:epoch norm-nil)))
-      (is (nil? (get-in norm-nil [:diagnostics :genesis-cid-cache-cleared]))))
+      (is (and (= 371999 (:epoch norm-same))
+               (= 371999 (:epoch norm-nil))
+               (nil? (get-in norm-nil [:diagnostics :genesis-cid-cache-cleared])))))
     (testing "Changed genesis clears stale epoch/snapshots BEFORE best-ep calculation and preserves petnames/keyboxes"
       (is (and (= 0 (:epoch norm-reset))
                (= 0 (:finalized-epoch norm-reset))
@@ -1247,9 +1248,9 @@
                      "snapshots" [(mk-snap v1 v1-pk 371170 1 "n-g1")
                                   (mk-snap v2 v2-pk 371170 1 "n-g1")]}
             res-down (run-sync "n-g1" g1-resp)]
-        (is (false? (:ok? res-down)))
-        (is (= 2 (:network-generation @st-atom)))
-        (is (= 2 (:epoch @st-atom)))))))
+        (is (and (false? (:ok? res-down))
+                 (= 2 (:network-generation @st-atom))
+                 (= 2 (:epoch @st-atom))))))))
 
 ;; =============================================================================
 ;; Lumen r2 Review Hardening: H1 (Signed gen+gcid), M1 (nil-gen=1), L2 (Server->Relay->Client)
@@ -1327,9 +1328,9 @@
         (is (= "stale-network-generation" (:error v-res)))))
     (testing "M1: apply-verified-chain-state-snapshot ignores nil-gen snapshot when local state is already gen-2"
       (let [st' (hub-sync/apply-verified-chain-state-snapshot gen2-state nil-gen-snap)]
-        (is (= gen2-state st'))
-        (is (= 2 (:network-generation st')))
-        (is (= 5 (:epoch st')))))))
+        (is (and (= gen2-state st')
+                 (= 2 (:network-generation st'))
+                 (= 5 (:epoch st'))))))))
 
 (deftest ^:fast test-l2-server-validator-to-relay-to-client-gen2-snapshot-roundtrip
   (let [v-kp (crypto/generate-keypair)
@@ -1917,9 +1918,9 @@
                     (assoc :ledger base-ledger
                            :epoch-burns {1 10000000}))
             st1 (sm/apply-epoch-treasury-boundary st0 2)]
-        (is (nil? (:fee-scale-bps st1)))
-        (is (nil? (get-in st1 [:treasury :fee-controller])))
-        (is (= 100 (burn/effective-signaling-burn-floor st1)))))
+        (is (and (nil? (:fee-scale-bps st1))
+                 (nil? (get-in st1 [:treasury :fee-controller]))
+                 (= 100 (burn/effective-signaling-burn-floor st1))))))
 
     (testing "Option B opt-in wires fee-controller through apply-epoch-treasury-boundary, burn floor, hysteresis, idempotency, and /statusz (whole-ECH & 4.2e15 atomic scale)"
       (let [optb-cfg (merge config/default-config
@@ -2275,11 +2276,11 @@
                   :quorum-threshold 2
                   :manifest-by-bundle-cid manifests-by-bundle-cid
                   :blob-bytes-by-cid blobs-by-cid})]
-        (is (true? (:ok? res)))
-        (is (= :root-to-tip (:apply-order res)))
-        (is (= [(:cid root-bundle) (:cid mid-bundle) (:cid tip-bundle)]
-               (mapv :bundle-cid (:bundle-chain res))))
-        (is (= (:manifest-cid g1) (:manifest-cid res)))))
+        (is (and (true? (:ok? res))
+                 (= :root-to-tip (:apply-order res))
+                 (= [(:cid root-bundle) (:cid mid-bundle) (:cid tip-bundle)]
+                    (mapv :bundle-cid (:bundle-chain res)))
+                 (= (:manifest-cid g1) (:manifest-cid res))))))
 
     (testing "Tampered intermediate root bundle fails closed with :cid-mismatch"
       (let [corrupt-blobs (assoc blobs-by-cid (:cid root-bundle) (fressian/utf8->bytes "corrupt"))
@@ -2289,9 +2290,9 @@
                   :quorum-threshold 2
                   :manifest-by-bundle-cid manifests-by-bundle-cid
                   :blob-bytes-by-cid corrupt-blobs})]
-        (is (false? (:ok? res)))
-        (is (= :cid-mismatch (:error res)))
-        (is (= (:cid root-bundle) (:cid res)))))
+        (is (and (false? (:ok? res))
+                 (= :cid-mismatch (:error res))
+                 (= (:cid root-bundle) (:cid res))))))
 
     (testing "Missing ancestor bundle or cycle in :base-bundle-cid fails closed"
       (let [missing-res (bip043/resolve-repo-fetch-plan
@@ -2496,18 +2497,22 @@
           (fn [{:keys [state idx ok-acc]} op]
             (let [now-ms (+ base-now (* idx 1000))
                   prep (if (= :broadcast (:kind op))
-                         (hub-dispatch/prepare-broadcast-compat
-                          state
-                          {"subnet_id" "bitecho.org/dev"
-                           "text" (:text op)
-                           "now_ms" now-ms}
-                          (:privkey-bytes alice-id))
-                         (hub-dispatch/prepare-send-compat
-                          state
-                          {"session_id" session-id
-                           "text" (:text op)
-                           "now_ms" now-ms}
-                          (:privkey-bytes alice-id)))
+                         (env2/fulfill-deferred-value
+                          (:privkey-bytes alice-id)
+                          (hub-common/fx-pending
+                           (hub-msg/prepare-broadcast
+                            state
+                            {"subnet_id" "bitecho.org/dev"
+                             "text" (:text op)
+                             "now_ms" now-ms}
+                            :defer-crypto)))
+                         (hub-common/fx-pending
+                          (hub-session/prepare-send
+                           state
+                           {"session_id" session-id
+                            "text" (:text op)
+                            "now_ms" now-ms}
+                           (:privkey-bytes alice-id))))
                   intent (hub-common/fx-fanout-intent (:effects prep))
                   ;; Pre-commit MUST NOT claim ok:true or mesh_submitted:true
                   prep-honest? (and (false? (hub-common/fx-reply prep "ok"))
@@ -2550,10 +2555,11 @@
     delta-ms (gen/choose 1000 59000)
     disconnect-steps (gen/choose 1 10)]
    (let [{:keys [alice-state alice-id session-id]} (make-open-session-state "bip020-wall-clock")
-         prep (hub-dispatch/prepare-send-compat
-               alice-state
-               {"session_id" session-id "text" "hello-wall-clock" "now_ms" base-now}
-               (:privkey-bytes alice-id))
+         prep (hub-common/fx-pending
+               (hub-session/prepare-send
+                alice-state
+                {"session_id" session-id "text" "hello-wall-clock" "now_ms" base-now}
+                (:privkey-bytes alice-id)))
          st1 (:state prep)
          entry (get-in st1 [:sessions session-id :outbox 1])
          ;; 1. created-ms and last-sent-ms MUST be wall-clock base-now, NEVER :epoch (85690)
@@ -2619,9 +2625,9 @@
                (= 1 (get ev-map "capacity_overflow"))
                (= 1 (get ev-map "expired"))))
       ;; exec-status merges core :diagnostics AND :conn-diagnostics
-      (is (= 2 (get-in resp ["diagnostics" :subnet-mismatch-dropped])))
-      (is (= :open (get-in resp ["diagnostics" :phase])))
-      (is (= 6 (get-in resp ["diagnostics" :outbox-evicted]))))))
+      (is (and (= 2 (get-in resp ["diagnostics" :subnet-mismatch-dropped]))
+               (= :open (get-in resp ["diagnostics" :phase]))
+               (= 6 (get-in resp ["diagnostics" :outbox-evicted])))))))
 
 (defspec ^{:doc "Browser persistence allowlist preserves Pillar 1-3 delivery telemetry while stripping Rule 4 runtime liveness keys."}
   prop-browser-persistence-keeps-telemetry-strips-liveness 20
@@ -2671,13 +2677,16 @@
    [text (gen/not-empty gen/string-alphanumeric)
     burn (gen/elements [0 50 100])]
    (let [{:keys [alice-state bob-state alice-id bob-id]} (make-open-session-state "bip020-n1-wire")
-         prep (hub-dispatch/prepare-broadcast-compat
-               alice-state
-               {"subnet_id" "bitecho.org/dev"
-                "text" text
-                "burn" burn
-                "now_ms" 1795000000000}
-               (:privkey-bytes alice-id))
+         prep (env2/fulfill-deferred-value
+               (:privkey-bytes alice-id)
+               (hub-common/fx-pending
+                (hub-msg/prepare-broadcast
+                 alice-state
+                 {"subnet_id" "bitecho.org/dev"
+                  "text" text
+                  "burn" burn
+                  "now_ms" 1795000000000}
+                 :defer-crypto)))
          env (first (hub-common/fx-envelopes prep))
          v2-env (env2-h/upgrade-env env (:privkey-bytes alice-id))
          wire-bytes (fressian/encode-wire v2-env)
@@ -2720,14 +2729,20 @@
 (deftest test-relay-poll-filters-inner-subnet-when-burn-positive
   (testing "burn > 0 wraps outer subnet-id as '*', relay poll still filters on inner :subnet-id"
     (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-burn-sub")
-          prep-dev (hub-dispatch/prepare-broadcast-compat
-                    alice-state
-                    {"subnet_id" "bitecho.org/dev" "text" "dev-msg" "burn" 100 "now_ms" 1795000000000}
-                    (:privkey-bytes alice-id))
-          prep-cafe (hub-dispatch/prepare-broadcast-compat
-                     (:state prep-dev)
-                     {"subnet_id" "homebrew-cafe" "text" "cafe-msg" "burn" 100 "now_ms" 1795000001000}
-                     (:privkey-bytes alice-id))
+          prep-dev (env2/fulfill-deferred-value
+                    (:privkey-bytes alice-id)
+                    (hub-common/fx-pending
+                     (hub-msg/prepare-broadcast
+                      alice-state
+                      {"subnet_id" "bitecho.org/dev" "text" "dev-msg" "burn" 100 "now_ms" 1795000000000}
+                      :defer-crypto)))
+          prep-cafe (env2/fulfill-deferred-value
+                     (:privkey-bytes alice-id)
+                     (hub-common/fx-pending
+                      (hub-msg/prepare-broadcast
+                       (:state prep-dev)
+                       {"subnet_id" "homebrew-cafe" "text" "cafe-msg" "burn" 100 "now_ms" 1795000001000}
+                       :defer-crypto)))
           env-dev (first (hub-common/fx-envelopes prep-dev))
           env-cafe (first (hub-common/fx-envelopes prep-cafe))
           _ (is (= "*" (:subnet-id env-dev)))
@@ -2865,10 +2880,13 @@
          [_ r-final]
          (reduce
           (fn [[st r] i]
-            (let [prep (hub-dispatch/prepare-broadcast-compat
-                        st
-                        {"subnet_id" "bitecho.org/dev" "text" (str "msg-" i) "now_ms" (+ 1795000000000 i)}
-                        (:privkey-bytes alice-id))
+            (let [prep (env2/fulfill-deferred-value
+                        (:privkey-bytes alice-id)
+                        (hub-common/fx-pending
+                         (hub-msg/prepare-broadcast
+                          st
+                          {"subnet_id" "bitecho.org/dev" "text" (str "msg-" i) "now_ms" (+ 1795000000000 i)}
+                          :defer-crypto)))
                   sub (relay/reduce-relay r {:type :relay-submit
                                              :wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (hub-common/fx-envelopes prep)) (:privkey-bytes alice-id)))
                                              :now-ms (+ 1795000000000 i)})]
@@ -2897,16 +2915,16 @@
                "seq" 42
                "broadcast_seq" 42
                "timestamp_ms" 1795000005000}]
-      (is (true? (hub-ops/event-matches-wait-filter?
-                  evt {:subnet-id "devnet.bitecho.org"
-                       :network-uri "devnet.bitecho.org"
-                       :min-broadcast-seq 42})))
-      (is (false? (hub-ops/event-matches-wait-filter?
-                   evt {:subnet-id "bitecho.org/dev"
-                        :network-uri "devnet.bitecho.org"
-                        :min-broadcast-seq 42})))
-      (is (false? (hub-ops/event-matches-wait-filter?
-                   evt {:min-broadcast-seq 43})))))
+      (is (and (true? (hub-ops/event-matches-wait-filter?
+                       evt {:subnet-id "devnet.bitecho.org"
+                            :network-uri "devnet.bitecho.org"
+                            :min-broadcast-seq 42}))
+               (false? (hub-ops/event-matches-wait-filter?
+                        evt {:subnet-id "bitecho.org/dev"
+                             :network-uri "devnet.bitecho.org"
+                             :min-broadcast-seq 42}))
+               (false? (hub-ops/event-matches-wait-filter?
+                        evt {:min-broadcast-seq 43}))))))
 
   (testing "Non-destructive cursor exec-wait separates event_id from seq and counts received_but_not_emitted"
     (let [{:keys [alice-state]} (make-open-session-state "bip020-wait-cursor")
@@ -2954,10 +2972,13 @@
   (testing "BIP-020-STAGE4-F1: subnet broadcasts replicate ns1 -> ns3 without loops and carol receives 100%"
     (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-f1-xrelay")
           carol (make-test-identity "bip020-f1-carol")
-          prep (hub-dispatch/prepare-broadcast-compat
-                alice-state
-                {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
-                (:privkey-bytes alice-id))
+          prep (env2/fulfill-deferred-value
+                (:privkey-bytes alice-id)
+                (hub-common/fx-pending
+                 (hub-msg/prepare-broadcast
+                  alice-state
+                  {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
+                  :defer-crypto)))
           wire-bytes (fressian/encode-wire (env2-h/upgrade-env (first (hub-common/fx-envelopes prep)) (:privkey-bytes alice-id)))
           ns1-0 (relay/init-relay-state {:relay-id "ns1" :rotation-registry (env2-h/rot-reg-for alice-id)})
           ns3-0 (relay/init-relay-state {:relay-id "ns3" :rotation-registry (env2-h/rot-reg-for alice-id)})

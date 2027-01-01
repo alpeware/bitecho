@@ -28,9 +28,9 @@
 
 (deftest calculate-trailing-revenue-test
   (testing "Calculates average trailing burn over N epochs"
-    (is (= 2000 (treasury/calculate-trailing-revenue [1000 2000 3000] 3)))
-    (is (= 66 (treasury/calculate-trailing-revenue [100 100] 3)))
-    (is (= 150 (treasury/calculate-trailing-revenue [100 200]))))
+    (is (and (= 2000 (treasury/calculate-trailing-revenue [1000 2000 3000] 3))
+             (= 66 (treasury/calculate-trailing-revenue [100 100] 3))
+             (= 150 (treasury/calculate-trailing-revenue [100 200])))))
 
   (testing "Safe boundary handling"
     (is (and (= 0 (treasury/calculate-trailing-revenue [] 5))
@@ -40,9 +40,9 @@
 
 (deftest calculate-demand-gated-mint-test
   (testing "Demand-gated mint defaults to 50% of trailing revenue"
-    (is (= 5000 (treasury/calculate-demand-gated-mint 10000)))
-    (is (= 50 (treasury/calculate-demand-gated-mint 100)))
-    (is (= 0 (treasury/calculate-demand-gated-mint 1))))
+    (is (and (= 5000 (treasury/calculate-demand-gated-mint 10000))
+             (= 50 (treasury/calculate-demand-gated-mint 100))
+             (= 0 (treasury/calculate-demand-gated-mint 1)))))
 
   (testing "Configurable k-bps within [0, 5000]"
     (is (= 2500 (treasury/calculate-demand-gated-mint 10000 2500)))
@@ -58,9 +58,9 @@
 (deftest split-mint-test
   (testing "Exact 20/80 split conserving total mint"
     (let [split (treasury/split-mint 100)]
-      (is (= 20 (:streamlet split)))
-      (is (= 80 (:mesh split)))
-      (is (= 100 (+ (:streamlet split) (:mesh split))))))
+      (is (and (= 20 (:streamlet split))
+               (= 80 (:mesh split))
+               (= 100 (+ (:streamlet split) (:mesh split)))))))
 
   (testing "Conserves total mint under integer truncation"
     (doseq [m [1 2 5 11 99 101 105 1007 100000]]
@@ -71,9 +71,9 @@
   (testing "Equal distribution among recipient collection"
     (let [recipients ["node-1" "node-2" "node-3"]
           shares (treasury/distribute-shares 100 recipients)]
-      (is (= 33 (get shares "node-1")))
-      (is (= 33 (get shares "node-2")))
-      (is (= 33 (get shares "node-3")))))
+      (is (and (= 33 (get shares "node-1"))
+               (= 33 (get shares "node-2"))
+               (= 33 (get shares "node-3"))))))
 
   (testing "Proportional distribution among weighted recipients"
     (let [weights {"node-1" 10.0 "node-2" 30.0}
@@ -99,9 +99,9 @@
              :start-deps ["hash-0"]}
         res (treasury/process-bootstrap-custody ctx)]
     (testing "Draws down custody balance without creating new supply"
-      (is (= 500 (:remaining-balance res)))
-      (is (= 2 (count (:commands res))))
-      (is (= 12 (:seq res))))
+      (is (and (= 500 (:remaining-balance res))
+               (= 2 (count (:commands res)))
+               (= 12 (:seq res)))))
 
     (testing "Fails closed: skips allocations exceeding available custody balance without partial-filling"
       (let [over-ctx (assoc ctx :custody-balance 400)
@@ -118,11 +118,11 @@
             invalid-ctx (assoc ctx :allocations [{:receiver "p1" :amount -100}
                                                  {:receiver "p2" :amount 200}])
             invalid-res (treasury/process-bootstrap-custody invalid-ctx)]
-        (is (= [] (:skipped-allocations res)))
-        (is (= [{:receiver "partner-2" :amount 300 :reason :insufficient-custody-balance}]
-               (:skipped-allocations over-res)))
-        (is (= [{:receiver "p1" :amount -100 :reason :invalid-amount}]
-               (:skipped-allocations invalid-res)))))))
+        (is (and (= [] (:skipped-allocations res))
+                 (= [{:receiver "partner-2" :amount 300 :reason :insufficient-custody-balance}]
+                    (:skipped-allocations over-res))
+                 (= [{:receiver "p1" :amount -100 :reason :invalid-amount}]
+                    (:skipped-allocations invalid-res))))))))
 
 (deftest process-treasury-epoch-test
   (let [treasury-kp (crypto/generate-keypair)
@@ -153,18 +153,18 @@
       (is (= 10000 (+ (:m-streamlet res) (:m-mesh res)))))
 
     (testing "Commands include signed custody transfers"
-      (is (= 1 (count (:commands res))))
-      (is (= 1 (count (:custody-commands res))))
-      (is (= 49500 (:remaining-custody-balance res))))
+      (is (and (= 1 (count (:commands res)))
+               (= 1 (count (:custody-commands res)))
+               (= 49500 (:remaining-custody-balance res)))))
 
     (testing "Carries forward :carry-dust into epoch mint pool M_t"
       (let [ctx-with-dust (assoc ctx :carry-dust 7 :trailing-burns [1000] :n-epochs 1)
             res-dust (treasury/process-treasury-epoch ctx-with-dust)]
         ;; Trailing burn 1000 with 50% discount -> demand-gate 500.
         ;; carry-dust 7 -> m-t = 507.
-        (is (= 500 (:demand-gate res-dust)))
-        (is (= 507 (:m-t res-dust)))
-        (is (= 507 (:epoch-mint res-dust)))))
+        (is (and (= 500 (:demand-gate res-dust))
+                 (= 507 (:m-t res-dust))
+                 (= 507 (:epoch-mint res-dust))))))
 
     (testing "Conservation identity holds and active pools have zero unclaimed-mint"
       (is (= 0 (:unclaimed-mint res)))
@@ -177,10 +177,10 @@
                  (= 2000 (:m-streamlet res-no-val))
                  (= 2000 (:unclaimed-mint res-no-val))))
         ;; mesh-nodes 8000 divided 2/3 (5333) and 1/3 (2666) sums to 7999 with 1 rounding dust
-        (is (= 7999 (:actual-minted res-no-val)))
-        (is (= 1 (:mint-dust res-no-val)))
-        (is (= (:epoch-mint res-no-val)
-               (+ (:actual-minted res-no-val) (:mint-dust res-no-val) (or (:unclaimed-mint res-no-val) 0))))))
+        (is (and (= 7999 (:actual-minted res-no-val))
+                 (= 1 (:mint-dust res-no-val))
+                 (= (:epoch-mint res-no-val)
+                    (+ (:actual-minted res-no-val) (:mint-dust res-no-val) (or (:unclaimed-mint res-no-val) 0)))))))
 
     (testing "Empty validator and mesh pools produce zero mint-dust and entire emission is unclaimed-mint"
       (let [ctx-empty (assoc ctx :validators [] :mesh-nodes {})
@@ -339,9 +339,9 @@
                                                        :allocations allocs
                                                        :treasury-pubkey t-pub
                                                        :signature sig})]
-        (is (= 980 (:total-minted res)))
-        (is (= 20 (:mint-dust res)))
-        (is (= 20 (get-in res [:epoch-mint-dust 7])))))
+        (is (and (= 980 (:total-minted res))
+                 (= 20 (:mint-dust res))
+                 (= 20 (get-in res [:epoch-mint-dust 7]))))))
 
     (testing "apply-epoch-mint uses explicit :mint-dust when non-negative integer even if empty pool left gap"
       (let [allocs {"mesh1" 795}
@@ -352,9 +352,9 @@
                                                        :allocations allocs
                                                        :treasury-pubkey t-pub
                                                        :signature sig})]
-        (is (= 795 (:total-minted res)))
-        (is (= 5 (:mint-dust res)))
-        (is (= 5 (get-in res [:epoch-mint-dust 8])))))
+        (is (and (= 795 (:total-minted res))
+                 (= 5 (:mint-dust res))
+                 (= 5 (get-in res [:epoch-mint-dust 8]))))))
 
     (testing "Double-mint of same epoch is rejected in full"
       (let [allocs {"node1" 100}
@@ -400,9 +400,9 @@
 
     (testing "Rejects when signature is missing, empty, or nil"
       (let [allocs {"node1" 400}]
-        (is (= base-state (treasury/apply-epoch-mint base-state {:epoch 6 :epoch-gate 500 :allocations allocs :treasury-pubkey t-pub})))
-        (is (= base-state (treasury/apply-epoch-mint base-state {:epoch 6 :epoch-gate 500 :allocations allocs :treasury-pubkey t-pub :signature ""})))
-        (is (= base-state (treasury/apply-epoch-mint base-state {:epoch 6 :epoch-gate 500 :allocations allocs :treasury-pubkey t-pub :signature nil})))))
+        (is (and (= base-state (treasury/apply-epoch-mint base-state {:epoch 6 :epoch-gate 500 :allocations allocs :treasury-pubkey t-pub}))
+                 (= base-state (treasury/apply-epoch-mint base-state {:epoch 6 :epoch-gate 500 :allocations allocs :treasury-pubkey t-pub :signature ""}))
+                 (= base-state (treasury/apply-epoch-mint base-state {:epoch 6 :epoch-gate 500 :allocations allocs :treasury-pubkey t-pub :signature nil}))))))
 
     (testing "Rejects when treasury pubkey is missing"
       (let [allocs {"node1" 400}
@@ -513,9 +513,9 @@
                 other-pub (account/map->AccountState {:balance 2000 :seq 1 :deps ["h0"]})}]
     (testing "Zeroes out unspent bootstrap custody balance in ledger without touching other accounts"
       (let [new-ledger (treasury/burn-unspent-bootstrap-custody ledger custody-pub)]
-        (is (= 0 (:balance (get new-ledger custody-pub))))
-        (is (= 10 (:seq (get new-ledger custody-pub))))
-        (is (= 2000 (:balance (get new-ledger other-pub))))))
+        (is (and (= 0 (:balance (get new-ledger custody-pub)))
+                 (= 10 (:seq (get new-ledger custody-pub)))
+                 (= 2000 (:balance (get new-ledger other-pub)))))))
 
     (testing "Safely handles missing or zero balance custody account"
       (is (= ledger (treasury/burn-unspent-bootstrap-custody ledger "non-existent-pub")))
@@ -561,9 +561,9 @@
                :custody-allocations [{:receiver "grantee-1" :amount 2500}]}
           res (treasury/process-treasury-epoch ctx)
           res-ledger (:ledger res)]
-      (is (= 7500 (:remaining-custody-balance res)))
-      (is (= 7500 (:balance (get res-ledger c-pub))))
-      (is (= 2500 (:balance (get res-ledger "grantee-1"))))))
+      (is (and (= 7500 (:remaining-custody-balance res))
+               (= 7500 (:balance (get res-ledger c-pub)))
+               (= 2500 (:balance (get res-ledger "grantee-1")))))))
 
   (testing "Applies bootstrap sunset burn when epoch reaches or exceeds bootstrap-sunset-epoch"
     (let [custody-pub "custody-sunset-pub"
@@ -683,9 +683,9 @@
       (is (true? (treasury/verify-mint-signature t-pub sig-3 1 allocs)))
       (is (false? (treasury/verify-mint-signature t-pub sig-4 1 allocs))))
     (testing "verify-mint-signature 5-arity verifies 4-arity signature with matching mint-dust"
-      (is (true? (treasury/verify-mint-signature t-pub sig-4 1 allocs 15)))
-      (is (false? (treasury/verify-mint-signature t-pub sig-4 1 allocs 16)))
-      (is (false? (treasury/verify-mint-signature t-pub sig-3 1 allocs 15))))))
+      (is (and (true? (treasury/verify-mint-signature t-pub sig-4 1 allocs 15))
+               (false? (treasury/verify-mint-signature t-pub sig-4 1 allocs 16))
+               (false? (treasury/verify-mint-signature t-pub sig-3 1 allocs 15)))))))
 
 (deftest test-apply-epoch-mint-mint-dust-binding-and-unclaimed-mint
   (let [t-kp (crypto/generate-keypair)
@@ -736,9 +736,9 @@
                                                        :allocations allocs
                                                        :treasury-pubkey t-pub
                                                        :signature sig-4})]
-        (is (= 800 (:total-minted res)))
-        (is (= 200 (:mint-dust res)))
-        (is (= 200 (get-in res [:epoch-mint-dust 1])))))
+        (is (and (= 800 (:total-minted res))
+                 (= 200 (:mint-dust res))
+                 (= 200 (get-in res [:epoch-mint-dust 1]))))))
 
     (testing "Accepts 3-arity signature when mint-dust is nil, computing fallback dust"
       (let [sig-3 (treasury/sign-epoch-mint t-priv 1 allocs)
@@ -759,9 +759,9 @@
                                                        :allocations allocs
                                                        :treasury-pubkey t-pub
                                                        :signature sig-4})]
-        (is (= 800 (:total-minted res)))
-        (is (= 100 (:unclaimed-mint res)))
-        (is (= 100 (get-in res [:epoch-unclaimed-mint 2])))))
+        (is (and (= 800 (:total-minted res))
+                 (= 100 (:unclaimed-mint res))
+                 (= 100 (get-in res [:epoch-unclaimed-mint 2]))))))
 
     (testing "Rejects when (+ actual-minted dust unclaimed) exceeds epoch-gate"
       (let [sig-4 (treasury/sign-epoch-mint t-priv 3 allocs 200)
@@ -1114,17 +1114,17 @@
       (is (= 1 (get-in r-bcast [:state :diagnostics :subnet-mismatch-dropped])))))
 
   (testing "Sub-unit constants, recycle-floor k(S_circ) pinned vectors, S_circ custody exclusion & burn-and-recycle mint"
-    (is (= [42000000000 100000 9007199254740991 4200000000000000]
-           [treasury/hard-cap treasury/sub-units-per-ech treasury/js-max-safe-integer treasury/hard-cap-sub-units]))
-    (is (<= (* 2 treasury/hard-cap-sub-units) treasury/js-max-safe-integer))
-    (is (= [0 0 100000 1] [(treasury/ech->sub-units -50) (treasury/sub-units->ech-floor -100000) (treasury/ech->sub-units 1) (treasury/sub-units->ech-floor 199999)]))
-    (is (= [5000 9900 3000000000 3000000000]
-           [treasury/recycle-base-k-bps treasury/recycle-max-k-bps treasury/default-recycle-floor-ech treasury/default-recycle-glide-band-ech]))
-    (is (= [5000 5000 5765 7450 9134 9900 9900 9900 9900]
-           (mapv #(treasury/recycle-floor-k-bps % {}) [18900000000 6000000000 5250000000 4500000000 3750000000 3000000000 1000000000 0 -100])))
-    (is (and (= 9900 (treasury/recycle-floor-k-bps 0 {:recycle-max-k-bps 10000}))
-             (= 9900 (treasury/recycle-floor-k-bps 0 {:recycle-max-k-bps 15000}))
-             (= 9900 (treasury/recycle-floor-k-bps 6000000000 {:base-k-bps 10000 :recycle-max-k-bps 10000}))))
+    (is (and (= [42000000000 100000 9007199254740991 4200000000000000]
+                [treasury/hard-cap treasury/sub-units-per-ech treasury/js-max-safe-integer treasury/hard-cap-sub-units])
+             (<= (* 2 treasury/hard-cap-sub-units) treasury/js-max-safe-integer)
+             (= [0 0 100000 1] [(treasury/ech->sub-units -50) (treasury/sub-units->ech-floor -100000) (treasury/ech->sub-units 1) (treasury/sub-units->ech-floor 199999)])
+             (= [5000 9900 3000000000 3000000000]
+                [treasury/recycle-base-k-bps treasury/recycle-max-k-bps treasury/default-recycle-floor-ech treasury/default-recycle-glide-band-ech])
+             (= [5000 5000 5765 7450 9134 9900 9900 9900 9900]
+                (mapv #(treasury/recycle-floor-k-bps % {}) [18900000000 6000000000 5250000000 4500000000 3750000000 3000000000 1000000000 0 -100]))
+             (and (= 9900 (treasury/recycle-floor-k-bps 0 {:recycle-max-k-bps 10000}))
+                  (= 9900 (treasury/recycle-floor-k-bps 0 {:recycle-max-k-bps 15000}))
+                  (= 9900 (treasury/recycle-floor-k-bps 6000000000 {:base-k-bps 10000 :recycle-max-k-bps 10000})))))
     (let [sc-state {:ledger {"AABBCC01" (account/map->AccountState {:balance 4200000000 :seq 0 :deps []})
                              "DDEEFF02" (account/map->AccountState {:balance 6300000000 :seq 0 :deps []})
                              "11223344" (account/map->AccountState {:balance 3500000000 :seq 1 :deps []})
@@ -1148,22 +1148,22 @@
           st-ok (treasury/apply-epoch-mint st-near {:epoch 44 :allocations {(:pubkey mesh-1) 100000} :epoch-gate 200000 :mint-dust 0 :signature (treasury/sign-epoch-mint (:priv treasury-kp) 44 {(:pubkey mesh-1) 100000} 0)})
           res-legacy (treasury/process-treasury-epoch {:trailing-burns [1000000] :n-epochs 1 :k-bps 9900 :total-minted 23100000000 :validators [(:pubkey val-1)] :mesh-nodes [(:pubkey mesh-1)]})
           snaps (vec (repeat 3 {:fin-epoch 10 :minted 25000000000 :supply 15000000000 :failed-rcpts 0 :k-bps 9900}))]
-      (is (= [15500000000 4500000000 4500000000 0 7450]
-             [(treasury/total-supply-ech sc-state) (treasury/circulating-supply-ech sc-state)
-              (treasury/circulating-supply-ech 15500000000 10500000000 500000000)
-              (treasury/circulating-supply-ech 1000 2000 500)
-              (treasury/recycle-floor-k-bps (treasury/circulating-supply-ech sc-state) {})]))
-      (is (= [:burn-and-recycle 14500000000 4500000000 7450 27500000000 745000 745000]
-             [(:emission-mode res) (:total-supply-ech res) (:circulating-supply-ech res) (:effective-k-bps res) (:conditional-reserve-ech res) (:epoch-mint res) (:actual-minted res)]))
-      (is (and (contains? (:minted-epochs st1) 42)
-               (= (+ 25000000000 745000) (:total-minted st1))
-               (= (+ 14500000000 745000) (treasury/total-supply-ech st1))
-               (= st-near st-rej)
-               (contains? (:minted-epochs st-ok) 44)
-               (= treasury/hard-cap (treasury/total-supply-ech st-ok))
-               (= [0 500000] [(:epoch-mint res-legacy) (:demand-gate res-legacy)])
-               (true? (:sla-healthy? (treasury/evaluate-treasury-sla snaps {:emission-mode :burn-and-recycle})))))
-      (is (false? (:sla-healthy? (treasury/evaluate-treasury-sla snaps))))))
+      (is (and (= [15500000000 4500000000 4500000000 0 7450]
+                  [(treasury/total-supply-ech sc-state) (treasury/circulating-supply-ech sc-state)
+                   (treasury/circulating-supply-ech 15500000000 10500000000 500000000)
+                   (treasury/circulating-supply-ech 1000 2000 500)
+                   (treasury/recycle-floor-k-bps (treasury/circulating-supply-ech sc-state) {})])
+               (= [:burn-and-recycle 14500000000 4500000000 7450 27500000000 745000 745000]
+                  [(:emission-mode res) (:total-supply-ech res) (:circulating-supply-ech res) (:effective-k-bps res) (:conditional-reserve-ech res) (:epoch-mint res) (:actual-minted res)])
+               (and (contains? (:minted-epochs st1) 42)
+                    (= (+ 25000000000 745000) (:total-minted st1))
+                    (= (+ 14500000000 745000) (treasury/total-supply-ech st1))
+                    (= st-near st-rej)
+                    (contains? (:minted-epochs st-ok) 44)
+                    (= treasury/hard-cap (treasury/total-supply-ech st-ok))
+                    (= [0 500000] [(:epoch-mint res-legacy) (:demand-gate res-legacy)])
+                    (true? (:sla-healthy? (treasury/evaluate-treasury-sla snaps {:emission-mode :burn-and-recycle}))))
+               (false? (:sla-healthy? (treasury/evaluate-treasury-sla snaps)))))))
 
   (testing "integer-sqrt, concave active-duty 33% cap, EIP-1559 controller & burn/effective-signaling-burn-floor"
     (is (= [0 0 0 1 1 1 2 2 3 3 4 9 10 64807406 64807406 64807406 64807407]
@@ -1189,13 +1189,13 @@
                          (concat (repeat 5 5000000) (repeat 4 1000000) (repeat 4 200000)))
           above-6b (treasury/evaluate-burn-and-recycle-controllers {:circulating-supply-ech 8900000000 :actual-burn 20000000 :fee-scale-bps 10000})
           below-6b (treasury/evaluate-burn-and-recycle-controllers {:circulating-supply-ech 4500000000 :actual-burn 10000000 :fee-scale-bps 10000})]
-      (is (and (= :hold (:action (step 9000)) (:action (step 10000)) (:action (step 11000)))
-               (= [10125 9875 11250 8750] (mapv #(:fee-scale-bps (step %)) [8999 11001 0 50000]))
-               (< (:fee-scale-bps shocks) 10000)
-               (= 1 (:direction-flips shocks))))
-      (is (= [:eip1559-fee-scale :recycle-floor-k-bps :lower 5000 false]
-             [(:primary-controller above-6b) (:backstop-controller above-6b) (:action above-6b) (:effective-k-bps above-6b) (:backstop-active? above-6b)]))
-      (is (= [7450 true] [(:effective-k-bps below-6b) (:backstop-active? below-6b)])))
+      (is (and (and (= :hold (:action (step 9000)) (:action (step 10000)) (:action (step 11000)))
+                    (= [10125 9875 11250 8750] (mapv #(:fee-scale-bps (step %)) [8999 11001 0 50000]))
+                    (< (:fee-scale-bps shocks) 10000)
+                    (= 1 (:direction-flips shocks)))
+               (= [:eip1559-fee-scale :recycle-floor-k-bps :lower 5000 false]
+                  [(:primary-controller above-6b) (:backstop-controller above-6b) (:action above-6b) (:effective-k-bps above-6b) (:backstop-active? above-6b)])
+               (= [7450 true] [(:effective-k-bps below-6b) (:backstop-active? below-6b)]))))
     (let [treasury-kp (make-bme-keypair "w2-treasury")
           cust-kp (make-bme-keypair "w2-custody")
           v0 (make-bme-keypair "w2-v0-whale")

@@ -8,6 +8,7 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -229,8 +230,7 @@
 
 (defn- parse-int
   [s]
-  #?(:clj (Long/parseLong s)
-     :cljs (js/parseInt s 10)))
+  (platform/parse-long s 10))
 
 (defn- strip-diff-prefix
   [raw-path prefix]

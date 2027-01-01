@@ -208,7 +208,7 @@
    and committing `:voted-epochs-floor` ONLY after `:persist/saved`."
   [jvm-shell durable-map]
   (let [a (:state-atom jvm-shell)
-        st0 (swap! a update :barrier-seq (fnil inc 0))
+        st0 (swap! a update :barrier-seq schema/inc0)
         bounded (kernel/merge-bounded-voted-floor (:voted-epochs-floor st0) (:voted-epochs durable-map))
         durable' (cond-> durable-map (contains? durable-map :voted-epochs) (assoc :voted-epochs bounded))
         outcome (promise)]

@@ -293,9 +293,9 @@
       (let [r0 (ln-shared/handle-serve-line!
                 (cli/build-cmd-map "get" ["--subnet-id" sub "--path" path])
                 ctx io)]
-        (is (true? (get r0 "ok")))
-        (is (= 42 (get r0 "seq")))
-        (is (= "{:seq 42}" (get r0 "text"))))
+        (is (and (true? (get r0 "ok"))
+                 (= 42 (get r0 "seq"))
+                 (= "{:seq 42}" (get r0 "text")))))
 
       ;; Step 2: Remote advances to seq 43; daemon with Tier-2 disk cache still returns seq 42 without --sync,
       ;; AND refreshes immediately to seq 43 on `ctl get --sync --path ...`

@@ -22,6 +22,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [datalog.index :as idx]
             [datalog.query :as dq]))
@@ -594,7 +595,7 @@
              (catch #?(:clj Throwable :cljs :default) e
                (let [data (ex-data e)
                      reason (or (:reason data) :tracker-epoch-marker-sign-failed)]
-                 (fail reason (merge {:message #?(:clj (.getMessage e) :cljs (.-message e))}
+                 (fail reason (merge {:message (schema/err-msg e)}
                                      (dissoc data :reason))))))))))))
 
 (defn- normalize-authority-str
@@ -640,12 +641,10 @@
               (string? dsa-pk-hex) (string? dsa-sig-hex) (string? pk-sig-hex)
               (= 128 (count pk-sig-hex))
               (:ok? (principal/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex))
-              (try
-                (:ok? (pqc/mldsa65-verify (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-                                          (fressian/hex->bytes dsa-pk-hex)
-                                          (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
-                                          (fressian/hex->bytes dsa-sig-hex)))
-                (catch #?(:clj Throwable :cljs :default) _ false)))))
+              (platform/safe-try #(:ok? (pqc/mldsa65-verify (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                                                            (fressian/hex->bytes dsa-pk-hex)
+                                                            (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))
+                                                            (fressian/hex->bytes dsa-sig-hex))) false))))
 
       (= :ed25519 sig-alg)
       (let [sig (:sig marker)]
@@ -1030,7 +1029,7 @@
            :error :datalog-query-failed
            :diagnose {:fx/type :fx/diagnose
                       :reason :invalid-tracker-query
-                      :detail #?(:clj (.getMessage e) :cljs (.-message e))}})))
+                      :detail (schema/err-msg e)}})))
     {:ok? false
      :error :invalid-tracker-query
      :diagnose {:fx/type :fx/diagnose

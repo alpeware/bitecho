@@ -12,6 +12,7 @@
    - Migration disk-headroom & Tier 2 spill / fail-closed ENOSPC planner (V2, A1)."
   (:require [bitecho.core.record :as record]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -39,7 +40,7 @@
   5.0)
 
 (def ^:private one-mib-double 1048576.0)
-(def ^:private ln2 #?(:clj (Math/log 2.0) :cljs (js/Math.log 2.0)))
+(def ^:private ln2 (platform/log 2.0))
 
 (defn cid-shard-relpath
   "Returns `[shard-dir cid]` for 256-bucket sharded layout `cache/blobs/<cid[0..2]>/<cid>`."
@@ -98,7 +99,7 @@
   [size-bytes]
   (let [sz (double (max 0 (schema/long0 size-bytes)))
         arg (+ (/ sz 4096.0) 2.0)
-        log2-val (/ #?(:clj (Math/log arg) :cljs (js/Math.log arg)) ln2)]
+        log2-val (/ (platform/log arg) ln2)]
     (max 1.0 log2-val)))
 
 (defn retention-score
@@ -450,7 +451,7 @@
                      (conj evicted cid)
                      (+ evicted-bytes sz)
                      (conj effects diag del-eff)
-                     (update diags reason (fnil inc 0))))))))))
+                     (update diags reason schema/inc0)))))))))
 
 ;; =============================================================================
 ;; 5. Index Reconstruction From Disk (§2.2, A2)
@@ -586,7 +587,7 @@
   (let [entries (vals (or (:entries cache-index) {}))
         counts (reduce (fn [acc e]
                          (let [t (or (:tier e) :historical-unreferenced)]
-                           (update acc t (fnil inc 0))))
+                           (update acc t schema/inc0)))
                        {:pinned 0 :active-pointer 0 :historical-unreferenced 0}
                        entries)]
     {:cache-bytes (schema/long0 (:total-bytes cache-index))

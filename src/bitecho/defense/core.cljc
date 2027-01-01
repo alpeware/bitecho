@@ -14,6 +14,7 @@
             [bitecho.fx :as fx]
             [bitecho.observability.core :as obs]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def ^:const HARD-MAX-RELAY-HOPS
@@ -639,7 +640,7 @@
           [st-ip dec-ip effs-ip]
           ;; Step 3: Decode & Ed25519 signature verification
           (let [msg (when decode-fn
-                      (try (decode-fn) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                      (platform/safe-try #(decode-fn)))]
             (if-not (map? msg)
               (let [[st-m dec-m effs-m] (evaluate-request st-ip
                                                           {:source-id src-ip
@@ -651,8 +652,7 @@
                 [st-m (assoc dec-m :action (if (= :allow (:action dec-m)) :drop (:action dec-m)) :violation :malformed)
                  (into (vec effs-ip) effs-m)])
               (let [sig-ok? (boolean (and verify-sig-fn
-                                          (try (verify-sig-fn msg)
-                                               (catch #?(:clj Exception :cljs :default) _ false))))]
+                                          (platform/safe-try #(verify-sig-fn msg) false)))]
                 (if-not sig-ok?
                   (let [[st-s dec-s effs-s] (evaluate-request st-ip
                                                               {:source-id src-ip
@@ -1323,8 +1323,7 @@
     (not (number? v)) 100.0
     :else
     (let [d (double v)
-          finite? #?(:clj (Double/isFinite d)
-                     :cljs (js/Number.isFinite d))]
+          finite? (platform/finite? d)]
       (cond
         (not finite?) 100.0
         (< d 0.0) 100.0

@@ -41,6 +41,7 @@
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.util.platform :as platform]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
             [datachannel.api :as api])
@@ -254,7 +255,7 @@
                   fail! (fn [e]
                           (when on-send-failed!
                             (on-send-failed! agent-conns pk
-                                             (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e))
+                                             (or (schema/err-msg e)
                                                  "send-failed")))
                           nil)]
               (if-let [on-msg (:on-message conn)]
@@ -778,7 +779,7 @@
               (send-node! node dm-bytes (or (channel-id-fn conn) 0))
               (when dm-id (apply-event! agent-conns recip {:type :record-sent-msg :msg-id dm-id}))
               (catch #?(:clj Exception :cljs :default) e
-                (apply-event! agent-conns recip {:type :send-failed :error (or #?(:clj (.getMessage e) :cljs (.-message e)) "send-failed")})
+                (apply-event! agent-conns recip {:type :send-failed :error (or (schema/err-msg e) "send-failed")})
                 nil)))))
       (doseq [[bkey bconn] @agent-conns
               :when (and (core-mesh/bridge-agent-conn-key? bkey) (some? (:on-message bconn)))]
@@ -1580,10 +1581,9 @@
         looks-json? (and has-bytes? (or (str/includes? (str/lower-case ct) "application/json")
                                         (= 0x7B (bit-and 0xff (aget #?(:clj ^bytes body-bytes :cljs body-bytes) 0)))))
         parsed-json (when (and looks-json? parse-json-fn)
-                      (try (let [m (parse-json-fn body-bytes)]
-                             (when (and (map? m) (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
-                               (or (get m "blob") m)))
-                           (catch #?(:clj Exception :cljs :default) _ nil)))]
+                      (platform/safe-try (fn [] (let [m (parse-json-fn body-bytes)]
+                                                  (when (and (map? m) (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
+                                                    (or (get m "blob") m))))))]
     (if parsed-json
       (core-infra/normalize-artifact-blob parsed-json)
       (core-infra/normalize-artifact-blob {:bytes (or body-bytes empty-bytes)
@@ -1593,7 +1593,7 @@
 (defn parse-artifact-pointer-payload
   "Parses `/artifact/v1/pointer` POST body (JSON -> EDN -> Fressian) into normalized pointer map or nil."
   [{:keys [body-bytes body-str parse-json-fn]}]
-  (let [try-or (fn [f] (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
+  (let [try-or (fn [f] (platform/safe-try #(f)))
         parsed (or (when (and body-str parse-json-fn) (try-or #(parse-json-fn body-str)))
                    (when body-str (try-or #(fressian/read-edn-bounded body-str)))
                    (when (and body-bytes (pos? (fressian/count-bytes body-bytes)))
@@ -1754,10 +1754,9 @@
   "Parses `POST /directory/v1/*` Fressian or JSON body into `{:fressian? :pop-map :rotation-record}`."
   [{:keys [content-type body-bytes parse-json-fn]}]
   (let [fressian? (str/includes? (str/lower-case (str content-type)) "fressian")
-        parsed (try (if fressian?
-                      (:value (fressian/decode-wire-bounded body-bytes))
-                      (parse-json-fn body-bytes))
-                    (catch #?(:clj Exception :cljs :default) _ nil))
+        parsed (platform/safe-try #(if fressian?
+                                     (:value (fressian/decode-wire-bounded body-bytes))
+                                     (parse-json-fn body-bytes)))
         pop-map (if (and (map? parsed) (map? (map-get parsed "pop" :pop)))
                   (map-get parsed "pop" :pop)
                   parsed)]
@@ -2245,7 +2244,7 @@
                   (fail! {:error :genesis-reset-roundtrip-failed})))))))
       (catch #?(:clj Exception :cljs :default) e
         (fail! {:error :genesis-reset-exception
-                :message #?(:clj (.getMessage e) :cljs (or (.-message e) (str e)))})))))
+                :message (schema/err-msg e)})))))
 
 ;; =============================================================================
 ;; 13. Gate G-D3: Mechanical Shell Collapse (Statusz, Relay, Artifact, Faucet, RPC & Telemetry)
@@ -2264,15 +2263,13 @@
 (defn parse-config-pointer-body
   "Parses `/config/v1/stage` EDN or JSON request body into a pointer map, or `nil`."
   [raw-str parse-json-fn]
-  (try
-    (let [trimmed (str/trim (str raw-str))]
-      (when-not (str/blank? trimmed)
-        (if (str/starts-with? trimmed "{:")
-          (fressian/read-edn-bounded trimmed)
-          (when parse-json-fn
-            (let [parsed (parse-json-fn trimmed)]
-              (if (map? (:pointer parsed)) (:pointer parsed) parsed))))))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(let [trimmed (str/trim (str raw-str))]
+                        (when-not (str/blank? trimmed)
+                          (if (str/starts-with? trimmed "{:")
+                            (fressian/read-edn-bounded trimmed)
+                            (when parse-json-fn
+                              (let [parsed (parse-json-fn trimmed)]
+                                (if (map? (:pointer parsed)) (:pointer parsed) parsed))))))))
 
 (defn build-config-stage-response
   "Formats `deploy/stage-config-pointer` outcome into `{:status :body}`."
@@ -2884,20 +2881,16 @@
 (defn handle-colocated-bridge-msg!
   "Shared colocated validator->relay bridge callback for JVM `shell/http.clj` and Node.js `full_node_main.cljs`."
   [{:keys [payload now-ms on-ingest! reduce-relay! on-replicate-hex! on-wake-waiters!]}]
-  (try
-    (when on-ingest! (on-ingest! payload now-ms))
-    (let [res (reduce-relay! {:type :relay-submit :envelope payload :from-validator? true :now-ms now-ms})]
-      (when (:ok? res)
-        (let [recip (or (get-in res [:response "recipient"]) (get-in res [:response "pubkey"]))
-              broadcast? (boolean (get-in res [:response "broadcast"]))]
-          (when (and on-replicate-hex! (relay/should-replicate-to-peers? res {:replicated? false :from-validator? true}))
-            (try
-              (let [bs (if (fressian/bytes? payload) payload (core-mesh/encode-agent-envelope-wire payload))]
-                (on-replicate-hex! (basalt/bytes->hex bs)))
-              (catch #?(:clj Exception :cljs :default) _ nil)))
-          (when (and on-wake-waiters! (or recip broadcast?))
-            (on-wake-waiters! recip broadcast?)))))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try (fn [] (when on-ingest! (on-ingest! payload now-ms))
+                       (let [res (reduce-relay! {:type :relay-submit :envelope payload :from-validator? true :now-ms now-ms})]
+                         (when (:ok? res)
+                           (let [recip (or (get-in res [:response "recipient"]) (get-in res [:response "pubkey"]))
+                                 broadcast? (boolean (get-in res [:response "broadcast"]))]
+                             (when (and on-replicate-hex! (relay/should-replicate-to-peers? res {:replicated? false :from-validator? true}))
+                               (platform/safe-try #(let [bs (if (fressian/bytes? payload) payload (core-mesh/encode-agent-envelope-wire payload))]
+                                                     (on-replicate-hex! (basalt/bytes->hex bs)))))
+                             (when (and on-wake-waiters! (or recip broadcast?))
+                               (on-wake-waiters! recip broadcast?))))))))
 
 ;; =============================================================================
 ;; Shared DataChannel Mesh Boundary Helpers (Merged from bitecho.shell.mesh-shared in BIP-060 W8-B)
@@ -2968,7 +2961,7 @@
 
 (defn- ex-msg-or
   [e fallback]
-  (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e)) fallback))
+  (or (schema/err-msg e) fallback))
 
 (defn- mark-sent-msg!
   [conn agent-conns conn-key msg-id apply-event!]
@@ -3496,6 +3489,7 @@
   [opts]
   (core-infra/evaluate-blob-get-full-gates!
    (assoc opts
+          :subnet-policies (or (:subnet-policies opts) (some-> (:relay-atom opts) deref :subnet-policies))
           :verify-read-auth-fn verify-http-read-auth-with-nonce!
           :effective-pub-cids-fn effective-public-blob-cids
           :eval-enf-fn evaluate-blob-get-enforcement)))

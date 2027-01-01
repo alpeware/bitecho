@@ -780,9 +780,9 @@
       (is (.exists val-run-script) "scripts/run-validator-node.sh must exist")
       (when (.exists run-script)
         (let [content (slurp run-script)]
-          (is (str/includes? content "active-runtime.env"))
-          (is (str/includes? content "bitecho-full-node.cjs"))
-          (is (str/includes? content "22"))))
+          (is (and (str/includes? content "active-runtime.env")
+                   (str/includes? content "bitecho-full-node.cjs")
+                   (str/includes? content "22")))))
       (when (.exists val-run-script)
         (let [content (slurp val-run-script)]
           (is (and (str/includes? content "active-runtime.env")

@@ -153,10 +153,10 @@
                             msgs))
           [st-h evs-h] (run-all hub-wire/handle-wire-payload)
           [st-c evs-c] (run-all hub-dispatch/handle-wire-payload)]
-      (is (= st-h st-c))
-      (is (= evs-h evs-c))
-      (is (= ["storage-replicated" "artifact-replicated" "artifact-revoked" "capability-published"]
-             (mapv #(get % "event") evs-h))))))
+      (is (and (= st-h st-c)
+               (= evs-h evs-c)
+               (= ["storage-replicated" "artifact-replicated" "artifact-revoked" "capability-published"]
+                  (mapv #(get % "event") evs-h)))))))
 
 (deftest wire-ingress-governance-and-quorum-chain-state-parity-test
   (testing "governance replication rejects bad signatures and applies valid signed :bip-submit identically"
@@ -202,10 +202,10 @@
                       :defer-crypto)))
           [s1 fx1] (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex))
           [s2 fx2] (hub-wire/handle-wire-chain-state-snapshot s1 (mk-snap val2-kp val2-pub-hex))]
-      (is (empty? (hub-common/fx-stdout-events fx1)))
-      (is (= 42000 (get-in s2 [:account :balance])))
-      (is (= ["chain-state-synced" "network-generation-resynced"]
-             (mapv #(get % "event") (hub-common/fx-stdout-events fx2)))))))
+      (is (and (empty? (hub-common/fx-stdout-events fx1))
+               (= 42000 (get-in s2 [:account :balance]))
+               (= ["chain-state-synced" "network-generation-resynced"]
+                  (mapv #(get % "event") (hub-common/fx-stdout-events fx2))))))))
 
 ;; Static source-slurp audit retired in Wave 9B.
 

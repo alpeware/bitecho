@@ -63,9 +63,9 @@
                    :dc-total-ab-bytes -10
                    :now-ms 1000}))
           res (status-core/resolve-ab-dedup-cache st 1500)]
-      (is (= true (:hit? res)))
-      (is (= 0 (:st-ab-bytes res)))
-      (is (= 0 (:dc-total-ab-bytes res))))))
+      (is (and (= true (:hit? res))
+               (= 0 (:st-ab-bytes res))
+               (= 0 (:dc-total-ab-bytes res)))))))
 
 (deftest active-conn-entries-filtering-test
   (testing "Skips closed connections and nil nodes while retaining live connections"
@@ -78,9 +78,9 @@
                  :d {:phase :connecting :node n3}
                  :e nil}
           active (status-core/active-conn-entries conns)]
-      (is (= #{n1 n3} (set (map :node active))))
-      (is (= [] (status-core/active-conn-entries nil)))
-      (is (= [] (status-core/active-conn-entries {}))))))
+      (is (and (= #{n1 n3} (set (map :node active)))
+               (= [] (status-core/active-conn-entries nil))
+               (= [] (status-core/active-conn-entries {})))))))
 
 (def ^:private gen-ab-op
   (gen/one-of

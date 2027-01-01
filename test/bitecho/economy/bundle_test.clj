@@ -38,9 +38,9 @@
           max-size 3
           max-time 100
           result (bundle/try-bundle state current-time max-size max-time)]
-      (is (= [{:id 1} {:id 2} {:id 3}] (:bundle result)))
-      (is (= [] (:buffer (:state result))))
-      (is (nil? (:bundle-start-time (:state result))))))
+      (is (and (= [{:id 1} {:id 2} {:id 3}] (:bundle result))
+               (= [] (:buffer (:state result)))
+               (nil? (:bundle-start-time (:state result)))))))
 
   (testing "Bundles if time limit reached"
     (let [state {:buffer [{:id 1} {:id 2}] :bundle-start-time 1000}
@@ -48,9 +48,9 @@
           max-size 10
           max-time 100
           result (bundle/try-bundle state current-time max-size max-time)]
-      (is (= [{:id 1} {:id 2}] (:bundle result)))
-      (is (= [] (:buffer (:state result))))
-      (is (nil? (:bundle-start-time (:state result)))))))
+      (is (and (= [{:id 1} {:id 2}] (:bundle result))
+               (= [] (:buffer (:state result)))
+               (nil? (:bundle-start-time (:state result))))))))
 
 (defspec ^{:doc "Bundling preserves all transactions in the buffer"}
   bundle-preserves-tx-invariant 100
@@ -83,9 +83,9 @@
         (is (= 15 (:cumulative-debit h2-voucher))))))
 
   (testing "Safe boundary handling"
-    (is (= [] (bundle/compact-vouchers [] 5)))
-    (is (= [] (bundle/compact-vouchers nil 5)))
-    (is (= [] (bundle/compact-vouchers [{:callee "b" :home-node "h" :epoch 4 :seq 1}] 5))))
+    (is (and (= [] (bundle/compact-vouchers [] 5))
+             (= [] (bundle/compact-vouchers nil 5))
+             (= [] (bundle/compact-vouchers [{:callee "b" :home-node "h" :epoch 4 :seq 1}] 5)))))
 
   (testing "3-arity compact-vouchers window filtering and deterministic ordering"
     (let [vouchers [{:callee "callee-b" :home-node "home-1" :epoch 3 :seq 1 :cumulative-debit 10}
@@ -165,19 +165,19 @@
                     {:callee "callee-b" :home-node :node2 :epoch 5 :seq 1 :cumulative-debit 10}]]
       ;; 1-arity
       (let [c1 (bundle/compact-vouchers vouchers)]
-        (is (= 2 (count c1)))
-        (is (= ["node1" "node2"] (mapv :home-node c1)))
-        (is (= [3 4] (mapv :seq c1))))
+        (is (and (= 2 (count c1))
+                 (= ["node1" "node2"] (mapv :home-node c1))
+                 (= [3 4] (mapv :seq c1)))))
       ;; 2-arity
       (let [c2 (bundle/compact-vouchers vouchers 5)]
-        (is (= 2 (count c2)))
-        (is (= ["node1" "node2"] (mapv :home-node c2)))
-        (is (= [3 4] (mapv :seq c2))))
+        (is (and (= 2 (count c2))
+                 (= ["node1" "node2"] (mapv :home-node c2))
+                 (= [3 4] (mapv :seq c2)))))
       ;; 3-arity
       (let [c3 (bundle/compact-vouchers vouchers 5 1)]
-        (is (= 2 (count c3)))
-        (is (= ["node1" "node2"] (mapv :home-node c3)))
-        (is (= [3 4] (mapv :seq c3)))))))
+        (is (and (= 2 (count c3))
+                 (= ["node1" "node2"] (mapv :home-node c3))
+                 (= [3 4] (mapv :seq c3))))))))
 
 (defspec ^{:doc "Property: mixed keyword/string home-nodes coalesce into normalized string entries without throwing ClassCastException"}
   prop-compact-vouchers-mixed-home-node 50

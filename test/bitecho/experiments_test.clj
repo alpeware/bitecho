@@ -50,40 +50,40 @@
                         :initial-prompt "Audit subnet transcript."
                         :dns-allow-list ["bitecho.org"]}]}
           res (sandbox/validate-experiment-config cfg)]
-      (is (:ok? res))
-      (is (= {:alpha 2500 :beta 1500 :gamma 1000}
-             (:effective-balances res)))
-      (is (= 5000 (reduce + (vals (:effective-balances res)))))))
+      (is (and (:ok? res)
+               (= {:alpha 2500 :beta 1500 :gamma 1000}
+                  (:effective-balances res))
+               (= 5000 (reduce + (vals (:effective-balances res))))))))
 
   (testing "Rejects invalid model-type, negative start-balance, empty dns-allow-list, unknown parent, and over-allocated parent balance"
-    (is (not (:ok? (sandbox/validate-node-config
-                    {:node-id :n1
-                     :parent-id :genesis-custody
-                     :start-balance 1000
-                     :model-type "non-existent-model-xyz"
-                     :initial-prompt "Hello"
-                     :dns-allow-list ["bitecho.org"]}))))
-    (is (not (:ok? (sandbox/validate-node-config
-                    {:node-id :n1
-                     :parent-id :genesis-custody
-                     :start-balance -50
-                     :model-type "gemini-4-hydrogen-low"
-                     :initial-prompt "Hello"
-                     :dns-allow-list ["bitecho.org"]}))))
-    (is (not (:ok? (sandbox/validate-node-config
-                    {:node-id :n1
-                     :parent-id :genesis-custody
-                     :start-balance 1000
-                     :model-type "gemini-4-hydrogen-low"
-                     :initial-prompt "   "
-                     :dns-allow-list ["bitecho.org"]}))))
-    (is (not (:ok? (sandbox/validate-node-config
-                    {:node-id :n1
-                     :parent-id :genesis-custody
-                     :start-balance 1000
-                     :model-type "gemini-4-hydrogen-low"
-                     :initial-prompt "Hello"
-                     :dns-allow-list []}))))
+    (is (and (not (:ok? (sandbox/validate-node-config
+                         {:node-id :n1
+                          :parent-id :genesis-custody
+                          :start-balance 1000
+                          :model-type "non-existent-model-xyz"
+                          :initial-prompt "Hello"
+                          :dns-allow-list ["bitecho.org"]})))
+             (not (:ok? (sandbox/validate-node-config
+                         {:node-id :n1
+                          :parent-id :genesis-custody
+                          :start-balance -50
+                          :model-type "gemini-4-hydrogen-low"
+                          :initial-prompt "Hello"
+                          :dns-allow-list ["bitecho.org"]})))
+             (not (:ok? (sandbox/validate-node-config
+                         {:node-id :n1
+                          :parent-id :genesis-custody
+                          :start-balance 1000
+                          :model-type "gemini-4-hydrogen-low"
+                          :initial-prompt "   "
+                          :dns-allow-list ["bitecho.org"]})))
+             (not (:ok? (sandbox/validate-node-config
+                         {:node-id :n1
+                          :parent-id :genesis-custody
+                          :start-balance 1000
+                          :model-type "gemini-4-hydrogen-low"
+                          :initial-prompt "Hello"
+                          :dns-allow-list []})))))
     ;; Over-allocating parent balance fails closed
     (let [over-cfg {:experiment-id "over-alloc"
                     :nodes [{:node-id :alpha
@@ -235,21 +235,21 @@
                     demo-res (sandbox/validate-experiment-config demo-cfg)
                     cafe-cfg (edn/read-string (slurp "dev/experiments/homebrew_cafe_civilization.edn"))
                     cafe-res (sandbox/validate-experiment-config cafe-cfg)]
-                (is (:ok? demo-res))
-                (is (= 5000 (:initial-supply demo-res)))
-                (is (= {:alpha-coordinator 2300
-                        :beta-worker 1250
-                        :gamma-auditor 1200
-                        :delta-constrained 250}
-                       (:effective-balances demo-res)))
-                (is (:ok? cafe-res))
-                (is (= 5000 (:initial-supply cafe-res)))
-                (is (= {:archivist-hypatia 700
-                        :alchemist-tesla 1400
-                        :patron-medici 2650
-                        :nomad-diogenes 250}
-                       (:effective-balances cafe-res)))
-                (is (.exists (io/file (:workspace-dir alpha-ctx) "SCENARIO.md")))))
+                (is (and (:ok? demo-res)
+                         (= 5000 (:initial-supply demo-res))
+                         (= {:alpha-coordinator 2300
+                             :beta-worker 1250
+                             :gamma-auditor 1200
+                             :delta-constrained 250}
+                            (:effective-balances demo-res))
+                         (:ok? cafe-res)
+                         (= 5000 (:initial-supply cafe-res))
+                         (= {:archivist-hypatia 700
+                             :alchemist-tesla 1400
+                             :patron-medici 2650
+                             :nomad-diogenes 250}
+                            (:effective-balances cafe-res))
+                         (.exists (io/file (:workspace-dir alpha-ctx) "SCENARIO.md"))))))
 
             (testing "bwrap command contains mandatory read-only root, secret/sibling masks, and zero shared-bus"
               (is (and (some #{"--ro-bind"} bwrap-cmd)

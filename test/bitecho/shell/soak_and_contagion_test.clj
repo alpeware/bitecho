@@ -883,9 +883,9 @@
                                                   :next-puzzle-hash ph}
                                        :epoch 50})]
         (is (:ok? res) "Valid 2-of-2 SLA oracle attestations must unlock tranche")
-        (is (= 9000 (get-in (:state res) [:vaults "v-sla" :balance])))
-        (is (= 2 (get-in (:state res) [:vaults "v-sla" :vault-seq])))
-        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))))
+        (is (and (= 9000 (get-in (:state res) [:vaults "v-sla" :balance]))
+                 (= 2 (get-in (:state res) [:vaults "v-sla" :vault-seq]))
+                 (:ok? (account/verify-7-bucket-conservation (:state res)))))))))
 
 ;; =============================================================================
 ;; SCEN-B4: Streamlet Validator-Rotation Deadlock, lead >= 3, & Light-Node Trust
@@ -1689,11 +1689,11 @@
         (let [pol (infra/default-infra-policy {:trust-anchors [vec-pk]})
               blog-rule (some #(when (= (:pattern %) "web/blog/*") %) (:subnet/path-acl pol))
               bip-rule (some #(when (= (:pattern %) "bip/*") %) (:subnet/path-acl pol))]
-          (is (= "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
-                 core-infra/k-vector-agent-pubkey))
-          (is (contains? (get-in blog-rule [:principal :signers]) core-infra/k-vector-agent-pubkey))
-          (is (contains? (get-in bip-rule [:principal :signers]) core-infra/k-vector-agent-pubkey))
-          (is (contains? infra/default-dev-signers core-infra/k-vector-agent-pubkey)))
+          (is (and (= "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
+                      core-infra/k-vector-agent-pubkey)
+                   (contains? (get-in blog-rule [:principal :signers]) core-infra/k-vector-agent-pubkey)
+                   (contains? (get-in bip-rule [:principal :signers]) core-infra/k-vector-agent-pubkey)
+                   (contains? infra/default-dev-signers core-infra/k-vector-agent-pubkey))))
         ;; 2. Verify handle-serve-line! falls back to bootstrap :relay-url when conn-opts has no :relay-url
         (let [st-atom (atom (-> (hub-pers/init-light-state {:pubkey-hex vec-pk} {:subnet-id "bitecho.org/infra" :epoch 10})
                                 (assoc :account {:balance 100000 :spendable 100000 :seq 0})))
@@ -1749,9 +1749,9 @@
           ;; Save mutated state -> writes to disk and updates snapshot
           (is (true? (mesh/save-state-to-disk filepath st2)))
           (let [loaded (mesh/load-state-from-disk filepath)]
-            (is (= 16 (:epoch loaded)))
-            (is (= acct (get-in loaded [:ledger "alice"])))
-            (is (= #{"m1" "m2"} (:contagion-known-ids loaded)))))
+            (is (and (= 16 (:epoch loaded))
+                     (= acct (get-in loaded [:ledger "alice"]))
+                     (= #{"m1" "m2"} (:contagion-known-ids loaded))))))
         (finally
           (.delete tmp-file))))))
 

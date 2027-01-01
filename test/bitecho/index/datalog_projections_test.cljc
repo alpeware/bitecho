@@ -96,11 +96,11 @@
                                             :rx-key "SECRET-5"
                                             :offer-nonce "SECRET-6"}))]
       ;; Directory queries: domain, prefix, and O(log N) reverse pubkey
-      (is (= 2 (count (didx/query-directory ri {:domain "bitecho.org"}))))
-      (is (= #{"vector" "vector-twin"}
-             (set (map :dir/nickname (didx/query-directory ri {:domain "bitecho.org" :prefix "vec"})))))
-      (is (= ["bitecho.org/vector"]
-             (mapv :dir/uri (didx/query-directory ri {:pubkey pk1}))))
+      (is (and (= 2 (count (didx/query-directory ri {:domain "bitecho.org"})))
+               (= #{"vector" "vector-twin"}
+                  (set (map :dir/nickname (didx/query-directory ri {:domain "bitecho.org" :prefix "vec"}))))
+               (= ["bitecho.org/vector"]
+                  (mapv :dir/uri (didx/query-directory ri {:pubkey pk1})))))
       ;; Governance BIP queries
       (is (= ["BIP-034"] (mapv :bip/id (didx/query-bips ri {:status :active}))))
       (is (= ["BIP-037"] (mapv :bip/id (didx/query-bips ri {:author pk2}))))

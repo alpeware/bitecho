@@ -10,6 +10,7 @@
             [bitecho.economy.account :as account]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def status-schema-version
@@ -758,8 +759,7 @@
       {"last" 0 "p95" 0 "max" 0}
       (let [sorted (vec (sort xs))
             n (count sorted)
-            p95-idx (min (dec n) (max 0 (dec (long #?(:clj (Math/ceil (* 0.95 (double n)))
-                                                      :cljs (js/Math.ceil (* 0.95 (double n))))))))]
+            p95-idx (min (dec n) (max 0 (dec (long (platform/ceil (* 0.95 (double n)))))))]
         {"last" (peek xs)
          "p95" (nth sorted p95-idx)
          "max" (peek sorted)}))))
@@ -899,8 +899,7 @@
 (defn- round-2dp
   [x]
   (let [clamped (max 0.0 (min 100.0 (double x)))]
-    (/ (double #?(:clj (Math/round (* 100.0 clamped))
-                  :cljs (js/Math.round (* 100.0 clamped))))
+    (/ (double (platform/round (* 100.0 clamped)))
        100.0)))
 
 (defn compute-cpu-usage-pct
@@ -974,8 +973,7 @@
              (pos? (long fd-limit-soft)))
     (let [raw (* 100.0 (/ (double (max 0 (long open-fds)))
                           (double (long fd-limit-soft))))
-          rounded (/ (double #?(:clj (Math/round (* raw 100.0))
-                                :cljs (js/Math.round (* raw 100.0))))
+          rounded (/ (double (platform/round (* raw 100.0)))
                      100.0)]
       (max 0.0 rounded))))
 
@@ -1096,12 +1094,12 @@
                                  :disk_free_low disk-fire?
                                  :cpu_steal_high steal-fire?
                                  :swap_used_high swap-fire?})
-                 (cond-> cw-fire? (update-in [:counts :close_wait_high] (fnil inc 0)))
-                 (cond-> fds-fire? (update-in [:counts :open_fds_high] (fnil inc 0)))
-                 (cond-> fd-pressure-fire? (update-in [:counts :fd_pressure_high] (fnil inc 0)))
-                 (cond-> disk-fire? (update-in [:counts :disk_free_low] (fnil inc 0)))
-                 (cond-> steal-fire? (update-in [:counts :cpu_steal_high] (fnil inc 0)))
-                 (cond-> swap-fire? (update-in [:counts :swap_used_high] (fnil inc 0))))]
+                 (cond-> cw-fire? (update-in [:counts :close_wait_high] schema/inc0))
+                 (cond-> fds-fire? (update-in [:counts :open_fds_high] schema/inc0))
+                 (cond-> fd-pressure-fire? (update-in [:counts :fd_pressure_high] schema/inc0))
+                 (cond-> disk-fire? (update-in [:counts :disk_free_low] schema/inc0))
+                 (cond-> steal-fire? (update-in [:counts :cpu_steal_high] schema/inc0))
+                 (cond-> swap-fire? (update-in [:counts :swap_used_high] schema/inc0)))]
      [st' effs])))
 
 (defn build-os-telemetry
@@ -1381,10 +1379,7 @@
 
 (defn- finite-number?
   [v]
-  (and (number? v)
-       (let [d (double v)]
-         #?(:clj (Double/isFinite d)
-            :cljs (js/Number.isFinite d)))))
+  (platform/finite? v))
 
 (defn evaluate-cpu-wall-ratio
   "Pure Wave 37 (`axiom-217/218`) snapshot-encode CPU/wall ratio evaluator.
@@ -1498,7 +1493,7 @@
   (let [st (or state (init-full-node-runtime-metrics {}))]
     (case (:type event)
       :poll-inc
-      (update-in st [:poll-telemetry :poll-count] (fnil inc 0))
+      (update-in st [:poll-telemetry :poll-count] schema/inc0)
 
       :poll-sample
       (update st :poll-telemetry assoc
@@ -1506,7 +1501,7 @@
               :last-heap-used (schema/long0 (:heap-used event)))
 
       :validator-event-error
-      (update st :validator-event-error-count (fnil inc 0))
+      (update st :validator-event-error-count schema/inc0)
 
       :mark-shutting-down
       (assoc st :shutting-down? true)
@@ -1560,8 +1555,8 @@
 
       :ab-dedup-cache-hit
       (-> st
-          (update-in [:ab-dedup-cache :hits] (fnil inc 0))
-          (update :diagnostics update :ab-dedup-cache-hits (fnil inc 0)))
+          (update-in [:ab-dedup-cache :hits] schema/inc0)
+          (update :diagnostics update :ab-dedup-cache-hits schema/inc0))
 
       :ab-dedup-cache-store
       (let [st-b (max 0 (schema/long0 (:st-ab-bytes event)))
@@ -1574,8 +1569,8 @@
                           (assoc :st-ab-bytes st-b
                                  :dc-total-ab-bytes dc-b
                                  :measured-at-ms now-ms)
-                          (update :misses (fnil inc 0)))))
-            (update :diagnostics update :ab-dedup-cache-misses (fnil inc 0))))
+                          (update :misses schema/inc0))))
+            (update :diagnostics update :ab-dedup-cache-misses schema/inc0)))
 
       st)))
 
@@ -1586,8 +1581,8 @@
   ([v {:keys [size-key cid-key media-type-key]
        :or {size-key :size_bytes cid-key :cid media-type-key :media_type}
        :as opts}]
-   (let [raw-bytes? (fn [x] #?(:clj (bytes? x) :cljs (instance? js/Uint8Array x)))
-         raw-len (fn [x] #?(:clj (alength ^bytes x) :cljs (.-length ^js x)))]
+   (let [raw-bytes? platform/bytes-buf?
+         raw-len platform/byte-length]
      (cond
        (raw-bytes? v)
        {size-key (raw-len v)}
@@ -1665,11 +1660,7 @@
   "Returns the exact UTF-8 encoded byte length of string `s` across JVM, Node, and Browser
    (never UTF-16 code-unit count, closing Axiom BIP-028 Phase 1 SMTP flag)."
   [s]
-  (let [s-str (if (nil? s) "" (str s))]
-    #?(:clj (alength (.getBytes s-str java.nio.charset.StandardCharsets/UTF_8))
-       :cljs (if (exists? js/TextEncoder)
-               (.-length (.encode (js/TextEncoder.) s-str))
-               (.-byteLength (.from js/Buffer s-str "utf8"))))))
+  (platform/byte-length (platform/encode-utf8 (if (nil? s) "" (str s)))))
 
 (defn defense-sources-registry-spec
   "BIP-030 §2.1.1 / BIP-028: Canonical 3-question bounded resource-registry spec for
@@ -1810,7 +1801,7 @@
     (case (:type event)
       :acquire-scratch
       (if (:in-flight? st)
-        [(update st :busy-fallbacks (fnil inc 0))
+        [(update st :busy-fallbacks schema/inc0)
          {:acquired? false :generation (:generation st)}
          [{:fx/type :fx/diagnose
            :reason :snapshot-scratch-busy-fallback
@@ -1826,7 +1817,7 @@
           [(assoc st :in-flight? false)
            {:released? true :generation gen}
            []]
-          [(update st :stale-releases (fnil inc 0))
+          [(update st :stale-releases schema/inc0)
            {:released? false :generation (:generation st)}
            [{:fx/type :fx/diagnose
              :reason :stale-scratch-buffer-release
@@ -1870,8 +1861,7 @@
         unattr-pct (when (number? ab)
                      (if (pos? (long ab))
                        (let [raw-pct (* 10000.0 (/ (double unattr-ab) (double (long ab))))]
-                         (/ #?(:clj (double (Math/round raw-pct))
-                               :cljs (js/Math.round raw-pct))
+                         (/ (double (platform/round raw-pct))
                             100.0))
                        0.0))
         unattr-rss (when (and (number? rss) (number? heap-tot) (number? ext))

@@ -209,21 +209,21 @@
           [sta1 _] (peer-rpc/reduce-peer-rpc-server st-aud (assoc base-aud :req-id "r-ok" :req-ts-ms 1000000))
           [_ fxa-rep] (peer-rpc/reduce-peer-rpc-server sta1 (assoc base-aud :req-id "r-ok" :req-ts-ms 1000000))
           [_ fxa-rl] (peer-rpc/reduce-peer-rpc-server sta1 (assoc base-aud :req-id "r-rl" :req-ts-ms 1000000))]
-      (is (and (= :mealy/launch (:op (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-admin :op :mealy/launch})))
-               (= :mealy/chat (:op (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-admin :op "mealy/chat"})))
-               (= :peer-rpc-sender-mismatch (:error (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-stranger :inner-sender pk-admin :op :peer-diag})))
-               (= :peer-rpc-unauthenticated (:error (peer-rpc/authorize-peer-rpc pol {:authenticated-sender nil :op :peer-diag})))
-               (= [true "mealy-ui" "pubkey://abc/index.html"] [(:ok? val-mealy) (get-in val-mealy [:req :app-id]) (get-in val-mealy [:req :app-origin])])
-               (= :peer-rpc-devops-admin-disabled (:error (peer-rpc/authorize-peer-rpc pol-off {:authenticated-sender pk-admin :op :sci-eval})))
-               (= :devops-admin (:sci-tier (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 400})))
-               (= :peer-rpc-grant-expired (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 501})))))
-      (is (= [:execute-peer-rpc :peer-rpc-replay-detected :peer-rpc-stale-timestamp :execute-peer-rpc :peer-rpc-rate-limited]
-             [(:kind (first fx1)) (:reason (first fx2)) (:reason (first fx3)) (:kind (first fx4)) (:reason (first fx5))]))
-      (is (and (not (str/includes? (str (get-in (second fx2) [:record :expr-preview])) "super-secret-xyz"))
-               (= [2 2 1] [(get-in st5 [:diagnostics :allowed]) (get-in st5 [:diagnostics :replayed]) (get-in st5 [:diagnostics :rate-limited])])
-               (= :execute-peer-rpc (:kind (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g1" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 5000)})))))
-               (= :peer-rpc-grant-expired (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g2" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 61000)})))))
-               (= :peer-rpc-op-denied (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt2 {:type :admit-req :req-id "g3" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 6000)})))))))
+      (is (and (and (= :mealy/launch (:op (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-admin :op :mealy/launch})))
+                    (= :mealy/chat (:op (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-admin :op "mealy/chat"})))
+                    (= :peer-rpc-sender-mismatch (:error (peer-rpc/authorize-peer-rpc pol {:authenticated-sender pk-stranger :inner-sender pk-admin :op :peer-diag})))
+                    (= :peer-rpc-unauthenticated (:error (peer-rpc/authorize-peer-rpc pol {:authenticated-sender nil :op :peer-diag})))
+                    (= [true "mealy-ui" "pubkey://abc/index.html"] [(:ok? val-mealy) (get-in val-mealy [:req :app-id]) (get-in val-mealy [:req :app-origin])])
+                    (= :peer-rpc-devops-admin-disabled (:error (peer-rpc/authorize-peer-rpc pol-off {:authenticated-sender pk-admin :op :sci-eval})))
+                    (= :devops-admin (:sci-tier (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 400})))
+                    (= :peer-rpc-grant-expired (:error (peer-rpc/authorize-peer-rpc pol-on {:authenticated-sender pk-admin :op :sci-eval :current-epoch 501}))))
+               (= [:execute-peer-rpc :peer-rpc-replay-detected :peer-rpc-stale-timestamp :execute-peer-rpc :peer-rpc-rate-limited]
+                  [(:kind (first fx1)) (:reason (first fx2)) (:reason (first fx3)) (:kind (first fx4)) (:reason (first fx5))])
+               (and (not (str/includes? (str (get-in (second fx2) [:record :expr-preview])) "super-secret-xyz"))
+                    (= [2 2 1] [(get-in st5 [:diagnostics :allowed]) (get-in st5 [:diagnostics :replayed]) (get-in st5 [:diagnostics :rate-limited])])
+                    (= :execute-peer-rpc (:kind (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g1" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 5000)})))))
+                    (= :peer-rpc-grant-expired (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt1 {:type :admit-req :req-id "g2" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 61000)})))))
+                    (= :peer-rpc-op-denied (:reason (first (second (peer-rpc/reduce-peer-rpc-server gt2 {:type :admit-req :req-id "g3" :authenticated-sender pk-admin :op :sci-eval :now-ms (+ t0 6000)}))))))))
       (doseq [fx [fxa-stale fxa-rep fxa-rl]]
         (let [rec (some #(when (= :audit (:kind %)) (:record %)) fx)]
           (is (= ["https://app.bitecho.org" "diag:read"] [(:app-origin rec) (:capability-scope rec)]))))))
@@ -331,18 +331,18 @@
           b-stale (deliver-envelopes (:state b-no-ttl) (:sk bob) (hub-common/fx-envelopes r-stale) {:now-ms 2000000})
           a-stale (deliver-envelopes (:state r-stale) (:sk alice) (hub-common/fx-envelopes b-stale) {:now-ms 1000010})
           get-rpc-evt #(some (fn [e] (when (= "peer-rpc-response" (get e "event")) e)) (hub-common/fx-stdout-events %))]
-      (is (and (empty? (:inbox (:state b-deny)))
-               (= "peer-rpc-op-denied" (get (get-rpc-evt a-deny) "error"))
-               (= 100 (get-in (get-rpc-evt a1) ["result" :finalized-epoch]))
-               (= 123 (get (get-rpc-evt a2) "result"))
-               (= "sci-eval-forbidden-symbol" (get (get-rpc-evt a3) "error"))
-               (= {:spawned true :agent "demo"} (get (get-rpc-evt a4) "result"))
-               (= "peer-rpc-op-denied" (get (get-rpc-evt a5) "error"))
-               (= 1 (get-in (:state a-unsol) [:diagnostics :peer-rpc-unsolicited-response]))))
-      (is (= ["peer-rpc-grant-expired" "peer-rpc-stale-timestamp"]
-             [(get (get-rpc-evt a-exp) "error") (get (get-rpc-evt a-stale) "error")]))
-      (is (= 1750000900000 (get-in (:state (hub-dispatch/handle-command (:state bob) {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "status" "ttl_ms" 900000} (:sk bob) {:now-ms 1750000000000}))
-                                   [:peer-rpc-state :policy :peers (:pk alice) :expires-at-ms])))))
+      (is (and (and (empty? (:inbox (:state b-deny)))
+                    (= "peer-rpc-op-denied" (get (get-rpc-evt a-deny) "error"))
+                    (= 100 (get-in (get-rpc-evt a1) ["result" :finalized-epoch]))
+                    (= 123 (get (get-rpc-evt a2) "result"))
+                    (= "sci-eval-forbidden-symbol" (get (get-rpc-evt a3) "error"))
+                    (= {:spawned true :agent "demo"} (get (get-rpc-evt a4) "result"))
+                    (= "peer-rpc-op-denied" (get (get-rpc-evt a5) "error"))
+                    (= 1 (get-in (:state a-unsol) [:diagnostics :peer-rpc-unsolicited-response])))
+               (= ["peer-rpc-grant-expired" "peer-rpc-stale-timestamp"]
+                  [(get (get-rpc-evt a-exp) "error") (get (get-rpc-evt a-stale) "error")])
+               (= 1750000900000 (get-in (:state (hub-dispatch/handle-command (:state bob) {"cmd" "rpc-policy" "peer" (:pk alice) "allow" "status" "ttl_ms" 900000} (:sk bob) {:now-ms 1750000000000}))
+                                        [:peer-rpc-state :policy :peers (:pk alice) :expires-at-ms]))))))
 
   (testing "Live E2EE DevOps replay invokes host executor 1x total with secret redaction + CLI/flag/statusz parity"
     (let [{:keys [session-id alice bob]} (establish-e2ee-session (env2-h/make-peer-node 51 200) (env2-h/make-peer-node 52 200))
@@ -360,20 +360,20 @@
           a2 (deliver-envelopes (:state r2) (:sk alice) (hub-common/fx-envelopes b2))
           res2 (some #(when (= "peer-rpc-response" (get % "event")) %) (hub-common/fx-stdout-events a2))
           spec (get (into {} (map (juxt :flag identity)) flags/flag-registry) "--enable-peer-devops-admin")]
-      (is (and (= 1 @exec-count)
-               (nil? (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (hub-common/fx-stdout-events b2)))
-               (some? (some #(when (= "peer-rpc-devops-cached-replay" (get % "event")) %) (hub-common/fx-stdout-events b2)))
-               (= "restarted" (get-in res2 ["result" :status]))
-               (not (str/includes? (str (get-in res2 ["result" :output])) "TOPSECRET123"))
-               (= ["rpc" "nexus" "status"] (mapv #(get (:cmd-map (cli/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status"])) %) ["cmd" "peer" "op"]))
-               (= ["repl" "(repl/epoch)"] (mapv #(get (:cmd-map (cli/parse-cli-command ["repl" "--session-id" "s-1" "--expr" "(repl/epoch)"])) %) ["cmd" "expr"]))))
-      (is (= [false true] [(boolean (:enable-peer-devops-admin? (args/parse-light-node-args ["serve"] {})))
-                           (boolean (:enable-peer-devops-admin? (args/parse-light-node-args ["serve" "--enable-peer-devops-admin"] {})))]))
-      (is (= [:enable-peer-devops-admin? false true true :enforcing]
-             [(:config-key spec) (:default spec) (:security-relevant? spec) (:wired? spec) (:status spec)]))
-      (is (= [false true]
-             [(get-in (server-shared/build-full-node-statusz-payload {:cfg (server-shared/parse-window1-pqc-cli-flags [])}) [:security_flags "peer_devops_admin_enabled"])
-              (get-in (server-shared/build-full-node-statusz-payload {:cfg (server-shared/parse-window1-pqc-cli-flags ["--enable-peer-devops-admin"])}) [:security_flags "peer_devops_admin_enabled"])])))))
+      (is (and (and (= 1 @exec-count)
+                    (nil? (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (hub-common/fx-stdout-events b2)))
+                    (some? (some #(when (= "peer-rpc-devops-cached-replay" (get % "event")) %) (hub-common/fx-stdout-events b2)))
+                    (= "restarted" (get-in res2 ["result" :status]))
+                    (not (str/includes? (str (get-in res2 ["result" :output])) "TOPSECRET123"))
+                    (= ["rpc" "nexus" "status"] (mapv #(get (:cmd-map (cli/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status"])) %) ["cmd" "peer" "op"]))
+                    (= ["repl" "(repl/epoch)"] (mapv #(get (:cmd-map (cli/parse-cli-command ["repl" "--session-id" "s-1" "--expr" "(repl/epoch)"])) %) ["cmd" "expr"])))
+               (= [false true] [(boolean (:enable-peer-devops-admin? (args/parse-light-node-args ["serve"] {})))
+                                (boolean (:enable-peer-devops-admin? (args/parse-light-node-args ["serve" "--enable-peer-devops-admin"] {})))])
+               (= [:enable-peer-devops-admin? false true true :enforcing]
+                  [(:config-key spec) (:default spec) (:security-relevant? spec) (:wired? spec) (:status spec)])
+               (= [false true]
+                  [(get-in (server-shared/build-full-node-statusz-payload {:cfg (server-shared/parse-window1-pqc-cli-flags [])}) [:security_flags "peer_devops_admin_enabled"])
+                   (get-in (server-shared/build-full-node-statusz-payload {:cfg (server-shared/parse-window1-pqc-cli-flags ["--enable-peer-devops-admin"])}) [:security_flags "peer_devops_admin_enabled"])]))))))
 
 ;; =============================================================================
 ;; 4. Gate HH-4a / HH-4b PQC Rotation, Grant-v1, Session Forwarding & Subprocess
@@ -433,9 +433,9 @@
                (false? (:ok? (peer-rpc/authorize-peer-rpc pol-req (assoc ctx :grant g03 :current-epoch 101))))
                (false? (:ok? (peer-rpc/authorize-peer-rpc (assoc-in pol-req [:peers (:principal-id other-03)] {:allow #{:devops/service-status}}) (assoc ctx :authenticated-sender (:principal-id other-03) :grant g03))))))
       (let [stdout-of (fn [[_ fx]] (keep #(when (and (= :fx/emit (:fx/type %)) (= :stdout (:channel %))) (:event %)) fx))]
-        (is (some #(= "peer-rpc-exec-request" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session base-st "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub}))))
-        (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-uri "bitecho://wrong-net") "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub}))))
-        (is (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-genesis-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd") "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub})))))
+        (is (and (some #(= "peer-rpc-exec-request" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session base-st "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub})))
+                 (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-uri "bitecho://wrong-net") "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub})))
+                 (some #(= "peer-rpc-denied" (get % "event")) (stdout-of (hub-ops/handle-peer-rpc-frame-in-session (assoc base-st :network-genesis-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd") "sess-1" (:principal-id caller-03) 1 frame nil nil {:now-ms 1000000} {:send-fn send-stub}))))))
       (doseq [[rid k] [["req-w1-1" "grant"] ["req-w1-2" "grant_v1"]]]
         (hub-ops/exec-peer-rpc-send {:sessions {"sess-w1" {:state "open" :peer pk-peer2}}} {"session_id" "sess-w1" "op" "devops/service-status" "now_ms" 1000000 "req_id" rid k dummy-grant} nil send-opts))
       (is (= [dummy-grant dummy-grant] (mapv #(:grant (peer-rpc/decode-peer-rpc-v2-bytes (fressian/hex->bytes %))) @captured)))))
@@ -447,9 +447,9 @@
              t0 (System/currentTimeMillis)
              r-gc (light-node/run-bounded-devops-process! {:bin "/bin/sh" :argv ["-c" "echo parent-done; (sleep 5) &"] :timeout-ms 5000 :max-bytes 4096})
              elapsed (- (System/currentTimeMillis) t0)]
-         (is (and (true? (:ok? r-big)) (= 4096 (count (:output r-big)))))
-         (is (and (true? (:ok? r-env)) (str/includes? (:output r-env) "PATH=") (not (str/includes? (:output r-env) "BITECHO_"))))
-         (is (and (true? (:ok? r-gc)) (< elapsed 4000) (str/includes? (str (:output r-gc)) "parent-done")))))))
+         (is (and (and (true? (:ok? r-big)) (= 4096 (count (:output r-big))))
+                  (and (true? (:ok? r-env)) (str/includes? (:output r-env) "PATH=") (not (str/includes? (:output r-env) "BITECHO_")))
+                  (and (true? (:ok? r-gc)) (< elapsed 4000) (str/includes? (str (:output r-gc)) "parent-done"))))))))
 
 (defspec ^{:fast true
            :doc "BIP-073 §4.5: devops-idempotency-cache-key normalizes peer (or :global), op, and trims idempotency-key."}

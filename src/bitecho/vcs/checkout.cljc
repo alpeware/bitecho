@@ -5,6 +5,7 @@
    `BIP-052 §2.3.1` Datalog lifecycle entity projector (`0` atoms, Rule 2)."
   (:require [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]))
 
@@ -254,18 +255,14 @@
 (defn- parse-safe-pos-long-str
   [s]
   (when (and (string? s) (re-matches #"[0-9]{1,16}" s))
-    (let [n #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
-               :cljs (let [v (js/Number s)]
-                       (when (and (js/Number.isSafeInteger v) (pos? v)) v)))]
-      (when (safe-pos-int? n) n))))
+    (let [n (platform/parse-long s 10)]
+      (when (and (some? n) (platform/safe-int? n) (safe-pos-int? n)) n))))
 
 (defn- parse-safe-nat-long-str
   [s]
   (when (and (string? s) (re-matches #"[0-9]{1,16}" s))
-    (let [n #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
-               :cljs (let [v (js/Number s)]
-                       (when (and (js/Number.isSafeInteger v) (>= v 0)) v)))]
-      (when (vcs-nat-int? n) n))))
+    (let [n (platform/parse-long s 10)]
+      (when (and (some? n) (platform/safe-int? n) (vcs-nat-int? n)) n))))
 
 (defn- normalize-vcs-opt-path
   [raw-path]
@@ -290,10 +287,8 @@
   ([raw-bytes opts]
    (if-not raw-bytes
      {:ok? false :error :vcs-invalid-tree-blob}
-     (let [tree (or (try
-                      (let [m (fressian/read-edn-bounded (fressian/bytes->utf8 raw-bytes))]
-                        (when (map? m) m))
-                      (catch #?(:clj Exception :cljs :default) _ nil))
+     (let [tree (or (platform/safe-try #(let [m (fressian/read-edn-bounded (fressian/bytes->utf8 raw-bytes))]
+                                          (when (map? m) m)))
                     (let [m (:value (fressian/decode-wire-bounded raw-bytes :large))]
                       (when (map? m) m)))]
        (if-not (map? tree)

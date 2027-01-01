@@ -4,7 +4,6 @@
   (:require [bitecho.config :as config]
             [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.fressian :as fressian]
-            [bitecho.hub.federation :as hub-fed]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -15,7 +14,7 @@
 (defn format-bootstrap-txt
   "Renders a validated bootstrap descriptor map into canonical bootstrap.txt string format."
   [desc]
-  (hub-fed/format-bootstrap-txt-pure desc))
+  (boot-codec/format-bootstrap-txt-pure desc))
 
 (defn parse-bootstrap-descriptor
   "Auto-detects EDN, `bitecho-bootstrap-v1:<base64-edn>`, or canonical text format

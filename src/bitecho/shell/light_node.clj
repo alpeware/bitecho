@@ -325,7 +325,7 @@
                              (when (.exists f) (.length f)))
                            (catch Exception _ nil))
           host-free (try (.getUsableSpace (io/file state-dir)) (catch Exception _ nil))]
-      (assoc (ln-shared/build-base-storage-telemetry
+      (assoc (light-rt/build-base-storage-telemetry
               tm
               {:disk-idx-bytes disk-idx-bytes
                :host-free-bytes (when (integer? host-free) host-free)
@@ -341,15 +341,15 @@
 (defn jvm-http-rpc-sender!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: JVM HTTP sender for signed binary Fressian
    storage RPC envelopes to `POST /relay/v1/send`, decoding via shared
-   `ln-shared/decode-http-rpc-response`."
+   `light-rt/decode-http-rpc-response`."
   [relay-endpoint ^bytes wire-bytes _rpc-req on-done]
   (on-done
    (try
      (let [resp (jvm-shell/http-send! {:client (default-http11-client) :url relay-endpoint :method :post :timeout-ms 30000
                                        :headers {"Content-Type" "application/octet-stream"} :body wire-bytes})]
-       (ln-shared/decode-http-rpc-response {:status (.statusCode resp) :body-map (jvm-parse-json-safe (.body resp))}))
+       (light-rt/decode-http-rpc-response {:status (.statusCode resp) :body-map (jvm-parse-json-safe (.body resp))}))
      (catch Exception e
-       (ln-shared/decode-http-rpc-response {:error (.getMessage e)})))))
+       (light-rt/decode-http-rpc-response {:error (.getMessage e)})))))
 
 (defn- synced-epoch-from-state
   "Returns positive synced consensus epoch from a light-node state map or atom, else nil."
@@ -1468,7 +1468,7 @@
       (Thread/interrupted)
       (let [res (try (deref connected? (schema/long0 (:timeout-ms opts) 8000) :timeout)
                      (catch InterruptedException _ :connect-failed))]
-        (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!)))))
+        (light-rt/dial-single-node-outcome res client-node channel-id send-fn api/close!)))))
 
 (def connect-validators!
   "Establishes WebRTC DataChannel connections to validators in bootstrap-descriptor,
@@ -1492,7 +1492,7 @@
                                    (:ok? classified))))))
       :validate-node-fingerprints ln-shared/validate-node-fingerprints
       :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
-      :ordered-validator-candidates ln-shared/ordered-validator-candidates
+      :ordered-validator-candidates light-rt/ordered-validator-candidates
       :jvm-dial-single-node! (fn [id node o on-res] (on-res (jvm-dial-single-node! id node o)))}
      clojure.core/identity)))
 
@@ -1534,7 +1534,7 @@
      cmd-file-path offset
      {:exists? #(.exists (io/file %))
       :file-size #(.length (io/file %))
-      :parse-chunk ln-shared/parse-cmd-file-chunk
+      :parse-chunk light-rt/parse-cmd-file-chunk
       :read-chunk! (fn [p safe-off rem]
                      (with-open [raf (RandomAccessFile. (io/file p) "r")]
                        (.seek raf (long safe-off))
@@ -1964,7 +1964,7 @@
 
 (def ^:private jvm-maybe-write-artifact-out-file!
   (fn [verb cmd-map resp state-atom]
-    (cli/maybe-write-artifact-out-file! verb cmd-map resp state-atom jvm-artifact-io)))
+    (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom jvm-artifact-io)))
 
 (defn- jvm-upload-blob-with-retry!
   ([client base-url ^bytes raw-bytes content-type expected-cid max-retries]
@@ -2206,7 +2206,7 @@
   "BIP-052 Phase A JVM light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
   [cmd-map state-atom identity state-file relay-url]
   (let [p (promise)]
-    (light-rt/execute-vcs-async!
+    (ln-shared/execute-vcs-async!
      cmd-map state-atom identity state-file relay-url
      (make-jvm-vcs-io state-file state-atom identity)
      #(deliver p %))
@@ -2850,7 +2850,7 @@
                    {:apply-conn-event! apply-conn-event!
                     :floor-file-path #(.getPath (io/file % "transport-floor.edn"))
                     :file-exists? #(.exists (io/file %)) :read-utf8! slurp})
-                devops-reply-fn! (light-rt/make-serve-rpc-reply-fn
+                devops-reply-fn! (ln-shared/make-serve-rpc-reply-fn
                                   {:state-atom state-atom :conn-atom conn-atom :identity identity :state-file state-file :opts opts
                                    :handle-cmd-fn hub-dispatch/handle-command :build-cmd-opts-fn ln-shared/build-cmd-opts
                                    :step-atom-pair! driver/swap-transition! :send-routed! ln-shared/send-routed-envelopes!

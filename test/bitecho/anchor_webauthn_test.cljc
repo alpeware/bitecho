@@ -62,9 +62,9 @@
       (is (= ["split" words] (bech32m/decode expected))))
 
     ;; BIP-0350 invalid strings: length limits (8..90) and mixed case
-    (is (nil? (bech32m/decode "ech1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")))
-    (is (nil? (bech32m/decode "ech1q")))
-    (is (nil? (bech32m/decode "Abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx")))))
+    (is (and (nil? (bech32m/decode "ech1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"))
+             (nil? (bech32m/decode "ech1q"))
+             (nil? (bech32m/decode "Abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx"))))))
 
 (defspec ^{:doc "Property: Bech32m address encoding and decoding roundtrips arbitrary byte sequences within BIP-0350 90-char limit."}
   prop-bech32m-roundtrip 50
@@ -110,10 +110,10 @@
                (= addr-raw addr-spki-bytes)
                (= addr-raw addr-spki-hex)))
       (let [dec (bech32m/bech32m->pubkey addr-raw)]
-        (is (= "ech" (:hrp dec)))
-        (is (= spki-hex (:spki-hex dec)))
-        (is (= (mapv #(bit-and (int %) 0xff) raw-pub)
-               (mapv #(bit-and (int %) 0xff) (:bytes dec))))))))
+        (is (and (= "ech" (:hrp dec))
+                 (= spki-hex (:spki-hex dec))
+                 (= (mapv #(bit-and (int %) 0xff) raw-pub)
+                    (mapv #(bit-and (int %) 0xff) (:bytes dec)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; CBOR (RFC 8949) Tests
@@ -164,9 +164,9 @@
 (deftest test-fido-mds-unverified-evaluations
   (testing "AAGUID lookup and strength evaluation strictly returns UNVERIFIED per Standing Constraint 6"
     (let [meta (fido/lookup-aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a")]
-      (is (= "Yubico" (:vendor meta)))
-      (is (= :cross-platform-hardware (:authenticator-type meta)))
-      (is (contains? (set (:key-protection meta)) :secure-element)))
+      (is (and (= "Yubico" (:vendor meta))
+               (= :cross-platform-hardware (:authenticator-type meta))
+               (contains? (set (:key-protection meta)) :secure-element))))
 
     (let [eval-result (fido/evaluate-authenticator-strength {:aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
                                                              :up? true :uv? true})]
@@ -183,9 +183,9 @@
           sig "dummy-signature"
           jwt (str header "." payload "." sig)
           parsed (fido/parse-mds-jwt-unverified jwt)]
-      (is (= "UNVERIFIED" (:verification-status parsed)))
-      (is (= "UNVERIFIED" (:label parsed)))
-      (is (= 12345 (get-in parsed [:payload :nonce]))))))
+      (is (and (= "UNVERIFIED" (:verification-status parsed))
+               (= "UNVERIFIED" (:label parsed))
+               (= 12345 (get-in parsed [:payload :nonce])))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Discoverable Credential Seed Recovery & Cold-Certifies-Hot DAC Tests
@@ -229,9 +229,9 @@
           backup-seed (crypto/random-bytes 32)
           with-backup (webauthn/register-backup-key primary-state {:backup-seed backup-seed})
           recovered (webauthn/recover-from-backup-key backup-seed)]
-      (is (some? (get-in with-backup [:backup-key :public-hex])))
-      (is (= :parked (get-in with-backup [:backup-key :yubico-enrollment])))
-      (is (some? (:public-key recovered)))))
+      (is (and (some? (get-in with-backup [:backup-key :public-hex]))
+               (= :parked (get-in with-backup [:backup-key :yubico-enrollment]))
+               (some? (:public-key recovered))))))
 
   (testing "Non-extractable WebCrypto key specification and warning"
     (let [spec (webauthn/generate-non-extractable-keypair-spec)]
@@ -246,9 +246,9 @@
                        :cljs (.-buffer (js/Uint8Array. seed-bytes)))
           rec-direct (webauthn/recover-seed-from-assertion {:user-handle seed-bytes})
           rec-buf (webauthn/recover-seed-from-assertion {:user-handle buf-input})]
-      (is (some? rec-buf))
-      (is (= (:public-hex rec-direct) (:public-hex rec-buf)))
-      (is (= (:address rec-direct) (:address rec-buf))))))
+      (is (and (some? rec-buf)
+               (= (:public-hex rec-direct) (:public-hex rec-buf))
+               (= (:address rec-direct) (:address rec-buf)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Human Anchor End-to-End Workflow Tests (Milestone 11A)

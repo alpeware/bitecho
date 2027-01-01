@@ -179,7 +179,7 @@
          inbox-broadcast (count inbox-broadcast-items)
          inbox-by-subnet (reduce (fn [acc m]
                                    (if-let [sub (or (:subnet-id m) (:subnet m) (get m "subnet-id") (get m "subnet_id"))]
-                                     (update acc (str sub) (fnil inc 0))
+                                     (update acc (str sub) schema/inc0)
                                      acc))
                                  {}
                                  inbox-broadcast-items)
@@ -692,7 +692,7 @@
                        (try
                          {:ok? true :q (fressian/read-edn-bounded raw-q)}
                          (catch #?(:clj Exception :cljs :default) e
-                           {:ok? false :detail #?(:clj (.getMessage e) :cljs (.-message e))}))
+                           {:ok? false :detail (schema/err-msg e)}))
                        {:ok? true :q raw-q})]
           (if-not (:ok? parsed)
             (common/hub-ok (common/bump-diag state :invalid-datalog-query)
@@ -709,7 +709,7 @@
                                        {:ri (:read-index state)
                                         :res {:ok? false
                                               :error :datalog-query-failed
-                                              :detail #?(:clj (.getMessage e) :cljs (.-message e))}}))
+                                              :detail (schema/err-msg e)}}))
                   st-with-ri (core-record/attach-read-index state ri)
                   qres res]
               (if (:ok? qres)

@@ -818,7 +818,7 @@
                     (assoc-in [:channel-hwm ch-id] new-hwm)
                     (assoc :seen-nullifiers-by-epoch
                            (if (str/blank? nonce) pruned (assoc pruned cur-ep ep-seen)))
-                    (update-in [:voucher-stats :charged] (fnil inc 0)))]
+                    (update-in [:voucher-stats :charged] schema/inc0))]
         [st' {:ok? true
               :dac-id ch-id
               :epoch cur-ep
@@ -855,14 +855,14 @@
     (-> st
         (assoc :seen-nullifiers-by-epoch (assoc pruned ep ep-seen))
         (assoc-in [:channel-hwm channel-id] new-hwm)
-        (update-in [:voucher-stats :charged] (fnil inc 0)))))
+        (update-in [:voucher-stats :charged] schema/inc0))))
 
 (defn record-voucher-stat
   "Increments a voucher rejection/stat counter in `:voucher-stats` and optionally updates
    pruned `:seen-nullifiers-by-epoch`."
   [state stat-key pruned-buckets]
   (let [st (if (map? state) state (init-pipeline-state))]
-    (cond-> (if stat-key (update-in st [:voucher-stats stat-key] (fnil inc 0)) st)
+    (cond-> (if stat-key (update-in st [:voucher-stats stat-key] schema/inc0) st)
       pruned-buckets (assoc :seen-nullifiers-by-epoch pruned-buckets))))
 
 (defn- release-lease-and-bucket
@@ -891,7 +891,7 @@
     (reduce (fn [[st fx] [lid lease]]
               (let [paid? (not= :free (:settlement-mode lease))
                     s' (release-lease-and-bucket st lid)]
-                [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
+                [(if paid? (update s' :wal-record-count schema/inc0) s')
                  (cond-> (conj fx (fx/diag-fx :rpc-reserve-released :info {:lease-id lid :service-id sid :reason reason}))
                    paid? (conj (release-wal-fx lid reason t)))]))
             [state []]
@@ -1066,7 +1066,7 @@
              (cond
                (some? committed-hit)
                (if (= (:payload-sha256 committed-hit) payload-sha)
-                 [(update state :replay-hits-count (fnil inc 0))
+                 [(update state :replay-hits-count schema/inc0)
                   [(fx/diag-fx :rpc-idempotent-replay-hit :info {:sender sender :service-id sid :op op :req-id req-id})
                    {:fx/type :fx/send :idempotent-replay? true :sender sender :service-id sid :op op :req-id req-id
                     :result (:response committed-hit) :settlement-receipt (:receipt committed-hit)}]]
@@ -1346,7 +1346,7 @@
         (if (true? ok?)
           [(-> state
                (assoc-in [:active-leases lease-id :phase] :executing)
-               (update :wal-record-count (fnil inc 0)))
+               (update :wal-record-count schema/inc0))
            [(merge {:fx/type :fx/host :op :spawn :action :execute-service :free? false :lease-id lease-id}
                    (select-keys lease [:executor-id :lease-generation :service-generation
                                        :sender :service-id :op :req-id :payload :payload-sha256]))
@@ -1364,7 +1364,7 @@
             [(-> (release-lease-and-bucket state lease-id)
                  (update-in [:channel-hwm channel-id] merge-commit-hwm staged)
                  (record-committed-receipt (:idemp-key lease) commit-entry)
-                 (update :wal-record-count (fnil inc 0)))
+                 (update :wal-record-count schema/inc0))
              [(rpc-send-fx lease {:ok? true :result result :settlement-receipt signed-rcpt})]])
           ;; Commit WAL failure: RAM :committed-receipts & :channel-hwm stay 100% UNMUTATED!
           (wal-fail)))
@@ -1407,7 +1407,7 @@
             paid? (not= :free (:settlement-mode lease))
             fx (cond-> [(fx/diag-fx :rpc-late-commit-dropped {:lease-id lease-id :reason :expired})]
                  paid? (conj (release-wal-fx lease-id :expired t)))]
-        [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
+        [(if paid? (update st' :wal-record-count schema/inc0) st') fx])
 
       ;; Transient failure -> NEVER cache in idempotency ring (`H4`)!
       (not (true? ok?))
@@ -1417,7 +1417,7 @@
             fx (cond-> [(fx/diag-fx :rpc-reserve-released {:lease-id lease-id :error err})
                         (rpc-send-fx lease {:ok? false :error err})]
                  paid? (conj (release-wal-fx lease-id err t)))]
-        [(if paid? (update st' :wal-record-count (fnil inc 0)) st') fx])
+        [(if paid? (update st' :wal-record-count schema/inc0) st') fx])
 
       ;; Free service success
       (= :free (:settlement-mode lease))
@@ -1438,7 +1438,7 @@
       (let [transient-signer (or provider-sign-fn provider-privkey)]
         (if (nil? transient-signer)
           [(-> (release-lease-and-bucket state lease-id)
-               (update :wal-record-count (fnil inc 0)))
+               (update :wal-record-count schema/inc0))
            [(release-wal-fx lease-id :rpc-missing-provider-key t)
             (fx/diag-fx :rpc-missing-provider-key {:lease-id lease-id :service-id (:service-id lease)})
             (rpc-send-fx lease {:ok? false :error :rpc-missing-provider-key})]]
@@ -1513,7 +1513,7 @@
                   (let [smode (:settlement-mode lease)
                         paid? (and (not= :free smode) (not= :storage smode))
                         s' (release-lease-and-bucket st lid)]
-                    [(if paid? (update s' :wal-record-count (fnil inc 0)) s')
+                    [(if paid? (update s' :wal-record-count schema/inc0) s')
                      (cond-> (conj fx (fx/diag-fx :rpc-reserve-expired {:lease-id lid :service-id (:service-id lease)}))
                        paid? (conj (release-wal-fx lid :expired t)))]))
                 [state []]
@@ -1527,7 +1527,7 @@
                                 (> cur-ep (+ dl rwin)))
                          [(-> st
                               (assoc-in [:committed-receipts idemp-k :pinned-unclaimed-escrow?] false)
-                              (update :wal-record-count (fnil inc 0)))
+                              (update :wal-record-count schema/inc0))
                           (conj fx
                                 {:fx/type :fx/persist
                                  :op :barrier
@@ -1620,24 +1620,24 @@
                             :reserve
                             (let [lease (assoc (:lease rec) :phase :executing)]
                               (-> st
-                                  (update :lease-seq (fnil inc 0))
+                                  (update :lease-seq schema/inc0)
                                   (assoc-in [:active-leases (:lease-id lease)] lease)
                                   (assoc-in [:active-by-idemp (:idemp-key lease)] (:lease-id lease))
-                                  (update :wal-record-count (fnil inc 0))))
+                                  (update :wal-record-count schema/inc0)))
 
                             :commit
                             (-> (release-lease-and-bucket st (:lease-id rec))
                                 (update-in [:channel-hwm (:channel-id rec)] merge-commit-hwm rec)
                                 (record-committed-receipt (:idemp-key rec) (:entry rec))
-                                (update :wal-record-count (fnil inc 0)))
+                                (update :wal-record-count schema/inc0))
 
                             :release
                             (-> (release-lease-and-bucket st (:lease-id rec))
-                                (update :wal-record-count (fnil inc 0)))
+                                (update :wal-record-count schema/inc0))
 
                             :escrow-settled
                             (let [ik (:idemp-key rec)]
-                              (cond-> (update st :wal-record-count (fnil inc 0))
+                              (cond-> (update st :wal-record-count schema/inc0)
                                 (contains? (:committed-receipts st) ik)
                                 (assoc-in [:committed-receipts ik :pinned-unclaimed-escrow?] false)))
 
@@ -1645,5 +1645,5 @@
                             (-> st
                                 (assoc :generation (max (long (:generation st)) (long (:generation rec))))
                                 (assoc :lease-seq (max (long (:lease-seq st)) (long (:lease-seq rec))))
-                                (update :wal-record-count (fnil inc 0))))]
+                                (update :wal-record-count schema/inc0)))]
                   (recur (inc idx) st' diags))))))))))

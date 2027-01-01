@@ -17,6 +17,7 @@
             [bitecho.observability.core :as obs]
             [bitecho.physics.storage :as storage]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [fressian.core :as fcore])
   #?(:clj (:import [java.util HexFormat])))
@@ -85,26 +86,22 @@
 
 (def ^:private merkle-branch-prefix-bytes
   "Exact `0x01 || fressian([\"bitecho-merkle-branch-v1\" <str64> <str64>])` constant header before arg 1."
-  (let [hdr [0x01 0xe7 0xe3 0x18
-             0x62 0x69 0x74 0x65 0x63 0x68 0x6f 0x2d
-             0x6d 0x65 0x72 0x6b 0x6c 0x65 0x2d
-             0x62 0x72 0x61 0x6e 0x63 0x68 0x2d
-             0x76 0x31
-             0xe3 0x50 0x40]]
-    #?(:clj (byte-array (map unchecked-byte hdr))
-       :cljs (js/Uint8Array. (clj->js hdr)))))
+  (platform/bytes-from [0x01 0xe7 0xe3 0x18
+                        0x62 0x69 0x74 0x65 0x63 0x68 0x6f 0x2d
+                        0x6d 0x65 0x72 0x6b 0x6c 0x65 0x2d
+                        0x62 0x72 0x61 0x6e 0x63 0x68 0x2d
+                        0x76 0x31
+                        0xe3 0x50 0x40]))
 
 (def ^:private merkle-branch-mid-bytes
-  (let [mid [0xe3 0x50 0x40]]
-    #?(:clj (byte-array (map unchecked-byte mid))
-       :cljs (js/Uint8Array. (clj->js mid)))))
+  (platform/bytes-from [0xe3 0x50 0x40]))
 
 (defn fast-merkle-branch-hash
   "Computes exact `data/merkle-branch-hash` (`0x01 || fressian([\"bitecho-merkle-branch-v1\" l r])`)
    for valid 64-hex lowercase child hashes without Fressian writer allocation overhead."
   [left-hash right-hash]
   (if (and (ascii-lower-cid64? left-hash) (ascii-lower-cid64? right-hash))
-    (let [buf #?(:clj (byte-array 162) :cljs (js/Uint8Array. 162))]
+    (let [buf (platform/make-bytes 162)]
       #?(:clj (do (System/arraycopy ^bytes merkle-branch-prefix-bytes 0 buf 0 31)
                   (loop [i 0]
                     (when (< i 64)
@@ -301,16 +298,7 @@
   (let [canon (data/canonical-pointer-map ptr)
         sig (when-let [s (:pointer/sig ptr)] (schema/lower-trim (str s)))
         enc (fressian/encode-canonical ["bitecho-merkle-leaf-v1" canon sig])
-        prefixed #?(:clj (let [n (alength ^bytes enc)
-                               out (byte-array (inc n))]
-                           (aset-byte out 0 (byte 0))
-                           (System/arraycopy ^bytes enc 0 out 1 n)
-                           out)
-                    :cljs (let [n (.-length enc)
-                                out (js/Uint8Array. (inc n))]
-                            (aset out 0 0)
-                            (.set out enc 1)
-                            out))]
+        prefixed (platform/byte-concat (platform/bytes-from [0]) enc)]
     (fast-sha256-hex prefixed)))
 
 (defn- verify-cached-merkle-inclusion
@@ -590,7 +578,7 @@
                                                                         0))})
 
                                     :reconcile-failed
-                                    (update-in state [:diagnostics :archival-entitlement-receipt-missing] (fnil inc 0))
+                                    (update-in state [:diagnostics :archival-entitlement-receipt-missing] schema/inc0)
 
                                     state)]
                       {:state next-st :effects next-effs})))
@@ -722,7 +710,7 @@
     (integer? x) (long (max 0 (min max-safe-telemetry-int (long x))))
     (number? x)
     (let [d (double x)]
-      (if #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+      (if (platform/finite? d)
         (long (max 0 (min max-safe-telemetry-int (long d))))
         default))
     :else default))
@@ -734,7 +722,7 @@
       (integer? x) (safe-nonneg-long x nil)
       (number? x)
       (let [d (double x)]
-        (when #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+        (when (platform/finite? d)
           (long (max 0 (min max-safe-telemetry-int (long d))))))
       :else nil)))
 
@@ -742,7 +730,7 @@
   [x]
   (when (number? x)
     (let [d (double x)]
-      (when (and #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+      (when (and (platform/finite? d)
                  (>= d 0.0))
         d))))
 
@@ -760,10 +748,8 @@
   (when (string? x)
     (let [s (str/trim x)]
       (when (re-matches #"\d{4}-\d{2}-\d{2}" s)
-        (let [mo (long #?(:clj (Long/parseLong (subs s 5 7))
-                          :cljs (js/parseInt (subs s 5 7) 10)))
-              dy (long #?(:clj (Long/parseLong (subs s 8 10))
-                          :cljs (js/parseInt (subs s 8 10) 10)))]
+        (let [mo (long (platform/parse-long (subs s 5 7) 10))
+              dy (long (platform/parse-long (subs s 8 10) 10))]
           (when (and (<= 1 mo 12) (<= 1 dy 31))
             s))))))
 

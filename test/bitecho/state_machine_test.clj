@@ -318,9 +318,9 @@
                                       :rng (java.util.Random. 42)
                                       :burn 150})
           new-state (:state res)]
-      (is (= 850 (:balance (get-in new-state [:ledger sender-pub]))))
-      (is (= 150 (get-in new-state [:epoch-burns 0])))
-      (is (seq (:commands res)))))
+      (is (and (= 850 (:balance (get-in new-state [:ledger sender-pub])))
+               (= 150 (get-in new-state [:epoch-burns 0]))
+               (seq (:commands res))))))
 
   (testing "Broadcast event with :signaling-burn true deducts min-signaling-burn"
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
@@ -334,9 +334,9 @@
                                       :rng (java.util.Random. 42)
                                       :signaling-burn true})
           new-state (:state res)]
-      (is (= 900 (:balance (get-in new-state [:ledger sender-pub]))))
-      (is (= 100 (get-in new-state [:epoch-burns 0])))
-      (is (seq (:commands res)))))
+      (is (and (= 900 (:balance (get-in new-state [:ledger sender-pub])))
+               (= 100 (get-in new-state [:epoch-burns 0]))
+               (seq (:commands res))))))
 
   (testing "Broadcast event rejects when sender balance is insufficient for requested burn"
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
@@ -372,9 +372,9 @@
                                       :payload (.getBytes "hello" "UTF-8")
                                       :rng (java.util.Random. 42)})
           new-state (:state res)]
-      (is (= 900 (:balance (get-in new-state [:ledger sender-pub]))))
-      (is (= 100 (get-in new-state [:epoch-burns 0])))
-      (is (seq (:commands res)))))
+      (is (and (= 900 (:balance (get-in new-state [:ledger sender-pub])))
+               (= 100 (get-in new-state [:epoch-burns 0]))
+               (seq (:commands res))))))
 
   (testing "Broadcast event with :burn false or < min-signaling-burn is dropped"
     (let [peer {:ip "127.0.0.1" :port 8000 :pubkey (byte-array 32) :hash "peer-a"}
@@ -472,9 +472,9 @@
               self-state (assoc (sm/init-state [peer] sender-pub self-cfg) :epoch 0)
               inbound-res (sm/handle-event self-state {:type :receive-gossip :message msg :rng (java.util.Random. 42)})
               new-state (:state inbound-res)]
-          (is (= 1000 (:balance (get-in new-state [:ledger sender-pub]))))
-          (is (nil? (get-in new-state [:epoch-burns 0])))
-          (is (contains? (:contagion-known-ids new-state) (:message-id msg))))))))
+          (is (and (= 1000 (:balance (get-in new-state [:ledger sender-pub])))
+                   (nil? (get-in new-state [:epoch-burns 0]))
+                   (contains? (:contagion-known-ids new-state) (:message-id msg)))))))))
 
 (defspec ^{:doc "Property: Inbound gossip enforces burn deduction and conservation for funded senders, and drops underfunded, unseeded, or tampered gossip"}
   prop-inbound-gossip-burn-enforcement 50
@@ -769,9 +769,9 @@
           state (sm/init-state [] "my-node" cfg)
           res (sm/handle-event state {:type :tick :rng (java.util.Random. 42)})
           new-state (:state res)]
-      (is (= 7500 (:balance (get-in new-state [:ledger custody-pub]))))
-      (is (= 2500 (:balance (get-in new-state [:ledger "grantee-x"]))))
-      (is (= 0 (:total-minted new-state)))))
+      (is (and (= 7500 (:balance (get-in new-state [:ledger custody-pub])))
+               (= 2500 (:balance (get-in new-state [:ledger "grantee-x"])))
+               (= 0 (:total-minted new-state))))))
 
   (testing "handle-tick executes bootstrap sunset burn when reaching bootstrap-sunset-epoch"
     (let [custody-pub "sunset-custody-pub"
@@ -782,9 +782,9 @@
           state (assoc (sm/init-state [] "my-node" cfg) :epoch 2)
           res (sm/handle-event state {:type :tick :rng (java.util.Random. 42)})
           new-state (:state res)]
-      (is (= 3 (:epoch new-state)))
-      (is (= 0 (:balance (get-in new-state [:ledger custody-pub]))))
-      (is (= 0 (:total-minted new-state))))))
+      (is (and (= 3 (:epoch new-state))
+               (= 0 (:balance (get-in new-state [:ledger custody-pub])))
+               (= 0 (:total-minted new-state)))))))
 
 (defspec ^{:doc "Property: Across state machine ticks and burns, total-minted is bounded by max-conditional-mint-supply and custody releases never increase total-minted"}
   prop-state-machine-epoch-tick-invariants 50
@@ -849,9 +849,9 @@
                                         :amount 1000
                                         :take-bps 0})
             new-state (:state res)]
-        (is (= 9000 (:balance (get-in new-state [:ledger payer]))))
-        (is (= 995 (:balance (get-in new-state [:ledger receiver]))))
-        (is (= 5 (get-in new-state [:epoch-settlement-takes 0])))))
+        (is (and (= 9000 (:balance (get-in new-state [:ledger payer])))
+                 (= 995 (:balance (get-in new-state [:ledger receiver])))
+                 (= 5 (get-in new-state [:epoch-settlement-takes 0]))))))
 
     (testing "Configured settlement-take-bps in state/config is used (event :take-bps ignored)"
       (let [cfg-100 (assoc cfg :settlement-take-bps 100)
@@ -862,9 +862,9 @@
                                          :amount 1000
                                          :take-bps 0})
             new-state (:state res)]
-        (is (= 9000 (:balance (get-in new-state [:ledger payer]))))
-        (is (= 990 (:balance (get-in new-state [:ledger receiver]))))
-        (is (= 10 (get-in new-state [:epoch-settlement-takes 0])))))
+        (is (and (= 9000 (:balance (get-in new-state [:ledger payer])))
+                 (= 990 (:balance (get-in new-state [:ledger receiver])))
+                 (= 10 (get-in new-state [:epoch-settlement-takes 0]))))))
 
     (testing "Fails closed on unknown payer"
       (let [res (sm/handle-event state {:type :settle-intent
@@ -886,9 +886,9 @@
       (let [res-zero (sm/handle-event state {:type :settle-intent :payer payer :receiver receiver :amount 0})
             res-neg (sm/handle-event state {:type :settle-intent :payer payer :receiver receiver :amount -500})
             res-float (sm/handle-event state {:type :settle-intent :payer payer :receiver receiver :amount 100.5})]
-        (is (= state (:state res-zero)))
-        (is (= state (:state res-neg)))
-        (is (= state (:state res-float)))))
+        (is (and (= state (:state res-zero))
+                 (= state (:state res-neg))
+                 (= state (:state res-float))))))
 
     (testing "Fails closed on missing receiver"
       (let [res (sm/handle-event state {:type :settle-intent :payer payer :amount 1000})]
@@ -925,9 +925,9 @@
       ;; Trailing revenue for n=1 is 200 (from epoch 0 settlement take)
       ;; Demand-gated mint M_t = 200 * 50% = 100
       ;; Split: 20% Streamlet (20), 80% Mesh (80)
-      (is (= 100 (:total-minted s-tick)))
-      (is (= 20 (:balance (get-in s-tick [:ledger val-pub]))))
-      (is (= 80 (:balance (get-in s-tick [:ledger mesh-pub])))))))
+      (is (and (= 100 (:total-minted s-tick))
+               (= 20 (:balance (get-in s-tick [:ledger val-pub])))
+               (= 80 (:balance (get-in s-tick [:ledger mesh-pub]))))))))
 
 (deftest test-tick-persists-mint-dust
   (testing "handle-tick persists :mint-dust in state and :epoch-mint-dust across epochs"
@@ -1048,10 +1048,10 @@
           new-state (:state res)]
       (is (= 1 (:epoch new-state)))
       ;; 300 succeeded, 400 exceeded remaining 200 balance and was skipped
-      (is (= 200 (:balance (get-in new-state [:ledger c-pub]))))
-      (is (= 300 (:balance (get-in new-state [:ledger "p1"]))))
-      (is (= [{:receiver "p2" :amount 400 :reason :insufficient-custody-balance}]
-             (:skipped-custody-allocations new-state))))))
+      (is (and (= 200 (:balance (get-in new-state [:ledger c-pub])))
+               (= 300 (:balance (get-in new-state [:ledger "p1"])))
+               (= [{:receiver "p2" :amount 400 :reason :insufficient-custody-balance}]
+                  (:skipped-custody-allocations new-state)))))))
 
 (deftest test-state-machine-frozen-messages-and-strikes
   (testing "init-state initializes :frozen-epoch-messages to {} and :fault-strikes to {}"
@@ -1195,9 +1195,9 @@
                               :offer-hash "hash-unfunded"
                               :seq 1}
               res (sm/handle-event unfunded-state unfunded-event)]
-          (is (= unfunded-state (:state res)))
-          (is (empty? (:commands res)))
-          (is (empty? (:pending-vouchers (:state res))))))
+          (is (and (= unfunded-state (:state res))
+                   (empty? (:commands res))
+                   (empty? (:pending-vouchers (:state res)))))))
 
       (testing "Rejects offer header if home-node is not in callee's registered home set"
         (let [unregistered-event {:type :receive-offer-header
@@ -1223,9 +1223,9 @@
           (is (= 1 (get-in st-1 [:voucher-seqs [callee-pub home-node 0]])))
           (is (= 1 (count (:pending-vouchers st-1))))
           (let [ack (first (:pending-vouchers st-1))]
-            (is (= 1 (:seq ack)))
-            (is (= 10 (:cumulative-debit ack)))
-            (is (true? (rdv/verify-delivery-ack ack))))
+            (is (and (= 1 (:seq ack))
+                     (= 10 (:cumulative-debit ack))
+                     (true? (rdv/verify-delivery-ack ack)))))
 
           (testing "Rejects seq gap (e.g. seq = 3 when last-seq = 1) and seq rollback (seq = 1)"
             (let [gap-event (assoc valid-event-1 :seq 3)
@@ -1240,9 +1240,9 @@
               (is (= 2 (get-in st-2 [:voucher-seqs [callee-pub home-node 0]])))
               (is (= 2 (count (:pending-vouchers st-2))))
               (let [ack2 (second (:pending-vouchers st-2))]
-                (is (= 2 (:seq ack2)))
-                (is (= 20 (:cumulative-debit ack2)))
-                (is (true? (rdv/verify-delivery-ack ack2))))))))))
+                (is (and (= 2 (:seq ack2))
+                         (= 20 (:cumulative-debit ack2))
+                         (true? (rdv/verify-delivery-ack ack2)))))))))))
 
   (testing "handle-tick at epoch boundary compacts vouchers, settles against ledger, and protects against replay"
     (let [callee-kp (crypto/generate-keypair)
@@ -1519,14 +1519,14 @@
           b2 (streamlet/->Block 2 (streamlet/hash-block b1) [] "p2")
           state {:finalized-blocks [b1 b2]}
           entropy (sm/derive-epoch-entropy state {})]
-      (is (string? entropy))
-      (is (= 64 (count entropy)))
-      (is (= (streamlet/hash-block b2) entropy))))
+      (is (and (string? entropy)
+               (= 64 (count entropy))
+               (= (streamlet/hash-block b2) entropy)))))
 
   (testing "falls back to :epoch-entropy in state, cfg, or genesis"
-    (is (= "state-entropy" (sm/derive-epoch-entropy {:epoch-entropy "state-entropy"} {})))
-    (is (= "cfg-entropy" (sm/derive-epoch-entropy {} {:epoch-entropy "cfg-entropy"})))
-    (is (= "genesis" (sm/derive-epoch-entropy {} {})))))
+    (is (and (= "state-entropy" (sm/derive-epoch-entropy {:epoch-entropy "state-entropy"} {}))
+             (= "cfg-entropy" (sm/derive-epoch-entropy {} {:epoch-entropy "cfg-entropy"}))
+             (= "genesis" (sm/derive-epoch-entropy {} {}))))))
 
 (defspec ^{:doc "Property: derive-epoch-entropy strictly outputs non-empty hash string, never a stringified Clojure map"}
   prop-derive-epoch-entropy-never-stringifies-maps 50
@@ -1569,9 +1569,9 @@
                 :seq 1}
             res (sm/handle-event init-s ev)]
         ;; 15 < cum-debit 20 -> rejected
-        (is (= init-s (:state res)))
-        (is (empty? (:commands res)))
-        (is (empty? (:pending-vouchers (:state res))))))
+        (is (and (= init-s (:state res))
+                 (empty? (:commands res))
+                 (empty? (:pending-vouchers (:state res)))))))
 
     (testing "handle-receive-offer-header accepts offer header when callee balance >= cum-debit"
       (let [ledger {callee-pub (acct 20)}
@@ -1611,9 +1611,9 @@
               post-state (:state tick-res)
               post-ledger (:ledger post-state)]
           ;; Fail-closed: 0 transferred, tuple not added to settled-voucher-tuples
-          (is (= 10 (:balance (get post-ledger callee-pub))))
-          (is (= 50 (:balance (get post-ledger home-node))))
-          (is (not (contains? (:settled-voucher-tuples post-state) [callee-pub home-node 0]))))))))
+          (is (and (= 10 (:balance (get post-ledger callee-pub)))
+                   (= 50 (:balance (get post-ledger home-node)))
+                   (not (contains? (:settled-voucher-tuples post-state) [callee-pub home-node 0])))))))))
 
 (deftest role-preserving-frozen-epoch-logs-test
   (testing "init-state initializes role tracking maps"
@@ -1731,15 +1731,15 @@
                   "Unauthenticated raw counterparty IDs must fail closed without striking")))
 
           (testing "Rejects forged or mismatched counterparty frozen log"
-            (is (= {} (:fault-strikes (:state (sm/handle-event state {:type :submit-transcript
-                                                                      :transcript transcript-m2
-                                                                      :counterparty-frozen-log forged-key-log})))))
-            (is (= {} (:fault-strikes (:state (sm/handle-event state {:type :submit-transcript
-                                                                      :transcript transcript-m2
-                                                                      :counterparty-frozen-log wrong-epoch-log})))))
-            (is (= {} (:fault-strikes (:state (sm/handle-event state {:type :submit-transcript
-                                                                      :transcript transcript-m2
-                                                                      :counterparty-frozen-log wrong-peer-log}))))))
+            (is (and (= {} (:fault-strikes (:state (sm/handle-event state {:type :submit-transcript
+                                                                           :transcript transcript-m2
+                                                                           :counterparty-frozen-log forged-key-log}))))
+                     (= {} (:fault-strikes (:state (sm/handle-event state {:type :submit-transcript
+                                                                           :transcript transcript-m2
+                                                                           :counterparty-frozen-log wrong-epoch-log}))))
+                     (= {} (:fault-strikes (:state (sm/handle-event state {:type :submit-transcript
+                                                                           :transcript transcript-m2
+                                                                           :counterparty-frozen-log wrong-peer-log})))))))
 
           (testing "Reconciles with valid signed counterparty log"
             (is (= {} (:fault-strikes (:state res-both)))
@@ -2075,9 +2075,9 @@
                  (not (contains? (:settled-voucher-tuples s-ep1) [callee-pub home-node 0]))
                  (= 1 (count (:failed-vouchers s-ep1)))))
         (let [failed (first (:failed-vouchers s-ep1))]
-          (is (= :insufficient-callee-balance (:reason failed)))
-          (is (= 0 (:epoch failed)))
-          (is (= 20 (:debit failed))))
+          (is (and (= :insufficient-callee-balance (:reason failed))
+                   (= 0 (:epoch failed))
+                   (= 20 (:debit failed)))))
         (is (= 1 (count (:pending-vouchers s-ep1))))
         (is (= 0 (:epoch (first (:pending-vouchers s-ep1)))))
 
@@ -2152,9 +2152,9 @@
         ;; Tick 4 -> 5: closing-epoch 4, min-epoch 2. Evicted voucher was already removed.
         s-ep5 (:state (sm/handle-event s-ep4 {:type :tick :rng (java.util.Random. 5)}))]
     (testing "Underfunded voucher retained within retention window"
-      (is (= 1 (count (:pending-vouchers s-ep1))))
-      (is (= 1 (count (:pending-vouchers s-ep2))))
-      (is (= 1 (count (:pending-vouchers s-ep3)))))
+      (is (and (= 1 (count (:pending-vouchers s-ep1)))
+               (= 1 (count (:pending-vouchers s-ep2)))
+               (= 1 (count (:pending-vouchers s-ep3))))))
     (testing "Underfunded voucher evicted once older than retention epochs and recorded in :failed-vouchers"
       (is (and (empty? (:pending-vouchers s-ep4))
                (= 1 (count (:failed-vouchers s-ep4)))
@@ -2382,9 +2382,9 @@
               ;; Epoch entropy is derived from finalized blocks
               (let [entropy0 (sm/derive-epoch-entropy s0-notarized3 cfg)
                     entropy1 (sm/derive-epoch-entropy s1-notarized3 cfg)]
-                (is (not= "genesis" entropy0))
-                (is (= entropy0 entropy1))
-                (is (contains? (:finalized-blocks s0-notarized3) entropy0))))))))))
+                (is (and (not= "genesis" entropy0)
+                         (= entropy0 entropy1)
+                         (contains? (:finalized-blocks s0-notarized3) entropy0)))))))))))
 
 (defspec ^{:doc "Property: Unified state machine deterministically notarizes proposed blocks upon 2n/3 quorum and never with < 2 votes"}
   prop-unified-streamlet-state-machine-quorum 50
@@ -2453,9 +2453,9 @@
           res (sm/handle-event state {:type :tick})
           new-state (:state res)
           commands (:commands res)]
-      (is (= 6 (:epoch new-state)))
-      (is (empty? (filter #(#{:send-propose :send-vote} (:type %)) commands)))
-      (is (empty? (:blocks new-state))))))
+      (is (and (= 6 (:epoch new-state))
+               (empty? (filter #(#{:send-propose :send-vote} (:type %)) commands))
+               (empty? (:blocks new-state)))))))
 
 (deftest test-receive-gossip-ignores-claimed-message-id
   (testing "State machine ignores any claimed or spoofed message-id and derives true id from sha256 of payload"
@@ -2538,13 +2538,13 @@
             res-sum-b (sm/handle-event st-burn-only {:type :receive-summary :sender "peer-remote" :summary #{msg-id}})
             res-gos-b (sm/handle-event st-burn-only {:type :receive-gossip :message sieve-msg})
             st-gos-b (:state res-gos-b)]
-        (is (seq (filter (fn [cmd]
-                           (and (= :send-pull-request (:type cmd))
-                                (contains? (:missing-ids cmd) msg-id)))
-                         (:commands res-sum-b))))
-        (is (= 9500 (get-in st-gos-b [:ledger sender :balance])))
-        (is (contains? (:messages st-gos-b) msg-id))
-        (is (contains? (:contagion-known-ids st-gos-b) msg-id))))))
+        (is (and (seq (filter (fn [cmd]
+                                (and (= :send-pull-request (:type cmd))
+                                     (contains? (:missing-ids cmd) msg-id)))
+                              (:commands res-sum-b)))
+                 (= 9500 (get-in st-gos-b [:ledger sender :balance]))
+                 (contains? (:messages st-gos-b) msg-id)
+                 (contains? (:contagion-known-ids st-gos-b) msg-id)))))))
 
 (defspec ^{:doc "Property: TTL-pruned gossip messages recorded in :expired-gossip-ids are never re-pulled, re-burned, or re-accepted (F-D28-2), while un-expired burn-receipt-only gossip is lazy-pulled once without double-burning (F-D27-13)"}
   prop-ttl-pruned-gossip-no-reburn-or-pull 25
@@ -2794,17 +2794,17 @@
               s0-rec (nth states-ep7 0)
               s1-rec (nth states-ep7 1)
               s2-rec (nth states-ep7 2)]
-          (is (and (= 0 (count (:pending-receipts s0-rec)))
-                   (seq (:finalized-blocks s0-rec))
-                   (>= (:last-executed-finalized-epoch s0-rec) 4)))
-          (is (= (:last-executed-finalized-epoch s0-rec)
-                 (:last-executed-finalized-epoch s1-rec)
-                 (:last-executed-finalized-epoch s2-rec)))
-          (is (and (= 300 (:balance (get-in s0-rec [:ledger client-pub])))
-                   (= (:ledger s0-rec) (:ledger s1-rec) (:ledger s2-rec))
-                   (pos? (:balance (get-in s0-rec [:ledger receiver-pub])))
-                   (pos? (get-in s0-rec [:epoch-burns 2] 0))))
-          (is (pos? (get-in s0-rec [:epoch-settlement-takes 2] 0))))))))
+          (is (and (and (= 0 (count (:pending-receipts s0-rec)))
+                        (seq (:finalized-blocks s0-rec))
+                        (>= (:last-executed-finalized-epoch s0-rec) 4))
+                   (= (:last-executed-finalized-epoch s0-rec)
+                      (:last-executed-finalized-epoch s1-rec)
+                      (:last-executed-finalized-epoch s2-rec))
+                   (and (= 300 (:balance (get-in s0-rec [:ledger client-pub])))
+                        (= (:ledger s0-rec) (:ledger s1-rec) (:ledger s2-rec))
+                        (pos? (:balance (get-in s0-rec [:ledger receiver-pub])))
+                        (pos? (get-in s0-rec [:epoch-burns 2] 0)))
+                   (pos? (get-in s0-rec [:epoch-settlement-takes 2] 0)))))))))
 
 (deftest test-fifo-receipt-tracking-eviction
   (testing "at max-tracked-receipts 5, staging 7 distinct receipts evicts oldest 2 (r0, r1) and retains newest 5 (r2..r6)"
@@ -3231,9 +3231,9 @@
                         (assoc :latest-finalized-block-hash b2-hash
                                :finalized-blocks #{b1-hash b2-hash})
                         sm/execute-finalized-blocks)]
-        (is (empty? (:pending-receipts s-final)))
-        (is (= 980 (:balance (get-in s-final [:ledger callee-pub]))))
-        (is (= 20 (:balance (get-in s-final [:ledger "node1"] 0))))))))
+        (is (and (empty? (:pending-receipts s-final))
+                 (= 980 (:balance (get-in s-final [:ledger callee-pub])))
+                 (= 20 (:balance (get-in s-final [:ledger "node1"] 0)))))))))
 
 (deftest test-mixed-keyword-string-home-node-state-machine
   (testing "Mixed keyword (:node1) and string (\"node1\") home-node representations coalesce and settle cleanly"
@@ -3265,9 +3265,9 @@
       ;; Compacted and staged into [callee-pub "node1" 1] with seq 3
       (is (= 1 (count (:pending-receipts s2))))
       (let [r (first (:pending-receipts s2))]
-        (is (= "node1" (:home-node r)))
-        (is (= 30 (:cumulative-debit r)))
-        (is (= 3 (:seq r))))
+        (is (and (= "node1" (:home-node r))
+                 (= 30 (:cumulative-debit r))
+                 (= 3 (:seq r)))))
       ;; 3. Finalize block and verify settlement credits "node1"
       (let [b1 {:epoch 1
                 :parent-hash "genesis"
@@ -3382,9 +3382,9 @@
                                     :receiver attacker-pub
                                     :amount 1000
                                     :sender attacker-pub})]
-          (is (= (:state res) consensus-state))
-          (is (empty? (:commands res)))
-          (is (empty? (:pending-receipts (:state res))))))
+          (is (and (= (:state res) consensus-state)
+                   (empty? (:commands res))
+                   (empty? (:pending-receipts (:state res)))))))
 
       (testing "Consensus mode: :settle-intent with sender == payer or sender nil succeeds"
         (let [res1 (sm/handle-event consensus-state
@@ -3408,9 +3408,9 @@
                                     :receiver attacker-pub
                                     :amount 1000
                                     :sender attacker-pub})]
-          (is (= (:state res) standalone-state))
-          (is (= 10000 (:balance (get-in (:state res) [:ledger alice-pub]))))
-          (is (= 500 (:balance (get-in (:state res) [:ledger attacker-pub]))))))
+          (is (and (= (:state res) standalone-state)
+                   (= 10000 (:balance (get-in (:state res) [:ledger alice-pub])))
+                   (= 500 (:balance (get-in (:state res) [:ledger attacker-pub])))))))
 
       (testing "Standalone mode: :settle-intent with sender == payer or sender nil succeeds"
         (let [res1 (sm/handle-event standalone-state
@@ -3430,9 +3430,9 @@
                                     :price 10
                                     :price-max 15
                                     :sender attacker-pub})]
-          (is (= (:state res) consensus-state))
-          (is (empty? (:commands res)))
-          (is (empty? (:pending-receipts (:state res))))))
+          (is (and (= (:state res) consensus-state)
+                   (empty? (:commands res))
+                   (empty? (:pending-receipts (:state res)))))))
 
       (testing "Consensus mode: :register-home-set with sender == callee or sender nil succeeds"
         (let [res1 (sm/handle-event consensus-state
@@ -3497,9 +3497,9 @@
     (testing "1. Self-dealing transcripts (peer-a == peer-b) are strictly rejected"
       ;; Standalone mode handle-submit-transcript
       (let [res (sm/handle-event st-standalone {:type :submit-transcript :transcript self-mut})]
-        (is (= (:state res) st-standalone))
-        (is (empty? (:settled-transcript-pairs (:state res))))
-        (is (empty? (:epoch-participation (:state res)))))
+        (is (and (= (:state res) st-standalone)
+                 (empty? (:settled-transcript-pairs (:state res)))
+                 (empty? (:epoch-participation (:state res))))))
       ;; Consensus mode handle-submit-transcript
       (let [res (sm/handle-event st-consensus {:type :submit-transcript :transcript self-mut})]
         (is (= (:state res) st-consensus))
@@ -3897,9 +3897,9 @@
       (let [res-zero (sm/handle-event st {:type :lock-intent :payer alice-pub :receiver bob-pub :amount 0 :deliverable-hash d-hash :expires-epoch 10})
             res-neg (sm/handle-event st {:type :lock-intent :payer alice-pub :receiver bob-pub :amount -100 :deliverable-hash d-hash :expires-epoch 10})
             res-float (sm/handle-event st {:type :lock-intent :payer alice-pub :receiver bob-pub :amount 50.5 :deliverable-hash d-hash :expires-epoch 10})]
-        (is (= st (:state res-zero)))
-        (is (= st (:state res-neg)))
-        (is (= st (:state res-float))))
+        (is (and (= st (:state res-zero))
+                 (= st (:state res-neg))
+                 (= st (:state res-float)))))
 
       ;; 5. Insufficient balance fails closed
       (let [res (sm/handle-event st {:type :lock-intent :payer alice-pub :receiver bob-pub :amount 5000 :deliverable-hash d-hash :expires-epoch 10})]
@@ -4090,9 +4090,9 @@
         ;; Settled eid1 nullifier (settled at 201 <= 232) is pruned!
         ;; Active eid2 (unsettled) remains!
         (let [s-pruned (#'sm/prune-expired-tick-state s3 400 168)]
-          (is (nil? (cell/get-escrow s-pruned eid1)))
-          (is (some? (cell/get-escrow s-pruned eid2)))
-          (is (= :locked (:status (cell/get-escrow s-pruned eid2)))))))))
+          (is (and (nil? (cell/get-escrow s-pruned eid1))
+                   (some? (cell/get-escrow s-pruned eid2))
+                   (= :locked (:status (cell/get-escrow s-pruned eid2))))))))))
 
 (deftest test-consensus-lock-intent-rejects-stale-created-epoch
   (testing "In consensus mode (with :peers-map), lock-intent with created-epoch < current-epoch - 168 is rejected without clamping"
@@ -4344,9 +4344,9 @@
                             streamlet/finalize-prefix
                             sm/execute-finalized-blocks)]
         ;; Recovery executes the entire unexecuted chain including block 50's transfer!
-        (is (= ep2 (:last-executed-finalized-epoch s-recovered)))
-        (is (= 95000 (:balance (get-in s-recovered [:ledger pub1]))))
-        (is (= 105000 (:balance (get-in s-recovered [:ledger pub2]))))))))
+        (is (and (= ep2 (:last-executed-finalized-epoch s-recovered))
+                 (= 95000 (:balance (get-in s-recovered [:ledger pub1])))
+                 (= 105000 (:balance (get-in s-recovered [:ledger pub2])))))))))
 
 ;; Graduated from test/bitecho/wave50_cell_shadow_read_only_test.cljc (Wave 9B)
 

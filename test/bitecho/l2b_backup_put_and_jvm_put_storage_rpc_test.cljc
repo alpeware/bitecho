@@ -2,49 +2,50 @@
   "L2 Part B (FIX-CTL-BACKUP-PUT-AND-JVM-PUT-STORAGE-RPC):
    Verifies Storage-RPC migration and HTTP 402 fail-closed parity for `ctl backup-put`
    (JVM + Node contract) and status preservation in `execute-storage-rpc-wire-first!`."
-  (:require [bitecho.crypto.key-provider :as kp]
+  (:require #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:clj [bitecho.core.data :as data])
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
+            #?(:clj [bitecho.hub.dispatch :as hub-dispatch])
+            #?(:clj [bitecho.hub.persistence :as hub-pers])
+            [bitecho.light-node.conn :as conn-core]
+            #?(:clj [bitecho.shell.light-node :as shell-light])
             [bitecho.shell.light-node-shared :as ln-shared]
+            #?(:clj [bitecho.shell.repo-fetch :as repo-fetch])
             [bitecho.transport.rpc :as rpc]
+            #?(:clj [clojure.edn :as edn])
+            #?(:clj [clojure.java.io :as io])
             [clojure.test :refer [deftest is testing #?(:cljs async)]]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            #?(:clj [bitecho.core.data :as data])
-            #?(:clj [bitecho.hub.dispatch :as hub-dispatch])
-            #?(:clj [bitecho.hub.persistence :as hub-pers])
-            #?(:clj [bitecho.shell.light-node :as shell-light])
-            #?(:clj [bitecho.shell.repo-fetch :as repo-fetch])
-            #?(:clj [clojure.edn :as edn])
-            #?(:clj [clojure.java.io :as io])
-            #?(:cljs [bitecho.browser-main :as browser-main])
             #?(:cljs [goog.object :as gobj])))
 
 (deftest storage-rpc-payment-or-enforce-error-classification-test
   (testing "classifies HTTP 400/402/403/409/413/422 and enforcement/semantic errors as fail-closed"
-    (is (and (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 400 :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 402 :error :http-rpc-non-2xx}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 403 :error :http-rpc-non-2xx :rpc-error :forbidden}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 409 :error :http-rpc-non-2xx :rpc-error :pointer-seq-stale}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 413 :error :http-rpc-non-2xx :rpc-error :payload-too-large}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 422 :error :http-rpc-non-2xx :rpc-res {:ok? false :error :bad-request}}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :payment-required}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :storage-rpc-enforcement-required}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :spend-dac-denied}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :voucher-required}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :insufficient-burn}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :unauthorized-pointer-path}))
-             (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :pointer-seq-stale}))))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path}))))
+    (is (and (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 400 :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 402 :error :http-rpc-non-2xx}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 403 :error :http-rpc-non-2xx :rpc-error :forbidden}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 409 :error :http-rpc-non-2xx :rpc-error :pointer-seq-stale}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 413 :error :http-rpc-non-2xx :rpc-error :payload-too-large}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 422 :error :http-rpc-non-2xx :rpc-res {:ok? false :error :bad-request}}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :payment-required}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :storage-rpc-enforcement-required}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :spend-dac-denied}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :voucher-required}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :insufficient-burn}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :unauthorized-pointer-path}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :pointer-seq-stale}))))
+    (is (true? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-non-2xx :rpc-error :unauthorized-pointer-path}))))
   (testing "does not misclassify transport, 404/405, or 5xx errors as semantic/payment refusals"
-    (is (and (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 404 :error :http-rpc-non-2xx}))
-             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 405 :error :http-rpc-non-2xx}))
-             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 500 :error :http-rpc-non-2xx}))
-             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :status 503 :error :http-rpc-non-2xx}))
-             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-transport-error}))
-             (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? false :error :chunk-length-exceeds-mtu}))))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error? {:ok? true})))))
+    (is (and (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 404 :error :http-rpc-non-2xx}))
+             (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 405 :error :http-rpc-non-2xx}))
+             (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 500 :error :http-rpc-non-2xx}))
+             (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :status 503 :error :http-rpc-non-2xx}))
+             (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :http-rpc-transport-error}))
+             (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? false :error :chunk-length-exceeds-mtu}))))
+    (is (false? (conn-core/storage-rpc-payment-or-enforce-error? {:ok? true})))))
 
 (defspec ^{:doc "BUG-STORAGE-RPC-400-MASKED-AS-402: non-2xx HTTP responses preserve structured rpc-error (JSON + Fressian)"}
   prop-decode-http-rpc-non-2xx-preserves-rpc-error-test
@@ -64,7 +65,7 @@
                                          hex (fressian/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))]
                                      {"ok" false "error" (name err-kw) "rpc_res_hex" hex})
                                    {"ok" false "error" (name err-kw) "detail" "refused"})
-                        decoded (ln-shared/decode-http-rpc-response {:status status :body-map body-map})]
+                        decoded (conn-core/decode-http-rpc-response {:status status :body-map body-map})]
                     (and (false? (:ok? decoded))
                          (= :http-rpc-non-2xx (:error decoded))
                          (= status (:status decoded))
@@ -75,20 +76,20 @@
 
 (deftest storage-rpc-l1-l2-error-and-detail-bounds-test
   (testing "L1: strips leading colon, rejects oversized/invalid untrusted JSON error strings without interning"
-    (let [colon-res (ln-shared/decode-http-rpc-response
+    (let [colon-res (conn-core/decode-http-rpc-response
                      {:status 400 :body-map {"error" ":unauthorized-pointer-path"}})
-          oversized-res (ln-shared/decode-http-rpc-response
+          oversized-res (conn-core/decode-http-rpc-response
                          {:status 400 :body-map {"error" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
-          badchars-res (ln-shared/decode-http-rpc-response
+          badchars-res (conn-core/decode-http-rpc-response
                         {:status 400 :body-map {"error" "bad error! with spaces"}})]
-      (is (= :unauthorized-pointer-path (:rpc-error colon-res)))
-      (is (nil? (:rpc-error oversized-res)))
-      (is (nil? (:rpc-error badchars-res)))))
+      (is (and (= :unauthorized-pointer-path (:rpc-error colon-res))
+               (nil? (:rpc-error oversized-res))
+               (nil? (:rpc-error badchars-res))))))
   (testing "L2: bounds :detail length to <= 256 chars and drops non-scalar :detail / non-nameable :rpc-error"
     (let [long-detail (apply str (repeat 400 "x"))
-          d1 (ln-shared/decode-http-rpc-response
+          d1 (conn-core/decode-http-rpc-response
               {:status 400 :body-map {"error" "unauthorized-pointer-path" "detail" long-detail}})
-          d2 (ln-shared/decode-http-rpc-response
+          d2 (conn-core/decode-http-rpc-response
               {:status 400 :body-map {"error" 12345 "detail" {:nested "map"}}})]
       (is (and (string? (:detail d1))
                (<= (count (:detail d1)) 256)
@@ -138,7 +139,7 @@
         :relay-only? true
         :wire-available? false}
        {:send-http-rpc! (fn [_url _wire _req on-done]
-                          (on-done (ln-shared/decode-http-rpc-response {:status 402 :body-map {"error" "payment-required"}})))}
+                          (on-done (conn-core/decode-http-rpc-response {:status 402 :body-map {"error" "payment-required"}})))}
        #(reset! captured %))
       (is (and (false? (:ok? @captured))
                (= 402 (:status @captured))
@@ -164,7 +165,7 @@
         :relay-only? true
         :wire-available? false}
        {:send-http-rpc! (fn [_url _wire _req on-done]
-                          (on-done (ln-shared/decode-http-rpc-response
+                          (on-done (conn-core/decode-http-rpc-response
                                     {:status 400
                                      :body-map {"ok" false "error" "unauthorized-pointer-path"}})))}
        #(reset! captured %))
@@ -172,7 +173,7 @@
                (= 400 (:status @captured))
                (= :http-rpc-non-2xx (:error @captured))
                (= :unauthorized-pointer-path (:rpc-error @captured))))
-      (is (true? (ln-shared/storage-rpc-payment-or-enforce-error? @captured))))))
+      (is (true? (conn-core/storage-rpc-payment-or-enforce-error? @captured))))))
 
 #?(:clj
    (deftest jvm-backup-put-storage-rpc-success-402-and-fallback-test

@@ -331,11 +331,11 @@
           r2 (bucket/acquire-lease (:buckets r1) :k2 "l1")
           r-same (bucket/acquire-lease (:buckets r2) :k2 "l2")
           r-max (bucket/acquire-lease (:buckets r-same) :k3 "l1")]
-      (is (true? (:ok? r1)))
-      (is (true? (:ok? r2)))
-      (is (= [true false :bucket-max-keys-exceeded 2]
-             [(:ok? r-same) (:ok? r-max) (:error r-max) (ureg/entry-count (get-in r-max [:buckets :leases]))]))
-      (is (some #(= :bucket-max-keys-exceeded (:code %)) (:effects r-max)))))
+      (is (and (true? (:ok? r1))
+               (true? (:ok? r2))
+               (= [true false :bucket-max-keys-exceeded 2]
+                  [(:ok? r-same) (:ok? r-max) (:error r-max) (ureg/entry-count (get-in r-max [:buckets :leases]))])
+               (some #(= :bucket-max-keys-exceeded (:code %)) (:effects r-max))))))
 
   (testing "S1 r2 (Nexus L1): consume-token clamps huge elapsed-ms without overflow on JVM/CLJS"
     (let [r1 (bucket/consume-token (bucket/init-buckets {:capacity 10 :refill-per-sec 100000}) :k1 1000 10)
@@ -1142,9 +1142,9 @@
                                       :ch-id "esc-cold" :seq-n 2 :cur-ep 10 :now-ms 1200 :max-price 35})
                      :channel-raw-cap 100 :channel-spent 40)
           [p6 fxp6] (env2-h/admit-call p5 pc2 {})]
-      (is (= 75 (get-in p5 [:channel-hwm "esc-cold" :spent])))
-      (is (empty? (:active-leases p6)))
-      (is (some #(= :rpc-insufficient-balance (:code %)) fxp6)))))
+      (is (and (= 75 (get-in p5 [:channel-hwm "esc-cold" :spent]))
+               (empty? (:active-leases p6))
+               (some #(= :rpc-insufficient-balance (:code %)) fxp6))))))
 
 (deftest s4a1-r2-grant-budget-window-spoof-and-caps-test
   (testing "Nexus H2/H3/M1/M2/M3/L1/L2 + Axiom L1/L2 + Lumen M1/M2/L1 fail-closed regressions"
@@ -1860,9 +1860,9 @@
     (testing "Outer and inner wire bytes exceeding Fressian depth bounds fail closed with :diagnose + diagnostics bump"
       (let [bomb (fressian/encode-wire (nested-vec 70))
             w (wrap-g "gossip-p6a-bomb" bomb)]
-        (is (true? (:ok? w)))
-        (is (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes bomb :now-ms 1796942000001})))
-        (is (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w)) :now-ms 1796942000002})))))
+        (is (and (true? (:ok? w))
+                 (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes bomb :now-ms 1796942000001}))
+                 (depth-fail? (relay/reduce-relay st0 {:type :relay-submit :wire-bytes (core-mesh/encode-agent-envelope-wire (:envelope w)) :now-ms 1796942000002}))))))
 
     (testing "Generative N12: excessive nesting depth in outer or inner wire bytes always fails closed with counted :diagnose"
       (let [res (tc/quick-check

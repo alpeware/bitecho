@@ -203,9 +203,9 @@
                          :pointer/target (:blob/cid blob)
                          :pointer/expires (+ now-ms 600000)})
             app-leg (data/apply-pointer (:state app-ep) ptr-legacy ctx-ep)]
-        (is (true? (:ok? app-leg)))
-        (is (some #(= :pointer-wallclock-fallback (:reason %)) (:effects app-leg)))
-        (is (= 1 (get-in app-leg [:state :diagnostics :pointer-wallclock-fallback])))))))
+        (is (and (true? (:ok? app-leg))
+                 (some #(= :pointer-wallclock-fallback (:reason %)) (:effects app-leg))
+                 (= 1 (get-in app-leg [:state :diagnostics :pointer-wallclock-fallback]))))))))
 
 (deftest infra-normalize-artifact-pointer-preserves-epoch-fields-test
   (testing "normalize-artifact-pointer preserves :pointer/expires-epoch and :pointer/issued-epoch from EDN and JSON keys"
@@ -460,9 +460,9 @@
                                        :nonce "cb-1"
                                        :signature v1-sig
                                        :now-ms now-ms})]
-      (is (false? (:ok? res)))
-      (is (= :poll-epoch-unsynced (:error res)))
-      (is (= "poll-epoch-unsynced" (get-in res [:response "error"])))))
+      (is (and (false? (:ok? res))
+               (= :poll-epoch-unsynced (:error res))
+               (= "poll-epoch-unsynced" (get-in res [:response "error"]))))))
 
   (testing "BIP-060 Wave 3A: retired legacy v1 request without poll-epoch fails closed with :legacy-wallclock-auth-retired + :fx/diagnose"
     (let [now-ms 1797940000000
@@ -477,9 +477,9 @@
                                        :nonce "leg-1"
                                        :signature v1-sig
                                        :now-ms now-ms})]
-      (is (false? (:ok? res)))
-      (is (= :legacy-wallclock-auth-retired (:error res)))
-      (is (= 1 (get-in res [:state :diagnostics :legacy-wallclock-auth-retired])))))
+      (is (and (false? (:ok? res))
+               (= :legacy-wallclock-auth-retired (:error res))
+               (= 1 (get-in res [:state :diagnostics :legacy-wallclock-auth-retired]))))))
 
   (testing "sign-poll-request auto-dispatches v2 when :poll-epoch is a positive integer"
     (let [st0 (relay/init-relay-state {:relay-id "ns2" :current-epoch 800})
@@ -852,9 +852,9 @@
               (:nonces r1)
               {:reader (:pub-hex test-signer) :nonce "behind-1" :auth-version :v2
                :epoch client-ep :server-epoch (inc srv-ep) :max-skew-epochs 180 :max-nonces 1})]
-      (is (true? (:ok? r1)))
-      (is (false? (:ok? r2)))
-      (is (= :http-read-nonce-replayed (:error r2)))))
+      (is (and (true? (:ok? r1))
+               (false? (:ok? r2))
+               (= :http-read-nonce-replayed (:error r2))))))
   (testing "evaluate-artifact-read-acl & evaluate-blob-read-acl surface 503 on :server-epoch-unsynced and :auth-error on 403"
     (let [priv-policies {"chat/simon-nexus-axiom" {:read-policy :allowlist :allowlist #{(:pub-hex test-signer)}}}
           r503 (infra/evaluate-artifact-read-acl
@@ -999,9 +999,9 @@
                           :current-epoch 5061
                           :skew-epochs 60
                           :now-ms 1})]
-      (is (some? (get-in d1 [:hwm shared-pub-hex])))
-      (is (nil? (get-in d2 [:hwm shared-pub-hex])))
-      (is (= :expired-transport-descriptor (:reason (first effs2)))))))
+      (is (and (some? (get-in d1 [:hwm shared-pub-hex]))
+               (nil? (get-in d2 [:hwm shared-pub-hex]))
+               (= :expired-transport-descriptor (:reason (first effs2))))))))
 
 (defspec ^{:doc "Site #5A: Non-ACME pointer with :pointer/expires-epoch validates strictly by epoch under +/-24h wall-clock drift even when legacy :pointer/expires is also present and wall-clock expired."}
   prop-non-acme-pointer-expires-epoch-drift-immune 40
@@ -1120,9 +1120,9 @@
                          :cap-kind :compute/uop-kernel
                          :require-trace-consent? false
                          :now-ms 1797900000000})]
-      (is (true? (:ok? res)))
-      (is (empty? (:matches res)))
-      (is (= 1 (get-in res [:denied-counts :missing-current-epoch-for-expiring-capability])))))
+      (is (and (true? (:ok? res))
+               (empty? (:matches res))
+               (= 1 (get-in res [:denied-counts :missing-current-epoch-for-expiring-capability]))))))
 
   (testing "hub/storage exec-capability-publish & exec-capability-query round-trip expires_epoch"
     (let [st0 {:pubkey shared-pub-hex

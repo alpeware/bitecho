@@ -38,9 +38,9 @@
           payer-bytes (basalt/hex->bytes payer)
           receiver-bytes (basalt/hex->bytes receiver)
           id-bytes (escrow/compute-escrow-id payer-bytes receiver-bytes amount d-hash c-ep e-ep nonce)]
-      (is (= 64 (count id1)))
-      (is (= id1 id2))
-      (is (= id1 id-bytes)))))
+      (is (and (= 64 (count id1))
+               (= id1 id2)
+               (= id1 id-bytes))))))
 
 (deftest test-preimage-verification
   (testing "verify-deliverable-preimage validates correct preimages and rejects corrupted ones"

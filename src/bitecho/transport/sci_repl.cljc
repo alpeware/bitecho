@@ -15,6 +15,7 @@
   (:require [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [edamame.core :as edamame]
             [sci.core :as sci]))
@@ -72,8 +73,7 @@
     (walk form 0)))
 
 (defn- sci-now-ms []
-  #?(:clj (System/currentTimeMillis)
-     :cljs (.now js/Date)))
+  (platform/wall-clock-ms))
 
 (defn- bound-host-string
   "Caps raw host-op output string to `max-bytes` BEFORE secret redaction (`Axiom L2`)."
@@ -85,9 +85,9 @@
       txt)))
 
 (defn- make-metered-fn
-  [steps-atom max-steps deadline-ms f]
+  [steps-vol max-steps deadline-ms f]
   (fn [& args]
-    (let [n (swap! steps-atom inc)]
+    (let [n (vswap! steps-vol inc)]
       (when (> n max-steps)
         (throw (ex-info "SCI REPL step limit exceeded" {:error :sci-eval-step-limit :steps n})))
       (when (> (sci-now-ms) deadline-ms)
@@ -178,9 +178,9 @@
           (let [ast-chk (validate-repl-ast (:form parsed))]
             (if-not (:ok? ast-chk)
               ast-chk
-              (let [steps-atom (atom 0)
+              (let [steps-vol (volatile! 0)
                     deadline-ms (+ t0 max-eval-ms)
-                    repl-ns (build-repl-ns tier snapshot host-ops steps-atom max-steps deadline-ms max-output-bytes)
+                    repl-ns (build-repl-ns tier snapshot host-ops steps-vol max-steps deadline-ms max-output-bytes)
                     ctx (sci/init {:classes {}
                                    :namespaces {'bitecho.repl repl-ns
                                                 'repl repl-ns}
@@ -200,7 +200,7 @@
                      :result (if trunc? final-str clean-val)
                      :result-str final-str
                      :truncated? trunc?
-                     :steps @steps-atom
+                     :steps (vswap! steps-vol identity)
                      :duration-ms (max 0 (- (sci-now-ms) t0))})
                   (catch #?(:clj Throwable :cljs :default) e
                     (let [ed (ex-data e)
@@ -210,7 +210,7 @@
                        :detail (peer-rpc/sanitize-error-detail
                                 (peer-rpc/redact-string-secrets
                                  (or (#?(:clj .getMessage :cljs .-message) e) (str e))))
-                       :steps @steps-atom
+                       :steps (vswap! steps-vol identity)
                        :duration-ms (max 0 (- (sci-now-ms) t0))})))))))))))
 
 ;; Register into puzzle-ops/dispatch-sci-op multimethod (0 mutable cells!)

@@ -4,7 +4,8 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto.principal :as principal]
-            [bitecho.fressian :as fressian]))
+            [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]))
 
 (defrecord ^{:doc "Delivery acknowledgment voucher record."} DeliveryAck [callee home-node epoch offer-hash seq cumulative-debit signature])
 
@@ -149,32 +150,27 @@
   ([ack]
    (verify-delivery-ack ack (:callee ack)))
   ([ack callee-pubkey]
-   (try
-     (let [pub-bytes (fressian/to-bytes (or callee-pubkey (:callee ack)))
-           sig-bytes (fressian/to-bytes (:signature ack))
-           verify-data (fn [data]
-                         (try
-                           (boolean
-                            (or (:ok? (principal/verify pub-bytes data sig-bytes))
-                                (:ok? (principal/verify-dual-wire
-                                       pub-bytes nil "bitecho-rendezvous-ack-v1"
-                                       {:callee (:callee ack)
-                                        :home-node (normalize-home-node (:home-node ack))
-                                        :epoch (:epoch ack)
-                                        :offer-hash (:offer-hash ack)
-                                        :seq (:seq ack)
-                                        :cumulative-debit (:cumulative-debit ack)}
-                                       sig-bytes))))
-                           (catch #?(:clj Exception :cljs :default) _ false)))]
-       (boolean
-        (or (verify-data (ack-payload-data ack))
-            (when (and (:home-node ack) (or (string? (:home-node ack)) (keyword? (:home-node ack))))
-              (let [norm (normalize-home-node (:home-node ack))
-                    kw (keyword norm)]
-                (or (verify-data (ack-payload-data (assoc ack :home-node kw)))
-                    (verify-data (ack-payload-data (assoc ack :home-node norm)))))))))
-     (catch #?(:clj Exception :cljs :default) _
-       false))))
+   (platform/safe-try (fn [] (let [pub-bytes (fressian/to-bytes (or callee-pubkey (:callee ack)))
+                                   sig-bytes (fressian/to-bytes (:signature ack))
+                                   verify-data (fn [data]
+                                                 (platform/safe-try #(boolean
+                                                                      (or (:ok? (principal/verify pub-bytes data sig-bytes))
+                                                                          (:ok? (principal/verify-dual-wire
+                                                                                 pub-bytes nil "bitecho-rendezvous-ack-v1"
+                                                                                 {:callee (:callee ack)
+                                                                                  :home-node (normalize-home-node (:home-node ack))
+                                                                                  :epoch (:epoch ack)
+                                                                                  :offer-hash (:offer-hash ack)
+                                                                                  :seq (:seq ack)
+                                                                                  :cumulative-debit (:cumulative-debit ack)}
+                                                                                 sig-bytes)))) false))]
+                               (boolean
+                                (or (verify-data (ack-payload-data ack))
+                                    (when (and (:home-node ack) (or (string? (:home-node ack)) (keyword? (:home-node ack))))
+                                      (let [norm (normalize-home-node (:home-node ack))
+                                            kw (keyword norm)]
+                                        (or (verify-data (ack-payload-data (assoc ack :home-node kw)))
+                                            (verify-data (ack-payload-data (assoc ack :home-node norm)))))))))) false)))
 
 (defn verify-ack-for-settlement
   "Verifies a DeliveryAck voucher for epoch boundary settlement.

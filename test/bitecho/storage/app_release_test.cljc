@@ -149,11 +149,11 @@
 
 (deftest test-sha384-and-domain-separated-release-cid
   (testing "Portable SHA-384 matches FIPS 180-4 golden vectors identically on JVM and CLJS"
-    (is (= "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
-           (crypto/sha384-hex "")))
-    (is (= "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
-           (crypto/sha384-hex "abc")))
-    (is (str/starts-with? (ar/compute-sri-sha384 "abc") "sha384-")))
+    (is (and (= "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+                (crypto/sha384-hex ""))
+             (= "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+                (crypto/sha384-hex "abc"))
+             (str/starts-with? (ar/compute-sri-sha384 "abc") "sha384-"))))
 
   (testing "Domain-separated release-cid uses bitecho/web-app-release/v1 || RFC 8785 JCS bytes"
     (is (= "bitecho/web-app-release/v1" ar/release-domain-tag))
@@ -225,9 +225,9 @@
                      [{:owner-pubkey (kp-hex s1) :privkey (:private s1)}
                       {:owner-pubkey (kp-hex s1) :privkey (:private s1)}])
             res (ar/verify-release-quorum-envelope rel dup-env opts)]
-        (is (false? (:ok? res)))
-        (is (= :release-sig-invalid (:error res)))
-        (is (= :release-sig-invalid (get-in res [:effects 0 :kind])))))
+        (is (and (false? (:ok? res))
+                 (= :release-sig-invalid (:error res))
+                 (= :release-sig-invalid (get-in res [:effects 0 :kind]))))))
 
     (testing "Unknown signer fails closed with :release-sig-invalid"
       (let [env-unk (ar/sign-release-envelope
@@ -387,9 +387,9 @@
         (let [[st-ev effs-ev] (ar/transition st1 {:type :evict-release
                                                   :generation 1
                                                   :release-cid (:lkg-release-cid st1)})]
-          (is (= (:lkg-release-cid st1) (:lkg-release-cid st-ev)))
-          (is (contains? (:pinned-release-cids st-ev) (:lkg-release-cid st1)))
-          (is (= :release-lkg-evicted (:kind (first effs-ev)))))))))
+          (is (and (= (:lkg-release-cid st1) (:lkg-release-cid st-ev))
+                   (contains? (:pinned-release-cids st-ev) (:lkg-release-cid st1))
+                   (= :release-lkg-evicted (:kind (first effs-ev))))))))))
 
 ;; =============================================================================
 ;; 5. Pre-Fleet Lab Monotonic Rollback Dry-Run (seq 1 -> seq 2 -> seq 3)
@@ -477,19 +477,19 @@
             rb-idx (ar/resolve-app-asset-response st3 "/app/" all-blobs)
             rb-sri (ar/resolve-app-asset-response st3 "/app/bitecho-browser.js.sri" all-blobs)
             rb-legacy (ar/resolve-app-asset-response st3 "/app/legacy.js" all-blobs)]
-        (is (and (true? (:ok? rb-idx))
-                 (true? (:ok? rb-sri))
-                 (true? (:ok? rb-legacy))))
-        (is (= (fressian/bytes->utf8 (:body orig-idx))
-               (fressian/bytes->utf8 (:body rb-idx))))
-        (is (= (fressian/bytes->utf8 (:body orig-sri))
-               (fressian/bytes->utf8 (:body rb-sri))))
-        (is (= (fressian/bytes->utf8 (:body orig-legacy))
-               (fressian/bytes->utf8 (:body rb-legacy))))
-        (is (= "legacy-lkg" (get-in rb-idx [:headers "X-Bitecho-Release-Profile"])))
-        (is (= (get-in orig-idx [:headers "Content-Security-Policy"])
-               (get-in rb-idx [:headers "Content-Security-Policy"])))
-        (is (= "3" (get-in rb-idx [:headers "X-Bitecho-Release-Seq"])))))))
+        (is (and (and (true? (:ok? rb-idx))
+                      (true? (:ok? rb-sri))
+                      (true? (:ok? rb-legacy)))
+                 (= (fressian/bytes->utf8 (:body orig-idx))
+                    (fressian/bytes->utf8 (:body rb-idx)))
+                 (= (fressian/bytes->utf8 (:body orig-sri))
+                    (fressian/bytes->utf8 (:body rb-sri)))
+                 (= (fressian/bytes->utf8 (:body orig-legacy))
+                    (fressian/bytes->utf8 (:body rb-legacy)))
+                 (= "legacy-lkg" (get-in rb-idx [:headers "X-Bitecho-Release-Profile"]))
+                 (= (get-in orig-idx [:headers "Content-Security-Policy"])
+                    (get-in rb-idx [:headers "Content-Security-Policy"]))
+                 (= "3" (get-in rb-idx [:headers "X-Bitecho-Release-Seq"]))))))))
 
 ;; =============================================================================
 ;; 6. Generative & Model-Based Command-Sequence Tests (Rule 1 & Rule 5)

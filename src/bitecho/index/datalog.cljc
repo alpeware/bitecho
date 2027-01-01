@@ -13,6 +13,7 @@
   (:require [bitecho.core.record :as core-record]
             [bitecho.core.storage :as storage]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]
             [datalog.btree :as btree]
@@ -1602,7 +1603,7 @@
     (boolean? v) v
     (integer? v) (long v)
     (number? v) (let [d (double v)]
-                  (when #?(:clj (Double/isFinite d) :cljs (js/isFinite d))
+                  (when (platform/finite? d)
                     d))
     :else nil))
 

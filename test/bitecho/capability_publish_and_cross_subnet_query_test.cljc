@@ -194,9 +194,9 @@
                 "capability_type" "capability/code-review"
                 "scope" "world-wide-open"}
                (:priv n))]
-      (is (false? (hub-common/fx-reply res "ok")))
-      (is (= "invalid-capability-scope" (hub-common/fx-reply res "error")))
-      (is (= 1 (get-in res [:state :diagnostics :invalid-capability-scope])))))
+      (is (and (false? (hub-common/fx-reply res "ok"))
+               (= "invalid-capability-scope" (hub-common/fx-reply res "error"))
+               (= 1 (get-in res [:state :diagnostics :invalid-capability-scope]))))))
 
   (testing "legacy capability-list without cross_subnet keeps exact backwards-compatible response shape"
     (let [n (make-test-node "legacy-list-node" "devnet.bitecho.org")
@@ -241,9 +241,9 @@
                      "capability_type" "capability/inference"
                      "require_trace_consent" false}
                     (:priv n))]
-      (is (true? (hub-common/fx-reply q-no-now "ok")))
-      (is (= 0 (hub-common/fx-reply q-no-now "count")))
-      (is (= 1 (get-in (hub-common/fx-reply q-no-now) ["denied_counts" :missing-now-ms-for-expiring-capability])))))
+      (is (and (true? (hub-common/fx-reply q-no-now "ok"))
+               (= 0 (hub-common/fx-reply q-no-now "count"))
+               (= 1 (get-in (hub-common/fx-reply q-no-now) ["denied_counts" :missing-now-ms-for-expiring-capability]))))))
 
   (testing "Axiom M1 + L1 + L2 regressions: tombstone/revoke/verify-fail retract cross-subnet [:cap/key], cid preserved, bad expires_at_ms/revoked fail closed"
     (let [n (make-test-node "axiom-m1-l1-l2-node" "bitecho.org/alpha")

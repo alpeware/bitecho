@@ -119,23 +119,21 @@
                     {"cmd" "statusz" "relay_url" base-url "relay_only" true}
                     st3 ident base-url
                     {:wire-send! (fn [_req _cb] (throw (ex-info "should-not-call-wire" {})))})]
-          (is (and (true? (hub-common/fx-reply res1 "ok"))
-                   (= "wire" (hub-common/fx-reply res1 "transport"))
-                   (false? (hub-common/fx-reply res1 "fallback"))
-                   (= 222901 (get-in (hub-common/fx-reply res1) ["statusz" "epoch"]))
-                   (nil? (get-in @st1 [:diagnostics :statusz-http-fallback]))))
-
-          (is (and (true? (hub-common/fx-reply res2 "ok"))
-                   (= "http" (hub-common/fx-reply res2 "transport"))
-                   (true? (hub-common/fx-reply res2 "fallback"))
-                   (= 222900 (get-in (hub-common/fx-reply res2) ["statusz" "epoch"]))
-                   (= 1 (get-in @st2 [:diagnostics :statusz-http-fallback]))))
-
-          (is (and (true? (hub-common/fx-reply res3 "ok"))
-                   (= "http" (hub-common/fx-reply res3 "transport"))
-                   (false? (hub-common/fx-reply res3 "fallback"))
-                   (= 222900 (get-in (hub-common/fx-reply res3) ["statusz" "epoch"]))))
-          (is (nil? (get-in @st3 [:diagnostics :statusz-http-fallback]))))
+          (is (and (and (true? (hub-common/fx-reply res1 "ok"))
+                        (= "wire" (hub-common/fx-reply res1 "transport"))
+                        (false? (hub-common/fx-reply res1 "fallback"))
+                        (= 222901 (get-in (hub-common/fx-reply res1) ["statusz" "epoch"]))
+                        (nil? (get-in @st1 [:diagnostics :statusz-http-fallback])))
+                   (and (true? (hub-common/fx-reply res2 "ok"))
+                        (= "http" (hub-common/fx-reply res2 "transport"))
+                        (true? (hub-common/fx-reply res2 "fallback"))
+                        (= 222900 (get-in (hub-common/fx-reply res2) ["statusz" "epoch"]))
+                        (= 1 (get-in @st2 [:diagnostics :statusz-http-fallback])))
+                   (and (true? (hub-common/fx-reply res3 "ok"))
+                        (= "http" (hub-common/fx-reply res3 "transport"))
+                        (false? (hub-common/fx-reply res3 "fallback"))
+                        (= 222900 (get-in (hub-common/fx-reply res3) ["statusz" "epoch"])))
+                   (nil? (get-in @st3 [:diagnostics :statusz-http-fallback])))))
         (finally
           ((:stop! srv)))))))
 
@@ -212,9 +210,9 @@
       ;; 2. :on-message takes 1-arity [evt] with (:payload evt) Fressian bytes and settles matching :rpc-res
       (let [rpc-res (rpc/make-rpc-res "stz-cb-1" true {"ok" true "epoch" 223000})]
         ((:on-message cbs) {:channel-id 7 :payload (fressian/encode-wire rpc-res)})
-        (is (map? @settled))
-        (is (true? (:ok? @settled)))
-        (is (= 223000 (get-in @settled [:data "epoch"]))))
+        (is (and (map? @settled)
+                 (true? (:ok? @settled))
+                 (= 223000 (get-in @settled [:data "epoch"])))))
 
       ;; 3. :on-error and :on-close settle nil
       (let [err-settled (atom :unset)

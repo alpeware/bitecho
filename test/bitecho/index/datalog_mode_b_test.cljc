@@ -166,9 +166,9 @@
     (testing "Invariant 1: missing or digest-mismatched :trusted-root-anchors fails closed"
       (let [r-miss (cap-dl/verify-mode-b-response query response (dissoc ctx :trusted-root-anchors))
             r-bad (cap-dl/verify-mode-b-response query response (assoc ctx :expected-trust-root-digest "0000000000000000000000000000000000000000000000000000000000000000"))]
-        (is (= :trusted-root-manifest-unavailable (:error r-miss)))
-        (is (= :trusted-root-manifest-unavailable (:error r-bad)))
-        (is (some #(= :trusted-root-manifest-unavailable (:code %)) (:effects r-bad)))))
+        (is (and (= :trusted-root-manifest-unavailable (:error r-miss))
+                 (= :trusted-root-manifest-unavailable (:error r-bad))
+                 (some #(= :trusted-root-manifest-unavailable (:code %)) (:effects r-bad))))))
 
     (testing "Invariant 2: valid 2-of-3 signatures from untrusted committee fail closed with :untrusted-witness-committee"
       (let [rogue-sigs [(sign-witness w-rogue1 subnet-id 100 merkle-root)
@@ -226,9 +226,9 @@
             r-eq (cap-dl/verify-mode-b-response query resp-eq ctx-after)
             ctx-gen-bad (assoc-in ctx [:mode-b-floors :release-generation] 99)
             r-gen (cap-dl/verify-mode-b-response query response ctx-gen-bad)]
-        (is (true? (:ok? r-idem)))
-        (is (= :remote-pointer-equivocation (:error r-eq)))
-        (is (= :mode-b-floor-release-generation-mismatch (:error r-gen)))))
+        (is (and (true? (:ok? r-idem))
+                 (= :remote-pointer-equivocation (:error r-eq))
+                 (= :mode-b-floor-release-generation-mismatch (:error r-gen))))))
 
     (testing "Invariant 8: local predicate mismatch rejects :mode-b-proof-invalid"
       (let [bad-query {:subnet-id subnet-id :where [{:attr :cap/id :op := :val "nonexistent"}]}
@@ -664,12 +664,12 @@
                    {(:snapshot-cid s0) s0 (:snapshot-cid s1) s1}
                    reader
                    {:max-range-snapshots 1 :skip-witness-verify? true})]
-      (is (= :telemetry-digest-too-large (:error too-big-res)))
-      (is (true? (:ok? s0)) (pr-str s0))
-      (is (true? (:ok? s1)))
-      (is (= :retention/archive (:retention-policy s1)))
-      (is (true? (:ok? range-ok)) (pr-str range-ok))
-      (is (= 2 (count (:snapshots range-ok))))
+      (is (and (= :telemetry-digest-too-large (:error too-big-res))
+               (true? (:ok? s0)) (pr-str s0)
+               (true? (:ok? s1))
+               (= :retention/archive (:retention-policy s1))
+               (true? (:ok? range-ok)) (pr-str range-ok)
+               (= 2 (count (:snapshots range-ok)))))
       (is (nil? (get-in range-ok [:snapshots 0 :service-counters :client-ip])) "Raw IPs must never leak into sealed digest")
       (is (= :telemetry-chain-broken (:error broken-res)))
       (is (= :telemetry-range-cap-exceeded (:error cap-res))))))
@@ -782,10 +782,10 @@
       (is (= :encrypted-broadcast-epoch-revoked (:error live-revoked)) "3-arity must keep strict revocation purge")
       (is (true? (:ok? ks-arch)))
       (is (nil? (:archival-keyboxes sanitized-root)) "state.fressian/IndexedDB must strip :archival-keyboxes")
-      (is (nil? (:deks sanitized-root)))
-      (is (nil? (:unsealed-telemetry sanitized-root)))
-      (is (true? (:ok? ok-4)) (pr-str ok-4))
-      (is (true? (fressian/byte-array-equals? mk1 (:epoch-master-key ok-4))))
+      (is (and (nil? (:deks sanitized-root))
+               (nil? (:unsealed-telemetry sanitized-root))
+               (true? (:ok? ok-4)) (pr-str ok-4)
+               (true? (fressian/byte-array-equals? mk1 (:epoch-master-key ok-4)))))
       (is (false? (:ok? ephemeral-no-store)) "Browser/ephemeral without local keystore fails safely")
       (is (= :forbidden-archival-keybox (:error unauth-res))))))
 
@@ -837,15 +837,15 @@
                      :chain-state-qc (:qc2 wchain)
                      :trusted-root-anchors {:network-uri (:net-uri wchain)
                                             :genesis-validator-committee (:val-pks wchain)}}]
-      (is (= :unwitnessed-historical-snapshot
-             (:error (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts :archival-proof forged-c2-proof)))))
-      (is (= :unwitnessed-historical-snapshot
-             (:error (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts :archival-proof post-rot-proof)))))
-      (is (= :unwitnessed-historical-snapshot
-             (:error (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts
-                                                                         :snapshot-cid (:snapshot-cid forged-snap)
-                                                                         :archival-proof valid-c1-proof)))))
-      (is (true? (:ok? (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts :archival-proof valid-c1-proof))))))
+      (is (and (= :unwitnessed-historical-snapshot
+                  (:error (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts :archival-proof forged-c2-proof))))
+               (= :unwitnessed-historical-snapshot
+                  (:error (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts :archival-proof post-rot-proof))))
+               (= :unwitnessed-historical-snapshot
+                  (:error (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts
+                                                                              :snapshot-cid (:snapshot-cid forged-snap)
+                                                                              :archival-proof valid-c1-proof))))
+               (true? (:ok? (sb/resolve-decrypt-epoch-key {} subnet-id 1 (assoc base-opts :archival-proof valid-c1-proof)))))))
 
     ;; Seeded test.check Keybox-First crash interleaving (0 double charges + non-blocking recovery)
     (let [res (tc/quick-check
@@ -1521,9 +1521,9 @@
           unauth-res (witness/verify-witness-election-params-policy
                       unauth
                       {:governance gov-ctx :finalized-epoch 313200 :min-activation-lead 3})]
-      (is (true? (:ok? pol-ok)) (pr-str pol-ok))
-      (is (= 313250 (:wave1b-election-activation-epoch (:params pol-ok))))
-      (is (= :witness-activation-backdated (:error backdated-res)))
+      (is (and (true? (:ok? pol-ok)) (pr-str pol-ok)
+               (= 313250 (:wave1b-election-activation-epoch (:params pol-ok)))
+               (= :witness-activation-backdated (:error backdated-res))))
       (is (= :unauthorized-governance-authority (:error unauth-res))))
 
     ;; Cadence & 4-of-5 ML-DSA-65 batch verify performance (<= 4.5 ms median after warmup)
@@ -1585,9 +1585,9 @@
                      quorum-kps)
           cad-ok (witness/check-witness-cadence {} (:subnet-id fx-pqc) 313256 w-root)
           cad-dup (witness/check-witness-cadence (:buckets cad-ok) (:subnet-id fx-pqc) 313260 "8888888888888888888888888888888888888888888888888888888888888888")]
-      (is (true? (:ok? verify-d1)) (pr-str verify-d1))
-      (is (true? (:ok? cad-ok)))
-      (is (= :witness-cadence-exceeded (:error cad-dup)))
+      (is (and (true? (:ok? verify-d1)) (pr-str verify-d1)
+               (true? (:ok? cad-ok))
+               (= :witness-cadence-exceeded (:error cad-dup))))
       ;; Warmup + 7 timed 4-of-5 ML-DSA-65 batch verifications
       (dotimes [_ 15]
         (witness/verify-witness-batch-quorum (:subnet-id fx-pqc) 313256 w-root sigs d1 {:require-pqc-identity? true}))
@@ -1800,9 +1800,9 @@
                   :genesis-anchor-cid gen-cid}
           tolerated (app-rel/validate-release-bundle rel env blobs v-opts)
           enforced (app-rel/validate-release-bundle rel env blobs (assoc v-opts :require-trusted-root-binding? true))]
-      (is (true? (:ok? tolerated)) (pr-str tolerated))
-      (is (some #(= :app-release-legacy-unbound-tolerated (:code %)) (:effects tolerated)))
-      (is (false? (:ok? enforced)))
+      (is (and (true? (:ok? tolerated)) (pr-str tolerated)
+               (some #(= :app-release-legacy-unbound-tolerated (:code %)) (:effects tolerated))
+               (false? (:ok? enforced))))
       (is (= :pupd1-trust-root-mismatch (:error enforced)))))
 
   #?(:clj
@@ -1813,12 +1813,12 @@
              v1 (make-kp) v2 (make-kp) v3 (make-kp)
              sub (make-sample-anchors w1 w2 w3 v1 v2 v3 4)
              r-jvm-unpinned (jvm-updater/verify-boot-trusted-root! {:trusted-root-manifest sub})]
-         (is (= (root-manifest/canonical-edn-pr-str m1)
-                (root-manifest/canonical-edn-pr-str m2)))
-         (is (= (edn/read-string (slurp "resources/trusted-root-anchors.edn"))
-                (root-manifest/read-trusted-root-anchors-edn)))
-         (is (false? (:ok? r-jvm-unpinned)))
-         (is (= :trusted-root-manifest-unavailable (:error r-jvm-unpinned)))))))
+         (is (and (= (root-manifest/canonical-edn-pr-str m1)
+                     (root-manifest/canonical-edn-pr-str m2))
+                  (= (edn/read-string (slurp "resources/trusted-root-anchors.edn"))
+                     (root-manifest/read-trusted-root-anchors-edn))
+                  (false? (:ok? r-jvm-unpinned))
+                  (= :trusted-root-manifest-unavailable (:error r-jvm-unpinned))))))))
 
 (deftest w2-2-per-principal-fairness-anon-budget-and-cooldown-test
   (testing "Non-PII principal keying & forwarded header immunity (Axiom 2678 L2)"
@@ -1898,13 +1898,13 @@
                                            {:free-public-tuples 0
                                             :ech-base-paid base
                                             :ech-per-tuple per}))))]
-      (is (true? (:pass? res-flat)) (pr-str res-flat))
-      (is (true? (:pass? res-default)) (pr-str res-default))
-      (is (true? (:pass? res-zero-free)) (pr-str res-zero-free))
-      (is (and (= 100 (cap-dl/datalog-scan-ech-cost 0 flat-100))
-               (= 100 (cap-dl/datalog-scan-ech-cost 1 flat-100))
-               (= 0 (cap-dl/datalog-scan-ech-cost 0 nil))))
-      (is (= 0 (cap-dl/datalog-scan-ech-cost 256 {})))))
+      (is (and (and (true? (:pass? res-flat)) (pr-str res-flat)
+                    (true? (:pass? res-default)) (pr-str res-default)
+                    (true? (:pass? res-zero-free)) (pr-str res-zero-free))
+               (and (= 100 (cap-dl/datalog-scan-ech-cost 0 flat-100))
+                    (= 100 (cap-dl/datalog-scan-ech-cost 1 flat-100))
+                    (= 0 (cap-dl/datalog-scan-ech-cost 0 nil)))
+               (= 0 (cap-dl/datalog-scan-ech-cost 256 {}))))))
 
   (testing "run-mode-b-server-query with :require-paid? true and 100 ECH flat fee"
     (let [fix (make-mode-b-fixture :num-extra-datoms 0)
@@ -1971,27 +1971,25 @@
                          :basis (:basis fix)
                          :chain-state-qc (:qc fix)
                          :now-ms 5300})]
-      (is (and (false? (:ok? r-unpaid))
-               (= 402 (:status r-unpaid))
-               (= :storage-voucher-insufficient (:error r-unpaid))
-               (= 0 (:charged-ech r-unpaid))
-               (= 0 (get-in r-unpaid [:conn-state :datalog :active-slots]))
-               (= 1 (get-in r-unpaid [:conn-state :diagnostics :dropped]))
-               (= :storage-voucher-insufficient (:code diag-fx))
-               (= :mode-b-admission (:phase diag-fx))
-               (= 1 (:generation diag-fx))
-               (= :storage-voucher-insufficient (:last-error diag-fx))
-               (= 1 (:dropped diag-fx))))
-
-      (is (and (false? (:ok? r-low-bal))
-               (= 402 (:status r-low-bal))
-               (= :storage-voucher-insufficient (:error r-low-bal))
-               (= 0 (:charged-ech r-low-bal))
-               (= 0 (get-in r-low-bal [:conn-state :datalog :active-slots]))))
-
-      (is (true? (:ok? r-paid)) (pr-str r-paid))
-      (is (= 100 (:charged-ech r-paid)))
-      (is (= 0 (get-in r-paid [:conn-state :datalog :active-slots])))
+      (is (and (and (false? (:ok? r-unpaid))
+                    (= 402 (:status r-unpaid))
+                    (= :storage-voucher-insufficient (:error r-unpaid))
+                    (= 0 (:charged-ech r-unpaid))
+                    (= 0 (get-in r-unpaid [:conn-state :datalog :active-slots]))
+                    (= 1 (get-in r-unpaid [:conn-state :diagnostics :dropped]))
+                    (= :storage-voucher-insufficient (:code diag-fx))
+                    (= :mode-b-admission (:phase diag-fx))
+                    (= 1 (:generation diag-fx))
+                    (= :storage-voucher-insufficient (:last-error diag-fx))
+                    (= 1 (:dropped diag-fx)))
+               (and (false? (:ok? r-low-bal))
+                    (= 402 (:status r-low-bal))
+                    (= :storage-voucher-insufficient (:error r-low-bal))
+                    (= 0 (:charged-ech r-low-bal))
+                    (= 0 (get-in r-low-bal [:conn-state :datalog :active-slots])))
+               (and (true? (:ok? r-paid)) (pr-str r-paid)
+                    (= 100 (:charged-ech r-paid))
+                    (= 0 (get-in r-paid [:conn-state :datalog :active-slots])))))
 
       (is (true? (:ok? r-paid-empty)) (pr-str r-paid-empty))
       (is (= 0 (get-in r-paid-empty [:data :fuel-used])))
@@ -2020,9 +2018,9 @@
                                                 :where [{:attr :cap/id :op := :val "c1"}]}})
              raw-env (env2-h/wrap-v2 rpc-req (:pub-hex caller) (:private caller))
              r-unpaid (rpc/try-dispatch-relay-rpc-envelope raw-env paid-ctx)]
-         (is (true? (:handled? r-unpaid)))
-         (is (= 402 (:status r-unpaid)))
-         (is (false? (get-in r-unpaid [:rpc-res :ok?])) (pr-str r-unpaid))
+         (is (and (true? (:handled? r-unpaid))
+                  (= 402 (:status r-unpaid))
+                  (false? (get-in r-unpaid [:rpc-res :ok?])) (pr-str r-unpaid)))
          (is (= :storage-voucher-insufficient (get-in r-unpaid [:rpc-res :error])))))))
 
 (deftest w2-2-measured-scan-step-abort-at-256-and-server-mode-b-test
@@ -2072,16 +2070,16 @@
                 :chain-state-qc (get-in r-paid [:data :chain-state-qc])
                 :generation 1
                 :local-clock-ms 1797700001000})]
-      (is (and (false? (:ok? r-val))
-               (= 403 (:status r-val))
-               (= :validator-forbidden-capability (:error r-val))
-               (false? (:ok? r-unpaid))
-               (= 0 (get-in r-unpaid [:conn-state :datalog :active-slots]))))
-      (is (true? (:ok? r-paid)) (pr-str r-paid))
-      (is (pos? (:charged-ech r-paid)))
-      (is (= 0 (get-in r-paid [:conn-state :datalog :active-slots])))
-      (is (true? (:ok? ver)) (pr-str ver))
-      (is (= "c1" (get-in ver [:tuples 0 :cap/id])))))
+      (is (and (and (false? (:ok? r-val))
+                    (= 403 (:status r-val))
+                    (= :validator-forbidden-capability (:error r-val))
+                    (false? (:ok? r-unpaid))
+                    (= 0 (get-in r-unpaid [:conn-state :datalog :active-slots])))
+               (and (true? (:ok? r-paid)) (pr-str r-paid)
+                    (pos? (:charged-ech r-paid))
+                    (= 0 (get-in r-paid [:conn-state :datalog :active-slots]))
+                    (true? (:ok? ver)) (pr-str ver))
+               (= "c1" (get-in ver [:tuples 0 :cap/id]))))))
 
   #?(:clj
      (testing "JVM shell/http.clj live :datalog-query Mode B RPC dispatch + validator guard"
@@ -2237,17 +2235,17 @@
           ok-res (hub-ops/apply-mode-b-query-result st0 q mode-b-resp vopts)
           bad-resp (assoc mode-b-resp :tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 9999}])
           bad-res (hub-ops/apply-mode-b-query-result (:state ok-res) q bad-resp vopts)]
-      (is (and (false? (:ok? no-local-qc-res))
-               (= :chain-state-quorum-epoch-missing (:error no-local-qc-res))
-               (= 1 (get-in no-local-qc-res [:state :diagnostics :chain-state-quorum-epoch-missing]))
-               (= 0 (get-in no-local-qc-res [:state :mode-b-floors :pointer-floor]))))
-      (is (true? (:ok? state-qc-res)) (pr-str state-qc-res))
-      (is (= 100 (get-in state-qc-res [:state :mode-b-floors :pointer-floor])))
-      (is (true? (:ok? ok-res)) (pr-str ok-res))
-      (is (and (= 100 (get-in ok-res [:state :mode-b-floors :pointer-floor]))
-               (false? (:ok? bad-res))
-               (= :mode-b-proof-invalid (:error bad-res))))
-      (is (= 100 (get-in bad-res [:state :mode-b-floors :pointer-floor])))))
+      (is (and (and (false? (:ok? no-local-qc-res))
+                    (= :chain-state-quorum-epoch-missing (:error no-local-qc-res))
+                    (= 1 (get-in no-local-qc-res [:state :diagnostics :chain-state-quorum-epoch-missing]))
+                    (= 0 (get-in no-local-qc-res [:state :mode-b-floors :pointer-floor])))
+               (and (true? (:ok? state-qc-res)) (pr-str state-qc-res)
+                    (= 100 (get-in state-qc-res [:state :mode-b-floors :pointer-floor]))
+                    (true? (:ok? ok-res)) (pr-str ok-res))
+               (and (= 100 (get-in ok-res [:state :mode-b-floors :pointer-floor]))
+                    (false? (:ok? bad-res))
+                    (= :mode-b-proof-invalid (:error bad-res)))
+               (= 100 (get-in bad-res [:state :mode-b-floors :pointer-floor]))))))
 
   (testing "Pre-W2 missing :mode-b-floors safe seed & non-crash-loop .lkg guard (Prism 51 L1/L2)"
     (let [pre-w2-st {:epoch 10 :diagnostics {}}
@@ -2364,14 +2362,14 @@
                                (and (false? (:ok? r))
                                     (= :invalid-datalog-query (:error r))))))]
       (is (:pass? res) (pr-str res)))
-    (is (= {:ok? false :error :missing-datalog-query}
-           (cap-dl/parse-datalog-rpc-query nil)))
-    (is (= {:ok? false :error :missing-datalog-query}
-           (cap-dl/parse-datalog-rpc-query "   ")))
-    (is (= {:ok? true :q {:where []}}
-           (cap-dl/parse-datalog-rpc-query "{:where []}")))
-    (is (= {:ok? true :q [:find '?e :where ['?e :a :v]]}
-           (cap-dl/parse-datalog-rpc-query "[:find ?e :where [?e :a :v]] ; comment"))))
+    (is (and (= {:ok? false :error :missing-datalog-query}
+                (cap-dl/parse-datalog-rpc-query nil))
+             (= {:ok? false :error :missing-datalog-query}
+                (cap-dl/parse-datalog-rpc-query "   "))
+             (= {:ok? true :q {:where []}}
+                (cap-dl/parse-datalog-rpc-query "{:where []}"))
+             (= {:ok? true :q [:find '?e :where ['?e :a :v]]}
+                (cap-dl/parse-datalog-rpc-query "[:find ?e :where [?e :a :v]] ; comment")))))
 
   #?(:clj
      (testing "JVM shell/http.clj :datalog-query rejects \"NOT_A_VALID_QUERY(\" with HTTP 400 :invalid-datalog-query"
@@ -2785,9 +2783,9 @@
                   (= 402 (:status res-unpaid))
                   (= :datalog-fuel-exceeded (get-in res-unpaid [:rpc-res :error]))))
          ;; M1: paid succeeds and caps results at 10 with :truncated? true
-         (is (= 200 (:status res-paid)) (pr-str res-paid))
-         (is (= 10 (count (get-in res-paid [:rpc-res :data :results]))))
-         (is (true? (get-in res-paid [:rpc-res :data :truncated?])))
+         (is (and (= 200 (:status res-paid)) (pr-str res-paid)
+                  (= 10 (count (get-in res-paid [:rpc-res :data :results])))
+                  (true? (get-in res-paid [:rpc-res :data :truncated?]))))
          ;; L1: distinct random per-node secret salts (never static public constant)
          (is (and (string? salt-a)
                   (string? salt-b)
@@ -2848,16 +2846,16 @@
                                        {:query {:subnet-id "spoofed.evil" :where [{:attr :cap/id :op := :val "c1"}]}})
              map-env (env2-h/wrap-v2 map-req (:pub-hex caller) (:private caller))
              res-map (rpc/try-dispatch-relay-rpc-envelope map-env ctx-b)]
-         (is (= 402 (:status res-unpaid)))
-         (is (= :datalog-fuel-exceeded (get-in res-unpaid [:rpc-res :error])))
-         (is (= 200 (:status res-paid)) (pr-str res-paid))
-         (is (and (= 10 (count (get-in res-paid [:rpc-res :data :results])))
-                  (true? (get-in res-paid [:rpc-res :data :truncated?]))
-                  (string? (:datalog-hmac-salt @def-a))
-                  (string? (:datalog-hmac-salt @def-b))
-                  (not= (:datalog-hmac-salt @def-a) (:datalog-hmac-salt @def-b))
-                  (= 200 (:status res-map))))
-         (is (= sid (get-in res-map [:rpc-res :data :basis :subnet-id])))))))
+         (is (and (and (= 402 (:status res-unpaid))
+                       (= :datalog-fuel-exceeded (get-in res-unpaid [:rpc-res :error]))
+                       (= 200 (:status res-paid)) (pr-str res-paid))
+                  (and (= 10 (count (get-in res-paid [:rpc-res :data :results])))
+                       (true? (get-in res-paid [:rpc-res :data :truncated?]))
+                       (string? (:datalog-hmac-salt @def-a))
+                       (string? (:datalog-hmac-salt @def-b))
+                       (not= (:datalog-hmac-salt @def-a) (:datalog-hmac-salt @def-b))
+                       (= 200 (:status res-map)))
+                  (= sid (get-in res-map [:rpc-res :data :basis :subnet-id]))))))))
 
 (deftest w2-4-witness-coordinator-acl-cadence-and-chain-state-auth-test
   (testing "Pure witness coordinator selection, canonical witness/<sub-id>/{committee,batch}/<ep> path parser & admission ACL/64-epoch cadence"
@@ -2966,12 +2964,12 @@
                (= {:kind :batch :subnet-id norm-sub :epoch 313216} good-parse)
                (string? (:pubkey coord-ep-64))
                (not= (:pubkey coord-ep-64) (:pubkey coord-ep-65))))
-      (is (true? (:ok? admit-comm-ok)) (pr-str admit-comm-ok))
-      (is (= :forbidden-witness-descriptor-publish (:error admit-comm-bad-sub)))
-      (is (= :forbidden-witness-descriptor-publish (:error admit-comm-unauth)))
-      (is (true? (:ok? admit-batch-ok)) (pr-str admit-batch-ok))
-      (is (= :witness-cadence-exceeded (:error admit-batch-cadence)))
-      (is (= :forbidden-witness-descriptor-publish (:error admit-batch-unauth)))
+      (is (and (true? (:ok? admit-comm-ok)) (pr-str admit-comm-ok)
+               (= :forbidden-witness-descriptor-publish (:error admit-comm-bad-sub))
+               (= :forbidden-witness-descriptor-publish (:error admit-comm-unauth))
+               (true? (:ok? admit-batch-ok)) (pr-str admit-batch-ok)
+               (= :witness-cadence-exceeded (:error admit-batch-cadence))
+               (= :forbidden-witness-descriptor-publish (:error admit-batch-unauth))))
       (let [pol {:subnet/id norm-sub
                  :subnet/gate {:gate/mode :permissionless :gate/admission :open}
                  :subnet/economy {:economy/mode :none}
@@ -2984,9 +2982,9 @@
             pc1 (subnet/reduce-subnet (:state pb1) {:type :publish-pointer :pointer comm-ptr :eligible-pool (:pool1 fix) :final-qc (:qc1 fix) :sender (:pub-hex v1) :now-ms 1001})
             pb2 (subnet/reduce-subnet (:state pc1) {:type :put-blob :blob {:blob/cid batch-cid :blob/bytes batch-bytes} :sender (:pub-hex prop-kp) :now-ms 1002})
             pc2 (subnet/reduce-subnet (:state pb2) {:type :publish-pointer :pointer batch-ptr :sender (:pub-hex prop-kp) :now-ms 1003})]
-        (is (true? (:applied? pc1)) (pr-str pc1))
-        (is (some? (get-in pc1 [:state :witness-state norm-sub :latest-committee])))
-        (is (true? (:applied? pc2)) (pr-str pc2))
+        (is (and (true? (:applied? pc1)) (pr-str pc1)
+                 (some? (get-in pc1 [:state :witness-state norm-sub :latest-committee]))
+                 (true? (:applied? pc2)) (pr-str pc2)))
         (is (not-empty (get-in pc2 [:state :witness-state norm-sub :seen-buckets]))))))
 
   (testing "Pure /relay/v1/chain-state handover auth + defense rate limits + Axiom 2673 L1 shell-stamped trust context"
@@ -3168,10 +3166,10 @@
                   {:archival-entitlement-receipts {subnet-id {9 {:bundle-cid "abc" :settled-epoch 9}}}}
                   {}
                   {})]
-         (is (false? (:blocks-startup? rec)))
-         (is (= 0 (:additional-charges rec)))
-         (is (= [[subnet-id 9]]
-                (mapv (juxt :subnet-id :key-epoch) (get-in rec [:state :pending-archival-keybox-refetches]))))))))
+         (is (and (false? (:blocks-startup? rec))
+                  (= 0 (:additional-charges rec))
+                  (= [[subnet-id 9]]
+                     (mapv (juxt :subnet-id :key-epoch) (get-in rec [:state :pending-archival-keybox-refetches])))))))))
 
 (deftest w2-6-browser-allowlist-250k-stress-and-canary-script-test
   (testing "Browser IndexedDB allowlist persists :mode-b-floors & :archival-entitlement-receipts while stripping :archival-keyboxes"
@@ -3223,11 +3221,11 @@
              r-bad-save (sh/sh "bash" "scripts/cluster.sh" "verify-canary-slo" "--json" bad-save-json)
              r-bad-lag (sh/sh "bash" "scripts/cluster.sh" "verify-canary-slo" "--json" bad-lag-json)]
          (is (= 0 (:exit chk)) (:err chk))
-         (is (str/includes? script-txt "verify_canary_slo"))
-         (is (str/includes? script-txt "ns3"))
-         (is (= 0 (:exit r-good)) (str (:out r-good) (:err r-good)))
-         (is (not= 0 (:exit r-bad-save)))
-         (is (not= 0 (:exit r-bad-lag)))
+         (is (and (str/includes? script-txt "verify_canary_slo")
+                  (str/includes? script-txt "ns3")
+                  (and (= 0 (:exit r-good)) (str (:out r-good) (:err r-good))
+                       (not= 0 (:exit r-bad-save))
+                       (not= 0 (:exit r-bad-lag)))))
          (let [which-bin (fn [cmd]
                            (let [res (sh/sh "bash" "-c" (str "command -v " cmd " 2>/dev/null || true"))
                                  p (str/trim (str (:out res)))]

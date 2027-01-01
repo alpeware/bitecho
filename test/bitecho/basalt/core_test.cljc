@@ -60,9 +60,9 @@
           p2 (basalt/make-peer "2.2.2.2" 80 (make-32-bytes))
           view [{:seed "a" :peer p1} {:seed "b" :peer nil} {:seed "c" :peer p2} {:seed "d" :peer p1}]
           extracted (basalt/extract-peers view)]
-      (is (= 2 (count extracted)))
-      (is (some #(= p1 %) extracted))
-      (is (some #(= p2 %) extracted)))))
+      (is (and (= 2 (count extracted))
+               (some #(= p1 %) extracted)
+               (some #(= p2 %) extracted))))))
 
 (defspec ^{:doc "Tests that update-view maximizes distinct participants."} update-view-spec 50
   (prop/for-all [peers-data (gen/list (gen/tuple (gen/return "127.0.0.1") gen/nat (gen/return (make-32-bytes))))
@@ -122,18 +122,18 @@
   (testing "determinism: identical inputs produce identical slot seeds"
     (let [s1 (basalt/derive-slot-seed "genesis" "pubkey-1" 0)
           s2 (basalt/derive-slot-seed "genesis" "pubkey-1" 0)]
-      (is (= s1 s2))
-      (is (string? s1))
-      (is (= 64 (count s1)))))
+      (is (and (= s1 s2)
+               (string? s1)
+               (= 64 (count s1))))))
 
   (testing "sensitivity: different slot index, pubkey, or epoch entropy produce different seeds"
     (let [s-base (basalt/derive-slot-seed "genesis" "pubkey-1" 0)
           s-diff-idx (basalt/derive-slot-seed "genesis" "pubkey-1" 1)
           s-diff-pk (basalt/derive-slot-seed "genesis" "pubkey-2" 0)
           s-diff-entropy (basalt/derive-slot-seed "block-hash-1" "pubkey-1" 0)]
-      (is (not= s-base s-diff-idx))
-      (is (not= s-base s-diff-pk))
-      (is (not= s-base s-diff-entropy))))
+      (is (and (not= s-base s-diff-idx)
+               (not= s-base s-diff-pk)
+               (not= s-base s-diff-entropy)))))
 
   (testing "polymorphic inputs: string vs byte-array inputs yield identical results"
     (let [s-str (basalt/derive-slot-seed "genesis" "pubkey-1" 0)

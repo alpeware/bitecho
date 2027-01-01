@@ -57,6 +57,7 @@
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-plugin :as sci-plugin]
             [bitecho.transport.sci-repl]
+            [bitecho.util.platform :as platform]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -76,7 +77,7 @@
 (crypto/ensure-node-webcrypto-global!)
 (def ^:private nm-dgram (js/require "node:dgram"))
 (def ^:private nm-child-process (js/require "node:child_process"))
-(def ^:private node-v8 (ln-shared/try-nil #(js/require "node:v8")))
+(def ^:private node-v8 (try (js/require "node:v8") (catch :default _ nil)))
 
 (def ^:private cursor kernel-exec/make-atom-cursor)
 
@@ -338,9 +339,7 @@
 
 (defn- read-json-str
   [s]
-  (try
-    (js->clj (js/JSON.parse s) :keywordize-keys true)
-    (catch :default _ nil)))
+  (try (js->clj (js/JSON.parse s) :keywordize-keys true) (catch :default _ nil)))
 
 ;; -----------------------------------------------------------------------------
 ;; HTTP Gateway Relay Client Helpers (/relay/v1/*)
@@ -528,9 +527,7 @@
     (map? s) s
     (nil? s) nil
     :else
-    (try
-      (js->clj (js/JSON.parse s))
-      (catch :default _ nil))))
+    (try (js->clj (js/JSON.parse s)) (catch :default _ nil))))
 
 (def build-one-shot-cmd-map
   "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.light-node.args`."
@@ -539,8 +536,8 @@
      verb args
      {:parse-json parse-json-safe
       :file-exists? #(.existsSync nm-fs %)
-      :read-utf8! (fn [p] (ln-shared/try-nil #(.readFileSync nm-fs p "utf8")))
-      :read-hex! #(try (.toString (.readFileSync nm-fs %) "hex") (catch :default _ nil))})))
+      :read-utf8! (fn [p] (try (.readFileSync nm-fs p "utf8") (catch :default _ nil)))
+      :read-hex! #(platform/safe-try (fn [] (.toString (.readFileSync nm-fs %) "hex")))})))
 
 (def parse-light-node-args
   "Parses light-node command line arguments via shared `bitecho.light-node.args`."
@@ -608,10 +605,8 @@
                                     (dotimes [i (.-length arr)]
                                       (conj! out (aget arr i)))))))
                             (persistent! out))))
-        tls-roots (try
-                    (into (vec (collect-agent (.-globalAgent nm-https)))
-                          (collect-agent (.-globalAgent nm-http)))
-                    (catch :default _ []))
+        tls-roots (try (into (vec (collect-agent (.-globalAgent nm-https)))
+                             (collect-agent (.-globalAgent nm-http))) (catch :default _ []))
         measured (long (measure-light-ab-bytes-dedup seen-abs tls-roots))]
     (swap! light-runtime-telemetry-atom assoc :tls-http-static-ab-bytes measured)
     measured))
@@ -620,20 +615,16 @@
   "Returns a monotonic high-resolution timestamp in nanoseconds via `process.hrtime.bigint()`,
    or `nil` if unavailable."
   []
-  (try
-    (.bigint (.-hrtime js/process))
-    (catch :default _ nil)))
+  (try (.bigint (.-hrtime js/process)) (catch :default _ nil)))
 
 (defn- monotonic-elapsed-ms
   "Computes elapsed whole milliseconds since `t0-ns` using monotonic `process.hrtime.bigint()`,
    clamping negative deltas to `0` (BIP-033 Item 9 / Gate 4)."
   [t0-ns]
   (if (some? t0-ns)
-    (try
-      (let [t1-ns (.bigint (.-hrtime js/process))
-            delta-ms (js/Number (js* "(~{} - ~{}) / 1000000n" t1-ns t0-ns))]
-        (max 0 (long delta-ms)))
-      (catch :default _ 0))
+    (try (let [t1-ns (.bigint (.-hrtime js/process))
+               delta-ms (js/Number (js* "(~{} - ~{}) / 1000000n" t1-ns t0-ns))]
+           (max 0 (long delta-ms))) (catch :default _ 0))
     0))
 
 (def record-ctl-latency!
@@ -647,10 +638,8 @@
    (`/proc/self/limits`) on Linux, returning `{:open_fds n :fd_limit_soft m :fd_utilization_pct pct}`
    or `nil` when unavailable (e.g. non-Linux hosts)."
   []
-  (let [open-fds (try
-                   (alength (.readdirSync nm-fs "/proc/self/fd"))
-                   (catch :default _ nil))
-        limits-txt (ln-shared/try-nil #(.readFileSync nm-fs "/proc/self/limits" "utf8"))
+  (let [open-fds (try (alength (.readdirSync nm-fs "/proc/self/fd")) (catch :default _ nil))
+        limits-txt (try (.readFileSync nm-fs "/proc/self/limits" "utf8") (catch :default _ nil))
         fd-limit-soft (:soft (status-core/parse-proc-self-limits-nofile limits-txt))
         fd-util (status-core/compute-fd-utilization-pct open-fds fd-limit-soft)]
     (when (or (number? open-fds) (number? fd-limit-soft))
@@ -667,11 +656,9 @@
   "BIP-059 Phase A Hygiene (Prism 145): Cached SHA-256 of the running Node.js bundle (`process.argv[1]`)
    computed once at first `ctl status` call (0 atoms, 0 per-request disk I/O)."
   (delay
-    (try
-      (let [entry (aget (.-argv js/process) 1)]
-        (when (and (schema/non-blank-str? entry) (.existsSync nm-fs entry))
-          (.digest (.update (.createHash nm-crypto "sha256") (.readFileSync nm-fs entry)) "hex")))
-      (catch :default _ nil))))
+    (try (let [entry (aget (.-argv js/process) 1)]
+           (when (and (schema/non-blank-str? entry) (.existsSync nm-fs entry))
+             (.digest (.update (.createHash nm-crypto "sha256") (.readFileSync nm-fs entry)) "hex"))) (catch :default _ nil))))
 
 (def build-light-runtime-ctx
   "BIP-025 §5.3 (F3) / BIP-026 S6.1 (B11) / BIP-028 Phase 4: Builds the live `:storage`,
@@ -684,18 +671,14 @@
            idx (or (:cache-index t) (cache/init-cache-index))
            cs (cache/cache-storage-summary idx)
            state-dir (or (:state-dir t) ".")
-           disk-idx-bytes (try
-                            (let [idx-path (.join nm-path (str state-dir) "cache" "index.fressian")]
-                              (when (.existsSync nm-fs idx-path)
-                                (schema/long0 (.-size (.statSync nm-fs idx-path)))))
-                            (catch :default _ nil))
-           host-free (try
-                       (when (fn? (.-statfsSync nm-fs))
-                         (let [st (.statfsSync nm-fs state-dir)]
-                           (when st
-                             (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
-                                (schema/long0 (gobj/get st "bsize"))))))
-                       (catch :default _ nil))
+           disk-idx-bytes (try (let [idx-path (.join nm-path (str state-dir) "cache" "index.fressian")]
+                                 (when (.existsSync nm-fs idx-path)
+                                   (schema/long0 (.-size (.statSync nm-fs idx-path))))) (catch :default _ nil))
+           host-free (try (when (fn? (.-statfsSync nm-fs))
+                            (let [st (.statfsSync nm-fs state-dir)]
+                              (when st
+                                (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
+                                   (schema/long0 (gobj/get st "bsize")))))) (catch :default _ nil))
            seen-abs (js/Set.)
            st-ab-bytes (measure-light-ab-bytes-dedup seen-abs [live-state (:state-snapshot t)])
            dc-sess-ab-bytes (measure-light-ab-bytes-dedup seen-abs [(:p2p-conns t)])
@@ -708,16 +691,14 @@
            _ (when (nil? @light-runtime-baseline-ab-atom)
                (let [gc-fn (aget js/globalThis "gc")]
                  (when (fn? gc-fn)
-                   (ln-shared/try-nil #(gc-fn)))))
+                   (try (gc-fn) (catch :default _ nil)))))
            read-mem (fn []
-                      (try
-                        (let [m (.memoryUsage js/process)]
-                          {:rss-bytes (schema/long0 (.-rss m))
-                           :heap-used-bytes (schema/long0 (.-heapUsed m))
-                           :heap-total-bytes (schema/long0 (.-heapTotal m))
-                           :external-bytes (schema/long0 (.-external m))
-                           :array-buffers-bytes (schema/long0 (.-arrayBuffers m))})
-                        (catch :default _ nil)))
+                      (try (let [m (.memoryUsage js/process)]
+                             {:rss-bytes (schema/long0 (.-rss m))
+                              :heap-used-bytes (schema/long0 (.-heapUsed m))
+                              :heap-total-bytes (schema/long0 (.-heapTotal m))
+                              :external-bytes (schema/long0 (.-external m))
+                              :array-buffers-bytes (schema/long0 (.-arrayBuffers m))}) (catch :default _ nil)))
            mem-raw0 (read-mem)
            b0 (sample-light-runtime-baseline-ab-bytes (:array-buffers-bytes mem-raw0) app-buckets-sum)
            gc-anchor (maybe-refresh-light-post-gc-anchor!
@@ -745,7 +726,7 @@
                            (:unattributed-ab-pct mem-acct))]
                  (reset! light-attr-gap-hysteresis-high-atom (:high? hyst))
                  (when (:emit-diag? hyst) (ln-shared/inc-diag! light-runtime-telemetry-atom :offheap-attribution-gap-high))))
-           base-ctx (ln-shared/build-base-storage-telemetry
+           base-ctx (light-rt/build-base-storage-telemetry
                      t
                      {:cache-summary cs
                       :disk-idx-bytes disk-idx-bytes
@@ -837,7 +818,7 @@
                                                (.then #(.close fh) (fn [err] (-> (.close fh) (.catch (constantly nil)) (.then #(throw err))))))))
                                   (.then #(.rename nm-fsp tmp pk))
                                   (.then (constantly true))
-                                  (.catch (fn [err] (ln-shared/try-nil #(.unlink nm-fsp tmp)) (throw err)))))))]
+                                  (.catch (fn [err] (try (.unlink nm-fsp tmp) (catch :default _ nil)) (throw err)))))))]
       (swap! light-state-barrier-chains-atom assoc pk next-p)
       next-p)))
 
@@ -970,7 +951,7 @@
          (if (:ok? disk)
            (let [idx1 (cache/record-hit (or (:cache-index @light-runtime-telemetry-atom) (cache/init-cache-index)) (:cid disk))]
              (swap! light-runtime-telemetry-atom #(-> % (assoc :cache-index idx1) (fx/record-diag :cache-hydrate)))
-             (if (true? (:sync? opts)) (ln-shared/try-nil #(nm-save-cache-index! sd idx1)) (save-cache-index-async! sd idx1))
+             (if (true? (:sync? opts)) (try (nm-save-cache-index! sd idx1) (catch :default _ nil)) (save-cache-index-async! sd idx1))
              {:hit? true :source :disk :bytes (:bytes disk) :state (fx/record-diag state :cache-hydrate)})
            (do (ln-shared/inc-diag! light-runtime-telemetry-atom :cache-miss)
                {:hit? false :reason :cache-miss
@@ -1001,7 +982,7 @@
 (defn node-http-rpc-sender!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Node.js HTTP sender for signed binary Fressian
    storage RPC envelopes to `POST /relay/v1/send`, decoding via shared
-   `ln-shared/decode-http-rpc-response`."
+   `light-rt/decode-http-rpc-response`."
   [relay-endpoint wire-bytes _rpc-req on-done]
   (let [body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
     (http-post-bytes-detailed!
@@ -1011,9 +992,9 @@
      30000
      (fn [{:keys [status body error]}]
        (let [body-map (when (schema/non-blank-str? body) (parse-json-safe body))]
-         (on-done (ln-shared/decode-http-rpc-response {:status status
-                                                       :body-map body-map
-                                                       :error error})))))))
+         (on-done (light-rt/decode-http-rpc-response {:status status
+                                                      :body-map body-map
+                                                      :error error})))))))
 
 (defn- node-synced-epoch
   "Returns positive synced consensus epoch from a light-node state map or atom, else nil."
@@ -1037,22 +1018,18 @@
                     :else #(kp/sign privkey-or-provider %))
            ts (.now js/Date)
            nonce (str ts "-" (.toString (.randomBytes nm-crypto 8) "hex"))]
-       (try
-         (core-infra/sign-http-read-auth
-          signer pubkey-hex
-          {:method method
-           :path path
-           :subnet subnet
-           :epoch epoch
-           :nonce nonce})
-         (catch :default _ nil))))))
+       (try (core-infra/sign-http-read-auth
+             signer pubkey-hex
+             {:method method
+              :path path
+              :subnet subnet
+              :epoch epoch
+              :nonce nonce}) (catch :default _ nil))))))
 
 (defn- bytes->utf8-safe
   [bs]
   (when bs
-    (try
-      (.toString (.from (.-Buffer js/globalThis) bs) "utf8")
-      (catch :default _ nil))))
+    (try (.toString (.from (.-Buffer js/globalThis) bs) "utf8") (catch :default _ nil))))
 
 (defn- node-http-get-bytes-signed!
   "Executes `http-get-bytes!` with strict v2 `X-Bitecho-Read-Epoch` auth (cold-boot fetches
@@ -1213,7 +1190,7 @@
             {:on-corrupt! #(swap! last-load-diagnostics-atom conj %)
              :backup-v0238! (fn [bak-path _]
                               (when-not (.existsSync nm-fs bak-path)
-                                (ln-shared/try-nil #(node-shell/atomic-write-file! bak-path buf 0600))))
+                                (try (node-shell/atomic-write-file! bak-path buf 0600) (catch :default _ nil))))
              :migrate-legacy! migrate-legacy-state-file!})))))))
 
 (defn- resolve-node-keystore-passphrase!
@@ -1494,7 +1471,7 @@
            ptr-url 1500
            (fn [body-str]
              (when (string? body-str)
-               (let [parsed (ln-shared/try-nil #(fressian/read-edn-bounded body-str))
+               (let [parsed (try (fressian/read-edn-bounded body-str) (catch :default _ nil))
                      ptr (:pointer parsed)
                      cid (or (:cid parsed) (:pointer/target ptr))]
                  (when (and (map? ptr) (string? cid))
@@ -1522,51 +1499,32 @@
   "Intercepts inbound `:artifact-blob-chunk-res` (BIP-022 Stage D.1) and `:rpc-res`
    (BIP-039 Wave D M1) frames strictly by `:req-id`.
    Returns true if handled, false otherwise. Emits counted Rule 5 diagnostics on error."
-  ([payload]
-   (try-dispatch-mesh-chunk-res! payload nil nil))
+  ([payload] (try-dispatch-mesh-chunk-res! payload nil nil))
   ([payload state-atom event-out]
    (let [has-chunk? (boolean (seq @mesh-chunk-handlers-atom))
-         has-rpc? (boolean (seq (get @process-runtime-atom :rpc-wire-callbacks)))]
+         has-rpc? (boolean (seq (:rpc-wire-callbacks @process-runtime-atom)))]
      (when (or has-chunk? has-rpc?)
-       (let [decoded (ln-shared/try-nil #(hub-pers/thaw-payload payload))
+       (let [decoded (try (hub-pers/thaw-payload payload) (catch :default _ nil))
              rpc-res (when has-rpc? (env2/extract-wire-rpc-res decoded))
-             chunk-res (when (and has-chunk? (not rpc-res)) (env2/extract-wire-typed-reply decoded :artifact-blob-chunk-res))]
+             chunk-res (when (and has-chunk? (not rpc-res)) (env2/extract-wire-typed-reply decoded :artifact-blob-chunk-res))
+             run-handler! (fn [h arg diag-kw ev-name extra]
+                            (try (h arg)
+                                 (catch :default e
+                                   (when state-atom (ln-shared/inc-diag! state-atom diag-kw))
+                                   (when event-out (event-out (merge {"event" ev-name "reason" (name diag-kw) "detail" (or (ex-message e) (str e))} extra)))))
+                            true)]
          (cond
            rpc-res
            (let [req-id (str (:req-id rpc-res))
                  handler (get-in @process-runtime-atom [:rpc-wire-callbacks req-id])]
              (when (fn? handler)
                (swap! process-runtime-atom update :rpc-wire-callbacks dissoc req-id)
-               (try
-                 (handler rpc-res)
-                 (catch :default e
-                   (let [msg (or (ex-message e) (str e))]
-                     (when state-atom
-                       (ln-shared/inc-diag! state-atom :wire-rpc-dispatch-error))
-                     (when event-out
-                       (event-out {"event" "diagnose"
-                                   "reason" "wire-rpc-dispatch-error"
-                                   "req_id" req-id
-                                   "detail" msg})))))
-               true))
+               (run-handler! handler rpc-res :wire-rpc-dispatch-error "diagnose" {"req_id" req-id})))
 
            chunk-res
-           (let [req-id (:req-id chunk-res)
-                 cid (str (:cid chunk-res))
-                 handler (when req-id (get @mesh-chunk-handlers-atom req-id))]
+           (when-let [handler (some->> (:req-id chunk-res) (get @mesh-chunk-handlers-atom))]
              (when (fn? handler)
-               (try
-                 (handler chunk-res)
-                 (catch :default e
-                   (let [msg (or (ex-message e) (str e))]
-                     (when state-atom
-                       (ln-shared/inc-diag! state-atom :mesh-chunk-dispatch-error))
-                     (when event-out
-                       (event-out {"event" "auto-update-diagnose"
-                                   "reason" "mesh-chunk-dispatch-error"
-                                   "cid" cid
-                                   "detail" msg})))))
-               true))))))))
+               (run-handler! handler chunk-res :mesh-chunk-dispatch-error "auto-update-diagnose" {"cid" (str (:cid chunk-res))})))))))))
 
 (def ^:private sync-conn-diagnostics!
   (fn [state-atom conn-atom]
@@ -1623,7 +1581,7 @@
                       (some-> (:timer prev) js/clearTimeout)
                       (when-not (= res :connected)
                         (swap! process-runtime-atom update :validator-dials dissoc dial-key))
-                      (cb (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
+                      (cb (light-rt/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
           callbacks (make-client-callbacks client-node channel-id settle! send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
           remote-sdp (light-rt/build-validator-remote-sdp node opts boot-codec/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
@@ -1670,8 +1628,8 @@
                 (drain!)))
             true)))
       :validate-node-fingerprints ln-shared/validate-node-fingerprints
-      :invoke-custom-dialer! (fn [dialer id bs o on-res] (dialer id bs o on-res))
-      :ordered-validator-candidates ln-shared/ordered-validator-candidates
+      :invoke-custom-dialer! (fn [d id bs o cb] (d id bs o cb))
+      :ordered-validator-candidates light-rt/ordered-validator-candidates
       :dial-single-node! dial-single-node!}
      cb)))
 
@@ -1842,88 +1800,58 @@
    - `:none`: fails closed immediately with `:no-transport-available`.
    Always settles `[:rpc :pending]` via `:recv-res` and validates responses via `json-map->rpc-res`."
   [runtime-atom req opts cb]
-  (let [v (transport-rpc/validate-rpc-req req)]
+  (let [v (transport-rpc/validate-rpc-req req)
+        rid (or (:req-id req) "")
+        err-res #(transport-rpc/make-rpc-res rid false {} %)]
     (if-not (:ok? v)
-      (cb (assoc (transport-rpc/make-rpc-res (or (:req-id req) "") false {} (:error v))
-                 :diagnose (:diagnose v)))
+      (cb (assoc (err-res (:error v)) :diagnose (:diagnose v)))
       (let [route-info (transport-rpc/select-transport-route
-                        {:wire-open? (boolean (:wire-open? opts))
-                         :http-url (:http-url opts)
-                         :relay-only? (boolean (:relay-only? opts))})
+                        {:wire-open? (boolean (:wire-open? opts)) :http-url (:http-url opts) :relay-only? (boolean (:relay-only? opts))})
             record-send! (fn [route]
                            (let [sent-gen (schema/long0 (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1)]
                              (when runtime-atom
                                (kernel-exec/exec-effects!
                                 (kernel-exec/swap-transition!
                                  runtime-atom
-                                 (fn [rt]
-                                   (let [[rpc' effs] (transport-rpc/reduce-rpc-client
-                                                      (:rpc rt)
-                                                      {:type :send-req :req-id (:req-id req) :op (:op req)
-                                                       :route route :now-ms (.now js/Date) :timeout-ms (or (:timeout-ms opts) 15000)})]
-                                     [(assoc rt :rpc rpc') effs])))
-                                {:envelope (constantly nil)}
-                                {:on-diagnose! emit-stderr-diagnose!}))
-                             sent-gen))]
+                                 #(let [[rpc' effs] (transport-rpc/reduce-rpc-client
+                                                     (:rpc %) {:type :send-req :req-id rid :op (:op req) :route route
+                                                               :now-ms (.now js/Date) :timeout-ms (or (:timeout-ms opts) 15000)})]
+                                    [(assoc % :rpc rpc') effs]))
+                                {:envelope (constantly nil)} {:on-diagnose! emit-stderr-diagnose!}))
+                             sent-gen))
+            settle-cb! (fn [gen res] (settle-rpc-on-runtime! runtime-atom gen res) (cb res))]
         (case (:route route-info)
-          :none
-          (cb (assoc (transport-rpc/make-rpc-res (:req-id req) false {} (:error route-info))
-                     :diagnose (:diagnose route-info)))
-
+          :none (cb (assoc (err-res (:error route-info)) :diagnose (:diagnose route-info)))
           :wire
           (let [sent-gen (record-send! :wire)
                 wire-fn (:wire-send! opts)
-                done! (fn [res-map]
-                        (let [final-res (if (:ok? (transport-rpc/validate-rpc-res res-map))
-                                          res-map
-                                          (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-wire-rpc-res))]
-                          (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
-                          (cb final-res)))]
-            (if (fn? wire-fn)
-              (wire-fn req done!)
-              (done! (transport-rpc/make-rpc-res (:req-id req) false {} :wire-adapter-not-configured))))
-
+                done! #(settle-cb! sent-gen (if (:ok? (transport-rpc/validate-rpc-res %)) % (err-res :invalid-wire-rpc-res)))]
+            (if (fn? wire-fn) (wire-fn req done!) (done! (err-res :wire-adapter-not-configured))))
           :http
           (let [sent-gen (record-send! :http)
-                endpoint (:endpoint route-info)
-                pub-hex (or (:pubkey opts)
-                            (when runtime-atom (get-in @runtime-atom [:core :pubkey])))
-                priv-bytes (:privkey-bytes opts)
-                [signer-pub signer-priv] (if (and (string? pub-hex) priv-bytes)
-                                           [pub-hex priv-bytes]
-                                           (let [kp (crypto/generate-keypair)]
-                                             [(basalt/bytes->hex (:public kp)) (:private kp)]))
+                pub-hex (or (:pubkey opts) (when runtime-atom (get-in @runtime-atom [:core :pubkey])))
+                [signer-pub signer-priv] (if (and (string? pub-hex) (:privkey-bytes opts))
+                                           [pub-hex (:privkey-bytes opts)]
+                                           (let [kp (crypto/generate-keypair)] [(basalt/bytes->hex (:public kp)) (:private kp)]))
                 w-res (wrap-v2-detailed-or-diag! req signer-pub signer-priv (:state-atom opts) (:identity opts) opts)]
             (if-not (:ok? w-res)
-              (let [final-res (transport-rpc/make-rpc-res (:req-id req) false {} (or (:error w-res) :env2-sign-failed))]
-                (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
-                (cb final-res))
-              (let [wire-bytes (env2/encode-agent-envelope-wire (:envelope w-res))
-                    body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
-                (http-post-json!
-                 endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
-                 (fn [resp-body]
-                   (let [final-res (if (string? resp-body)
-                                     (let [parsed (parse-json-safe resp-body)
-                                           res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
-                                           decoded (when (string? res-hex)
-                                                     (try (transport-rpc/decode-rpc-res-wire (basalt/hex->bytes res-hex))
-                                                          (catch :default _ nil)))]
-                                       (cond
-                                         (and (map? decoded) (:ok? (transport-rpc/validate-rpc-res decoded)))
-                                         decoded
-
-                                         (map? parsed)
-                                         (let [norm (transport-rpc/json-map->rpc-res parsed)]
-                                           (if (:ok? norm)
-                                             (:res norm)
-                                             (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-res)))
-
-                                         :else
-                                         (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json)))
-                                     (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed))]
-                     (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
-                     (cb final-res))))))))))))
+              (settle-cb! sent-gen (err-res (or (:error w-res) :env2-sign-failed)))
+              (http-post-json!
+               (:endpoint route-info) (.from (.-Buffer js/globalThis) (env2/encode-agent-envelope-wire (:envelope w-res)))
+               {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
+               (fn [resp-body]
+                 (settle-cb!
+                  sent-gen
+                  (if-not (string? resp-body)
+                    (err-res :http-rpc-failed)
+                    (let [parsed (parse-json-safe resp-body)
+                          res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
+                          decoded (when (string? res-hex) (try (transport-rpc/decode-rpc-res-wire (basalt/hex->bytes res-hex)) (catch :default _ nil)))]
+                      (cond
+                        (and (map? decoded) (:ok? (transport-rpc/validate-rpc-res decoded))) decoded
+                        (map? parsed) (let [norm (transport-rpc/json-map->rpc-res parsed)]
+                                        (if (:ok? norm) (:res norm) (err-res :invalid-http-rpc-res)))
+                        :else (err-res :invalid-http-rpc-json))))))))))))))
 
 (def nm-fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for `nickname` under `domain`.
@@ -1933,53 +1861,31 @@
     (if-let [custom-fetcher (:directory-fetcher opts)]
       (cb (ln-shared/resolve-custom-directory-fetcher custom-fetcher domain nickname))
       (let [{eff-domain :domain eff-nick :nickname} (ln-shared/resolve-directory-target domain nickname)
-            dom (if (or (nil? eff-domain) (str/blank? eff-domain)) "bitecho.org" (str/trim eff-domain))
+            dom (if (schema/non-blank-str? eff-domain) (str/trim eff-domain) "bitecho.org")
             net-uri (or (:network-uri opts) "bitecho.org")
             legacy-fallback!
-            (fn []
-              (ln-shared/fetch-directory-descriptor-http-fallback!
-               dom eff-nick opts
-               {:http-get-string! http-get-string!
-                :read-local-file (fn [nick]
-                                   (let [lp (.join nm-path "devnet" "directory" (str nick ".json"))]
-                                     (when (.existsSync nm-fs lp)
-                                       (.readFileSync nm-fs lp "utf8"))))}
-               cb))
-            wire-open? (let [wo (:wire-open? opts)] (if (fn? wo) (boolean (wo)) (boolean wo)))
-            rpc-pubkey (or (:pubkey opts) (get-in opts [:identity :pubkey-hex]) (get-in opts [:identity :pubkey]))
-            rpc-privkey (or (:privkey-bytes opts) (get-in opts [:identity :privkey-bytes]))
-            make-req (fn [prefix]
-                       (transport-rpc/make-rpc-req
-                        (str prefix (.now js/Date))
-                        :directory-lookup
-                        {:domain net-uri :nickname eff-nick :name (str net-uri "/" eff-nick)}))
-            extract-desc (fn [r]
-                           (when (:ok? r)
-                             (let [d (or (get-in r [:data :descriptor]) (get-in r [:data "descriptor"]))]
-                               (when (and (map? d) (seq d)) d))))
+            #(ln-shared/fetch-directory-descriptor-http-fallback!
+              dom eff-nick opts
+              {:http-get-string! http-get-string!
+               :read-local-file (fn [nick] (let [lp (.join nm-path "devnet" "directory" (str nick ".json"))] (when (.existsSync nm-fs lp) (.readFileSync nm-fs lp "utf8"))))}
+              cb)
+            wo (:wire-open? opts)
+            wire-open? (boolean (if (fn? wo) (wo) wo))
+            make-req #(transport-rpc/make-rpc-req (str % (.now js/Date)) :directory-lookup {:domain net-uri :nickname eff-nick :name (str net-uri "/" eff-nick)})
+            extract-desc #(when (:ok? %) (let [d (schema/kget (:data %) :descriptor "descriptor")] (when (and (map? d) (seq d)) d)))
             base-rpc-opts {:http-url (str "https://" dom)
-                           :pubkey rpc-pubkey
-                           :privkey-bytes rpc-privkey
+                           :pubkey (or (:pubkey opts) (get-in opts [:identity :pubkey-hex]) (get-in opts [:identity :pubkey]))
+                           :privkey-bytes (or (:privkey-bytes opts) (get-in opts [:identity :privkey-bytes]))
                            :timeout-ms 4000}]
         (send-rpc!
-         (:runtime-atom opts)
-         (make-req "dir-")
-         (assoc base-rpc-opts
-                :wire-open? wire-open?
-                :wire-send! (:wire-send! opts)
-                :relay-only? (boolean (:relay-only? opts)))
+         (:runtime-atom opts) (make-req "dir-")
+         (assoc base-rpc-opts :wire-open? wire-open? :wire-send! (:wire-send! opts) :relay-only? (boolean (:relay-only? opts)))
          (fn [rpc-res]
            (if-let [desc (extract-desc rpc-res)]
              (cb desc)
              (if wire-open?
-               (send-rpc!
-                (:runtime-atom opts)
-                (make-req "dir-http-")
-                (assoc base-rpc-opts :wire-open? false :relay-only? true)
-                (fn [http-res]
-                  (if-let [d2 (extract-desc http-res)]
-                    (cb d2)
-                    (legacy-fallback!))))
+               (send-rpc! (:runtime-atom opts) (make-req "dir-http-") (assoc base-rpc-opts :wire-open? false :relay-only? true)
+                          #(if-let [d2 (extract-desc %)] (cb d2) (legacy-fallback!)))
                (legacy-fallback!)))))))))
 
 ;; =============================================================================
@@ -2019,7 +1925,7 @@
              (ln-shared/inc-diag! light-runtime-telemetry-atom :events-log-rotated)
              (when-let [st-atom (:state-atom opts)]
                (ln-shared/inc-diag! st-atom :events-log-rotated))
-             (ln-shared/try-nil #(emit-stderr-diagnose! {:reason :events-log-rotated :path rot-path}))))
+             (try (emit-stderr-diagnose! {:reason :events-log-rotated :path rot-path}) (catch :default _ nil))))
          (.appendFileSync nm-fs p line "utf8")
          (swap! light-runtime-telemetry-atom assoc
                 :events-log-bytes (if (and (pos? cur-size) (> (+ cur-size line-bytes) max-bytes))
@@ -2052,7 +1958,7 @@
      cmd-file-path offset
      {:exists? #(.existsSync nm-fs %)
       :file-size #(.-size (.statSync nm-fs %))
-      :parse-chunk ln-shared/parse-cmd-file-chunk
+      :parse-chunk light-rt/parse-cmd-file-chunk
       :read-chunk! (fn [p safe-off rem]
                      (let [buf (js/Buffer.alloc rem)
                            fd (.openSync nm-fs p "r")]
@@ -2062,7 +1968,7 @@
                           :slice-utf8 #(.toString buf "utf8" %1 %2)
                           :utf8-len #(.-length (js/Buffer.from % "utf8"))}
                          (finally
-                           (ln-shared/try-nil #(.closeSync nm-fs fd))))))})))
+                           (try (.closeSync nm-fs fd) (catch :default _ nil))))))})))
 
 (defn read-new-cmd-file-lines-with-ino!
   "BIP-025 §5.2 (V1): Inode-aware reader across atomic `<path> -> <path>.1` rotations."
@@ -2071,8 +1977,7 @@
    cmd-file-path cursor
    {:stat-meta (fn [p]
                  (when (.existsSync nm-fs p)
-                   (try (let [st (.statSync nm-fs p)] {:ino (.-ino st) :size (.-size st)})
-                        (catch :default _ nil))))
+                   (try (let [st (.statSync nm-fs p)] {:ino (.-ino st) :size (.-size st)}) (catch :default _ nil))))
     :read-lines! read-new-cmd-file-lines!}))
 
 (def run-wait-event!
@@ -2090,13 +1995,12 @@
          {:read-control-json (fn [d]
                                (let [cf (.join nm-path d "control.json")]
                                  (when (.existsSync nm-fs cf)
-                                   (try (parse-json-safe (.readFileSync nm-fs cf "utf8"))
-                                        (catch :default _ nil)))))
+                                   (try (parse-json-safe (.readFileSync nm-fs cf "utf8")) (catch :default _ nil)))))
           :canonical-path #(.resolve nm-path %)
           :warn! #(.write (.-stderr js/process) (str % "\n"))}))
       :init-cursor (fn [ep scan-from-start?]
                      (let [st (when (.existsSync nm-fs ep)
-                                (ln-shared/try-nil #(.statSync nm-fs ep)))]
+                                (try (.statSync nm-fs ep) (catch :default _ nil)))]
                        {:offset (if (and (not scan-from-start?) st) (.-size st) 0)
                         :ino (when st (.-ino st))}))
       :read-new-lines-with-cursor! read-new-cmd-file-lines-with-ino!
@@ -2151,9 +2055,8 @@
                 (let [peer-send! (fn [env]
                                    (if @on-close-fired?
                                      false
-                                     (try (node-submit-relay! active-url env {:timeout-ms 5000} (constantly nil)) true
-                                          (catch :default _ false))))
-                      peer-close! (fn [] (ln-shared/try-nil #(on-close-fn {:type :on-close})))
+                                     (platform/safe-try (fn [] (node-submit-relay! active-url env {:timeout-ms 5000} (constantly nil)) true) false)))
+                      peer-close! (fn [] (try (on-close-fn {:type :on-close}) (catch :default _ nil)))
                       my-gen (ln-shared/register-p2p-peer-and-bind!
                               state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
                               peer-send! peer-close! {:transport "https" :relay-url active-url :env2-ctx (:env2-ctx dial-info)}
@@ -2174,7 +2077,7 @@
                                           state-atom poll-res active-url privkey-bytes emit-event!
                                           ln-shared/send-routed-envelopes! p2p-peers-atom ingress-peers-atom
                                           since-mseq since-bseq fressian/hex->bytes
-                                          (fn [] (when state-file (ln-shared/try-nil #(save-light-state-async! state-file @state-atom))))
+                                          (fn [] (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
                                           (:env2-ctx dial-info))
                                        {:keys [delay-ms consecutive-errors]}
                                        (relay/compute-relay-poll-delay-ms
@@ -2212,7 +2115,7 @@
                           (clear-t!)
                           (when-not ok?
                             (swap! process-runtime-atom update :p2p-dials dissoc p2p-key)
-                            (ln-shared/try-nil #(api/close! client-node)))
+                            (try (api/close! client-node) (catch :default _ nil)))
                           (on-result ok?)))
               {:keys [peer-send! on-close-fn peer-close! on-message remote-sdp]}
               (ln-shared/make-p2p-dc-peer-handlers
@@ -2297,7 +2200,7 @@
                 :verify-p2p-link-bind hub-msg/verify-p2p-link-bind
                 :node-transport-ip ln-shared/node-transport-ip
                 :execute-cache-effects! run-cache-effects-node!
-                :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-node! eff id sa sf eo rurl))
+                :fetch-keybox-bundle! fetch-keybox-bundle-node!
                 :save-state-async! save-light-state-async!
                 :dial-p2p-peer! dial-p2p-peer!
                 :send-routed-envelopes! ln-shared/send-routed-envelopes!
@@ -2330,7 +2233,7 @@
                 finish! (fn [res]
                           (when-let [prev (claim-rt-slot! s-path :done?)]
                             (some-> (:timer-id prev) js/clearTimeout)
-                            (ln-shared/try-nil #(.close sock))
+                            (try (.close sock) (catch :default _ nil))
                             (on-one (if (:ok? res) (assoc res :server {:host host :port port}) res))))]
             (.on sock "message"
                  (fn [msg _rinfo]
@@ -2351,10 +2254,7 @@
    :read-hex! #(.toString (.readFileSync nm-fs %) "hex")
    :read-utf8! #(.readFileSync nm-fs % "utf8")
    :hex->bytes #(.from (.-Buffer js/globalThis) % "hex")
-   :sha256-hex #(-> (.createHash nm-crypto "sha256")
-                    (.update %)
-                    (.digest "hex")
-                    str/lower-case)
+   :sha256-hex crypto/sha256-hex
    :write-bytes-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)
    :materialize-vcs-checkout!
    (fn [plan dest-dir]
@@ -2395,9 +2295,9 @@
     (cli/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io)))
 
 (def maybe-write-artifact-out-file!
-  "Delegates verified `--out` atomic file writing to `cli/maybe-write-artifact-out-file!`."
+  "Delegates verified `--out` atomic file writing to `ln-shared/maybe-write-artifact-out-file!`."
   (fn [verb cmd-map resp state-atom]
-    (cli/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io)))
+    (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io)))
 
 (def ^:private nm-post-artifact-to-relay!
   "Uploads raw binary blob bytes and pointer to `raw-relay-url` via `ln-shared/post-artifact-to-relay!`."
@@ -2514,7 +2414,7 @@
     :upload-chunks!
     (fn [{:keys [file-path slices max-conc upload-one!]} on-chunks-done!]
       (let [fd (.openSync nm-fs file-path "r")
-            close-fd! (fn [] (ln-shared/try-nil #(.closeSync nm-fs fd)))
+            close-fd! (fn [] (try (.closeSync nm-fs fd) (catch :default _ nil)))
             total-hasher (.createHash nm-crypto "sha256")
             chunk-metas (try
                           (mapv (fn [{:keys [index offset size]}]
@@ -2577,9 +2477,9 @@
                               fd-box #js {:fd nil}
                               cleanup! (fn [del?]
                                          (when-let [fd (.-fd fd-box)]
-                                           (ln-shared/try-nil #(.closeSync nm-fs fd))
+                                           (try (.closeSync nm-fs fd) (catch :default _ nil))
                                            (set! (.-fd fd-box) nil))
-                                         (when (and del? tmp-out) (ln-shared/try-nil #(.unlinkSync nm-fs tmp-out))))]
+                                         (when (and del? tmp-out) (try (.unlinkSync nm-fs tmp-out) (catch :default _ nil))))]
                           (try
                             (when tmp-out (set! (.-fd fd-box) (.openSync nm-fs tmp-out "w")))
                             (dotimes [i total-chunks]
@@ -2673,7 +2573,7 @@
                                (err! too-large-err {:bytes nt :max-bytes max-b})
                                (recur (conj acc (.from Buf (.subarray chunk 0 n))) nt)))))))))))
            (catch :default e (err! not-reg-err {:message (schema/err-msg e)}))
-           (finally (ln-shared/try-nil #(.closeSync ^js nm-fs fd)))))))))
+           (finally (try (.closeSync ^js nm-fs fd) (catch :default _ nil)))))))))
 
 (defn fetch-remote-pointer-seq-async!
   "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1 (Node.js): Delegates to `ln-shared/fetch-remote-pointer-seq!`."
@@ -2769,7 +2669,7 @@
 (defn handle-node-vcs!
   "BIP-052 Phase A Node.js light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
   [cmd-map state-atom identity state-file relay-url on-done]
-  (light-rt/execute-vcs-async!
+  (ln-shared/execute-vcs-async!
    cmd-map state-atom identity state-file relay-url
    (make-node-vcs-io state-file state-atom identity)
    on-done))
@@ -2974,30 +2874,24 @@
       (let [write-ctrl-file!
             (fn []
               (let [ctrl-info (ln-shared/build-control-json-info (.-port (.address server)) token pid canon-events-out)]
-                (try
-                  (node-shell/atomic-write-file! ctrl-file (write-json-str ctrl-info) 0600)
-                  (catch :default _ nil))))]
+                (try (node-shell/atomic-write-file! ctrl-file (write-json-str ctrl-info) 0600) (catch :default _ nil))))]
         (.once server "error"
                (fn [err]
                  (let [code (.-code err)
                        st-atom (:state-atom ctx)]
                    (when (and st-atom (= code "EADDRINUSE"))
                      (ln-shared/inc-diag! st-atom :control-port-bind-failed))
-                   (try
-                     (binding [*print-fn* *print-err-fn*]
-                       (println (str "WARN: Control port " req-port " unavailable (" code "), falling back to ephemeral port")))
-                     (catch :default _ nil))
+                   (try (binding [*print-fn* *print-err-fn*]
+                          (println (str "WARN: Control port " req-port " unavailable (" code "), falling back to ephemeral port"))) (catch :default _ nil))
                    (when (= code "EADDRINUSE")
                      (.listen server 0 "127.0.0.1" write-ctrl-file!)))))
         (.listen server req-port "127.0.0.1" write-ctrl-file!))
       {:server server
        :control-file ctrl-file
        :stop! (fn []
-                (ln-shared/try-nil #(.close server))
-                (try
-                  (when (.existsSync nm-fs ctrl-file)
-                    (.unlinkSync nm-fs ctrl-file))
-                  (catch :default _ nil)))})))
+                (try (.close server) (catch :default _ nil))
+                (try (when (.existsSync nm-fs ctrl-file)
+                       (.unlinkSync nm-fs ctrl-file)) (catch :default _ nil)))})))
 
 (defn- exit-after-stdout-drain!
   "MATRIX-V3-21: Drains buffered non-blocking `process.stdout` pipe output (> 64 KiB)
@@ -3025,8 +2919,7 @@
   [sd]
   (let [cf (.join nm-path sd "control.json")]
     (when (.existsSync nm-fs cf)
-      (try (parse-json-safe (.readFileSync nm-fs cf "utf8"))
-           (catch :default _ nil)))))
+      (try (parse-json-safe (.readFileSync nm-fs cf "utf8")) (catch :default _ nil)))))
 
 (def run-ctl!
   "Executes a CLI command against a running light-node daemon via loopback control socket on Node.js."
@@ -3047,8 +2940,7 @@
                                 (catch :default e {"error" (.-message e)})))
       :read-cmd-file-json (fn [cf]
                             (when (.existsSync nm-fs cf)
-                              (try (parse-json-safe (.readFileSync nm-fs cf "utf8"))
-                                   (catch :default _ nil))))
+                              (try (parse-json-safe (.readFileSync nm-fs cf "utf8")) (catch :default _ nil))))
       :build-cmd-map build-one-shot-cmd-map
       :parse-json-or-raw (fn [s] (or (parse-json-safe s) s))
       :http-post-ctl! node-post-ctl-http!})))
@@ -3101,8 +2993,8 @@
          nil)
      (let [pointer-url (:auto-update-pointer opts)
            bundle-path (when (exists? js/__filename) js/__filename)
-           current-cid (ln-shared/try-nil #(when (and bundle-path (.existsSync nm-fs bundle-path))
-                                             (.digest (.update (.createHash nm-crypto "sha256") (.readFileSync nm-fs bundle-path)) "hex")))
+           current-cid (try (when (and bundle-path (.existsSync nm-fs bundle-path))
+                              (.digest (.update (.createHash nm-crypto "sha256") (.readFileSync nm-fs bundle-path)) "hex")) (catch :default _ nil))
            poll-ms (max 5000 (schema/long0 (:auto-update-interval-ms opts) 60000))
            trusted-auths (if (contains? opts :trusted-deploy-authorities) (:trusted-deploy-authorities opts) config/default-trusted-deploy-authorities)
            policy-path (when (schema/non-blank-str? (:state-dir opts)) (.join nm-path (:state-dir opts) "updater-policy.edn"))
@@ -3240,7 +3132,7 @@
   (let [marker-path (.join ^js nm-path state-dir (:marker-filename witness/lkg-recovery-marker-spec))]
     (if-not (.existsSync ^js nm-fs marker-path)
       {:present? false :marker-mode nil :marker-fsynced? false :marker-path marker-path}
-      (let [st (ln-shared/try-nil #(.lstatSync ^js nm-fs marker-path))
+      (let [st (try (.lstatSync ^js nm-fs marker-path) (catch :default _ nil))
             regular? (boolean (and st (.isFile st) (not (.isSymbolicLink st))))
             mode-bits (when st (bit-and (.-mode st) 0777))
             mode-ok? (and regular? (= mode-bits 0600))
@@ -3280,11 +3172,9 @@
   [roots]
   (->> (or roots [])
        (keep (fn [r]
-               (try
-                 (let [rp (.realpathSync nm-fs (str r))]
-                   (when (.isDirectory (.statSync nm-fs rp))
-                     rp))
-                 (catch :default _ nil))))
+               (try (let [rp (.realpathSync nm-fs (str r))]
+                      (when (.isDirectory (.statSync nm-fs rp))
+                        rp)) (catch :default _ nil))))
        distinct
        vec))
 
@@ -3295,28 +3185,24 @@
     (try
       (.kill js/process (- pid) "SIGKILL")
       (catch :default _
-        (ln-shared/try-nil #(.kill js/process pid "SIGKILL"))))))
+        (try (.kill js/process pid "SIGKILL") (catch :default _ nil))))))
 
 (defn- persist-plugin-pins-node!
   "Atomically persists non-secret durable plugin pins (`plugins-pins.edn`, `0600`) in `state-dir` (`Prism L2`)."
   [state-dir pins]
   (when (schema/non-blank-str? state-dir)
-    (try
-      (let [pfile (.join ^js nm-path state-dir "plugins-pins.edn")]
-        (node-shell/atomic-write-file! pfile (pr-str (or pins {})) 0600))
-      (catch :default _ nil))))
+    (try (let [pfile (.join ^js nm-path state-dir "plugins-pins.edn")]
+           (node-shell/atomic-write-file! pfile (pr-str (or pins {})) 0600)) (catch :default _ nil))))
 
 (defn- persist-plugin-blob-node!
   "Persists content-addressed plugin manifest/source bytes under `<state-dir>/plugins/<cid>.blob` (`0600`)."
   [state-dir cid bytes-u8]
   (when (and (schema/non-blank-str? state-dir) (string? cid) bytes-u8)
-    (try
-      (let [pdir (.join ^js nm-path state-dir "plugins")
-            bfile (.join ^js nm-path pdir (str cid ".blob"))]
-        (when-not (.existsSync ^js nm-fs pdir)
-          (.mkdirSync ^js nm-fs pdir #js {"recursive" true "mode" 0700}))
-        (node-shell/atomic-write-file! bfile (js/Buffer.from bytes-u8) 0600))
-      (catch :default _ nil))))
+    (try (let [pdir (.join ^js nm-path state-dir "plugins")
+               bfile (.join ^js nm-path pdir (str cid ".blob"))]
+           (when-not (.existsSync ^js nm-fs pdir)
+             (.mkdirSync ^js nm-fs pdir #js {"recursive" true "mode" 0700}))
+           (node-shell/atomic-write-file! bfile (js/Buffer.from bytes-u8) 0600)) (catch :default _ nil))))
 
 (defn- append-gateway-wal-fsync!
   "BIP-057 Phase 1b r2 (`Axiom M2` / `Prism M2` / `Nexus M1`): Appends a canonical EDN WAL record
@@ -3546,7 +3432,7 @@
                     (if-not (:ok? vptr)
                       (err-done (name (:error vptr)) {"detail" (:detail vptr)})
                       (let [mbytes (core-blob-bytes core-st mcid)
-                            scid (:source-cid (when mbytes (ln-shared/try-nil #(fressian/read-edn-bounded {:readers {}} (fressian/bytes->utf8 mbytes)))))
+                            scid (:source-cid (when mbytes (try (fressian/read-edn-bounded {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil))))
                             sbytes (when scid (core-blob-bytes core-st scid))]
                         (if-not (and mbytes sbytes)
                           (err-done "plugin-artifact-blobs-not-hydrated" {"manifest_cid" mcid "source_cid" scid})
@@ -3814,8 +3700,7 @@
           (let [raw-ws (pget :workspace-dir "workspace_dir" "workspace-dir")
                 real-ws (when (schema/non-blank-str? raw-ws)
                           (try (let [rp (.realpathSync nm-fs (str/trim raw-ws))]
-                                 (when (.isDirectory (.statSync nm-fs rp)) rp))
-                               (catch :default _ nil)))]
+                                 (when (.isDirectory (.statSync nm-fs rp)) rp)) (catch :default _ nil)))]
             {:session-id (.toString (.randomBytes nm-crypto 16) "hex")
              :harness (or (pget :harness "harness") :mock)
              :model (pget :model "model")
@@ -3868,7 +3753,7 @@
                   (finish-turn! true (str "[mock:" model "] " (:message fx)) nil
                                 {:harness :mock :model model :workspace workspace-dir :turn-seq (:turn-seq fx)})
                   (let [roots (get-in @runtime-atom [:mealy-rpc :state :workspace-roots] [])
-                        real-cwd (ln-shared/try-nil #(.realpathSync nm-fs workspace-dir))
+                        real-cwd (try (.realpathSync nm-fs workspace-dir) (catch :default _ nil))
                         ws-chk (when real-cwd (mealy-rpc/validate-workspace-dir real-cwd roots))]
                     (if-not (and (:ok? ws-chk) (:ok? argv))
                       (finish-turn! false nil :mealy-workspace-outside-roots {:reason :realpath-check-failed})
@@ -3972,7 +3857,7 @@
                              (.exit js/process 1)))
                        initial-state (:state (ln-shared/reconcile-archival-startup! (:state floor-rec) identity {}))
                        _ (when (or (:needs-save? hyd) (not= (:state floor-rec) initial-state))
-                           (ln-shared/try-nil #(save-light-state! state-file initial-state)))
+                           (try (save-light-state! state-file initial-state) (catch :default _ nil)))
                        mdns-host (mdns/generate-mdns-hostname)
                        lan-ip (detect-lan-ipv4)
                        ingress-port (int (or (:ingress-tcp-port opts) 0))
@@ -4033,7 +3918,7 @@
                            :save-state-async! #(save-light-state-async! state-file %)
                            :backup-restore! #(handle-node-stage-c-verb! "backup-restore" {"cmd" "backup-restore" "relay_url" %1}
                                                                         state-atom identity state-dir state-file %1 opts %2)})
-                       mealy-reply-fn! (light-rt/make-serve-rpc-reply-fn
+                       mealy-reply-fn! (ln-shared/make-serve-rpc-reply-fn
                                         {:state-atom state-atom :conn-atom conn-atom :identity identity :state-file state-file :opts opts
                                          :handle-cmd-fn hub-dispatch/handle-command :build-cmd-opts-fn ln-shared/build-cmd-opts
                                          :step-atom-pair! kernel-exec/swap-transition! :send-routed! ln-shared/send-routed-envelopes!
@@ -4059,7 +3944,7 @@
                                                         #js {"encoding" "utf8" "timeout" (:timeout-ms plan) "maxBuffer" (:max-bytes plan)
                                                              "shell" false "env" (clj->js (peer-rpc/scrub-subprocess-env (js->clj (.-env js/process))))}
                                                         (fn [err stdout stderr]
-                                                          (reply! (ln-shared/finalize-devops-plan-result
+                                                          (reply! (light-rt/finalize-devops-plan-result
                                                                    plan (if err
                                                                           {:ok? false :timed-out? (boolean (or (.-killed err) (= "ETIMEDOUT" (.-code err))))
                                                                            :exit-code (when (number? (.-code err)) (long (.-code err)))
@@ -4118,7 +4003,7 @@
                        ctx {:runtime-atom runtime-atom :state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
                             :events-out events-out :state-dir state-dir :state-file state-file :identity identity :bootstrap bootstrap
                             :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom :mdns-atom mdns-atom :conn-opts conn-opts}
-                       ctrl-svc (ln-shared/try-nil #(nm-start-control-server! state-dir ctx opts))
+                       ctrl-svc (try (nm-start-control-server! state-dir ctx opts) (catch :default _ nil))
                        maint-timer (cursor runtime-atom [:control :maint-timer])
                        stop-updater-atom (cursor runtime-atom [:control :stop-updater])
                        stop-all! (fn []
@@ -4359,60 +4244,43 @@
         (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
           (ln-shared/inc-diag! light-runtime-telemetry-atom err-k)
           (emit-json-line! (ln-shared/trusted-root-boot-error-payload err-k tr-boot))
-          (if (:embedded? opts)
-            {:ok? false :error err-k}
-            (.exit js/process 1)))
+          (if (:embedded? opts) {:ok? false :error err-k} (.exit js/process 1)))
         (ln-shared/run-daemon!
          opts
-         {:ensure-dir! (fn [sd] (when-not (.existsSync nm-fs sd) (.mkdirSync nm-fs sd #js {:recursive true})))
-          :emit! (fn [m] (emit-json-line! m))
-          :check-status! (fn [sd on-st]
-                           (ln-shared/check-daemon-status!
-                            sd
-                            {:read-control-json node-read-control-json
-                             :post-ctl-http! node-post-ctl-http!
-                             :parse-json parse-json-safe}
-                            on-st))
+         {:ensure-dir! #(when-not (.existsSync nm-fs %) (.mkdirSync nm-fs % #js {:recursive true}))
+          :emit! emit-json-line!
+          :check-status! #(ln-shared/check-daemon-status! %1 {:read-control-json node-read-control-json :post-ctl-http! node-post-ctl-http! :parse-json parse-json-safe} %2)
           :read-daemon-pid (fn [sd]
                              (let [pf (.join nm-path sd "daemon.pid") cf (.join nm-path sd "control.json")]
-                               (or (when (.existsSync nm-fs pf) (ln-shared/try-nil #(js/parseInt (str/trim (.readFileSync nm-fs pf "utf8")) 10)))
-                                   (when (.existsSync nm-fs cf) (ln-shared/try-nil #(get (parse-json-safe (.readFileSync nm-fs cf "utf8")) "pid"))))))
+                               (or (when (.existsSync nm-fs pf) (try (js/parseInt (str/trim (.readFileSync nm-fs pf "utf8")) 10) (catch :default _ nil)))
+                                   (when (.existsSync nm-fs cf) (try (get (parse-json-safe (.readFileSync nm-fs cf "utf8")) "pid") (catch :default _ nil))))))
           :kill-pid-and-clean! (fn [sd pid on-done]
-                                 (ln-shared/try-nil #(.kill js/process (long pid) "SIGTERM"))
-                                 (doseq [f [(.join nm-path sd "daemon.pid") (.join nm-path sd "control.json")]]
-                                   (when (.existsSync nm-fs f) (ln-shared/try-nil #(.unlinkSync nm-fs f))))
+                                 (try (.kill js/process (long pid) "SIGTERM") (catch :default _ nil))
+                                 (doseq [f [(.join nm-path sd "daemon.pid") (.join nm-path sd "control.json")] :when (.existsSync nm-fs f)]
+                                   (try (.unlinkSync nm-fs f) (catch :default _ nil)))
                                  (on-done))
           :spawn-serve! (fn [sd serve-args]
-                          (let [pf (.join nm-path sd "daemon.pid")
-                                lf (.join nm-path sd "daemon.log")
+                          (let [pf (.join nm-path sd "daemon.pid") lf (.join nm-path sd "daemon.log")
                                 out-fd (.openSync nm-fs lf "a")
-                                script (aget (.-argv js/process) 1)
                                 child (.spawn nm-child-process (.-execPath js/process)
-                                              (clj->js (kernel-exec/build-node-spawn-args
-                                                        (array-seq (.-execArgv js/process))
-                                                        script
-                                                        (into ["light-node"] serve-args)))
+                                              (clj->js (kernel-exec/build-node-spawn-args (array-seq (.-execArgv js/process)) (aget (.-argv js/process) 1) (into ["light-node"] serve-args)))
                                               #js {:detached true :stdio #js ["ignore" out-fd out-fd]})
                                 pid (.-pid child)]
                             (.unref child)
                             (.writeFileSync nm-fs pf (str pid "\n") "utf8")
-                            {:pid pid :alive? #(node-shell/pid-alive? pid)
-                             :log-tail-fn #(try (.readFileSync nm-fs lf "utf8") (catch :default _ ""))}))
-          :delay! (fn [ms f] (js/setTimeout f ms))}
-         (fn [res] (.exit js/process (if (false? (get res "ok")) 1 0))))))))
+                            {:pid pid :alive? #(node-shell/pid-alive? pid) :log-tail-fn #(try (.readFileSync nm-fs lf "utf8") (catch :default _ ""))}))
+          :delay! #(js/setTimeout %2 %1)}
+         #(.exit js/process (if (false? (get % "ok")) 1 0)))))))
 
 (defn- init-mcp-context!
   "Shared startup hydration for stdio `nm-run-mcp!` and Streamable HTTP `nm-run-mcp-http!`."
   [opts on-ready]
   (let [state-dir (:state-dir opts)
         state-file (.join nm-path state-dir "state.fressian")
-        identity (nm-load-or-create-light-identity! state-dir opts)
-        _ (apply-telemetry-cli-opts! opts)
-        load-opts (cond-> {}
-                    (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))]
+        identity (nm-load-or-create-light-identity! state-dir opts)]
+    (apply-telemetry-cli-opts! opts)
     (nm-load-bootstrap-descriptor!
-     (:bootstrap opts)
-     (ln-shared/bootstrap-load-opts opts)
+     (:bootstrap opts) (ln-shared/bootstrap-load-opts opts)
      (fn [b-res]
        (when (and (not (:ok? b-res)) (true? (:require-pqc-identity? opts)))
          (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error b-res))
@@ -4420,96 +4288,66 @@
        (let [bootstrap (when (:ok? b-res) (:descriptor b-res))
              _ (when-not (:ok? b-res)
                  (kernel-exec/node-err-json! {"event" "diagnose" "reason" "mcp-bootstrap-load-failed" "error" (str (:error b-res))}))
-             loaded-state (load-light-state! state-file load-opts)
-             base-state (apply-startup-identity-and-load-diagnostics!
-                         (light-rt/hydrate-mcp-base-state loaded-state identity bootstrap opts)
-                         identity)
-             _ (swap! process-runtime-atom assoc :mcp-core base-state)
-             state-atom (cursor process-runtime-atom [:mcp-core])
-             effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap (light-args/resolve-relay-url nil))
-             io (build-light-node-io opts)]
-         (on-ready {:state-dir state-dir
-                    :identity identity
-                    :state-atom state-atom
-                    :bootstrap bootstrap
-                    :effective-relay-url effective-relay-url
-                    :io io}))))))
+             loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))]
+         (swap! process-runtime-atom assoc :mcp-core (apply-startup-identity-and-load-diagnostics! (light-rt/hydrate-mcp-base-state loaded-state identity bootstrap opts) identity))
+         (on-ready {:state-dir state-dir :identity identity :state-atom (cursor process-runtime-atom [:mcp-core])
+                    :bootstrap bootstrap :effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap (light-args/resolve-relay-url nil))
+                    :io (build-light-node-io opts)}))))))
+
+(defn- make-mcp-exec-fn
+  [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]} opts]
+  (let [mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)]
+    #(mcp/execute-mcp-command-async! state-dir state-atom identity bootstrap effective-relay-url %1 opts mcp-io %2)))
 
 (defn nm-run-mcp-http!
   "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `mcp/handle-mcp-http-request!`."
   [opts]
-  (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
-    (if-not (:ok? bind-res)
-      (do (kernel-exec/node-err-json! {"event" "diagnose" "reason" (name (:error bind-res)) "effects" (:effects bind-res)})
-          (.exit js/process 1))
-      (let [{:keys [host port]} bind-res]
-        (init-mcp-context!
-         opts
-         (fn [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]}]
-           (let [mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
-                 send-json! (fn [^js res status payload origin]
-                              (.writeHead res status (clj->js (mcp/mcp-http-response-headers origin)))
-                              (.end res (if (some? payload) (write-json-str payload) "")))
-                 server
-                 (.createServer
-                  nm-http
-                  (fn [^js req ^js res]
-                    (let [hdrs (.-headers req)]
-                      (mcp/handle-mcp-http-request!
-                       {:method (str (.-method req))
-                        :path (str (.-url req))
-                        :origin (when hdrs (aget hdrs "origin"))
-                        :content-length (mcp/parse-mcp-content-length (when hdrs (aget hdrs "content-length")))}
-                       {:host host
-                        :port-fn #(when-let [^js srv (:mcp-http-server @process-runtime-atom)] (.-port (.address srv)))
-                        :pubkey (:pubkey-hex identity)
-                        :subnet-id-fn #(:subnet-id @state-atom)
-                        :emit-diag! kernel-exec/node-err-json!
-                        :send-json! (fn [status payload origin] (send-json! res status payload origin))
-                        :send-cors-preflight! (fn [origin]
-                                                (.writeHead res 204 (clj->js (mcp/mcp-http-cors-preflight-headers origin)))
-                                                (.end res))
-                        :send-empty! (fn [status] (.writeHead res status #js {"Content-Length" "0"}) (.end res))
-                        :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async
-                        :parse-json parse-json-safe
-                        :write-json write-json-str
-                        :exec-cmd-async! (fn [cmd-map on-cmd-resp]
-                                           (mcp/execute-mcp-command-async!
-                                            state-dir state-atom identity bootstrap effective-relay-url
-                                            cmd-map opts mcp-io on-cmd-resp))
-                        :read-body-async!
-                        (fn [max-bytes on-body]
-                          (let [chunks (array)
-                                b-path (alloc-rt-slot! :mcp-body {:total-bytes 0 :aborted? false})]
-                            (.on req "data"
-                                 (fn [chunk]
-                                   (let [{:keys [total-bytes aborted?]} (get-in @process-runtime-atom b-path)]
-                                     (when-not aborted?
-                                       (let [next-sz (+ (schema/long0 total-bytes) (.-length chunk))]
-                                         (if (> next-sz max-bytes)
-                                           (do (set-rt-slot! b-path :aborted? true)
-                                               (free-rt-slot! b-path)
-                                               (.destroy req)
-                                               (on-body {:ok? false :bytes next-sz}))
-                                           (do (set-rt-slot! b-path :total-bytes next-sz) (.push chunks chunk))))))))
-                            (.on req "end"
-                                 (fn []
-                                   (let [m (get-in @process-runtime-atom b-path)]
-                                     (free-rt-slot! b-path)
-                                     (when (and m (not (:aborted? m)))
-                                       (on-body {:ok? true :body (.toString (.concat js/Buffer chunks) "utf8")})))))))}))))]
-             (swap! process-runtime-atom assoc :mcp-http-server server)
-             (.on server "error"
-                  (fn [err]
-                    (kernel-exec/node-err-json! {"event" "diagnose" "reason" "mcp-http-listen-failed" "error" (.-message err)})
-                    (.exit js/process 1)))
-             (.listen server port host
-                      (fn []
-                        (let [actual-port (.-port (.address server))
-                              snip (mcp/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
-                          (kernel-exec/node-err-json! (mcp/mcp-http-ready-event
-                                                       {:host host :port actual-port :pubkey (:pubkey-hex identity)
-                                                        :url (:url snip) :http-config (:http-config snip)}))))))))))))
+  (let [{:keys [ok? host port error effects]} (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
+    (if-not ok?
+      (do (kernel-exec/node-err-json! {"event" "diagnose" "reason" (name error) "effects" effects}) (.exit js/process 1))
+      (init-mcp-context!
+       opts
+       (fn [{:keys [state-dir identity state-atom] :as ctx}]
+         (let [exec-cmd! (make-mcp-exec-fn ctx opts)
+               server
+               (.createServer
+                nm-http
+                (fn [^js req ^js res]
+                  (let [hdrs (.-headers req)]
+                    (mcp/handle-mcp-http-request!
+                     {:method (str (.-method req)) :path (str (.-url req))
+                      :origin (when hdrs (aget hdrs "origin"))
+                      :content-length (mcp/parse-mcp-content-length (when hdrs (aget hdrs "content-length")))}
+                     {:host host :pubkey (:pubkey-hex identity) :subnet-id-fn #(:subnet-id @state-atom)
+                      :port-fn #(when-let [^js srv (:mcp-http-server @process-runtime-atom)] (.-port (.address srv)))
+                      :emit-diag! kernel-exec/node-err-json! :parse-json parse-json-safe :write-json write-json-str
+                      :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async :exec-cmd-async! exec-cmd!
+                      :send-json! (fn [status payload origin]
+                                    (.writeHead res status (clj->js (mcp/mcp-http-response-headers origin)))
+                                    (.end res (if (some? payload) (write-json-str payload) "")))
+                      :send-cors-preflight! #(do (.writeHead res 204 (clj->js (mcp/mcp-http-cors-preflight-headers %))) (.end res))
+                      :send-empty! #(do (.writeHead res % #js {"Content-Length" "0"}) (.end res))
+                      :read-body-async!
+                      (fn [max-bytes on-body]
+                        (let [chunks (array) b-path (alloc-rt-slot! :mcp-body {:total-bytes 0 :aborted? false})]
+                          (.on req "data"
+                               (fn [chunk]
+                                 (let [{:keys [total-bytes aborted?]} (get-in @process-runtime-atom b-path)]
+                                   (when-not aborted?
+                                     (let [next-sz (+ (schema/long0 total-bytes) (.-length chunk))]
+                                       (if (> next-sz max-bytes)
+                                         (do (set-rt-slot! b-path :aborted? true) (free-rt-slot! b-path) (.destroy req) (on-body {:ok? false :bytes next-sz}))
+                                         (do (set-rt-slot! b-path :total-bytes next-sz) (.push chunks chunk))))))))
+                          (.on req "end"
+                               #(let [m (get-in @process-runtime-atom b-path)]
+                                  (free-rt-slot! b-path)
+                                  (when (and m (not (:aborted? m)))
+                                    (on-body {:ok? true :body (.toString (.concat js/Buffer chunks) "utf8")}))))))}))))]
+           (swap! process-runtime-atom assoc :mcp-http-server server)
+           (.on server "error" #(do (kernel-exec/node-err-json! {"event" "diagnose" "reason" "mcp-http-listen-failed" "error" (.-message %)}) (.exit js/process 1)))
+           (.listen server port host
+                    #(let [ap (.-port (.address server)) snip (mcp/build-claude-mcp-config-snippet {:host host :port ap :state-dir state-dir})]
+                       (kernel-exec/node-err-json! (mcp/mcp-http-ready-event {:host host :port ap :pubkey (:pubkey-hex identity) :url (:url snip) :http-config (:http-config snip)}))))))))))
 
 (def nm-run-mcp!
   "Runs the Node.js Bitecho MCP JSON-RPC 2.0 server over stdio or delegates to `nm-run-mcp-http!`."
@@ -4517,36 +4355,25 @@
     (if (some? (:mcp-port opts))
       (nm-run-mcp-http! opts)
       (let [_ (swap! process-runtime-atom assoc :mcp-stdio {:ctx nil :pending-lines [] :processing? false :closed? false})
-            maybe-exit! (fn []
-                          (let [{:keys [closed? processing? pending-lines]} (:mcp-stdio @process-runtime-atom)]
-                            (when (and closed? (not processing?) (empty? pending-lines))
-                              (js/setTimeout #(let [s (:mcp-stdio @process-runtime-atom)]
-                                                (when (and (not (:processing? s)) (empty? (:pending-lines s)))
-                                                  (.exit js/process 0)))
-                                             20))))
+            idle? #(and (not (:processing? %)) (empty? (:pending-lines %)))
+            maybe-exit! #(let [s (:mcp-stdio @process-runtime-atom)]
+                           (when (and (:closed? s) (idle? s))
+                             (js/setTimeout (fn [] (when (idle? (:mcp-stdio @process-runtime-atom)) (.exit js/process 0))) 20)))
             process-next!
             (fn step! []
               (let [{:keys [ctx processing? pending-lines]} (:mcp-stdio @process-runtime-atom)]
                 (when (and ctx (not processing?))
                   (if-let [next-line (first pending-lines)]
-                    (do
-                      (swap! process-runtime-atom update :mcp-stdio #(assoc % :pending-lines (subvec (vec (:pending-lines %)) 1) :processing? true))
-                      (let [done-line! (fn [] (set-rt-slot! [:mcp-stdio] :processing? false) (step!) (maybe-exit!))
-                            {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} ctx
-                            mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)]
+                    (do (swap! process-runtime-atom update :mcp-stdio #(assoc % :pending-lines (subvec (vec (:pending-lines %)) 1) :processing? true))
                         (mcp/handle-mcp-jsonrpc-line-async!
-                         next-line parse-json-safe write-json-str
-                         (fn [cmd-map on-cmd-resp]
-                           (mcp/execute-mcp-command-async!
-                            state-dir state-atom identity bootstrap effective-relay-url cmd-map opts mcp-io on-cmd-resp))
-                         (fn [rpc-resp]
-                           (try (when rpc-resp (emit-json-line! rpc-resp))
-                                (finally (done-line!)))))))
+                         next-line parse-json-safe write-json-str (make-mcp-exec-fn ctx opts)
+                         #(try (when % (emit-json-line! %))
+                               (finally (set-rt-slot! [:mcp-stdio] :processing? false) (step!) (maybe-exit!)))))
                     (maybe-exit!)))))
             rl (.createInterface node-readline #js {:input (.-stdin js/process) :terminal false})]
-        (.on rl "line" (fn [line] (swap! process-runtime-atom update-in [:mcp-stdio :pending-lines] conj line) (process-next!)))
-        (.on rl "close" (fn [] (set-rt-slot! [:mcp-stdio] :closed? true) (maybe-exit!)))
-        (init-mcp-context! opts (fn [ctx] (set-rt-slot! [:mcp-stdio] :ctx ctx) (process-next!)))))))
+        (.on rl "line" #(do (swap! process-runtime-atom update-in [:mcp-stdio :pending-lines] conj %) (process-next!)))
+        (.on rl "close" #(do (set-rt-slot! [:mcp-stdio] :closed? true) (maybe-exit!)))
+        (init-mcp-context! opts #(do (set-rt-slot! [:mcp-stdio] :ctx %) (process-next!)))))))
 
 (def run-light-node-cli!
   "Dispatches Node.js light-node CLI invocation via `ln-shared/run-light-node-cli!`."

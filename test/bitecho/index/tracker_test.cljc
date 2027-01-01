@@ -206,9 +206,9 @@
                (= ["BIP-043-W2"] (mapv :item-id (:blocked q)))
                (= ["BIP-HOME"] (mapv :item-id (:awaiting-simon-go q)))))
       (is (= md (tracker/render-markdown snapshot)) "Markdown rendering must be deterministic")
-      (is (str/includes? md "## Open BIPs"))
-      (is (str/includes? md "BIP-030"))
-      (is (str/includes? md "BIP-HOME"))))
+      (is (and (str/includes? md "## Open BIPs")
+               (str/includes? md "BIP-030")
+               (str/includes? md "BIP-HOME")))))
 
   (testing "L3: keyword :blocked-by entries normalize to string IDs matching closed items; L2: open-bips-result preserves ok? & diagnostics"
     (let [logs [{:schema "bitecho/tracker-actor-log-v1"
@@ -224,9 +224,9 @@
           ob-res (tracker/open-bips-result snapshot)]
       (is (= ["BIP-043-W2"] (mapv :item-id (:actionable q)))
           "keyword :BIP-043-W1 must match closed string ID \"BIP-043-W1\"")
-      (is (empty? (:blocked q)))
-      (is (true? (:ok? ob-res)))
-      (is (empty? (:diagnostics ob-res))))))
+      (is (and (empty? (:blocked q))
+               (true? (:ok? ob-res))
+               (empty? (:diagnostics ob-res)))))))
 
 ;; =============================================================================
 ;; 5. Step 4 Telemetry -> Auto-File Evaluator & Deduplication (M1 Delta + Sustained)
@@ -400,9 +400,9 @@
                                       '[:find ?id ?prio
                                         :where [?e :tracker/id ?id]
                                         [?e :tracker/priority ?prio]])]
-      (is (= ["BIP-030-PHASE-2" "AVAILABILITY-TRACKER"] (mapv :item-id (:actionable q))))
-      (is (= :p3 (:priority (some #(when (= "AVAILABILITY-TRACKER" (:item-id %)) %) (:items snapshot)))))
-      (is (contains? (set (:results qres)) ["AVAILABILITY-TRACKER" :p3]))))
+      (is (and (= ["BIP-030-PHASE-2" "AVAILABILITY-TRACKER"] (mapv :item-id (:actionable q)))
+               (= :p3 (:priority (some #(when (= "AVAILABILITY-TRACKER" (:item-id %)) %) (:items snapshot))))
+               (contains? (set (:results qres)) ["AVAILABILITY-TRACKER" :p3])))))
 
   (testing "M2: build-steward-snapshot extracts :sweep-counter from BIP-037-SWEEP-COUNTER and render-markdown renders the 43/50 section"
     (let [logs [{:schema "bitecho/tracker-actor-log-v1"
@@ -460,9 +460,9 @@
          [{:actor :axiom :events [{:event-id "u-1" :ts-ms 1 :op :upsert
                                    :item-id "U" :fields {:state :future-state}}]}])
         item (first (:items snapshot))]
-    (is (= :future-state (:state item)))
-    (is (tracker/open-state? (:state item)))
-    (is (= [:unknown-tracker-state] (mapv :reason diagnostics)))))
+    (is (and (= :future-state (:state item))
+             (tracker/open-state? (:state item))
+             (= [:unknown-tracker-state] (mapv :reason diagnostics))))))
 
 (deftest waiting-on-and-stage-ts-phase1-test
   (testing ":waiting-on/:stage-ts preserved+merged through fold, rendered queues+latency"

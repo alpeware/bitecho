@@ -18,7 +18,7 @@
             [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
-            #?(:clj [clojure.data.json :as json])
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def current-wire-version
@@ -104,11 +104,7 @@
   "Pure JSON parser across JVM and CLJS returning nil on malformed input."
   ([s] (parse-json-str s false))
   ([s keywordize?]
-   (try
-     #?(:clj (json/read-str s :key-fn (if keywordize? keyword identity))
-        :cljs (let [obj (js/JSON.parse s)]
-                (js->clj obj :keywordize-keys keywordize?)))
-     (catch #?(:clj Exception :cljs :default) _ nil))))
+   (platform/safe-try #(if keywordize? (platform/json-parse-kw s) (platform/json-parse s)))))
 
 (defn keywordize-structured-arg
   "Recursively converts string map keys to keywords into fresh hash-maps
@@ -493,16 +489,12 @@
          (true? (:ok? (bech32m/bech32m->principal tl)))
 
          (re-matches pubkey-88-pattern tl)
-         (try
-           (let [b (basalt/hex->bytes tl)]
-             (and (some? b) (= 44 (fressian/count-bytes b))))
-           (catch #?(:clj Exception :cljs :default) _ false))
+         (platform/safe-try #(let [b (basalt/hex->bytes tl)]
+                               (and (some? b) (= 44 (fressian/count-bytes b)))) false)
 
          (re-matches pubkey-64-pattern tl)
-         (try
-           (let [b (basalt/hex->bytes tl)]
-             (and (some? b) (= 32 (fressian/count-bytes b))))
-           (catch #?(:clj Exception :cljs :default) _ false))
+         (platform/safe-try #(let [b (basalt/hex->bytes tl)]
+                               (and (some? b) (= 32 (fressian/count-bytes b)))) false)
 
          :else false)))))
 
@@ -1004,6 +996,18 @@
      res))
   ([st opts]
    (fx-res (hub-fx st opts))))
+
+(defn fx-ok
+  "Normalizes a native `[state fx]` tuple into `{:state :effects :ok?}`."
+  [res]
+  (let [c (fx-res res)]
+    (assoc c :ok? (boolean (get (fx-reply c) "ok")))))
+
+(defn fx-pending
+  "Normalizes a native `[state fx]` prepare tuple into `{:state :effects :ok?}`."
+  [res]
+  (let [c (fx-res res)]
+    (assoc c :ok? (or (true? (:ok? c)) (true? (get (fx-reply c) "pending"))))))
 
 (defn update-fx-res
   "Updates a canonical `{:state :effects}` result with `st` and optional `:reply`/`:envelopes`/`:stdout`/`:extra`."

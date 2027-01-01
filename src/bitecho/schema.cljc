@@ -9,6 +9,7 @@
   (:require [bitecho.bech32m :as bech32m]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn valid-cid64?
@@ -71,16 +72,10 @@
   ([v default-val]
    (cond
      (integer? v) (long v)
-     (number? v) #?(:clj (if (Double/isFinite (double v)) (long v) default-val)
-                    :cljs (if (js/Number.isFinite v) (js/Math.trunc v) default-val))
-     (string? v) (try
-                   #?(:clj (Long/parseLong (str/trim v))
-                      :cljs (let [s (str/trim v)]
-                              (if (re-matches #"^[+-]?\d+$" s)
-                                (let [n (js/parseInt s 10)]
-                                  (if (js/Number.isSafeInteger n) n default-val))
-                                default-val)))
-                   (catch #?(:clj Exception :cljs :default) _ default-val))
+     (number? v) (if (platform/finite? v) (platform/trunc v) default-val)
+     (string? v) (if-let [n (platform/parse-long v 10)]
+                   (if (platform/safe-int? n) n default-val)
+                   default-val)
      :else default-val)))
 
 (defn safe-map-get
@@ -184,7 +179,7 @@
    #?(:clj (and (integer? x)
                 (>= x -9223372036854775808)
                 (<= x 9223372036854775807))
-      :cljs (and (integer? x) (js/Number.isSafeInteger x)))))
+      :cljs (and (integer? x) (platform/safe-int? x)))))
 
 (defn safe-long
   "Coerces `x` to `long` when `safe-long-int?`, else returns `default-val` (coerced to `long` if numeric)."
@@ -222,8 +217,7 @@
 (defn byte-buffer-like?
   "Returns true iff `x` is a byte array (JVM) or Uint8Array (CLJS)."
   [x]
-  #?(:clj (bytes? x)
-     :cljs (instance? js/Uint8Array x)))
+  (platform/bytes-buf? x))
 
 (defn valid-asset-id?
   "Returns true iff `x` is `:none`, `:ECHO`, or `[cid64 keyword]`."
@@ -875,7 +869,77 @@
           :pubkey :string
           :nonce :string
           :now-ms :nat-int
-          :stall-threshold-ms :nat-int}}})
+          :stall-threshold-ms :nat-int}}
+
+   :hydration/start
+   {:doc "BIP-081 W7 (CC-3b): Start bounded (depth <= 16) read-through hydration with tree-v1 manifest validation, emitting :fx/cas and :fx/send or :fx/http."
+    :strict-cli? true
+    :req {:op [:= :hydration/start]
+          :genesis-cid :genesis-cid
+          :req-id :string}
+    :opt {:tree :map
+          :cid :string
+          :depth :nat-int
+          :relay-url :string
+          :peer :string
+          :now-ms :nat-int}}
+
+   :hydration/chunk-ok
+   {:doc "BIP-081 W7 (CC-3b): Ingest verified hydration chunk/delta hop (depth <= 16), persist via :fx/cas :put, and walk next delta CID or emit completion."
+    :strict-cli? true
+    :req {:op [:= :hydration/chunk-ok]
+          :genesis-cid :genesis-cid
+          :req-id :string}
+    :opt {:cid :string
+          :chunk-index :nat-int
+          :bytes :bytes
+          :next-delta-cid :string
+          :depth :nat-int
+          :relay-url :string
+          :peer :string
+          :now-ms :nat-int}}
+
+   :hydration/failed
+   {:doc "BIP-081 W7 (CC-3b): Fail active hydration request loudly, clearing ephemeral state and emitting counted :fx/diagnose."
+    :strict-cli? true
+    :req {:op [:= :hydration/failed]
+          :genesis-cid :genesis-cid
+          :req-id :string}
+    :opt {:error :string
+          :cid :string
+          :now-ms :nat-int}}
+
+   :conn/redial-tick
+   {:doc "BIP-081 W7 (CC-3b): Unified single-authority connection redial tick advancing generation and emitting :fx/stream :open."
+    :strict-cli? true
+    :req {:op [:= :conn/redial-tick]
+          :genesis-cid :genesis-cid}
+    :opt {:peer :string
+          :validators :vector
+          :base-backoff-ms :nat-int
+          :max-backoff-ms :nat-int
+          :now-ms :nat-int}}
+
+   :conn/redial-ok
+   {:doc "BIP-081 W7 (CC-3b): Unified generation-fenced connection redial success resetting backoff and cancelling redial timer."
+    :strict-cli? true
+    :req {:op [:= :conn/redial-ok]
+          :genesis-cid :genesis-cid}
+    :opt {:peer :string
+          :channel-id :nat-int
+          :transport :keyword
+          :now-ms :nat-int}}
+
+   :conn/redial-failed
+   {:doc "BIP-081 W7 (CC-3b): Unified generation-fenced connection redial failure computing bounded exponential backoff and scheduling :fx/timer :set."
+    :strict-cli? true
+    :req {:op [:= :conn/redial-failed]
+          :genesis-cid :genesis-cid}
+    :opt {:error :string
+          :peer :string
+          :base-backoff-ms :nat-int
+          :max-backoff-ms :nat-int
+          :now-ms :nat-int}}})
 
 (def ^:private cli-verb-schema-ops
   {"get" :storage/get "storage-get" :storage/get "artifact-get" :storage/get

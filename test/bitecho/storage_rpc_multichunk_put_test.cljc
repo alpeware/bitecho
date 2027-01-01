@@ -8,7 +8,7 @@
                [bitecho.fressian :as fressian]
                [bitecho.hub.common :as hub-common]
                [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.light-node.cli :as cli]
+               [bitecho.hub.storage :as hub-storage]
                [bitecho.shell.light-node-shared :as shared]
                #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
                [bitecho.storage.chunk-constants :as chunk-const]
@@ -361,11 +361,12 @@
        {:send-http-rpc! (:send-http-rpc! store)}
        #(reset! rpc-out %))
       (is (true? (:ok? @rpc-out)))
-      (let [committed (hub-dispatch/commit-artifact-put-compat
-                       st0
-                       (:publish-intent prep)
-                       (merge {:ok? true :endpoints ["https://ns1.bitecho.org"] :transport (:transport @rpc-out)}
-                              (select-keys @rpc-out [:chunked? :cid :manifest-cid :total-sha256 :chunks-count :pointer :manifest-blob])))
+      (let [committed (hub-common/fx-ok
+                       (hub-storage/commit-artifact-put-outcome
+                        st0
+                        (:publish-intent prep)
+                        (merge {:ok? true :endpoints ["https://ns1.bitecho.org"] :transport (:transport @rpc-out)}
+                               (select-keys @rpc-out [:chunked? :cid :manifest-cid :total-sha256 :chunks-count :pointer :manifest-blob]))))
             st1 (:state committed)
             get-res (hub-dispatch/handle-command
                      st1
@@ -382,7 +383,7 @@
                  (= (:cid @rpc-out) (get resp "manifest_blob_cid"))
                  (= (byte-len raw) (get resp "size_bytes"))))
         (let [written (atom nil)
-              wres (cli/maybe-write-artifact-out-file!
+              wres (shared/maybe-write-artifact-out-file!
                     "artifact-get"
                     {"cmd" "artifact-get" "out_file" "/tmp/axiom.edn"}
                     resp
@@ -428,6 +429,6 @@
                         :axiom
                         "plans/tracker/actors/axiom.edn"
                         {:get-bytes-fn mock-get!})]
-           (is (= :axiom (:actor fetched)))
-           (is (= 7 (:seq fetched)))
-           (is (= actor-log (:log fetched))))))))
+           (is (and (= :axiom (:actor fetched))
+                    (= 7 (:seq fetched))
+                    (= actor-log (:log fetched)))))))))

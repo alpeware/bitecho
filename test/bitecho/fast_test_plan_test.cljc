@@ -113,21 +113,21 @@
                                      "--shard" "2/4"
                                      "--fast"
                                      "--list"])]
-      (is (true? (:ok? res)))
-      (is (= ['bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test
-              'bitecho.shell.browser-test]
-             (:namespaces res)))
-      (is (and (= {:index 2 :total 4} (:shard res))
-               (true? (:list? res))
-               (true? (:fast? res))
-               (true? (:skip-integration? res))))
-      (is (empty? (:diagnostics res)))))
+      (is (and (true? (:ok? res))
+               (= ['bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test
+                   'bitecho.shell.browser-test]
+                  (:namespaces res))
+               (and (= {:index 2 :total 4} (:shard res))
+                    (true? (:list? res))
+                    (true? (:fast? res))
+                    (true? (:skip-integration? res)))
+               (empty? (:diagnostics res))))))
 
   (testing "Unknown flag fails closed with counted :diagnose"
     (let [res (plan/parse-fast-args ["--bogus-flag"])]
-      (is (false? (:ok? res)))
-      (is (= :unknown-flag (:error res)))
-      (is (= [{:reason :unknown-flag :flag "--bogus-flag"}] (:diagnostics res)))))
+      (is (and (false? (:ok? res))
+               (= :unknown-flag (:error res))
+               (= [{:reason :unknown-flag :flag "--bogus-flag"}] (:diagnostics res))))))
 
   (testing "Versioned exclusion list explicitly covers knossos/soak/socket/fuzz bottlenecks"
     (is (and (some? (plan/exclusion-reason 'bitecho.shell.epoch-soak-test))

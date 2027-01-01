@@ -163,28 +163,24 @@
                                     :epoch-burns {24 3600 25 1200}
                                     :ledger-sync {:phase :syncing :generation 1 :nonce "n-ahead" :request-finalized-epoch 24})
           [st-lag0-refused effs-lag0] (sm/reconcile-quorum-ledger-sync st-lag0-ahead-burn resps-24-preburn "n-ahead")]
-      (is (and (= 48800 (get-in st-healed [:ledger acct-pk :balance]))
-               (false? (:needs-ledger-reconcile? st-healed))
-               (some #(= :ledger-quorum-reconciled (:reason %)) effs-healed)))
-
-      (is (and (= 50000 (get-in st-below [:ledger acct-pk :balance]))
-               (true? (:needs-ledger-reconcile? st-below))
-               (some #(= :ledger-quorum-sync-unmet (:reason %)) effs-below)))
-
-      (is (and (= 50000 (get-in st-stale [:ledger acct-pk :balance]))
-               (true? (:needs-ledger-reconcile? st-stale))
-               (= :idle (get-in st-stale [:ledger-sync :phase]))
-               (some #(= :ledger-quorum-sync-stale-lag (:reason %)) effs-stale)))
-
-      (is (and (= 48800 (get-in st-ahead-refused [:ledger acct-pk :balance]))
-               (true? (:needs-ledger-reconcile? st-ahead-refused))
-               (= :idle (get-in st-ahead-refused [:ledger-sync :phase]))
-               (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-ahead)))
-
-      (is (and (= 48800 (get-in st-lag0-refused [:ledger acct-pk :balance]))
-               (true? (:needs-ledger-reconcile? st-lag0-refused))
-               (= :idle (get-in st-lag0-refused [:ledger-sync :phase]))))
-      (is (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-lag0)))))
+      (is (and (and (= 48800 (get-in st-healed [:ledger acct-pk :balance]))
+                    (false? (:needs-ledger-reconcile? st-healed))
+                    (some #(= :ledger-quorum-reconciled (:reason %)) effs-healed))
+               (and (= 50000 (get-in st-below [:ledger acct-pk :balance]))
+                    (true? (:needs-ledger-reconcile? st-below))
+                    (some #(= :ledger-quorum-sync-unmet (:reason %)) effs-below))
+               (and (= 50000 (get-in st-stale [:ledger acct-pk :balance]))
+                    (true? (:needs-ledger-reconcile? st-stale))
+                    (= :idle (get-in st-stale [:ledger-sync :phase]))
+                    (some #(= :ledger-quorum-sync-stale-lag (:reason %)) effs-stale))
+               (and (= 48800 (get-in st-ahead-refused [:ledger acct-pk :balance]))
+                    (true? (:needs-ledger-reconcile? st-ahead-refused))
+                    (= :idle (get-in st-ahead-refused [:ledger-sync :phase]))
+                    (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-ahead))
+               (and (= 48800 (get-in st-lag0-refused [:ledger acct-pk :balance]))
+                    (true? (:needs-ledger-reconcile? st-lag0-refused))
+                    (= :idle (get-in st-lag0-refused [:ledger-sync :phase])))
+               (some #(= :ledger-quorum-sync-ahead-burns (:reason %)) effs-lag0))))))
 
 (deftest test-ledger-sync-v5-ignores-validator-reward-timing-diffs
   (testing "Live-fleet v5/v6 (Lumen seq 144 / Axiom L5): 4/6 non-validator quorum heals drifted user accounts and preserves ALL 6 local validator reward accounts"
@@ -657,10 +653,10 @@
           ok-res (v good-json allowed)]
       (doseq [[j o] [[good-json {}] [good-json {:allowed-origins #{}}] [bad-origin-json allowed] [bad-type-json allowed]]]
         (is (false? (:ok? (v j o)))))
-      (is (true? (:ok? (v good-json {:dev-allow-any-origin? true}))))
-      (is (true? (:ok? ok-res)))
-      (is (= (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes good-json)))
-             (basalt/bytes->hex (:client-data-hash ok-res)))))
+      (is (and (true? (:ok? (v good-json {:dev-allow-any-origin? true})))
+               (true? (:ok? ok-res))
+               (= (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes good-json)))
+                  (basalt/bytes->hex (:client-data-hash ok-res))))))
 
     ;; Generative bound check: :challenges NEVER exceeds :max-pending-challenges under floods
     (let [res (tc/quick-check
@@ -886,9 +882,9 @@
                                                 "text" "bad"
                                                 "burn" bad-val}
                                                priv-a)]
-          (is (false? (hub-common/fx-reply res "ok")))
-          (is (= "invalid-burn" (hub-common/fx-reply res "error")))
-          (is (empty? (hub-common/fx-envelopes res))))))
+          (is (and (false? (hub-common/fx-reply res "ok"))
+                   (= "invalid-burn" (hub-common/fx-reply res "error"))
+                   (empty? (hub-common/fx-envelopes res)))))))
 
     (testing "Paid subnet defaults omitted --burn to effective floor (100 ECH)"
       (let [res (hub-dispatch/handle-command st-paid
@@ -912,9 +908,9 @@
                                                 "burn" 0}
                                                priv-a)]
           (is (true? (hub-common/fx-reply res "ok")) (str "Zero burn failed on " free-sub))
-          (is (= 0 (hub-common/fx-reply res "burn")))
-          (is (true? (hub-common/fx-reply res "zero_burn")))
-          (is (= 1000 (get-in res [:state :account :spendable]))))))
+          (is (and (= 0 (hub-common/fx-reply res "burn"))
+                   (true? (hub-common/fx-reply res "zero_burn"))
+                   (= 1000 (get-in res [:state :account :spendable])))))))
 
     (testing "Valid broadcast Spend-DAC exempts paid subnet broadcast floor; non-broadcast DAC does not"
       (let [st-valid-dac (assoc st-paid :dac dac-bcast)
@@ -958,9 +954,9 @@
     (testing "Relay admits >= floor :p2p-broadcast on paid subnet and emits :forward-to-validators"
       (let [env-100 (make-signed-broadcast-gossip alice "homebrew-cafe" 100 "funded broadcast")
             r100 (relay/reduce-relay st0 {:type :relay-submit :envelope env-100 :now-ms 1002})]
-        (is (true? (:ok? r100)))
-        (is (= 1 (count (get-in (:state r100) [:broadcasts]))))
-        (is (some #(= :validators (:to %)) (:effects r100)))))
+        (is (and (true? (:ok? r100))
+                 (= 1 (count (get-in (:state r100) [:broadcasts])))
+                 (some #(= :validators (:to %)) (:effects r100))))))
 
     (testing "Relay still admits 0-burn :p2p-broadcast on designated zero-burn subnets (for admitted speakers) and 0-burn 1:1 P2P envelopes"
       (let [st-admitted (assoc st0 :subnet-policies

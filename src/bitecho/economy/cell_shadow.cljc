@@ -17,6 +17,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -95,8 +96,7 @@
   "Overflow-free cross-runtime exact 25/0 voucher burn floor check (`4 * burn >= gross`),
    safe up to BIP-058 `4.2e15` sub-units (`MAX_SAFE_INTEGER`)."
   [burn gross]
-  #?(:clj (>= (* 4N (bigint burn)) (bigint gross))
-     :cljs (>= (* (js/BigInt 4) (js/BigInt burn)) (js/BigInt gross))))
+  (platform/mul-ge? 4 burn 1 gross))
 
 (defn- valid-scalar-meta-val?
   [v]
@@ -240,7 +240,7 @@
 (defn- latch-diag
   [sh code detail]
   (let [ck (get diag-counter-keys code)
-        sh' (cond-> (assoc sh :healthy? false) ck (update ck (fnil inc 0)))]
+        sh' (cond-> (assoc sh :healthy? false) ck (update ck schema/inc0))]
     [sh' [(fx/diag-fx code detail)]]))
 
 (defn- active-count-for-owner
@@ -466,7 +466,7 @@
        (let [cres (record-consumed-cell acc-sh c :sunset-burn (long current-epoch))]
          [(if (:ok? cres)
             (-> (record-burn-totals (:state cres) c :sunset-burn (:amount c))
-                (update-in [:rev-by-origin [(:origin-kind c) (:origin-id c)]] (fnil inc 0)))
+                (update-in [:rev-by-origin [(:origin-kind c) (:origin-id c)]] schema/inc0))
             (:state cres))
           (into acc-fx (:effects cres))])
        [acc-sh acc-fx]))

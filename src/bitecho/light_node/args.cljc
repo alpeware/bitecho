@@ -8,6 +8,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn extract-flag-value
@@ -141,8 +142,7 @@
 
 (defn- default-process-env
   [k]
-  #?(:clj (System/getenv (str k))
-     :cljs (when (and (exists? js/process) (.-env js/process)) (aget (.-env js/process) k))))
+  (platform/env-get k))
 
 (defn resolve-proxy-url
   "Pure helper resolving proxy URL from explicit flag or environment variables."

@@ -135,17 +135,17 @@
                (str/starts-with? (:principal-id res-01) "echp1")
                (= (fressian/bytes->hex exp-02) (:hex res-02))))
       ;; pqc/compute-account-id unified onto "bitecho-pid-v1|"
-      (is (= (:hex res-02) (pqc/compute-account-id {:sig-alg :hybrid-ed25519-mldsa65
-                                                    :ed25519-pk ed-raw
-                                                    :mldsa65-pk dsa-raw}
-                                                   crypto/sha256)))
-      (is (= (fressian/bytes->hex exp-03) (:hex res-03)))
-      (is (= (:hex res-03) (pqc/compute-account-id {:sig-alg :mldsa65
-                                                    :mldsa65-pk dsa-raw}
-                                                   crypto/sha256)))
-      (is (and (true? (:ok? res-04))
-               (= (fressian/bytes->hex exp-04) (:hex res-04))
-               (= 63 (count (:principal-id res-04)))))
+      (is (and (= (:hex res-02) (pqc/compute-account-id {:sig-alg :hybrid-ed25519-mldsa65
+                                                         :ed25519-pk ed-raw
+                                                         :mldsa65-pk dsa-raw}
+                                                        crypto/sha256))
+               (= (fressian/bytes->hex exp-03) (:hex res-03))
+               (= (:hex res-03) (pqc/compute-account-id {:sig-alg :mldsa65
+                                                         :mldsa65-pk dsa-raw}
+                                                        crypto/sha256))
+               (and (true? (:ok? res-04))
+                    (= (fressian/bytes->hex exp-04) (:hex res-04))
+                    (= 63 (count (:principal-id res-04))))))
       ;; All 4 algorithm tags produce distinct Principal IDs
       (is (= 4 (count (set (map :principal-id [res-01 res-02 res-03 res-04]))))))))
 
@@ -164,9 +164,9 @@
       (is (true? (:ok? enc)))
       (is (= 63 (count pid)))
       (let [dec-ok (bech32m/bech32m->principal pid)]
-        (is (true? (:ok? dec-ok)))
-        (is (= pid (:principal-id dec-ok)))
-        (is (= (fressian/bytes->hex raw32) (:hex dec-ok))))
+        (is (and (true? (:ok? dec-ok))
+                 (= pid (:principal-id dec-ok))
+                 (= (fressian/bytes->hex raw32) (:hex dec-ok)))))
       (doseq [[label bad-in] [["legacy ech1" legacy-ech1]
                               ["bad checksum" bad-cksum]
                               ["mixed case" mixed-case]
@@ -367,16 +367,16 @@
                                                                          :signer-alg :multisig-mldsa65
                                                                          :multisig-descriptor (:descriptor built)
                                                                          :member-proofs [p-dsa1 p-dsa2]}]})]
-      (is (true? (:ok? built)))
-      (is (true? (:ok? (principal/verify-principal-proof (:principal-id built) msg
-                                                         {:principal-id (:principal-id built)
-                                                          :signer-alg :multisig-mldsa65
-                                                          :multisig-descriptor (:descriptor built)
-                                                          :member-proofs [p-dsa1 p-dsa2]}))))
-      (is (and (false? (:ok? ver-ed-in-ms))
-               (= :non-pqc-multisig-member (get-in ver-ed-in-ms [:diagnose :reason]))
-               (false? (:ok? ver-nested))))
-      (is (= :non-pqc-multisig-member (get-in ver-nested [:diagnose :reason])))))
+      (is (and (true? (:ok? built))
+               (true? (:ok? (principal/verify-principal-proof (:principal-id built) msg
+                                                              {:principal-id (:principal-id built)
+                                                               :signer-alg :multisig-mldsa65
+                                                               :multisig-descriptor (:descriptor built)
+                                                               :member-proofs [p-dsa1 p-dsa2]})))
+               (and (false? (:ok? ver-ed-in-ms))
+                    (= :non-pqc-multisig-member (get-in ver-ed-in-ms [:diagnose :reason]))
+                    (false? (:ok? ver-nested)))
+               (= :non-pqc-multisig-member (get-in ver-nested [:diagnose :reason]))))))
 
   (testing "Twin Catch #4: Context domain separation prevents cross-context proof replay"
     (let [msg (fressian/utf8->bytes "shared-payload-bytes")
@@ -469,9 +469,9 @@
       (is (= (str "storage/" echp1 "/state-backup-v1") (backup/backup-pointer-path echp1)))
       (is (true? (browser/allowed-persistence-key? echp1)))
       ;; Verify core/storage, core/subnet, core/data all load cleanly and accept echp1 paths
-      (is (fn? storage/pack-capability-descriptor))
-      (is (fn? subnet/policy-cid))
-      (is (fn? data/create-directory-entity-proof)))))
+      (is (and (fn? storage/pack-capability-descriptor)
+               (fn? subnet/policy-cid)
+               (fn? data/create-directory-entity-proof))))))
 
 (defn- hexify-proof-bytes
   "Recursively converts raw byte arrays in a `:principal-proof` map to hex strings
@@ -855,24 +855,24 @@
                          (merge {:spend-dac-id "sd-scoped" :holder (:spki-hex holder) :recipient (:spki-hex recip)
                                  :op :relay-burn :amount 100 :burn-fee 50 :nonce "n1" :epoch 10}
                                 m)))]
-        (is (= :allowance-revoked (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                           (make-state (assoc sdac :revoked? true)) (mk-intent {})))))
-        (is (= :allowance-expired (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                           (make-state sdac) (mk-intent {:epoch 50})))))
-        (is (= :spend-dac-op-not-permitted (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                                    (make-state sdac) (mk-intent {:op :transfer})))))
-        (is (= :spend-dac-op-not-permitted (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                                    (make-state (assoc sdac :allowed-ops #{})) (mk-intent {})))))
-        (is (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                              (make-state sdac) (mk-intent {:amount 0})))))
-        (is (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                              (make-state sdac) (mk-intent {:burn-fee -1})))))
-        (is (= :invalid-holder-signature (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                                  (make-state sdac) (assoc (mk-intent {}) :sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))))
-        (is (:ok? (spend-dac/validate-and-apply-spend-dac-debit
-                   (make-state sdac) (mk-intent {:amount 150 :burn-fee 50}))))
-        (is (= :allowance-cap-exceeded (:error (spend-dac/validate-and-apply-spend-dac-debit
-                                                (make-state sdac) (mk-intent {:amount 151 :burn-fee 50})))))))))
+        (is (and (= :allowance-revoked (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                (make-state (assoc sdac :revoked? true)) (mk-intent {}))))
+                 (= :allowance-expired (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                (make-state sdac) (mk-intent {:epoch 50}))))
+                 (= :spend-dac-op-not-permitted (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                         (make-state sdac) (mk-intent {:op :transfer}))))
+                 (= :spend-dac-op-not-permitted (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                         (make-state (assoc sdac :allowed-ops #{})) (mk-intent {}))))
+                 (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                   (make-state sdac) (mk-intent {:amount 0}))))
+                 (= :invalid-spend-amount (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                   (make-state sdac) (mk-intent {:burn-fee -1}))))
+                 (= :invalid-holder-signature (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                       (make-state sdac) (assoc (mk-intent {}) :sig "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))))
+                 (:ok? (spend-dac/validate-and-apply-spend-dac-debit
+                        (make-state sdac) (mk-intent {:amount 150 :burn-fee 50})))
+                 (= :allowance-cap-exceeded (:error (spend-dac/validate-and-apply-spend-dac-debit
+                                                     (make-state sdac) (mk-intent {:amount 151 :burn-fee 50}))))))))))
 
 (deftest vault-dac-cutover-test
   (let [owner (ed-kp 20)
@@ -1160,9 +1160,9 @@
                                        :envelope env
                                        :from-validator? true
                                        :now-ms 1797000001000})]
-      (is (true? (:ok? res)))
-      (is (empty? (filter #(= :agents (:to %)) (:effects res))))
-      (is (empty? (filter #(= :validators (:to %)) (:effects res)))))))
+      (is (and (true? (:ok? res))
+               (empty? (filter #(= :agents (:to %)) (:effects res)))
+               (empty? (filter #(= :validators (:to %)) (:effects res))))))))
 
 #?(:clj
    (deftest test-jvm-agent-forward-delivers-same-set-as-http-poll-without-dupes
@@ -1274,19 +1274,19 @@
   (testing "Fixed 32-byte seed produces identical FIPS 204 ML-DSA-65 pk & sk across JVM BC and CLJS Noble"
     (let [seed (vec->bytes (vec (repeat 32 42)))
           res (pqc/mldsa65-keygen-deterministic seed)]
-      (is (and (true? (:ok? res))
-               (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key res)))
-               (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key res)))))
-      (is (= "b7acce2ddb11f8cc1aa46e2bafac6eacfa2b732ef192bd636ad8d3a56d649c66"
-             (crypto/sha256-hex (:public-key res))))
-      (is (= "3513e0881fb738ae2979779f76c221eca35bd4563e198ba1b1d9f8699cbe5b85"
-             (crypto/sha256-hex (:private-key res))))))
+      (is (and (and (true? (:ok? res))
+                    (= pqc/mldsa65-pk-bytes (fressian/count-bytes (:public-key res)))
+                    (= pqc/mldsa65-sk-bytes (fressian/count-bytes (:private-key res))))
+               (= "b7acce2ddb11f8cc1aa46e2bafac6eacfa2b732ef192bd636ad8d3a56d649c66"
+                  (crypto/sha256-hex (:public-key res)))
+               (= "3513e0881fb738ae2979779f76c221eca35bd4563e198ba1b1d9f8699cbe5b85"
+                  (crypto/sha256-hex (:private-key res)))))))
   (testing "Invalid seeds fail closed with counted :diagnose"
     (doseq [bad [nil "not-bytes" (vec->bytes []) (vec->bytes (vec (repeat 31 1))) (vec->bytes (vec (repeat 33 1)))]]
       (let [res (pqc/mldsa65-keygen-deterministic bad)]
-        (is (false? (:ok? res)))
-        (is (= :pqc-dsa-invalid-seed (:error res)))
-        (is (= :pqc-dsa-invalid-seed (get-in res [:diagnose :reason])))))))
+        (is (and (false? (:ok? res))
+                 (= :pqc-dsa-invalid-seed (:error res))
+                 (= :pqc-dsa-invalid-seed (get-in res [:diagnose :reason]))))))))
 
 (defspec ^{:doc "WebAuthn PRF ML-DSA-65 derivation is deterministic, domain-separated, and signs verifiable 0x03 proofs."}
   prop-webauthn-derive-mldsa65-from-prf-deterministic-and-multisig-ready 8
@@ -1334,9 +1334,9 @@
   (testing "Fail-closed: assertion with userHandle ONLY and no PRF output MUST be rejected"
     (let [fake-uh (vec->bytes (vec (repeat 32 7)))
           res (webauthn/derive-mldsa65-from-prf {:response {:userHandle fake-uh}})]
-      (is (false? (:ok? res)))
-      (is (= :prf-output-missing (:error res)))
-      (is (= :prf-output-missing (get-in res [:diagnose :reason])))))
+      (is (and (false? (:ok? res))
+               (= :prf-output-missing (:error res))
+               (= :prf-output-missing (get-in res [:diagnose :reason]))))))
   (testing "Fail-closed: nil, empty, and short (<32B) PRF outputs are rejected"
     (doseq [bad [nil
                  {}
@@ -1344,9 +1344,9 @@
                  {:prfOutput (vec->bytes (vec (repeat 16 9)))}
                  {:clientExtensionResults {:prf {:results {:first (vec->bytes (vec (repeat 31 3)))}}}}]]
       (let [res (webauthn/derive-mldsa65-from-prf bad)]
-        (is (false? (:ok? res)))
-        (is (= :prf-output-missing (:error res)))
-        (is (= :prf-output-missing (get-in res [:diagnose :reason])))))))
+        (is (and (false? (:ok? res))
+                 (= :prf-output-missing (:error res))
+                 (= :prf-output-missing (get-in res [:diagnose :reason]))))))))
 
 (deftest test-default-devnet-bootstrap-authorities-includes-w3-and-legacy
   (testing "Post-grace default-devnet-bootstrap-authorities pins strictly W4_MS and rejects revoked anchors"
@@ -1366,10 +1366,10 @@
                               "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]))
           derived (principal/derive-principal-id :multisig-mldsa65
                                                  {:version 1 :threshold 2 :members members})]
-      (is (:ok? derived))
-      (is (= (:principal-id derived) config/devnet-w4-pqc-deploy-authority-principal))
-      (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
-             config/default-trusted-deploy-authorities))))
+      (is (and (:ok? derived)
+               (= (:principal-id derived) config/devnet-w4-pqc-deploy-authority-principal)
+               (= #{config/devnet-w4-pqc-deploy-authority-principal}
+                  config/default-trusted-deploy-authorities)))))
   (testing "verify-bootstrap-descriptor rejects revoked W2/W3/Ed25519 and unknown authorities against defaults"
     (doseq [bad-auth ["302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9"
                       config/devnet-pqc-deploy-authority-principal
@@ -1433,9 +1433,9 @@
                (true? (:ok? optin-res))))
       #?(:clj
          (do
-           (is (true? (http/valid-pubkey-or-principal? good-pid)))
-           (is (true? (http/valid-pubkey-or-principal? (str/upper-case good-pid))))
-           (is (false? (http/valid-pubkey-or-principal? bad-pid)))))))
+           (is (and (true? (http/valid-pubkey-or-principal? good-pid))
+                    (true? (http/valid-pubkey-or-principal? (str/upper-case good-pid)))
+                    (false? (http/valid-pubkey-or-principal? bad-pid))))))))
 
   (testing "0x03 ML-DSA-65 & 0x04 2-of-3 multisig transfers, live state_machine :rotation-registry & :require-pqc-identity?"
     (let [prov (pqc/default-mldsa65-provider)

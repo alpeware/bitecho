@@ -224,13 +224,13 @@
           id (make-id "l3-status")
           status-resp (:payload (first (second (hub-ops/exec-status (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev"})
                                                                     1000 {:runtime-root {:atom-count 2 :phase :open :generation 3}}))))]
-      (is (= [1 1 1 :idle false] [(kernel/current-generation st1) (kernel/current-generation st2) (kernel/current-generation st4)
-                                  (:phase rt-sum) (:shutting_down rt-sum)]))
-      (is (and (some #(= :fx/diagnose (:fx/type %)) eff3)
-               (= [true false true true] [f1? f2? (= rt-s1 rt-s2) (get-in rt-s1 [:control :shutting-down?])])
-               (= ["c1" nil nil ["c2" "c3"]] [n1 n2 n3 (get-in rt3 [:control :queue])])
-               (= ["c2" "c3" nil false] [c1 c2 c3 (get-in rt6 [:control :processing?])])))
-      (is (= {:atom-count 2 :phase :open :generation 3} (get status-resp "runtime_root")))))
+      (is (and (= [1 1 1 :idle false] [(kernel/current-generation st1) (kernel/current-generation st2) (kernel/current-generation st4)
+                                       (:phase rt-sum) (:shutting_down rt-sum)])
+               (and (some #(= :fx/diagnose (:fx/type %)) eff3)
+                    (= [true false true true] [f1? f2? (= rt-s1 rt-s2) (get-in rt-s1 [:control :shutting-down?])])
+                    (= ["c1" nil nil ["c2" "c3"]] [n1 n2 n3 (get-in rt3 [:control :queue])])
+                    (= ["c2" "c3" nil false] [c1 c2 c3 (get-in rt6 [:control :processing?])]))
+               (= {:atom-count 2 :phase :open :generation 3} (get status-resp "runtime_root"))))))
 
   (testing "13 canonical verbs, query dispatch, spend --amount, connect --leave, bearer lock-intent, ctl --cmd-file & legacy diagnostics"
     (let [hp (cli/public-help-payload)
@@ -266,37 +266,37 @@
           bd1 (browser-cli/dispatch-browser-cli b0 "status" {} (:privkey-bytes id))
           bd2 (browser-cli/dispatch-browser-cli (:state bd1) "status" {} (:privkey-bytes id))
           bd3 (browser-cli/dispatch-browser-cli (:state bd2) "get" {} (:privkey-bytes id))]
-      (is (and (= expected-13-canonical-verbs cli/canonical-cli-verbs (get hp "verbs") (hub-common/fx-reply hp-res "verbs"))
-               (= 13 (count cli/canonical-cli-verbs)) (contains? cli/canonical-cli-verbs-set "query")
-               (true? (get hp "ok")) (true? (get hp "help"))))
-      (is (= ["datalog-query" "puzzle-hash" "puzzle-eval" "discover" "directory-verify" "verify-subnet-anchor"]
-             (mapv #(get-in (cli/parse-cli-command %) [:cmd-map "cmd"])
-                   [["query" "--datalog" "[:find ?e :where [?e :entity/type :howto/guide]]"]
-                    ["query" "--puzzle-hash" "(fn [e s] true)"]
-                    ["query" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"]
-                    ["query" "--discover"]
-                    ["query" "--verify-name" "alice"]
-                    ["query" "--verify-anchor" "--parent-subnet" "bitecho.org"]])))
-      (is (= [10000 "release-intent" 10000]
-             [(get-in (cli/parse-cli-command ["release-intent" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])
-              (get-in (cli/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "cmd"])
-              (get-in (cli/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])]))
-      (is (and (= "unsubscribe-subnets" (get-in unsub-p [:cmd-map "cmd"])) (true? (hub-common/fx-reply r-unsub "ok"))
-               (not (contains? (set (hub-common/fx-reply r-unsub "subscribed_subnets")) "bitecho.org/welcome-01"))
-               (contains? (set (hub-common/fx-reply r-unsub "subscribed_subnets")) "bitecho.org/dev")))
-      (is (and (and (true? (hub-common/fx-reply r-lock "ok")) (string? (hub-common/fx-reply r-lock "escrow_id")) (not= (:pubkey id) (hub-common/fx-reply r-lock "receiver")))
-               (and (= 0 (:code ctl-res)) (= {"cmd" "status"} (:cmd-map @posted)) (true? (get @emitted "ok")))
-               (= #{"bitecho.org/dev" "bitecho.org/lab-01"} (set (map first (hub-common/fx-reply dl-res "results"))))))
-      (is (and (= "invalid-datalog-query" (hub-common/fx-reply bad-dl "error")) (= 1 (get-in bad-dl [:state :diagnostics :invalid-datalog-query]))
-               (= "missing-datalog-query" (hub-common/fx-reply emp-dl "error"))
-               (string? (hub-common/fx-reply ph-res "puzzle_hash")) (true? (hub-common/fx-reply pe-res "ok"))
-               (true? (hub-common/fx-reply pr-res "ok")) (true? (hub-common/fx-reply cs-res "ok"))))
-      (is (and (= :invalid-cli-flags (:mode retired)) (= "deprecated-top-level-verb" (get-in retired [:cli-flag-error "error"]))
-               (= "get" (get-in retired [:cli-flag-error "canonical_replacement"]))
-               (= 1 (get-in leg-res [:state :diagnostics :legacy-verb-used]) (get-in (hub-common/fx-reply leg-res) ["diagnostics" :legacy-verb-used]))
-               (some #(= :legacy-verb-used (:reason %)) (:effects leg-res))
-               (nil? (get-in can-res [:state :diagnostics :legacy-verb-used]))))
-      (is (= [1 2 2 1 2 2] (mapv #(get-in % [:state :light-state :diagnostics :legacy-verb-used]) [br1 br2 br3 bd1 bd2 bd3]))))))
+      (is (and (and (= expected-13-canonical-verbs cli/canonical-cli-verbs (get hp "verbs") (hub-common/fx-reply hp-res "verbs"))
+                    (= 13 (count cli/canonical-cli-verbs)) (contains? cli/canonical-cli-verbs-set "query")
+                    (true? (get hp "ok")) (true? (get hp "help")))
+               (= ["datalog-query" "puzzle-hash" "puzzle-eval" "discover" "directory-verify" "verify-subnet-anchor"]
+                  (mapv #(get-in (cli/parse-cli-command %) [:cmd-map "cmd"])
+                        [["query" "--datalog" "[:find ?e :where [?e :entity/type :howto/guide]]"]
+                         ["query" "--puzzle-hash" "(fn [e s] true)"]
+                         ["query" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"]
+                         ["query" "--discover"]
+                         ["query" "--verify-name" "alice"]
+                         ["query" "--verify-anchor" "--parent-subnet" "bitecho.org"]]))
+               (= [10000 "release-intent" 10000]
+                  [(get-in (cli/parse-cli-command ["release-intent" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])
+                   (get-in (cli/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "cmd"])
+                   (get-in (cli/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])])
+               (and (= "unsubscribe-subnets" (get-in unsub-p [:cmd-map "cmd"])) (true? (hub-common/fx-reply r-unsub "ok"))
+                    (not (contains? (set (hub-common/fx-reply r-unsub "subscribed_subnets")) "bitecho.org/welcome-01"))
+                    (contains? (set (hub-common/fx-reply r-unsub "subscribed_subnets")) "bitecho.org/dev"))
+               (and (and (true? (hub-common/fx-reply r-lock "ok")) (string? (hub-common/fx-reply r-lock "escrow_id")) (not= (:pubkey id) (hub-common/fx-reply r-lock "receiver")))
+                    (and (= 0 (:code ctl-res)) (= {"cmd" "status"} (:cmd-map @posted)) (true? (get @emitted "ok")))
+                    (= #{"bitecho.org/dev" "bitecho.org/lab-01"} (set (map first (hub-common/fx-reply dl-res "results")))))
+               (and (= "invalid-datalog-query" (hub-common/fx-reply bad-dl "error")) (= 1 (get-in bad-dl [:state :diagnostics :invalid-datalog-query]))
+                    (= "missing-datalog-query" (hub-common/fx-reply emp-dl "error"))
+                    (string? (hub-common/fx-reply ph-res "puzzle_hash")) (true? (hub-common/fx-reply pe-res "ok"))
+                    (true? (hub-common/fx-reply pr-res "ok")) (true? (hub-common/fx-reply cs-res "ok")))
+               (and (= :invalid-cli-flags (:mode retired)) (= "deprecated-top-level-verb" (get-in retired [:cli-flag-error "error"]))
+                    (= "get" (get-in retired [:cli-flag-error "canonical_replacement"]))
+                    (= 1 (get-in leg-res [:state :diagnostics :legacy-verb-used]) (get-in (hub-common/fx-reply leg-res) ["diagnostics" :legacy-verb-used]))
+                    (some #(= :legacy-verb-used (:reason %)) (:effects leg-res))
+                    (nil? (get-in can-res [:state :diagnostics :legacy-verb-used])))
+               (= [1 2 2 1 2 2] (mapv #(get-in % [:state :light-state :diagnostics :legacy-verb-used]) [br1 br2 br3 bd1 bd2 bd3])))))))
 
 ;; =============================================================================
 ;; RPC Transport, Cryptographic Spend-DAC Verification & Loopback Integration
@@ -331,27 +331,27 @@
                                                                                "voucher" {"dac_id" (:dac-id valid-dac) "type" "spend-dac" "issuer" (:issuer valid-dac) "holder" (:holder valid-dac)
                                                                                           "cap" (:cap valid-dac) "issued_epoch" (:issued-epoch valid-dac) "expiry_epoch" (:expiry-epoch valid-dac)
                                                                                           "spent" 0 "revoked" false "signature" (:signature valid-dac)}}) ctx)]
-      (is (and (false? (:ok? bad-op)) (= :unsupported-rpc-op (:error bad-op)) (= :fx/diagnose (get-in bad-op [:diagnose :fx/type]))))
-      (is (and (true? (rpc/tier-1-legacy-http-allowed? "/relay/v1/poll" {:paid-reads-enabled? true}))
-               (true? (rpc/tier-1-legacy-http-allowed? "/directory/v1/lookup" {:paid-reads-enabled? true}))
-               (false? (rpc/tier-1-legacy-http-allowed? "/artifact/v1/blob/deadbeef" {:paid-reads-enabled? true}))
-               (true? (rpc/tier-1-legacy-http-allowed? "/artifact/v1/blob/deadbeef" {:paid-reads-enabled? false}))))
-      (is (and (= :wire (:route r-wire)) (= 0 (:http-sockets-opened r-wire))
-               (= :http (:route r-http) (:route r-ro)) (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http))
-               (= :none (:route r-none)) (= :no-transport-available (:error r-none))))
-      (is (and (= 1 (get-in c2 [:diagnostics :duplicate-req-id])) (some #(= :duplicate-rpc-req-id (:reason %)) dup-effs)
-               (= 1 (get-in c3 [:diagnostics :dropped])) (some #(= :missing-rpc-gen (:reason %)) nogen-effs) (contains? (:pending c3) "dup-1")))
-      (is (= (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)
-             (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)))
-      (is (and (true? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)))
-               (false? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "f" :blob-get-chunk req-base {:type :spend-dac :amount 100 :sig "deadbeef"}) v-opts)))
-               (false? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "t" :blob-get-chunk req-base (assoc valid-dac :cap 999999)) v-opts)))
-               (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "e" :blob-get-chunk req-base valid-dac) (assoc v-opts :current-epoch 101))))
-               (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "r" :blob-get-chunk req-base valid-dac) (assoc v-opts :revocation-ids #{"dac-1"}))))
-               (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "u" :blob-get-chunk req-base untrusted-dac) v-opts)))))
-      (is (and (true? (:ok? dir-json-res)) (= "302a...nexus" (get-in dir-json-res [:data :pubkey]))
-               (true? (:ok? chk-json-res)) (= 1024 (get-in chk-json-res [:data :length]))
-               (= 7 (get-in ptr-json ["data" "pointer" "pointer_seq"]) (get-in ptr-back [:res :data :pointer :pointer-seq]))))))
+      (is (and (and (false? (:ok? bad-op)) (= :unsupported-rpc-op (:error bad-op)) (= :fx/diagnose (get-in bad-op [:diagnose :fx/type])))
+               (and (true? (rpc/tier-1-legacy-http-allowed? "/relay/v1/poll" {:paid-reads-enabled? true}))
+                    (true? (rpc/tier-1-legacy-http-allowed? "/directory/v1/lookup" {:paid-reads-enabled? true}))
+                    (false? (rpc/tier-1-legacy-http-allowed? "/artifact/v1/blob/deadbeef" {:paid-reads-enabled? true}))
+                    (true? (rpc/tier-1-legacy-http-allowed? "/artifact/v1/blob/deadbeef" {:paid-reads-enabled? false})))
+               (and (= :wire (:route r-wire)) (= 0 (:http-sockets-opened r-wire))
+                    (= :http (:route r-http) (:route r-ro)) (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http))
+                    (= :none (:route r-none)) (= :no-transport-available (:error r-none)))
+               (and (= 1 (get-in c2 [:diagnostics :duplicate-req-id])) (some #(= :duplicate-rpc-req-id (:reason %)) dup-effs)
+                    (= 1 (get-in c3 [:diagnostics :dropped])) (some #(= :missing-rpc-gen (:reason %)) nogen-effs) (contains? (:pending c3) "dup-1"))
+               (= (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)
+                  (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts))
+               (and (true? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "ok" :blob-get-chunk req-base valid-dac) v-opts)))
+                    (false? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "f" :blob-get-chunk req-base {:type :spend-dac :amount 100 :sig "deadbeef"}) v-opts)))
+                    (false? (:ok? (rpc/enforce-rpc-voucher-policy :wire (rpc/make-rpc-req "t" :blob-get-chunk req-base (assoc valid-dac :cap 999999)) v-opts)))
+                    (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "e" :blob-get-chunk req-base valid-dac) (assoc v-opts :current-epoch 101))))
+                    (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "r" :blob-get-chunk req-base valid-dac) (assoc v-opts :revocation-ids #{"dac-1"}))))
+                    (false? (:ok? (rpc/enforce-rpc-voucher-policy :http (rpc/make-rpc-req "u" :blob-get-chunk req-base untrusted-dac) v-opts))))
+               (and (true? (:ok? dir-json-res)) (= "302a...nexus" (get-in dir-json-res [:data :pubkey]))
+                    (true? (:ok? chk-json-res)) (= 1024 (get-in chk-json-res [:data :length]))
+                    (= 7 (get-in ptr-json ["data" "pointer" "pointer_seq"]) (get-in ptr-back [:res :data :pointer :pointer-seq])))))))
 
   (testing "Fressian :wire roundtrip through wrap-v2 -> unwrap-authenticated-agent-event -> dispatch-rpc-request -> reduce-rpc-client"
     (let [agent (make-id "wire-rt")

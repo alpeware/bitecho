@@ -340,9 +340,9 @@
                                                           :service-generation (:service-generation dispb) :ok? true :result {:ok 1}
                                                           :now-ms 1050 :current-epoch 500 :provider-privkey (:private prov-kp)})
             rcpt-b (:settlement-receipt send-b)]
-        (is (= :invalid-burn-split (:error (pipeline/verify-settlement-receipt (assoc rcpt-b :burn-ech 0 :provider-credit-ech 10) {:provider-pubkey prov-hex}))))
-        (is (contains? (diag-codes (second (env2-h/admit-call stb1 ev-b2 {}))) :rpc-voucher-replay))
-        (is (contains? (diag-codes (second (env2-h/admit-call (assoc st0 :signing-configured? false) ev-b1 {}))) :rpc-missing-provider-key)))
+        (is (and (= :invalid-burn-split (:error (pipeline/verify-settlement-receipt (assoc rcpt-b :burn-ech 0 :provider-credit-ech 10) {:provider-pubkey prov-hex})))
+                 (contains? (diag-codes (second (env2-h/admit-call stb1 ev-b2 {}))) :rpc-voucher-replay)
+                 (contains? (diag-codes (second (env2-h/admit-call (assoc st0 :signing-configured? false) ev-b1 {}))) :rpc-missing-provider-key))))
       ;; MAX_SAFE_INTEGER receipt roundtrip
       (let [max-ech receipt/max-safe-integer
             whale-svc (make-test-service prov-hex {:service-id "whale-calc" :price-ech max-ech :settlement-mode :escrow})
@@ -355,9 +355,9 @@
                                                       :service-generation (:service-generation dw) :ok? true :result {:ok true}
                                                       :now-ms 1050 :current-epoch 500 :provider-privkey (:private prov-kp)})
             rw (:settlement-receipt sw)]
-        (is (= max-ech (:actual-charge-ech rw)))
-        (is (= max-ech (+ (:burn-ech rw) (:provider-credit-ech rw))))
-        (is (true? (:ok? (pipeline/verify-settlement-receipt rw {:provider-pubkey prov-hex}))))))))
+        (is (and (= max-ech (:actual-charge-ech rw))
+                 (= max-ech (+ (:burn-ech rw) (:provider-credit-ech rw)))
+                 (true? (:ok? (pipeline/verify-settlement-receipt rw {:provider-pubkey prov-hex})))))))))
 
 (deftest wal-replay-compaction-and-pinned-escrow-test
   (testing "WAL replay boot-expires active leases, trims torn tail, halts on interior corruption/unknown kind, preserves :compaction-meta, auto-unpin & pinned escrow"
@@ -855,14 +855,14 @@
                        (env2-h/wrap-v2 (mk-req "live-exp" 2 q-exp) caller-pk (:private caller-kp)) rpc-ctx)
              late-res (transport-rpc/dispatch-rpc-request :http (mk-req "live-late" 3 (:quote q-500))
                                                           (assoc rpc-ctx :verified-sender caller-pk :now-ms 1000 :complete-now-ms 90000))]
-         (is (and (true? (:ok? ok-res)) (= 500 (get-in ok-res [:settlement-receipt :epoch]))
-                  (= 100 (get-in ok-res [:settlement-receipt :actual-charge-ech]))))
-         (is (some #(= :barrier (:op %)) @wal-log))
-         (is (and (false? (get-in exp-http [:rpc-res :ok?]))
-                  (= :rpc-quote-expired (get-in exp-http [:rpc-res :error]))
-                  (= 402 (:status exp-http))))
-         (is (and (false? (:ok? late-res)) (= :rpc-late-commit-dropped (:error late-res))
-                  (nil? (:settlement-receipt late-res))))))))
+         (is (and (and (true? (:ok? ok-res)) (= 500 (get-in ok-res [:settlement-receipt :epoch]))
+                       (= 100 (get-in ok-res [:settlement-receipt :actual-charge-ech])))
+                  (some #(= :barrier (:op %)) @wal-log)
+                  (and (false? (get-in exp-http [:rpc-res :ok?]))
+                       (= :rpc-quote-expired (get-in exp-http [:rpc-res :error]))
+                       (= 402 (:status exp-http)))
+                  (and (false? (:ok? late-res)) (= :rpc-late-commit-dropped (:error late-res))
+                       (nil? (:settlement-receipt late-res)))))))))
 
 (defspec ^{:fast true
            :doc "BIP-073 §4.5: build-rpc-service-capability-metadata projects only :advertise? true services sorted by :service-id."}

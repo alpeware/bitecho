@@ -302,14 +302,14 @@
                           :bootstrap-file (.getAbsolutePath tmp-boot)
                           :keys-file (.getAbsolutePath tmp-keys)
                           :effective-epoch 6})]
-            (is (and (:ok? add-res)
-                     (contains? (:mesh-nodes add-res) :ns1)
-                     (seq (get-in add-res [:receipt :new-peers-map]))))
-            (is (sm/verify-reconfigure-membership?
-                 {:treasury-pubkey (get-in topo [:treasury :pubkey-hex])}
-                 (:receipt add-res)))
-            (is (:ok? rem-res))
-            (is (not (contains? (:mesh-nodes rem-res) :ns1)))))
+            (is (and (and (:ok? add-res)
+                          (contains? (:mesh-nodes add-res) :ns1)
+                          (seq (get-in add-res [:receipt :new-peers-map])))
+                     (sm/verify-reconfigure-membership?
+                      {:treasury-pubkey (get-in topo [:treasury :pubkey-hex])}
+                      (:receipt add-res))
+                     (:ok? rem-res)
+                     (not (contains? (:mesh-nodes rem-res) :ns1))))))
         (finally
           (.delete tmp-boot)
           (.delete tmp-keys)))))

@@ -176,9 +176,9 @@
                                              :params {:name "bitecho_ctl"
                                                       :arguments bad-args}}}
                         :policy {:mutation-policy :deny}})]
-          (is (= :forbidden (:safety bad-cls)))
-          (is (false? (:ok? bad-dec)))
-          (is (= :reject (:action bad-dec)))))
+          (is (and (= :forbidden (:safety bad-cls))
+                   (false? (:ok? bad-dec))
+                   (= :reject (:action bad-dec))))))
       (testing "clamp-statusz-timeout-ms enforces strict [500, 15000] bounds"
         (is (and (= 4000 (sd/clamp-statusz-timeout-ms nil))
                  (= 4000 (sd/clamp-statusz-timeout-ms "not-a-number"))
@@ -193,16 +193,16 @@
           bad-js "document.body.innerHTML = x; const k = keystore; eval('1'); window.parent.postMessage(x, '*');"
           bad-css "@import url('https://fonts.googleapis.com/css2?family=Inter');"
           res (sd/validate-statusz-app-csp bad-html bad-js bad-css)]
-      (is (false? (:ok? res)))
-      (is (= #{:missing-strict-csp-meta
-               :external-cdn-url-detected
-               :inline-script-detected
-               :unsafe-js-sink-or-secret-ref
-               :missing-readonly-mcp-bridge
-               :wildcard-postmessage-origin
-               :missing-bridge-auth-checks}
-             (set (:violations res))))
-      (is (every? #(= :fx/diagnose (:fx/type %)) (:diagnostics res))))))
+      (is (and (false? (:ok? res))
+               (= #{:missing-strict-csp-meta
+                    :external-cdn-url-detected
+                    :inline-script-detected
+                    :unsafe-js-sink-or-secret-ref
+                    :missing-readonly-mcp-bridge
+                    :wildcard-postmessage-origin
+                    :missing-bridge-auth-checks}
+                  (set (:violations res)))
+               (every? #(= :fx/diagnose (:fx/type %)) (:diagnostics res)))))))
 
 #?(:clj
    (deftest live-web-app-statusz-bundle-security-and-publish-parity-test
@@ -219,6 +219,6 @@
              (is (true? (:ok? res)) (pr-str (:violations res)))
              (is (empty? (:violations res)))
              (is (empty? (:diagnostics res)))))
-         (is (str/includes? cluster-sh "web/app/statusz/index.html"))
-         (is (str/includes? cluster-sh "web/app/statusz/statusz.js"))
-         (is (str/includes? cluster-sh "web/app/statusz/statusz.css"))))))
+         (is (and (str/includes? cluster-sh "web/app/statusz/index.html")
+                  (str/includes? cluster-sh "web/app/statusz/statusz.js")
+                  (str/includes? cluster-sh "web/app/statusz/statusz.css")))))))

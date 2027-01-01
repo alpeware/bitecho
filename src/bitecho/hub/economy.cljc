@@ -23,7 +23,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
-            #?(:clj [clojure.data.json :as json])
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- norm-kw
@@ -185,19 +185,17 @@
   "Verifies a DAC revocation map under its anchor public key (N-1 Dual-Verify: legacy pipe + canonical Fressian).
    Strictly fails closed returning false on any malformed or mistyped input."
   [revocation]
-  (try
-    (let [rev (normalize-wire-map revocation)]
-      (boolean
-       (when (and (map? rev) (valid-dac-rev-inputs? rev) (schema/non-blank-str? (:signature rev)))
-         (let [norm-anchor (common/normalize-pubkey-hex (:anchor-pubkey rev))
-               norm-agent (common/normalize-pubkey-hex (:agent-pubkey rev))
-               dac-id (:dac-id rev)
-               rev-ep (schema/long0 (:revoked-epoch rev))]
-           (:ok? (principal/verify-dual-wire
-                  norm-anchor (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)
-                  "bitecho-dac-revoke-v1" (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)
-                  (:signature rev)))))))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  (platform/safe-try #(let [rev (normalize-wire-map revocation)]
+                        (boolean
+                         (when (and (map? rev) (valid-dac-rev-inputs? rev) (schema/non-blank-str? (:signature rev)))
+                           (let [norm-anchor (common/normalize-pubkey-hex (:anchor-pubkey rev))
+                                 norm-agent (common/normalize-pubkey-hex (:agent-pubkey rev))
+                                 dac-id (:dac-id rev)
+                                 rev-ep (schema/long0 (:revoked-epoch rev))]
+                             (:ok? (principal/verify-dual-wire
+                                    norm-anchor (canonical-dac-revoke-string norm-anchor norm-agent dac-id rev-ep)
+                                    "bitecho-dac-revoke-v1" (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)
+                                    (:signature rev))))))) false))
 
 (defn verify-dac
   "Verifies a Delegated Agent Certificate (DAC) against expected agent key, epoch, revocations, and scope.
@@ -827,7 +825,7 @@
                                                  :seq (schema/long0 (schema/kget raw "seq" :seq))
                                                  :cumulative-debit (schema/long0 (schema/kget raw "cumulative_debit" "cumulative-debit" :cumulative-debit))
                                                  :signature (schema/kget raw "signature" :signature)})
-                                      ack (try (rendezvous/map->DeliveryAck ack-map) (catch #?(:clj Exception :cljs :default) _ nil))]
+                                      ack (platform/safe-try #(rendezvous/map->DeliveryAck ack-map))]
                                   (when (and ack (rendezvous/verify-delivery-ack ack))
                                     ack))))
                         bundle/compact-vouchers)]
@@ -1270,8 +1268,8 @@
     (map? raw) raw
     (schema/non-blank-str? raw)
     (let [s (str/trim raw)
-          try-p #(try (let [p (% s)] (when (map? p) p)) (catch #?(:clj Exception :cljs :default) _ nil))]
-      (or (try-p #?(:clj json/read-str :cljs #(js->clj (js/JSON.parse %))))
+          try-p #(platform/safe-try (fn [] (let [p (% s)] (when (map? p) p))))]
+      (or (try-p platform/json-parse)
           (try-p fressian/read-edn-bounded)))
     :else nil))
 
@@ -1382,8 +1380,7 @@
                       (let [unsigned-tf (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc tf :signature)))
                             sig-raw (:signature tf)
                             sig-val (if (coll? sig-raw)
-                                      #?(:clj (byte-array (map byte sig-raw))
-                                         :cljs (js/Uint8Array. (clj->js sig-raw)))
+                                      (platform/bytes-from sig-raw)
                                       sig-raw)]
                         (:ok? (principal/verify (:sender tf) unsigned-tf sig-val)))))]
     (cond

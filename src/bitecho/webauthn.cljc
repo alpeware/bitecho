@@ -10,6 +10,7 @@
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -45,12 +46,10 @@
     (string? x)
     (let [cleaned (str/trim x)]
       (if (and (even? (count cleaned)) (re-matches #"^[0-9a-fA-F]+$" cleaned))
-        (fressian/to-byte-array (mapv #(let [sub (subs cleaned (* 2 %) (+ (* 2 %) 2))]
-                                         #?(:clj (Integer/parseInt sub 16) :cljs (js/parseInt sub 16)))
+        (fressian/to-byte-array (mapv #(platform/parse-long (subs cleaned (* 2 %) (+ (* 2 %) 2)) 16)
                                       (range (/ (count cleaned) 2))))
-        (fressian/to-byte-array (mapv #(bit-and (int %) 0xff) #?(:clj (.getBytes cleaned "UTF-8")
-                                                                 :cljs (js/Array.from (.encode (js/TextEncoder.) cleaned)))))))
-    #?(:clj (bytes? x) :cljs (instance? js/Uint8Array x)) x
+        (platform/encode-utf8 cleaned)))
+    (platform/bytes-buf? x) x
     :else
     (when-let [bs (fressian/to-byte-seq x)]
       (fressian/to-byte-array bs))))
@@ -68,73 +67,69 @@
    and if attestedCredentialData is present: AAGUID, credentialId, decoded COSE key,
    and optional decoded CBOR extensions."
   [data-bytes]
-  (try
-    (when-let [bs (fressian/to-byte-seq data-bytes)]
-      (when (>= (count bs) 37)
-        (let [rp-id-hash (subvec bs 0 32)
-              flags-byte (nth bs 32)
-              up? (pos? (bit-and flags-byte 0x01))
-              uv? (pos? (bit-and flags-byte 0x04))
-              be? (pos? (bit-and flags-byte 0x08))
-              bs? (pos? (bit-and flags-byte 0x10))
-              at? (pos? (bit-and flags-byte 0x40))
-              ed? (pos? (bit-and flags-byte 0x80))
-              sign-count (fressian/u32 (nth bs 33) (nth bs 34) (nth bs 35) (nth bs 36))
-              flags {:up? up? :uv? uv? :be? be? :bs? bs? :at? at? :ed? ed?}
-              base-result {:rp-id-hash-bytes (fressian/to-byte-array rp-id-hash)
-                           :rp-id-hash-hex (webauthn-bytes->hex rp-id-hash)
-                           :flags flags
-                           :sign-count sign-count}]
-          (if-not at?
-            base-result
-            (let [aaguid-bytes (subvec bs 37 53)
-                  aaguid-hex (webauthn-bytes->hex aaguid-bytes)
-                  aaguid-uuid (fido/normalize-aaguid aaguid-hex)
-                  cred-id-len (fressian/u16 (nth bs 53) (nth bs 54))
-                  cred-id-end (+ 55 cred-id-len)]
-              (when (<= cred-id-end (count bs))
-                (let [cred-id (subvec bs 55 cred-id-end)
-                      remaining-offset cred-id-end
-                      [cose-key after-cose-offset] (if (< remaining-offset (count bs))
-                                                     (cbor/decode-first bs remaining-offset)
-                                                     [nil remaining-offset])
-                      [extensions _] (if (and ed? (< after-cose-offset (count bs)))
-                                       (cbor/decode-first bs after-cose-offset)
-                                       [nil after-cose-offset])
-                      strength-hint (fido/evaluate-authenticator-strength {:aaguid aaguid-uuid
-                                                                           :up? up? :uv? uv?
-                                                                           :be? be? :bs? bs?})]
-                  (assoc base-result
-                         :aaguid aaguid-uuid
-                         :aaguid-bytes (fressian/to-byte-array aaguid-bytes)
-                         :cred-id-len cred-id-len
-                         :credential-id (fressian/to-byte-array cred-id)
-                         :credential-id-hex (webauthn-bytes->hex cred-id)
-                         :cose-key cose-key
-                         :extensions extensions
-                         :strength-hint strength-hint))))))))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(when-let [bs (fressian/to-byte-seq data-bytes)]
+                        (when (>= (count bs) 37)
+                          (let [rp-id-hash (subvec bs 0 32)
+                                flags-byte (nth bs 32)
+                                up? (pos? (bit-and flags-byte 0x01))
+                                uv? (pos? (bit-and flags-byte 0x04))
+                                be? (pos? (bit-and flags-byte 0x08))
+                                bs? (pos? (bit-and flags-byte 0x10))
+                                at? (pos? (bit-and flags-byte 0x40))
+                                ed? (pos? (bit-and flags-byte 0x80))
+                                sign-count (fressian/u32 (nth bs 33) (nth bs 34) (nth bs 35) (nth bs 36))
+                                flags {:up? up? :uv? uv? :be? be? :bs? bs? :at? at? :ed? ed?}
+                                base-result {:rp-id-hash-bytes (fressian/to-byte-array rp-id-hash)
+                                             :rp-id-hash-hex (webauthn-bytes->hex rp-id-hash)
+                                             :flags flags
+                                             :sign-count sign-count}]
+                            (if-not at?
+                              base-result
+                              (let [aaguid-bytes (subvec bs 37 53)
+                                    aaguid-hex (webauthn-bytes->hex aaguid-bytes)
+                                    aaguid-uuid (fido/normalize-aaguid aaguid-hex)
+                                    cred-id-len (fressian/u16 (nth bs 53) (nth bs 54))
+                                    cred-id-end (+ 55 cred-id-len)]
+                                (when (<= cred-id-end (count bs))
+                                  (let [cred-id (subvec bs 55 cred-id-end)
+                                        remaining-offset cred-id-end
+                                        [cose-key after-cose-offset] (if (< remaining-offset (count bs))
+                                                                       (cbor/decode-first bs remaining-offset)
+                                                                       [nil remaining-offset])
+                                        [extensions _] (if (and ed? (< after-cose-offset (count bs)))
+                                                         (cbor/decode-first bs after-cose-offset)
+                                                         [nil after-cose-offset])
+                                        strength-hint (fido/evaluate-authenticator-strength {:aaguid aaguid-uuid
+                                                                                             :up? up? :uv? uv?
+                                                                                             :be? be? :bs? bs?})]
+                                    (assoc base-result
+                                           :aaguid aaguid-uuid
+                                           :aaguid-bytes (fressian/to-byte-array aaguid-bytes)
+                                           :cred-id-len cred-id-len
+                                           :credential-id (fressian/to-byte-array cred-id)
+                                           :credential-id-hex (webauthn-bytes->hex cred-id)
+                                           :cose-key cose-key
+                                           :extensions extensions
+                                           :strength-hint strength-hint))))))))))
 
 (defn parse-attestation-object
   "Decodes a WebAuthn attestationObject CBOR structure (fmt, attStmt, authData)
    and parses its authenticatorData."
   [cbor-bytes]
-  (try
-    (when-let [decoded (cbor/decode cbor-bytes)]
-      (when (map? decoded)
-        (let [fmt (get decoded "fmt" (get decoded :fmt))
-              att-stmt (get decoded "attStmt" (get decoded :attStmt))
-              auth-data-raw (get decoded "authData" (get decoded :authData))
-              parsed-auth (parse-auth-data auth-data-raw)]
-          {:fmt fmt
-           :att-stmt att-stmt
-           :auth-data parsed-auth
-           :aaguid (:aaguid parsed-auth)
-           :credential-id (:credential-id parsed-auth)
-           :cose-key (:cose-key parsed-auth)
-           :strength-hint (:strength-hint parsed-auth)
-           :yubico-enrollment :parked})))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(when-let [decoded (cbor/decode cbor-bytes)]
+                        (when (map? decoded)
+                          (let [fmt (get decoded "fmt" (get decoded :fmt))
+                                att-stmt (get decoded "attStmt" (get decoded :attStmt))
+                                auth-data-raw (get decoded "authData" (get decoded :authData))
+                                parsed-auth (parse-auth-data auth-data-raw)]
+                            {:fmt fmt
+                             :att-stmt att-stmt
+                             :auth-data parsed-auth
+                             :aaguid (:aaguid parsed-auth)
+                             :credential-id (:credential-id parsed-auth)
+                             :cose-key (:cose-key parsed-auth)
+                             :strength-hint (:strength-hint parsed-auth)
+                             :yubico-enrollment :parked})))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Discoverable Credential & PRF Seed Management (Step 11B)
@@ -222,9 +217,9 @@
     (string? x) "string"
     (sequential? x) "seq"
     #?@(:cljs
-        [(instance? js/Uint8Array x) "Uint8Array"
-         (and (exists? js/ArrayBuffer) (instance? js/ArrayBuffer x)) "ArrayBuffer"
-         (and (exists? js/ArrayBuffer) (.isView js/ArrayBuffer x)) "ArrayBufferView"
+        [(platform/bytes-buf? x) "Uint8Array"
+         (platform/array-buffer? x) "ArrayBuffer"
+         (platform/array-buffer-view? x) "ArrayBufferView"
          (native-js-obj? x) (or (when-let [ctor (gobj/get x "constructor")]
                                   (gobj/get ctor "name"))
                                 "Object")])
@@ -305,85 +300,81 @@
   "Recovers the 32-byte seed from WebAuthn assertion response (userHandle as canonical default, with PRF extension fallback)
    and deterministically derives the Ed25519 identity keypair."
   [assertion-or-response]
-  (try
-    (let [user-handle (extract-user-handle assertion-or-response nil)
-          prf-out (extract-prf-output assertion-or-response)
-          raw-seed (or user-handle prf-out)
-          recovery-source (if (some? user-handle) :user-handle :prf)]
-      (when-let [bs (fressian/to-byte-seq raw-seed)]
-        (let [seed-32 (cond
-                        (= (count bs) 32) bs
-                        (> (count bs) 32) (subvec bs 0 32)
-                        :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
-              seed-arr (fressian/to-byte-array seed-32)
-              kp (crypto/pure-ed25519-keypair seed-arr)
-              pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
-              bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
-          {:seed seed-arr
-           :recovery-source recovery-source
-           :keypair kp
-           :public-key (:public kp)
-           :private-key (:private kp)
-           :public-hex pub-hex
-           :address bech-addr
-           :origin-scoping origin-scoping-disclosure
-           :trust-boundary trust-boundary-disclosure})))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(let [user-handle (extract-user-handle assertion-or-response nil)
+                            prf-out (extract-prf-output assertion-or-response)
+                            raw-seed (or user-handle prf-out)
+                            recovery-source (if (some? user-handle) :user-handle :prf)]
+                        (when-let [bs (fressian/to-byte-seq raw-seed)]
+                          (let [seed-32 (cond
+                                          (= (count bs) 32) bs
+                                          (> (count bs) 32) (subvec bs 0 32)
+                                          :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
+                                seed-arr (fressian/to-byte-array seed-32)
+                                kp (crypto/pure-ed25519-keypair seed-arr)
+                                pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
+                                bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
+                            {:seed seed-arr
+                             :recovery-source recovery-source
+                             :keypair kp
+                             :public-key (:public kp)
+                             :private-key (:private kp)
+                             :public-hex pub-hex
+                             :address bech-addr
+                             :origin-scoping origin-scoping-disclosure
+                             :trust-boundary trust-boundary-disclosure})))))
 
 (defn derive-identity-from-prf
   "Deterministically derives an Ed25519 identity keypair and Bech32m address
    directly from WebAuthn PRF extension output (Uint8Array, byte array, or assertion map)."
   [prf-or-assertion]
-  (try
-    (let [prf-raw (cond
-                    (map? prf-or-assertion)
-                    (or (:prf-output prf-or-assertion)
-                        (:prfOutput prf-or-assertion)
-                        (get prf-or-assertion "prfOutput")
-                        (get prf-or-assertion "prf_output")
-                        (get-in prf-or-assertion [:extensions :prf :results :first])
-                        (get-in prf-or-assertion [:client-extension-results :prf :results :first])
-                        (get-in prf-or-assertion [:clientExtensionResults :prf :results :first])
-                        (get-in prf-or-assertion ["clientExtensionResults" "prf" "results" "first"])
-                        (get-in prf-or-assertion ["extensions" "prf" "results" "first"])
-                        (get prf-or-assertion :first)
-                        (get-in prf-or-assertion [:results :first]))
+  (platform/safe-try #(let [prf-raw (cond
+                                      (map? prf-or-assertion)
+                                      (or (:prf-output prf-or-assertion)
+                                          (:prfOutput prf-or-assertion)
+                                          (get prf-or-assertion "prfOutput")
+                                          (get prf-or-assertion "prf_output")
+                                          (get-in prf-or-assertion [:extensions :prf :results :first])
+                                          (get-in prf-or-assertion [:client-extension-results :prf :results :first])
+                                          (get-in prf-or-assertion [:clientExtensionResults :prf :results :first])
+                                          (get-in prf-or-assertion ["clientExtensionResults" "prf" "results" "first"])
+                                          (get-in prf-or-assertion ["extensions" "prf" "results" "first"])
+                                          (get prf-or-assertion :first)
+                                          (get-in prf-or-assertion [:results :first]))
 
-                    #?@(:cljs
-                        [(and (some? prf-or-assertion)
-                              (or (some? (js-call-0 prf-or-assertion "getClientExtensionResults"))
-                                  (some? (js-prop prf-or-assertion "clientExtensionResults"))
-                                  (some? (js-prop prf-or-assertion "prf"))
-                                  (some? (js-prop prf-or-assertion "results"))))
-                         (let [cer (or (js-call-0 prf-or-assertion "getClientExtensionResults")
-                                       (js-prop prf-or-assertion "clientExtensionResults"))
-                               prf (or (when cer (js-prop cer "prf"))
-                                       (js-prop prf-or-assertion "prf"))
-                               results (or (when prf (js-prop prf "results"))
-                                           (js-prop prf-or-assertion "results"))]
-                           (or (when results (js-prop results "first"))
-                               (when prf (js-prop prf "first"))))])
+                                      #?@(:cljs
+                                          [(and (some? prf-or-assertion)
+                                                (or (some? (js-call-0 prf-or-assertion "getClientExtensionResults"))
+                                                    (some? (js-prop prf-or-assertion "clientExtensionResults"))
+                                                    (some? (js-prop prf-or-assertion "prf"))
+                                                    (some? (js-prop prf-or-assertion "results"))))
+                                           (let [cer (or (js-call-0 prf-or-assertion "getClientExtensionResults")
+                                                         (js-prop prf-or-assertion "clientExtensionResults"))
+                                                 prf (or (when cer (js-prop cer "prf"))
+                                                         (js-prop prf-or-assertion "prf"))
+                                                 results (or (when prf (js-prop prf "results"))
+                                                             (js-prop prf-or-assertion "results"))]
+                                             (or (when results (js-prop results "first"))
+                                                 (when prf (js-prop prf "first"))))])
 
-                    :else prf-or-assertion)]
-      (when-let [bs (fressian/to-byte-seq prf-raw)]
-        (let [seed-32 (cond
-                        (= (count bs) 32) bs
-                        (> (count bs) 32) (subvec bs 0 32)
-                        :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
-              seed-arr (fressian/to-byte-array seed-32)
-              kp (crypto/pure-ed25519-keypair seed-arr)
-              pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
-              bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
-          {:seed seed-arr
-           :recovery-source :prf
-           :keypair kp
-           :public-key (:public kp)
-           :private-key (:private kp)
-           :public-hex pub-hex
-           :address bech-addr
-           :origin-scoping origin-scoping-disclosure
-           :trust-boundary trust-boundary-disclosure})))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+                                      :else prf-or-assertion)]
+                        (when-let [bs (fressian/to-byte-seq prf-raw)]
+                          (let [seed-32 (cond
+                                          (= (count bs) 32) bs
+                                          (> (count bs) 32) (subvec bs 0 32)
+                                          :else (fressian/to-byte-seq (crypto/sha256 (fressian/to-byte-array bs))))
+                                seed-arr (fressian/to-byte-array seed-32)
+                                kp (crypto/pure-ed25519-keypair seed-arr)
+                                pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
+                                bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
+                            {:seed seed-arr
+                             :recovery-source :prf
+                             :keypair kp
+                             :public-key (:public kp)
+                             :private-key (:private kp)
+                             :public-hex pub-hex
+                             :address bech-addr
+                             :origin-scoping origin-scoping-disclosure
+                             :trust-boundary trust-boundary-disclosure})))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Window 3: Domain-Separated WebAuthn PRF -> FIPS 204 ML-DSA-65 Seat (0x03)
@@ -509,14 +500,14 @@
       32-byte seed in user.id, PRF extension). Never transmits anything to a server."
      [opts cb]
      (let [reg-opts (build-registration-options opts)]
-       (if (and (exists? js/navigator) (.-credentials js/navigator))
-         (-> (.create (.-credentials js/navigator)
+       (if-let [creds (platform/webauthn-credentials)]
+         (-> (.create creds
                       (clj->js {:publicKey (dissoc reg-opts :metadata)}))
              (.then (fn [cred]
                       (let [resp (js-prop cred "response")
                             att-buf (or (when resp (js-prop resp "attestationObject"))
                                         (js-prop cred "attestationObject"))
-                            att-bytes (when att-buf (js/Uint8Array. att-buf))
+                            att-bytes (when att-buf (platform/array-buffer->bytes att-buf))
                             parsed-att (when att-bytes (parse-attestation-object att-bytes))
                             recovered (recover-seed-from-assertion {:user-handle (get-in reg-opts [:user :id])})]
                         (cb nil {:credential cred
@@ -534,8 +525,8 @@
       Emits privacy-safe staged diagnostics on both success and failure (P-WEB-1, Rule 5)."
      [opts cb]
      (let [req-opts (build-assertion-options opts)]
-       (if (and (exists? js/navigator) (.-credentials js/navigator))
-         (-> (.get (.-credentials js/navigator)
+       (if-let [creds (platform/webauthn-credentials)]
+         (-> (.get creds
                    (clj->js {:publicKey (dissoc req-opts :metadata)}))
              (.then (fn [assertion]
                       (let [diag (inspect-assertion-diagnostics assertion)
@@ -583,8 +574,8 @@
       Invokes `(cb err assertion-or-nil)`."
      [opts cb]
      (let [req-opts (build-prf-mldsa65-assertion-options opts)]
-       (if (and (exists? js/navigator) (.-credentials js/navigator))
-         (-> (.get (.-credentials js/navigator)
+       (if-let [creds (platform/webauthn-credentials)]
+         (-> (.get creds
                    (clj->js {:publicKey (dissoc req-opts :metadata)}))
              (.then (fn [assertion]
                       (cb nil assertion)))
@@ -605,7 +596,7 @@
         (= (count clean) 64) (str principal/ed25519-spki-prefix-hex clean)
         :else nil))
 
-    #?(:clj (bytes? pub) :cljs (instance? js/Uint8Array pub))
+    (platform/bytes-buf? pub)
     (let [bs (fressian/to-byte-seq pub)]
       (cond
         (= (count bs) 44) (webauthn-bytes->hex bs)
@@ -655,7 +646,7 @@
                         (get backup-opts "backup_seed")
                         (get backup-opts "backup-seed")
                         (crypto/random-bytes 32))
-        backup-seed-arr (if #?(:clj (bytes? backup-seed) :cljs (instance? js/Uint8Array backup-seed))
+        backup-seed-arr (if (platform/bytes-buf? backup-seed)
                           backup-seed
                           (fressian/to-byte-array (fressian/to-byte-seq backup-seed)))
         backup-kp (crypto/pure-ed25519-keypair backup-seed-arr)

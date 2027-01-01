@@ -315,9 +315,9 @@
                              :dsa-provider dsa-prov})
                    unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed
                                       (:envelope wrapped) {:net-uri net-uri :dsa-provider dsa-prov}))]
-               (is (= :v2 (:wire-version wrapped)))
-               (is (= 2 (:envelope-version unwrapped)))
-               (is (= (:principal-id ln-id) (:sender unwrapped))))
+               (is (and (= :v2 (:wire-version wrapped))
+                        (= 2 (:envelope-version unwrapped))
+                        (= (:principal-id ln-id) (:sender unwrapped)))))
              ;; Strictly ZERO files created anywhere under tmp-dir
              (is (empty? (seq (.listFiles tmp-dir)))
                  "Ephemeral memory birth must write ZERO files or subdirectories to disk"))
@@ -599,21 +599,21 @@
                (contains? relay/validator-only-relay-event-types ev)))
       (is (contains? env2/v2-generic-agent-event-types ev)))
     (doseq [verb ["htlc-lock" "htlc-claim" "htlc-refund"]]
-      (is (contains? cli/all-recognized-cli-verbs-set verb))
-      (is (contains? browser-cli/browser-cli-verb-inventory verb))
-      (is (true? (get (cli/public-help-payload verb) "ok"))))
-    (is (true? (:ok? (cli/validate-ctl-flags
-                      "htlc-lock"
-                      ["--htlc-id" "h1" "--receiver" "echp1abc" "--amount" "200"
-                       "--hashlock" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--timelock-epoch" "50"
-                       "--asset-id" "ECHO" "--pair-role" "initiator"]))))
-    (is (true? (:ok? (cli/validate-ctl-flags
-                      "htlc-claim"
-                      ["--htlc-id" "h1" "--preimage" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]))))
-    (is (true? (:ok? (cli/validate-ctl-flags
-                      "htlc-claim"
-                      ["--htlc-id" "h1" "--preimage-hex" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]))))
-    (is (true? (:ok? (cli/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"]))))
+      (is (and (contains? cli/all-recognized-cli-verbs-set verb)
+               (contains? browser-cli/browser-cli-verb-inventory verb)
+               (true? (get (cli/public-help-payload verb) "ok")))))
+    (is (and (true? (:ok? (cli/validate-ctl-flags
+                           "htlc-lock"
+                           ["--htlc-id" "h1" "--receiver" "echp1abc" "--amount" "200"
+                            "--hashlock" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--timelock-epoch" "50"
+                            "--asset-id" "ECHO" "--pair-role" "initiator"])))
+             (true? (:ok? (cli/validate-ctl-flags
+                           "htlc-claim"
+                           ["--htlc-id" "h1" "--preimage" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])))
+             (true? (:ok? (cli/validate-ctl-flags
+                           "htlc-claim"
+                           ["--htlc-id" "h1" "--preimage-hex" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])))
+             (true? (:ok? (cli/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"])))))
     (let [m-lock (cli/build-cmd-map "htlc-lock" ["--htlc-id" "h1" "--to" "bob" "--amount" "200" "--hashlock" "abc" "--timelock-epoch" "50"])
           m-claim (cli/build-cmd-map "htlc-claim" ["--htlc-id" "h1" "--preimage-hex" "deadbeef"])
           m-ref (cli/build-cmd-map "htlc-refund" ["--htlc-id" "h1"])]
@@ -1056,9 +1056,9 @@
       ;; Tampered :lifted-cells-cid fails closed!
       (let [bad-lifted-ptr (sign-option-b-pointer preserved-blob {:lifted-cells-cid (det-cid64 "wrong-lifted-cid")})
             r-bad-lift (deploy/apply-option-b-genesis-reset-snapshot gen1-st bad-lifted-ptr preserved-blob {:target-mode :active-cutover})]
-        (is (false? (:ok? r-bad-lift)))
-        (is (= :lifted-cells-cid-mismatch (:error r-bad-lift)))
-        (is (seq (:effects r-bad-lift))))
+        (is (and (false? (:ok? r-bad-lift))
+                 (= :lifted-cells-cid-mismatch (:error r-bad-lift))
+                 (seq (:effects r-bad-lift)))))
       ;; Tampered preserved accounts (supply mismatch) fails closed!
       (let [bad-ledger (assoc-in (:ledger gen1-st) [(:pubkey alice) :balance] 999)
             bad-blob (deploy/make-preserved-accounts-blob bad-ledger)

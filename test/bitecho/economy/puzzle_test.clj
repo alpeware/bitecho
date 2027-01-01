@@ -21,9 +21,9 @@
           cid (puzzle/puzzle-cid src)
           ast (puzzle/canonicalize-puzzle-ast src)
           blob (data/make-blob (fressian/encode-canonical ast) "application/x-bitecho-sci-puzzle")]
-      (is (= 64 (count cid)))
-      (is (= cid (:blob/cid blob)))
-      (is (re-matches #"[0-9a-f]{64}" cid)))))
+      (is (and (= 64 (count cid))
+               (= cid (:blob/cid blob))
+               (re-matches #"[0-9a-f]{64}" cid))))))
 
 (deftest test-puzzle-ast-canonicalization-invariants
   (testing "Comments, extra whitespace, newlines, and map key reordering produce exact same puzzle-cid"
@@ -46,16 +46,16 @@
           c2 (puzzle/puzzle-cid "(fn [env sol] 43)")
           c3 (puzzle/puzzle-cid "(fn [env sol] :foo)")
           c4 (puzzle/puzzle-cid "(fn [env sol] :bar)")]
-      (is (not= c1 c2))
-      (is (not= c3 c4))
-      (is (not= c1 c3)))))
+      (is (and (not= c1 c2)
+               (not= c3 c4)
+               (not= c1 c3))))))
 
 (deftest test-standard-htlc-puzzle-evaluation
   (testing "standard-htlc-cid is deterministic and 64 hex characters"
     (let [cid (puzzle/standard-htlc-cid)]
-      (is (string? cid))
-      (is (= 64 (count cid)))
-      (is (= cid (puzzle/puzzle-cid puzzle/standard-htlc-puzzle-source)))))
+      (is (and (string? cid)
+               (= 64 (count cid))
+               (= cid (puzzle/puzzle-cid puzzle/standard-htlc-puzzle-source))))))
 
   (testing "standard-htlc-puzzle-source evaluates payer-authorized release"
     (let [env {:amount 1000 :receiver "alice" :payer "bob"}

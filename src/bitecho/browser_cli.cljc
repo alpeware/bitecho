@@ -10,6 +10,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def api-version
@@ -508,24 +509,20 @@
    Accepts only exact integers or canonical decimal strings in `[0, 9007199254740991]`.
    Returns `nil` (never throws) for negative, fractional, huge/BigInt, blank, or malformed inputs."
   [v]
-  (try
-    (cond
-      (nil? v) nil
-      (integer? v)
-      (when (and (>= v 0) (<= v max-safe-js-int))
-        (long v))
-      (string? v)
-      (let [s (str/trim v)]
-        (when (re-matches nonneg-int-re s)
-          (let [n #?(:clj (Long/parseLong s)
-                     :cljs (js/Number s))]
-            (when (and #?(:clj true :cljs (and (js/Number.isSafeInteger n) (not (js/Number.isNaN n))))
-                       (>= n 0)
-                       (<= n max-safe-js-int))
-              (long n)))))
-      :else nil)
-    (catch #?(:clj Throwable :cljs :default) _
-      nil)))
+  (platform/safe-try #(cond
+                        (nil? v) nil
+                        (integer? v)
+                        (when (and (>= v 0) (<= v max-safe-js-int))
+                          (long v))
+                        (string? v)
+                        (let [s (str/trim v)]
+                          (when (re-matches nonneg-int-re s)
+                            (let [n (platform/parse-long s 10)]
+                              (when (and (some? n) (platform/safe-int? n)
+                                         (>= n 0)
+                                         (<= n max-safe-js-int))
+                                (long n)))))
+                        :else nil)))
 
 (defn- cap-str
   "Trims and bounds a string to `max-len` chars; returns `nil` for blank or nil."

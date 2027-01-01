@@ -424,7 +424,7 @@
                      (-> acc
                          (assoc-in [:sinks sink-kw] s1)
                          (update :dropped + (count stamped))
-                         (update-in [:diagnostics :sink-write-failed] (fnil inc 0))
+                         (update-in [:diagnostics :sink-write-failed] schema/inc0)
                          (update :effects conj diag))))))
              {:sinks (:sinks router-state)
               :diagnostics (:diagnostics router-state {})

@@ -51,10 +51,10 @@
                (true? (get-in res [:attempt-2-bip001 :layer-4-consent :ratified?]))
                (= :ratified (get-in res [:attempt-2-bip001 :layer-4-consent :status]))))
       ;; Comparative CRN & Horizon metrics show theta-12 improves decentralization over theta-0 and theta-flawed
-      (is (< (get-in res [:comparison :crn-metrics :theta-12 :gini-index])
-             (get-in res [:comparison :crn-metrics :theta-flawed :gini-index])))
-      (is (str/includes? md "BIP-001"))
-      (is (str/includes? md "8457")))))
+      (is (and (< (get-in res [:comparison :crn-metrics :theta-12 :gini-index])
+                  (get-in res [:comparison :crn-metrics :theta-flawed :gini-index]))
+               (str/includes? md "BIP-001")
+               (str/includes? md "8457"))))))
 
 (deftest d22-mid-horizon-epoch-cutover-and-child-subnet-test
   (testing "Mid-horizon :scheduled-upgrades cutover from theta-0 to theta-12 at epoch E_act conserves 100% of supply (A-D22-1)"

@@ -799,7 +799,7 @@
         conn' (-> conn
                   (assoc-in [:diagnostics :dropped] dropped')
                   (assoc-in [:diagnostics :last-error] code)
-                  (update-in [:diagnostics :causes code] (fnil inc 0)))]
+                  (update-in [:diagnostics :causes code] schema/inc0))]
     [conn' [(merge {:fx/type :fx/diagnose
                     :code code
                     :phase (:phase conn)
@@ -922,13 +922,13 @@
                                   :unsealed-bytes u-bytes}
                            pkey (assoc :principal-key pkey)
                            pkind (assoc :principal-kind pkind)))
-               (update-in [:datalog :active-slots] (fnil inc 0))
+               (update-in [:datalog :active-slots] schema/inc0)
                (update-in [:datalog :used-proof-bytes] (fnil + 0) p-bytes)
                (update-in [:datalog :used-unsealed-bytes] (fnil + 0) u-bytes)
                (cond-> (= :anon pkind)
-                 (update-in [:datalog :anon-active-slots] (fnil inc 0)))
+                 (update-in [:datalog :anon-active-slots] schema/inc0))
                (cond-> pkey
-                 (update-in [:datalog :principal-counts pkey] (fnil inc 0))))
+                 (update-in [:datalog :principal-counts pkey] schema/inc0)))
            []]))
 
       :bump-generation
@@ -1058,7 +1058,7 @@
                              (not (schema/non-blank-string? trusted-socket-addr)))
             [def1 def-dec def-effs]
             (if missing-ip?
-              [(update-in eff-def [:diagnostics :missing-trusted-socket-addr] (fnil inc 0)) nil nil]
+              [(update-in eff-def [:diagnostics :missing-trusted-socket-addr] schema/inc0) nil nil]
               (defense/evaluate-request
                eff-def
                {:source-id (if (= :authenticated principal-kind)

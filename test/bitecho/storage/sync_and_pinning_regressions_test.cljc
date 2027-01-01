@@ -153,37 +153,34 @@
   (testing "M1: HTTP 429 Too Many Requests / server-busy-backpressure is transient and preserves :retry-after-ms"
     (let [r1 (hub-storage/classify-relay-send-result {"ok" false "status" 429 "error" "server-busy-backpressure" "retry_after_ms" 1500})
           r2 (hub-storage/classify-relay-send-result {:ok false :status 429 :error "rate-limited" :retry-after-ms 3000})]
-      (is (and (false? (:ok? r1))
-               (= :transport-failure (:kind r1))
-               (false? (:permanent? r1))
-               (= 429 (:status r1))
-               (= 1500 (:retry-after-ms r1))
-               (= "server-busy-backpressure" (:error r1))))
-
-      (is (and (false? (:ok? r2))
-               (= :transport-failure (:kind r2))
-               (false? (:permanent? r2))
-               (= 429 (:status r2))))
-      (is (= 3000 (:retry-after-ms r2)))))
+      (is (and (and (false? (:ok? r1))
+                    (= :transport-failure (:kind r1))
+                    (false? (:permanent? r1))
+                    (= 429 (:status r1))
+                    (= 1500 (:retry-after-ms r1))
+                    (= "server-busy-backpressure" (:error r1)))
+               (and (false? (:ok? r2))
+                    (= :transport-failure (:kind r2))
+                    (false? (:permanent? r2))
+                    (= 429 (:status r2)))
+               (= 3000 (:retry-after-ms r2))))))
 
   (testing "L1: {:ok true} never overrides non-2xx HTTP error status (4xx/5xx fails closed)"
     (let [r400 (hub-storage/classify-relay-send-result {"ok" true "status" 400})
           r429 (hub-storage/classify-relay-send-result {"ok" true "status" 429 "retry_after_ms" 500})
           r503 (hub-storage/classify-relay-send-result {:ok true :status 503})]
-      (is (and (false? (:ok? r400))
-               (= :semantic-rejection (:kind r400))
-               (true? (:permanent? r400))
-               (= 400 (:status r400))))
-
-      (is (and (false? (:ok? r429))
-               (= :transport-failure (:kind r429))
-               (false? (:permanent? r429))
-               (= 500 (:retry-after-ms r429))))
-
-      (is (and (false? (:ok? r503))
-               (= :transport-failure (:kind r503))
-               (false? (:permanent? r503))))
-      (is (= 503 (:status r503))))))
+      (is (and (and (false? (:ok? r400))
+                    (= :semantic-rejection (:kind r400))
+                    (true? (:permanent? r400))
+                    (= 400 (:status r400)))
+               (and (false? (:ok? r429))
+                    (= :transport-failure (:kind r429))
+                    (false? (:permanent? r429))
+                    (= 500 (:retry-after-ms r429)))
+               (and (false? (:ok? r503))
+                    (= :transport-failure (:kind r503))
+                    (false? (:permanent? r503)))
+               (= 503 (:status r503)))))))
 
 ;; =============================================================================
 ;; 2. Generative Model-Based Test: Single-Authority Connection Reducer (Rule 1, 4, 5)
@@ -526,9 +523,9 @@
     (is (nil? (hub-wire/replication-pointer-verify-ctx st-unpinned subnet)))
     (let [ctx-sub (hub-wire/replication-pointer-verify-ctx st-subnet-pinned subnet)
           ctx-st (hub-wire/replication-pointer-verify-ctx st-state-pinned subnet)]
-      (is (true? (:replication-pin-only? ctx-sub)))
-      (is (= {(:ed-spki actor) (:honest-dsa-pk actor)} (:trusted-mldsa65-pubkeys ctx-sub)))
-      (is (= {(:ed-spki actor) (:honest-dsa-pk actor)} (:trusted-mldsa65-pubkeys ctx-st))))))
+      (is (and (true? (:replication-pin-only? ctx-sub))
+               (= {(:ed-spki actor) (:honest-dsa-pk actor)} (:trusted-mldsa65-pubkeys ctx-sub))
+               (= {(:ed-spki actor) (:honest-dsa-pk actor)} (:trusted-mldsa65-pubkeys ctx-st)))))))
 
 (deftest storage-artifact-capability-replication-pinning-test
   (let [actor (make-hybrid-actor "mesh-rep")
@@ -579,10 +576,10 @@
                                                            :blob blob
                                                            :pointer honest-ptr}
                                                       (:ed-priv actor))]
-            (is (some? (or (get-in (:state res) [state-key [subnet path]])
-                           (record/state-resolve-pointer (:state res) subnet path))))
-            (is (zero? (get-in (:state res) [:diagnostics :replication-rejected] 0)))
-            (is (zero? (get-in (:state res) [:diagnostics :replication-pin-rejected] 0)))))))))
+            (is (and (some? (or (get-in (:state res) [state-key [subnet path]])
+                                (record/state-resolve-pointer (:state res) subnet path)))
+                     (zero? (get-in (:state res) [:diagnostics :replication-rejected] 0))
+                     (zero? (get-in (:state res) [:diagnostics :replication-pin-rejected] 0))))))))))
 
 (deftest governance-replication-embedded-pointer-pinning-test
   (let [actor (make-hybrid-actor "gov-rep")
@@ -622,9 +619,9 @@
                                            :blob blob
                                            :pointer honest-bip-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
-        (is (some? (get-in (:state res) [:governance :bips [subnet "BIP-999"]])))
-        (is (some? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]])))
-        (is (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0)))))
+        (is (and (some? (get-in (:state res) [:governance :bips [subnet "BIP-999"]]))
+                 (some? (get-in (:state res) [:record-table :records [subnet "bip/BIP-999"]]))
+                 (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0))))))
 
     (testing ":governance-replicate :bounty-create rejects CRQC-substituted capability-pointer fail-closed"
       (let [env (make-signed-gov-envelope subnet :bounty-create actor 500
@@ -648,9 +645,9 @@
                                            :capability-blob blob
                                            :capability-pointer honest-bounty-ptr})
             res (hub-dispatch/handle-wire-payload st0 env (:ed-priv actor))]
-        (is (some? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]])))
-        (is (some? (record/state-resolve-capability (:state res) subnet "bounty/BNT-999")))
-        (is (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0)))))))
+        (is (and (some? (get-in (:state res) [:governance :bounties [subnet "BNT-999"]]))
+                 (some? (record/state-resolve-capability (:state res) subnet "bounty/BNT-999"))
+                 (zero? (get-in (:state res) [:diagnostics :governance-replication-rejected] 0))))))))
 
 (deftest outer-vs-inner-subnet-and-case-normalization-pin-bypass-test
   (let [actor (make-hybrid-actor "m1-bypass")
@@ -971,13 +968,13 @@
                   {"cmd" "put" "subnet_id" "bitecho.org/dev" "path" "plans/c.md" "text" "hi"}
                   "https://ns1.bitecho.org/relay/v1"
                   io-2)]
-      (is (= 11 (get e-put "min_remote_seq")))
-      (is (= 11 (get e-rev "min_remote_seq")))
-      (is (= [["https://ns1.bitecho.org/relay/v1" "plans/a.md" "bitecho.org/dev"]
-              ["https://ns1.bitecho.org/relay/v1" "plans/b.md" "bitecho.org/team"]]
-             @calls-3))
-      (is (= 7 (get e-2arg "min_remote_seq")))
-      (is (= [["https://ns1.bitecho.org/relay/v1" "plans/c.md"]] @calls-2))))
+      (is (and (= 11 (get e-put "min_remote_seq"))
+               (= 11 (get e-rev "min_remote_seq"))
+               (= [["https://ns1.bitecho.org/relay/v1" "plans/a.md" "bitecho.org/dev"]
+                   ["https://ns1.bitecho.org/relay/v1" "plans/b.md" "bitecho.org/team"]]
+                  @calls-3)
+               (= 7 (get e-2arg "min_remote_seq"))
+               (= [["https://ns1.bitecho.org/relay/v1" "plans/c.md"]] @calls-2)))))
 
   (testing "Daemon handle-serve-line! pre-flight syncs remote pointer seq before prepare-artifact-put (sync, 404, failure, explicit-seq)"
     (let [node (make-node "daemon-put-sync")
@@ -1038,9 +1035,9 @@
                    {"cmd" "artifact-put" "subnet_id" sub "path" path "text" "v10"}
                    ctx io)]
         (is (true? (get resp3 "ok")) (pr-str resp3))
-        (is (= 10 (get resp3 "seq")))
-        (is (= 1 (get-in @state-atom [:diagnostics :artifact-put-remote-seq-lookup-failed])))
-        (is (some #(= :artifact-put-remote-seq-lookup-failed (:reason %)) @diags)))
+        (is (and (= 10 (get resp3 "seq"))
+                 (= 1 (get-in @state-atom [:diagnostics :artifact-put-remote-seq-lookup-failed]))
+                 (some #(= :artifact-put-remote-seq-lookup-failed (:reason %)) @diags))))
 
       ;; 4. Explicit --seq skips pre-flight remote lookup
       (let [calls-before (count @fetch-calls)
@@ -1087,9 +1084,9 @@
         :cmd-map {"cmd" "artifact-put" "subnet_id" sub "path" path "text" "v10"}}
        io)
       (is (true? (get @emitted "ok")) (pr-str @emitted))
-      (is (= 10 (get @emitted "seq")))
-      (is (= [["https://ns1.bitecho.org" sub path]] @fetch-calls))
-      (is (= 1 (get-in @@state-atom-holder [:diagnostics :artifact-put-remote-seq-synced]))))))
+      (is (and (= 10 (get @emitted "seq"))
+               (= [["https://ns1.bitecho.org" sub path]] @fetch-calls)
+               (= 1 (get-in @@state-atom-holder [:diagnostics :artifact-put-remote-seq-synced])))))))
 
 ;; =============================================================================
 ;; 6. JVM Parity: `artifact-get` Default Sync & Authenticated `:fetch-remote-pointer-seq!`
@@ -1187,9 +1184,9 @@
                          (.toString tmp-dir) sa "artifact-get"
                          {"cmd" "artifact-get" "subnet_id" sub "path" path}
                          [base-url] rpc-opts)]
-               (is (= 5 (:pointer/seq (record/state-resolve-pointer h-fb sub path))))
-               (is (= 1 (get-in @sa [:diagnostics :artifact-get-pointer-sync-fallback])))
-               (is (true? (:bitecho/sync-completed? (meta h-fb)))))
+               (is (and (= 5 (:pointer/seq (record/state-resolve-pointer h-fb sub path)))
+                        (= 1 (get-in @sa [:diagnostics :artifact-get-pointer-sync-fallback]))
+                        (true? (:bitecho/sync-completed? (meta h-fb))))))
 
              ;; 5. Explicit --sync offline/500 stays fail-closed (no fallback counter bump, no :bitecho/sync-completed?)
              (let [fb-before (get-in @sa [:diagnostics :artifact-get-pointer-sync-fallback])
@@ -1204,9 +1201,9 @@
              (reset! read-sig-seen [])
              (swap! remote-mode assoc :status 200 :ptr (:pointer a5) :raw-body nil)
              (let [r-ok (@#'jvm-light/fetch-relay-pointer-seq-result base-url path sub {:identity rpc-opts :state-atom sa})]
-               (is (true? (:ok? r-ok)) (pr-str r-ok))
-               (is (true? (:found? r-ok)))
-               (is (= 5 (:seq r-ok)))
+               (is (and (true? (:ok? r-ok)) (pr-str r-ok)
+                        (true? (:found? r-ok))
+                        (= 5 (:seq r-ok))))
                (is (seq @read-sig-seen) "Fallback GET /artifact/v1/pointer must include X-Bitecho-Read-Sig header"))
 
              (swap! remote-mode assoc :status 404 :ptr nil :raw-body nil)
@@ -1297,9 +1294,9 @@
              (node-main/hydrate-artifact-get-async!
               nil sa {"cmd" "artifact-get" "subnet_id" sub "path" path "no_sync" true}
               "https://ns1.bitecho.org" opts #(reset! r-nosync %))
-             (is (zero? @rpc-ptr-calls))
-             (is (= 2 (:pointer/seq (record/state-resolve-pointer @r-local sub path))))
-             (is (= 2 (:pointer/seq (record/state-resolve-pointer @r-nosync sub path)))))
+             (is (and (zero? @rpc-ptr-calls)
+                      (= 2 (:pointer/seq (record/state-resolve-pointer @r-local sub path)))
+                      (= 2 (:pointer/seq (record/state-resolve-pointer @r-nosync sub path))))))
 
            ;; 2. Default mutable --path (no --sync) syncs remote seq 5
            (let [r-def (atom nil)]
@@ -1326,9 +1323,9 @@
              (node-main/hydrate-artifact-get-async!
               nil sa {"cmd" "artifact-get" "subnet_id" sub "path" path}
               "https://ns1.bitecho.org" opts #(reset! r-fb %))
-             (is (= 5 (:pointer/seq (record/state-resolve-pointer @r-fb sub path))))
-             (is (= 1 (get-in @sa [:diagnostics :artifact-get-pointer-sync-fallback])))
-             (is (true? (:bitecho/sync-completed? (meta @r-fb)))))
+             (is (and (= 5 (:pointer/seq (record/state-resolve-pointer @r-fb sub path)))
+                      (= 1 (get-in @sa [:diagnostics :artifact-get-pointer-sync-fallback]))
+                      (true? (:bitecho/sync-completed? (meta @r-fb))))))
 
            ;; 5. Explicit --sync failure does NOT increment fallback or set :bitecho/sync-completed?
            (let [fb-before (get-in @sa [:diagnostics :artifact-get-pointer-sync-fallback])
@@ -1397,9 +1394,9 @@
            (reset! http-reply {:ok? true :status 200 :bytes (fressian/utf8->bytes (pr-str {:ok true :pointer (:pointer a7)}))})
            (let [out (atom nil)]
              (node-main/fetch-remote-pointer-seq-async! sa ident "https://ns1.bitecho.org" sub path #(reset! out %))
-             (is (true? (:ok? @out)))
-             (is (true? (:found? @out)))
-             (is (= 7 (:seq @out))))
+             (is (and (true? (:ok? @out))
+                      (true? (:found? @out))
+                      (= 7 (:seq @out)))))
 
            ;; 6. HTTP fallback 403 -> fail-closed {:ok? false :status 403}
            (reset! http-reply {:ok? false :status 403})
@@ -1650,9 +1647,9 @@
         (is (false? (:ok? bad-pid)))
         (is (= :fx/diagnose (get-in bad-pid [:diagnose :fx/type])))
         (doseq [res [num-pid kw-pid map-pid]]
-          (is (false? (:ok? res)))
-          (is (= :invalid-expected-principal-id (:error res)))
-          (is (= :fx/diagnose (get-in res [:diagnose :fx/type]))))
+          (is (and (false? (:ok? res))
+                   (= :invalid-expected-principal-id (:error res))
+                   (= :fx/diagnose (get-in res [:diagnose :fx/type])))))
         (doseq [res [bad-pk num-pk vec-pk]]
           (is (false? (:ok? res)))
           (is (= :live-mldsa65-principal-divergence (:error res))))))))
@@ -1724,9 +1721,9 @@
                                                 pqc-opts)
             wire-env (first (hub-common/fx-envelopes ok-res))
             inner (when wire-env (hub-wire/unwrap-wire-message wire-env))]
-        (is (true? (hub-common/fx-reply ok-res "pending")))
-        (is (= :p2p-encrypted-broadcast (:bitecho/type inner)))
-        (is (= :hybrid-ed25519-mldsa65 (:sig-alg inner)))))))
+        (is (and (true? (hub-common/fx-reply ok-res "pending"))
+                 (= :p2p-encrypted-broadcast (:bitecho/type inner))
+                 (= :hybrid-ed25519-mldsa65 (:sig-alg inner))))))))
 
 #?(:cljs
    (deftest browser-hydrate-live-mldsa65-divergence-guard-test

@@ -50,9 +50,9 @@
     (let [candidates [{:node-id "n1" :price 50}
                       {:node-id "n2" :price 60}]
           res (rdv/register-home-set candidates 10 20)]
-      (is (= :rejected (:status res)))
-      (is (empty? (:home-nodes res)))
-      (is (false? (:degraded? res))))))
+      (is (and (= :rejected (:status res))
+               (empty? (:home-nodes res))
+               (false? (:degraded? res)))))))
 
 (deftest select-home-node-test
   (testing "Selects responsive node with lowest latency"
@@ -109,9 +109,9 @@
                              (assoc :home-node-privkey callee-priv))
             res (rdv/process-offer-header fallback-ctx)
             ack (:delivery-ack res)]
-        (is (= :ok (:status res)))
-        (is (some? ack))
-        (is (true? (rdv/verify-delivery-ack ack)))))
+        (is (and (= :ok (:status res))
+                 (some? ack)
+                 (true? (rdv/verify-delivery-ack ack))))))
 
     (testing "Rejects offer when caller is not in callee's allowlist"
       (let [disallowed-ctx (assoc base-ctx :caller "unauthorized-caller")
@@ -135,17 +135,17 @@
       (let [gap-ctx (assoc base-ctx :seq 3 :last-seq 1)
             rollback-ctx (assoc base-ctx :seq 1 :last-seq 1)
             valid-ctx (assoc base-ctx :seq 2 :last-seq 1)]
-        (is (= :invalid-seq (:error (rdv/process-offer-header gap-ctx))))
-        (is (= :invalid-seq (:error (rdv/process-offer-header rollback-ctx))))
-        (is (= :ok (:status (rdv/process-offer-header valid-ctx))))))
+        (is (and (= :invalid-seq (:error (rdv/process-offer-header gap-ctx)))
+                 (= :invalid-seq (:error (rdv/process-offer-header rollback-ctx)))
+                 (= :ok (:status (rdv/process-offer-header valid-ctx)))))))
 
     (testing "Calculates cumulative-debit strictly as (* seq p-b) and rejects mismatched debit"
       (let [calc-res (rdv/process-offer-header (assoc base-ctx :seq 3 :p-b 50))
             ack (:delivery-ack calc-res)
             inflated-ctx (assoc base-ctx :seq 3 :p-b 50 :cumulative-debit 999)]
-        (is (= :ok (:status calc-res)))
-        (is (= 150 (:cumulative-debit ack)))
-        (is (= :invalid-debit (:error (rdv/process-offer-header inflated-ctx))))))))
+        (is (and (= :ok (:status calc-res))
+                 (= 150 (:cumulative-debit ack))
+                 (= :invalid-debit (:error (rdv/process-offer-header inflated-ctx)))))))))
 
 (deftest verify-ack-for-settlement-test
   (let [callee-kp (crypto/generate-keypair)
@@ -172,9 +172,9 @@
                         :settled-tuples #{}}]
     (testing "Accepts valid DeliveryAck matching epoch, seq * price, and unplayed tuple"
       (let [res (rdv/verify-ack-for-settlement valid-ack settlement-ctx)]
-        (is (true? (:valid? res)))
-        (is (= cum-debit (:debit res)))
-        (is (= [callee-pub home-node epoch] (:tuple res)))))
+        (is (and (true? (:valid? res))
+                 (= cum-debit (:debit res))
+                 (= [callee-pub home-node epoch] (:tuple res))))))
 
     (testing "Rejects replayed voucher tuple"
       (let [replayed-ctx (assoc settlement-ctx :settled-tuples #{[callee-pub home-node epoch]})

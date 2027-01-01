@@ -17,6 +17,7 @@
             [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
 
@@ -226,10 +227,8 @@
                [raw-host port-str] (if-let [col-idx (str/index-of host-port ":")]
                                      [(subs host-port 0 col-idx) (subs host-port (inc col-idx))]
                                      [host-port nil])
-               port (if port-str
-                      (try (#?(:clj Integer/parseInt :cljs js/parseInt) port-str)
-                           (catch #?(:clj Exception :cljs :default) _ (if https? 443 80)))
-                      (if https? 443 80))]
+               port (or (when port-str (platform/parse-long port-str 10))
+                        (if https? 443 80))]
            {:scheme (if https? "https" "http")
             :host raw-host
             :port port
@@ -246,7 +245,7 @@
                        tr-token (get tokens (+ cand-idx 2))
                        host-token (get tokens (+ cand-idx 4))
                        port-token (get tokens (+ cand-idx 5))
-                       p (try (when port-token (#?(:clj Integer/parseInt :cljs js/parseInt) port-token)) (catch #?(:clj Exception :cljs :default) _ nil))
+                       p (when port-token (platform/parse-long port-token 10))
                        tr (when tr-token (str/lower-case tr-token))]
                    [tr host-token p false])
                  (let [[scheme-part rest-part] (if-let [idx (str/index-of s "://")]
@@ -256,16 +255,10 @@
                        [raw-host raw-port] (if-let [last-colon (str/last-index-of rest-part ":")]
                                              [(subs rest-part 0 last-colon) (subs rest-part (inc last-colon))]
                                              [rest-part nil])
-                       p (try (when raw-port (#?(:clj Integer/parseInt :cljs js/parseInt) (str/trim raw-port)))
-                              (catch #?(:clj Exception :cljs :default) _ nil))
+                       p (when raw-port (platform/parse-long raw-port 10))
                        h (when raw-host (str/trim raw-host))]
                    [sch h p (= sch "connect")]))
-               tab (cond
-                     (nil? mdns-state) nil
-                     #?@(:clj [(instance? clojure.lang.IDeref mdns-state) @mdns-state]
-                         :cljs [(satisfies? IDeref mdns-state) @mdns-state])
-                     (map? mdns-state) mdns-state
-                     :else nil)
+               tab (when (map? mdns-state) mdns-state)
                resolved-host (if (and host (mdns/mdns-hostname? host))
                                (or (when tab
                                      (let [cand-map {:ip host :port (or port 0)}
@@ -1543,15 +1536,13 @@
              (not (str/blank? (:session-id msg)))
              (string? (:signature msg))
              (not (str/blank? (:signature msg))))
-    (try
-      (let [norm-sender (common/normalize-pubkey-hex (:sender msg))
-            sid (:session-id msg)
-            sig-str (data/canonical-p2p-link-bind-string norm-sender sid)
-            canon-payload {:sender norm-sender :session-id sid}]
-        (boolean (:ok? (principal/verify-dual-wire
-                        norm-sender sig-str "bitecho-p2p-link-bind-v1"
-                        canon-payload (:signature msg)))))
-      (catch #?(:clj Exception :cljs :default) _ false))))
+    (platform/safe-try #(let [norm-sender (common/normalize-pubkey-hex (:sender msg))
+                              sid (:session-id msg)
+                              sig-str (data/canonical-p2p-link-bind-string norm-sender sid)
+                              canon-payload {:sender norm-sender :session-id sid}]
+                          (boolean (:ok? (principal/verify-dual-wire
+                                          norm-sender sig-str "bitecho-p2p-link-bind-v1"
+                                          canon-payload (:signature msg))))) false)))
 
 (defn handle-wire-p2p-link-bind
   "Handles an incoming `:p2p-link-bind` wire envelope (`P-LEG-1`, `BIP-030` F3).
@@ -2046,11 +2037,9 @@
                    raw-mkeys)
            raw-bundle (or (:bundle outcome)
                           (when-let [bs (:body-bytes outcome)]
-                            (try (let [s (fressian/bytes->utf8 bs)] (fressian/read-edn-bounded s))
-                                 (catch #?(:clj Exception :cljs :default) _ nil)))
+                            (platform/safe-try #(let [s (fressian/bytes->utf8 bs)] (fressian/read-edn-bounded s))))
                           (when-let [s (:body-str outcome)]
-                            (try (fressian/read-edn-bounded s)
-                                 (catch #?(:clj Exception :cljs :default) _ nil))))
+                            (platform/safe-try #(fressian/read-edn-bounded s))))
            derived-stewards (resolve-keybox-trusted-stewards state eff-sub)
            caller-vopts (let [vo (or (:verify-opts outcome) {})]
                           (cond-> vo

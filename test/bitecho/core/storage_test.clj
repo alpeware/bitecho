@@ -138,13 +138,13 @@
           cap-res (storage/unpack-capability-descriptor {:blob blob :pointer pointer :min-expected-seq 1})
           cap (:capability cap-res)
           stale-res (storage/unpack-capability-descriptor {:blob blob :pointer pointer :min-expected-seq 2})]
-      (is (and (true? (:ok? cap-pack))
-               (= (str "capability/" pub "/uop-kernel-gemm") (:path cap-pack))
-               (= (str "subnet/nexus/capability/" pub "/uop-kernel-gemm") (:path (storage/pack-capability-descriptor (assoc base :subnet-id "nexus"))))
-               (true? (:ok? cap-res))))
-      (is (= [:compute/uop-kernel 500 10 kernel-cid 4.2]
-             [(:capability/type cap) (:capability/price-echo cap) (:capability/burn-floor cap) (:capability/target-cid cap) (get-in cap [:capability/metadata :speedup])]))
-      (is (= [false :stale-pointer-rollback] [(:ok? stale-res) (:error stale-res)])))))
+      (is (and (and (true? (:ok? cap-pack))
+                    (= (str "capability/" pub "/uop-kernel-gemm") (:path cap-pack))
+                    (= (str "subnet/nexus/capability/" pub "/uop-kernel-gemm") (:path (storage/pack-capability-descriptor (assoc base :subnet-id "nexus"))))
+                    (true? (:ok? cap-res)))
+               (= [:compute/uop-kernel 500 10 kernel-cid 4.2]
+                  [(:capability/type cap) (:capability/price-echo cap) (:capability/burn-floor cap) (:capability/target-cid cap) (get-in cap [:capability/metadata :speedup])])
+               (= [false :stale-pointer-rollback] [(:ok? stale-res) (:error stale-res)]))))))
 
 ;; =============================================================================
 ;; 4. Generative Invariant Properties (clojure.test.check)

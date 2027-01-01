@@ -3,8 +3,8 @@
    and unverified MDS JWT parsing.
    Standing Constraint 6: Strength evaluation results are strictly labeled UNVERIFIED
    until x5c attestation chain and FIDO MDS JWT signature verification are implemented."
-  (:require [clojure.string :as str]
-            #?(:clj [clojure.data.json :as json])))
+  (:require [bitecho.util.platform :as platform]
+            [clojure.string :as str]))
 
 (def ^:const ^{:doc "Standard unverified security label per Standing Constraint 6."}
   unverified-label "UNVERIFIED")
@@ -98,10 +98,8 @@
                               aaguid))]
       (normalize-aaguid hex))
 
-    #?@(:clj [(bytes? aaguid)
-              (normalize-aaguid (mapv #(bit-and (int %) 0xff) ^bytes aaguid))]
-        :cljs [(instance? js/Uint8Array aaguid)
-               (normalize-aaguid (vec (js/Array.from aaguid)))])
+    (platform/bytes-buf? aaguid)
+    (normalize-aaguid (platform/bytes->u8-vec aaguid))
 
     :else nil))
 
@@ -156,12 +154,7 @@
         padded (if (pos? pad)
                  (str clean (apply str (repeat (- 4 pad) "=")))
                  clean)]
-    #?(:clj
-       (String. (.decode (java.util.Base64/getDecoder) padded) "UTF-8")
-       :cljs
-       (let [bin (js/atob padded)
-             bytes (mapv #(.charCodeAt bin %) (range (count bin)))]
-         (.decode (js/TextDecoder. "UTF-8") (js/Uint8Array. (clj->js bytes)))))))
+    (platform/decode-utf8 (platform/base64-decode padded))))
 
 (defn parse-mds-jwt-unverified
   "Parses a FIDO MDS v3 JWT payload blob without signature verification.
@@ -172,10 +165,8 @@
       (when (>= (count parts) 2)
         (let [header-json (fido-b64u-decode-str (first parts))
               payload-json (fido-b64u-decode-str (second parts))]
-          {:header #?(:clj  (clojure.data.json/read-str header-json :key-fn keyword)
-                      :cljs (js->clj (.parse js/JSON header-json) :keywordize-keys true))
-           :payload #?(:clj  (clojure.data.json/read-str payload-json :key-fn keyword)
-                       :cljs (js->clj (.parse js/JSON payload-json) :keywordize-keys true))
+          {:header (platform/json-parse-kw header-json)
+           :payload (platform/json-parse-kw payload-json)
            :signature (nth parts 2 nil)
            :verification-status unverified-label
            :label unverified-label

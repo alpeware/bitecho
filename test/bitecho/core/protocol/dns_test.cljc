@@ -105,34 +105,34 @@
       (let [cfg {:domain "bitecho.org"
                  :dns {:zone "bitecho.org" :ttl-seconds 60}
                  :cluster {:nodes (merge ns-nodes val-nodes-ip4)}}]
-        (is (= ["35.212.129.138"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000)))))
-        (is (= ["35.206.120.143"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000)))))
-        (is (= ["35.211.71.139"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000)))))))
+        (is (and (= ["35.212.129.138"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000))))
+                 (= ["35.206.120.143"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000))))
+                 (= ["35.211.71.139"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000))))))))
 
     (testing "Priority 1b: :cluster :nodes :node1..:node3 (:ip) beats :ns1..:ns3"
       (let [cfg {:domain "bitecho.org"
                  :dns {:zone "bitecho.org" :ttl-seconds 60}
                  :cluster {:nodes (merge ns-nodes val-nodes-ip)}}]
-        (is (= ["35.212.129.138"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000)))))
-        (is (= ["35.206.120.143"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000)))))
-        (is (= ["35.211.71.139"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000)))))))
+        (is (and (= ["35.212.129.138"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000))))
+                 (= ["35.206.120.143"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000))))
+                 (= ["35.211.71.139"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000))))))))
 
     (testing "Priority 2: :http :connect-routes host resolves validator IPs on ns1..ns3 infra config"
       (let [cfg {:domain "bitecho.org"
                  :dns {:zone "bitecho.org" :ttl-seconds 60}
                  :cluster {:nodes ns-nodes}
                  :http {:connect-routes connect-routes}}]
-        (is (= ["35.212.129.138"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000)))))
-        (is (= ["35.206.120.143"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000)))))
-        (is (= ["35.211.71.139"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000)))))))
+        (is (and (= ["35.212.129.138"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000))))
+                 (= ["35.206.120.143"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000))))
+                 (= ["35.211.71.139"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000))))))))
 
     (testing "Priority 3: Fallback to :ns1..:ns3 ONLY when neither validator IP nor connect-route host is configured"
       (let [cfg {:domain "bitecho.org"
                  :dns {:zone "bitecho.org" :ttl-seconds 60}
                  :cluster {:nodes ns-nodes}}]
-        (is (= ["35.212.172.159"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000)))))
-        (is (= ["35.209.253.119"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000)))))
-        (is (= ["35.211.30.106"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000)))))))
+        (is (and (= ["35.212.172.159"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node1.ingress.bitecho.org") 1000))))
+                 (= ["35.209.253.119"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node2.ingress.bitecho.org") 1000))))
+                 (= ["35.211.30.106"] (mapv :rdata (:answers (dns/resolve-query cfg {} (query-a "node3.ingress.bitecho.org") 1000))))))))
 
     (testing "Malformed IPv4 in :cluster :nodes :node1 falls through to valid connect-route host, never emitting invalid A record"
       (let [cfg {:domain "bitecho.org"

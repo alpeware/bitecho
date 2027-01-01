@@ -159,7 +159,7 @@
                   :now-ms now}
             next-st (-> st
                         (assoc-in [:buckets norm-ip] active-ts)
-                        (update-in [:diagnostics :rate-limited] (fnil inc 0)))]
+                        (update-in [:diagnostics :rate-limited] schema/inc0))]
         {:allowed? false
          :retry-after-sec retry-sec
          :remaining 0

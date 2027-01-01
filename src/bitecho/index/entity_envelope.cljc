@@ -414,7 +414,7 @@
          (catch #?(:clj Throwable :cljs :default) e
            {:ok? false
             :error :datalog-query-failed
-            :message #?(:clj (.getMessage e) :cljs (.-message e))
+            :message (schema/err-msg e)
             :diagnostics [{:fx/type :fx/diagnose
                            :reason :datalog-query-failed}]}))))))
 

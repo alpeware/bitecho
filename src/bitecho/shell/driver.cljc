@@ -15,6 +15,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -34,7 +35,7 @@
   (when (map? fx) (or (:fx/type fx) (:effect fx) (:type fx) (:kind fx))))
 
 (defn- err-message [e]
-  (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e)) (str e)))
+  (or (schema/err-msg e) (str e)))
 
 (defn- diag-map [code extra]
   (assoc extra :fx/type :fx/diagnose :code code :reason code :severity :error))
@@ -179,7 +180,7 @@
     (cond
       (or (not (integer? ev-gen)) (not= (long ev-gen) cur-gen))
       (let [d (diag-map :stale-generation-ignored {:phase :persist :generation cur-gen :actual-generation ev-gen :op op})]
-        [(-> state (update-in [:ephemeral :persist :ignored-stale] (fnil inc 0)) (record-coalesced-diagnostic d)) [d]])
+        [(-> state (update-in [:ephemeral :persist :ignored-stale] schema/inc0) (record-coalesced-diagnostic d)) [d]])
 
       (and (contains? ev :seq) (not (integer? (:seq ev))))
       (let [d (diag-map :unmatched-persist-seq {:phase :persist :generation cur-gen :actual-seq (:seq ev) :op op})]
@@ -474,7 +475,7 @@
                    (let [old (get-in st [:host-handles k])]
                      [(assoc-in st [:host-handles k] {:handle handle :close-fn close-fn}) old])))]
        (when-let [cf (:close-fn prev)]
-         (try (cf (:handle prev)) (catch #?(:clj Throwable :cljs :default) _ nil)))
+         (platform/safe-try #(cf (:handle prev))))
        handle))))
 
 (defn get-host-handle
@@ -606,7 +607,7 @@
 (defn- record-exec-diag [acc counter-k on-diag! diag]
   (let [[d err-d] (emit-diag! on-diag! diag)]
     (cond-> (-> acc (update counter-k inc) (update :diagnosed inc) (update :diagnostics conj d))
-      err-d (-> (update :errors inc) (update :diag-callback-errors (fnil inc 0)) (update :diagnostics conj err-d)))))
+      err-d (-> (update :errors inc) (update :diag-callback-errors schema/inc0) (update :diagnostics conj err-d)))))
 
 (defn exec-effects!
   "Canonical cross-platform effect executor (`AGENTS.md` Rules 2, 4, 5)."
@@ -642,7 +643,7 @@
                               (assoc acc :barrier-st :ok)
                               (do
                                 (when (fn? on-barrier-rollback!)
-                                  (try (on-barrier-rollback! bres) (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                  (platform/safe-try #(on-barrier-rollback! bres)))
                                 (record-exec-diag (assoc acc :barrier-st :failed :barrier-failed? true)
                                                   :aborted-sends on-diagnose!
                                                   (diag-map :persist-barrier-failed {:aborted-sends (count (filter out? pairs)) :error (:error bres)})))))
@@ -677,7 +678,7 @@
              (ret {:state @root-atom :steps d :cap-exceeded? true :dropped-events (count q)
                    :diagnostics (cond-> (conj diags dg) err-d (conj err-d))
                    :summary (cond-> (update totals :diagnosed inc)
-                              err-d (-> (update :errors inc) (update :diag-callback-errors (fnil inc 0))))}))
+                              err-d (-> (update :errors inc) (update :diag-callback-errors schema/inc0)))}))
 
            :else
            (let [[fx step-r] (swap-transition! root-atom
@@ -997,7 +998,7 @@
                   [s' e'] (step {:type :create-exclusive-exists :existing-holder h :holder-alive? (alive? (:pid h))})]
               (recur s' e' diags')))
           (:reclaim-stale :fs-reclaim-stale)
-          (do (when ((:exists? io) lp) (try ((:delete-file! io) lp) (catch #?(:clj Exception :cljs :default) _ nil)))
+          (do (when ((:exists? io) lp) (platform/safe-try (fn [] ((:delete-file! io) lp))))
               (let [[s' e'] (step (if (= :created ((:write-exclusive! io) lp (:payload act)))
                                     {:type :stale-reclaim-ok :stale-pid (:expected-stale-pid act)}
                                     {:type :stale-reclaim-race}))]
@@ -1032,8 +1033,7 @@
               owner-tok (when (map? info) (:token info))]
           (when (and (or (nil? expected-pid) (nil? owner-pid) (= (long expected-pid) (long owner-pid)))
                      (or (nil? expected-token) (nil? owner-tok) (= (str expected-token) (str owner-tok))))
-            (try ((:delete-file! io) lock-path)
-                 (catch #?(:clj Exception :cljs :default) _ false))))))))
+            (platform/safe-try (fn [] ((:delete-file! io) lock-path)) false)))))))
 
 (defn dissoc-peer-ice-pwd
   "Pure updater removing ufrag `u` and `[:owner u]` from bounded `:peer-ice-pwds` map + `:order` vector."
@@ -1310,28 +1310,27 @@
        "Shared bounded, ArrayBuffer-identity-deduplicated walker for Node.js full & light nodes."
        ([seen-bufs roots] (measure-ab-bytes-dedup seen-bufs roots 25000))
        ([^js seen-bufs roots max-nodes]
-        (let [total (volatile! 0)
-              visited (volatile! 0)
+        (let [st (volatile! {:total 0 :visited 0})
               ^js seen-o (js/Set.)
               add-ab! #(when (and % (not (.has ^js seen-bufs %)))
                          (.add ^js seen-bufs %)
-                         (vswap! total + (schema/long0 (.-byteLength ^js %))))
+                         (vswap! st update :total + (schema/long0 (.-byteLength ^js %))))
               visit! #(when-not (.has seen-o %1) (.add seen-o %1) (%2))]
           (letfn [(walk! [x d]
-                    (when (and (some? x) (< d 20) (< @visited max-nodes))
-                      (vswap! visited inc)
+                    (when (and (some? x) (< d 20) (< (:visited @st) max-nodes))
+                      (vswap! st update :visited inc)
                       (let [d' (inc d)]
                         (cond
                           (instance? js/ArrayBuffer x) (add-ab! x)
                           (js/ArrayBuffer.isView x) (add-ab! (.-buffer ^js x))
                           (satisfies? IDeref x) (visit! x #(walk! @x d'))
-                          (map? x) (visit! x #(doseq [[k v] x :while (< @visited max-nodes)] (walk! k d') (walk! v d')))
-                          (coll? x) (visit! x #(doseq [i x :while (< @visited max-nodes)] (walk! i d')))
+                          (map? x) (visit! x #(doseq [[k v] x :while (< (:visited @st) max-nodes)] (walk! k d') (walk! v d')))
+                          (coll? x) (visit! x #(doseq [i x :while (< (:visited @st) max-nodes)] (walk! i d')))
                           (js/Array.isArray x) (visit! x #(dotimes [i (min 256 (.-length ^js x))]
-                                                            (when (< @visited max-nodes) (walk! (aget x i) d'))))
+                                                            (when (< (:visited @st) max-nodes) (walk! (aget x i) d'))))
                           (and (object? x) (not (or (string? x) (keyword? x) (symbol? x))))
                           (visit! x #(let [^js ks (try (js/Object.keys x) (catch :default _ #js []))]
                                        (dotimes [i (min 64 (.-length ks))]
-                                         (when (< @visited max-nodes) (walk! (gobj/get x (aget ks i)) d')))))))))]
+                                         (when (< (:visited @st) max-nodes) (walk! (gobj/get x (aget ks i)) d')))))))))]
             (doseq [r roots] (walk! r 0))
-            @total))))))
+            (:total @st)))))))

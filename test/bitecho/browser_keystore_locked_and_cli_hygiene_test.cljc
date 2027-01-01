@@ -101,27 +101,22 @@
               r-raw (hub-common/resolve-counterparty st (:raw-hex bob))
               r-pet (hub-common/resolve-counterparty st "bob")
               r-at-pet (hub-common/resolve-counterparty st "@bob")]
-          (is (and (true? (:ok? r-ech1))
-                   (= (:spki-hex bob) (:pubkey r-ech1))
-                   (= "bob" (:petname r-ech1))))
-
-          (is (true? (:ok? r-echp1)))
-          (is (= (:echp1 bob) (:pubkey r-echp1)))
-
-          (is (and (true? (:ok? r-spki))
-                   (= (:spki-hex bob) (:pubkey r-spki))
-                   (= "bob" (:petname r-spki))))
-
-          (is (and (true? (:ok? r-raw))
-                   (= (:spki-hex bob) (:pubkey r-raw))
-                   (= "bob" (:petname r-raw))))
-
-          (is (and (true? (:ok? r-pet))
-                   (= (:spki-hex bob) (:pubkey r-pet))
-                   (= "bob" (:petname r-pet))))
-
-          (is (true? (:ok? r-at-pet)))
-          (is (= (:spki-hex bob) (:pubkey r-at-pet)))))
+          (is (and (and (true? (:ok? r-ech1))
+                        (= (:spki-hex bob) (:pubkey r-ech1))
+                        (= "bob" (:petname r-ech1)))
+                   (true? (:ok? r-echp1))
+                   (= (:echp1 bob) (:pubkey r-echp1))
+                   (and (true? (:ok? r-spki))
+                        (= (:spki-hex bob) (:pubkey r-spki))
+                        (= "bob" (:petname r-spki)))
+                   (and (true? (:ok? r-raw))
+                        (= (:spki-hex bob) (:pubkey r-raw))
+                        (= "bob" (:petname r-raw)))
+                   (and (true? (:ok? r-pet))
+                        (= (:spki-hex bob) (:pubkey r-pet))
+                        (= "bob" (:petname r-pet)))
+                   (true? (:ok? r-at-pet))
+                   (= (:spki-hex bob) (:pubkey r-at-pet))))))
 
       (testing "resolve-counterparty fails closed on blank/nil/invalid targets"
         (is (and (= {:ok? false :error "missing-counterparty"} (hub-common/resolve-counterparty st nil))
@@ -151,9 +146,9 @@
                                                     "receiver" "ech1badchecksum000"
                                                     "amount" 1000}
                                                    (:priv alice))]
-          (is (false? (hub-common/fx-reply bad-res "ok")))
-          (is (= "unknown-petname" (hub-common/fx-reply bad-res "error")))
-          (is (empty? (hub-common/fx-envelopes bad-res))))))))
+          (is (and (false? (hub-common/fx-reply bad-res "ok"))
+                   (= "unknown-petname" (hub-common/fx-reply bad-res "error"))
+                   (empty? (hub-common/fx-envelopes bad-res)))))))))
 
 (defspec ^{:doc "Generative property: all 5 valid counterparty formats resolve and transfer cleanly."}
   prop-resolve-counterparty-and-transfer-valid-targets 25
@@ -373,17 +368,16 @@
                                                            "receiver" (:spki-hex bob)
                                                            "amount" 100}}
                                                   (:priv alice))]
-          (is (and (true? (:ok? r-disp))
-                   (true? (hub-common/fx-reply r-disp "help"))
-                   (= "transfer" (hub-common/fx-reply r-disp "verb"))
-                   (empty? (hub-common/fx-envelopes r-disp))
-                   (= st0 (:state r-disp))))
-
-          (is (and (true? (hub-common/fx-reply r-core "ok"))
-                   (true? (hub-common/fx-reply r-core "help"))
-                   (= "transfer" (hub-common/fx-reply r-core "verb"))
-                   (empty? (hub-common/fx-envelopes r-core))))
-          (is (= (:light-state st0) (:state r-core)))))
+          (is (and (and (true? (:ok? r-disp))
+                        (true? (hub-common/fx-reply r-disp "help"))
+                        (= "transfer" (hub-common/fx-reply r-disp "verb"))
+                        (empty? (hub-common/fx-envelopes r-disp))
+                        (= st0 (:state r-disp)))
+                   (and (true? (hub-common/fx-reply r-core "ok"))
+                        (true? (hub-common/fx-reply r-core "help"))
+                        (= "transfer" (hub-common/fx-reply r-core "verb"))
+                        (empty? (hub-common/fx-envelopes r-core)))
+                   (= (:light-state st0) (:state r-core))))))
 
       (testing "MED-2 residual (b): exec-browser-cli string and map with --help unlocked NEVER executes transfer"
         (let [cli-str (str "transfer --help --receiver " (:spki-hex bob) " --amount 100")
@@ -394,21 +388,20 @@
                                                "receiver" (:spki-hex bob)
                                                "amount" 100}
                                               (:priv alice))]
-          (is (and (true? (:ok? r-str))
-                   (true? (hub-common/fx-reply r-str "ok"))
-                   (true? (hub-common/fx-reply r-str "help"))
-                   (= "transfer" (hub-common/fx-reply r-str "verb"))
-                   (empty? (hub-common/fx-envelopes r-str))))
-          (is (= (get-in st0 [:light-state :account :spendable])
-                 (get-in r-str [:state :light-state :account :spendable])))
-
-          (is (and (true? (:ok? r-map))
-                   (true? (hub-common/fx-reply r-map "ok"))
-                   (true? (hub-common/fx-reply r-map "help"))
-                   (= "transfer" (hub-common/fx-reply r-map "verb"))
-                   (empty? (hub-common/fx-envelopes r-map))))
-          (is (= (get-in st0 [:light-state :account :spendable])
-                 (get-in r-map [:state :light-state :account :spendable])))))
+          (is (and (and (true? (:ok? r-str))
+                        (true? (hub-common/fx-reply r-str "ok"))
+                        (true? (hub-common/fx-reply r-str "help"))
+                        (= "transfer" (hub-common/fx-reply r-str "verb"))
+                        (empty? (hub-common/fx-envelopes r-str)))
+                   (= (get-in st0 [:light-state :account :spendable])
+                      (get-in r-str [:state :light-state :account :spendable]))
+                   (and (true? (:ok? r-map))
+                        (true? (hub-common/fx-reply r-map "ok"))
+                        (true? (hub-common/fx-reply r-map "help"))
+                        (= "transfer" (hub-common/fx-reply r-map "verb"))
+                        (empty? (hub-common/fx-envelopes r-map)))
+                   (= (get-in st0 [:light-state :account :spendable])
+                      (get-in r-map [:state :light-state :account :spendable]))))))
 
       (testing "r4 MED: -h / h / --help variants unlocked NEVER execute transfer"
         (let [r-str-h (browser/exec-browser-cli

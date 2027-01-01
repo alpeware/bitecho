@@ -10,18 +10,19 @@
 ;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`.
 ;;   3. Each entry MUST carry a non-expired `:expires-bip` (`> current-bip-wave`);
 ;;      any expired or malformed entry fails CI unconditionally.
-{:v2 {:max-reachable-browser
-      {:from 97 :to 98 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by browser target while deleting 5 bespoke admission impls & 4 stacks (:ns-count 162->161)."}
+{:v2 {:max-namespaces
+      {:from 161 :to 163 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
+       :reason "BIP-081 W7 (CC-6a + browser-ui split): added 2 intentional pure leaf/projection namespaces (bitecho.util.platform driving :core-host-interop-count 0 & :core-io-calls-count 728->0, and bitecho.browser-ui extracting pure browser UI projections so :shell-browser-sexprs drops 22454->21892)."}
+      :max-reachable-browser
+      {:from 98 :to 100 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
+       :reason "BIP-081 W7: browser target now requires pure leaf bitecho.util.platform (CC-6a) and pure projection layer bitecho.browser-ui."}
       :max-reachable-node-light
-      {:from 95 :to 96 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by node-light target while deleting 5 bespoke admission impls & 4 stacks."}
+      {:from 96 :to 97 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
+       :reason "BIP-081 W7 (CC-6a): node-light target now requires portable leaf bitecho.util.platform."}
       :max-reachable-node-full
-      {:from 110 :to 111 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by node-full target while deleting 5 bespoke admission impls & 4 stacks."}
+      {:from 111 :to 112 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
+       :reason "BIP-081 W7 (CC-6a): node-full target now requires portable leaf bitecho.util.platform."}
       :max-reachable-jvm-light
-      {:from 93 :to 94 :bip "BIP-081-W5" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W5 (CC-4.2): added canonical bitecho.core.admit combinator namespace required by jvm-light target while deleting 5 bespoke admission impls & 4 stacks."}}
- :v3 {:min-reachable-callers-prove
-      {:from 94 :to 71 :bip "BIP-081-W3" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W3 (CC-7): removed all 23 reachable in-hub synchronous principal/prove calls; all hub signing now emits deferred :fx/crypto executed by IShell IKeyProvider."}}}
+      {:from 94 :to 95 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
+       :reason "BIP-081 W7 (CC-6a): jvm-light target now requires portable leaf bitecho.util.platform."}}
+ :v3 {}}

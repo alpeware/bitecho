@@ -49,7 +49,7 @@
 (deftest test-full-node-smtp-starttls-wiring
   (testing "full_node_main.cljs wires :tls-ctx-atom, :tls-capable?, node:tls TLSSocket upgrade, and Rule-5 diagnose"
     (let [src (slurp "src/bitecho/full_node_main.cljs")
-          start-idx (str/index-of src "(defn- start-smtp-server!")
+          start-idx (str/index-of src "(defn- fn-start-smtp-server!")
           end-idx (when start-idx (str/index-of src "(defn- get-validator-writer-atom" start-idx))
           body (when (and start-idx end-idx) (subs src start-idx end-idx))]
       (is (string? body) "start-smtp-server! body must be present")
@@ -68,7 +68,7 @@
   (testing "deliver-smtp-mail! writes .eml + publishes mail/* pointer with leader-term & default-infra-policy permits anchors"
     (let [src (slurp "src/bitecho/full_node_main.cljs")
           d-start (str/index-of src "(defn- deliver-smtp-mail!")
-          d-end (when d-start (str/index-of src "(defn- start-smtp-server!" d-start))
+          d-end (when d-start (str/index-of src "(defn- fn-start-smtp-server!" d-start))
           d-body (when (and d-start d-end) (subs src d-start d-end))
           anchor-pk "302a300506032b6570032100cd5be4b2c2f08ac78178db2e8f7d57ea3e01b09373a18a15c17f64294033ce3a"
           pol (core-infra/default-infra-policy {:trust-anchors #{anchor-pk}})

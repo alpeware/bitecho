@@ -15,6 +15,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def default-spend-dac-cap-ech
@@ -170,9 +171,7 @@
           sig (:signature spend-dac)
           payload (canonical-spend-dac-signing-payload spend-dac)]
       (boolean
-       (try
-         (:ok? (principal/verify issuer payload sig))
-         (catch #?(:clj Exception :cljs :default) _ false))))))
+       (platform/safe-try #(:ok? (principal/verify issuer payload sig)) false)))))
 
 (defn canonical-spend-intent-signing-payload
   "Canonical domain-separated vector signed by the `:holder` of a `:spend-dac` for a `SpendIntent`."
@@ -221,9 +220,7 @@
           (= holder intent-holder)
           (string? sig)
           (not (str/blank? sig))
-          (try
-            (:ok? (principal/verify holder payload sig))
-            (catch #?(:clj Exception :cljs :default) _ false))))))
+          (platform/safe-try #(:ok? (principal/verify holder payload sig)) false)))))
 
 (defn revoke-spend-dac
   "Revokes an existing `:spend-dac` on-chain attributable to `issuer-pubkey`, freezing further spends immediately."
@@ -402,9 +399,7 @@
      (and (map? receipt)
           (some? norm-issuer)
           (string? sig)
-          (try
-            (:ok? (principal/verify norm-issuer payload sig))
-            (catch #?(:clj Exception :cljs :default) _ false))))))
+          (platform/safe-try #(:ok? (principal/verify norm-issuer payload sig)) false)))))
 
 (defn migrate-a2-allowance-to-a1
   "Pure migration helper (`BIP-010` / `P-FAUCET-2` item 4, `S-D36-5`):

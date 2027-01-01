@@ -3,6 +3,7 @@
    Specification: https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki"
   (:require [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def ^:const ^{:doc "Bech32 charset string."} charset "qpzry9x8gf2tvdw0s3jn54khce6mua7l")
@@ -122,7 +123,7 @@
          (.append sb (String/format "%02x" (to-array [(bit-and (int b) 0xff)]))))
        (.toString sb))
      :cljs
-     (let [arr (if (instance? js/Uint8Array ba) ba (js/Uint8Array. (clj->js ba)))]
+     (let [arr (platform/bytes->u8-vec ba)]
        (apply str (map (fn [b]
                          (let [s (.toString b 16)]
                            (if (< (count s) 2) (str "0" s) s)))
@@ -130,9 +131,7 @@
 
 (defn- hex-str->byte-seq [hex]
   (when (and (string? hex) (even? (count hex)))
-    (mapv #(let [sub (subs hex (* 2 %) (+ (* 2 %) 2))]
-             #?(:clj  (Integer/parseInt sub 16)
-                :cljs (js/parseInt sub 16)))
+    (mapv #(platform/parse-long (subs hex (* 2 %) (+ (* 2 %) 2)) 16)
           (range (/ (count hex) 2)))))
 
 (defn encode-address
@@ -166,7 +165,7 @@
                      hex)]
        (encode-address hrp (hex-str->byte-seq raw-hex)))
 
-     (or #?(:clj (bytes? pubkey) :cljs (instance? js/Uint8Array pubkey)) (sequential? pubkey))
+     (or (platform/bytes-buf? pubkey) (sequential? pubkey))
      (let [b-seq (fressian/to-byte-seq pubkey)
            raw-seq (if (and (= (count b-seq) 44) (= (take 12 b-seq) [48 42 48 5 6 3 43 101 112 3 33 0]))
                      (drop 12 b-seq)
@@ -232,7 +231,7 @@
                   (when (and (= 64 (count h)) (re-matches #"[0-9a-f]{64}" h))
                     (hex-str->byte-seq h)))
 
-                (or #?(:clj (bytes? id-bytes-or-hex) :cljs (instance? js/Uint8Array id-bytes-or-hex))
+                (or (platform/bytes-buf? id-bytes-or-hex)
                     (sequential? id-bytes-or-hex))
                 (fressian/to-byte-seq id-bytes-or-hex)
 

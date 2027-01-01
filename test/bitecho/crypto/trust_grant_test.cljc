@@ -211,10 +211,10 @@
               mp1 (mldsa-proof pqc-kp :pointer ptr-bytes dsa-prov)
               mp2 (mldsa-proof m2 :pointer ptr-bytes dsa-prov)
               ptr-0x04 (assoc ptr :principal-proof {:principal-id ms-pid :signer-alg :multisig-mldsa65 :multisig-descriptor ms-desc :member-proofs [mp1 mp2] :context :pointer})]
-          (is (true? (schema/valid-principal? m3-id)))
-          (is (true? (:ok? (app-release/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04))))
-          (is (= :revoked-deploy-authority
-                 (:error (app-release/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :deploy-authority-revocations #{m2-id}} ptr-0x04)))))
+          (is (and (true? (schema/valid-principal? m3-id))
+                   (true? (:ok? (app-release/verify-config-pointer {:trusted-deploy-authorities #{ms-pid}} ptr-0x04)))
+                   (= :revoked-deploy-authority
+                      (:error (app-release/verify-config-pointer {:trusted-deploy-authorities #{ms-pid} :deploy-authority-revocations #{m2-id}} ptr-0x04))))))
         ;; core/data :dac pointer proof must fail closed on tampered :signature (d0161f8 fix)
         (let [ag (env2-h/kp-from-seed 19)
               dac-ok {:anchor-pubkey (:spki-hex k1) :agent-pubkey (:spki-hex ag)
@@ -237,9 +237,9 @@
                                                   :path-acl [{:pattern "dac/*" :principal {:type :pubkey :pubkey (:spki-hex k1)}}]
                                                   :blobs {:entries {bad-cid {:bytes bad-blob :media-type "application/fressian"}}}
                                                   :current-epoch 10})]
-          (is (false? (:ok? ver-bad)))
-          (is (= :invalid-dac-proof (:error ver-bad)))
-          (is (= "invalid-dac-signature" (:detail ver-bad))))))))
+          (is (and (false? (:ok? ver-bad))
+                   (= :invalid-dac-proof (:error ver-bad))
+                   (= "invalid-dac-signature" (:detail ver-bad)))))))))
 
 (deftest prop-no-nil-punning-or-kind-confusion-test
   (testing "P3 explicit :grant/kind validation rejects nil budget, empty ops, float/neg amounts, nil clocks, and self-delegation"
@@ -270,9 +270,9 @@
         (is (false? (auth? signed-spend base-req p))))
       ;; Negative / zero / float amount fails closed with :fx/diagnose
       (let [r-neg (grant/authorized? {:grant signed-spend :request (assoc base-req :amount -10) :policy base-pol})]
-        (is (false? (:ok? r-neg)))
-        (is (= :fx/diagnose (get-in r-neg [:effects 0 :fx/type])))
-        (is (false? (auth? signed-spend (assoc base-req :amount 1.5) base-pol))))
+        (is (and (false? (:ok? r-neg))
+                 (= :fx/diagnose (get-in r-neg [:effects 0 :fx/type]))
+                 (false? (auth? signed-spend (assoc base-req :amount 1.5) base-pol)))))
       ;; Self-delegation across 64-hex vs 88-hex fails closed
       (is (false? (auth? (grant/sign-grant (:private issuer) (assoc base-spend :grant/subject (:raw64-hex issuer))) base-req base-pol))))
 

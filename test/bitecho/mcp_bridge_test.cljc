@@ -41,20 +41,20 @@
                                             :sandboxed-source-matched? false
                                             :allow-sandboxed-null-origin? false})))))]
       (is (:pass? res) (pr-str res))
-      (is (true? (bridge/allowed-bridge-origin?
-                  "null"
-                  {:self-origin "https://bitecho.org"
-                   :sandboxed-source-matched? true
-                   :allow-sandboxed-null-origin? true})))
-      (is (false? (bridge/allowed-bridge-origin?
-                   "null"
-                   {:self-origin "https://bitecho.org"
-                    :sandboxed-source-matched? false
-                    :allow-sandboxed-null-origin? true})))
-      (is (= "https://bitecho.org"
-             (bridge/resolve-reply-target-origin "https://bitecho.org" "https://bitecho.org")))
-      (is (= "*"
-             (bridge/resolve-reply-target-origin "null" "https://bitecho.org"))))))
+      (is (and (true? (bridge/allowed-bridge-origin?
+                       "null"
+                       {:self-origin "https://bitecho.org"
+                        :sandboxed-source-matched? true
+                        :allow-sandboxed-null-origin? true}))
+               (false? (bridge/allowed-bridge-origin?
+                        "null"
+                        {:self-origin "https://bitecho.org"
+                         :sandboxed-source-matched? false
+                         :allow-sandboxed-null-origin? true}))
+               (= "https://bitecho.org"
+                  (bridge/resolve-reply-target-origin "https://bitecho.org" "https://bitecho.org"))
+               (= "*"
+                  (bridge/resolve-reply-target-origin "null" "https://bitecho.org")))))))
 
 (deftest evaluate-bridge-request-read-only-vs-mutating-and-forbidden-test
   (let [mk-env (fn [id tool args]
@@ -77,9 +77,9 @@
                   :source-matched? true
                   :envelope (mk-env "r-1" tool args)})]
           (is (true? (:ok? d)) (str "expected ok for " tool))
-          (is (= :execute-rpc (:action d)))
-          (is (= :read-only (:safety d)))
-          (is (empty? (:diagnostics d)))))
+          (is (and (= :execute-rpc (:action d))
+                   (= :read-only (:safety d))
+                   (empty? (:diagnostics d))))))
 
       (let [d-inbox (bridge/evaluate-bridge-request
                      {:transport :broadcast-channel
@@ -152,9 +152,9 @@
                         :source-matched? true
                         :envelope (mk-env "c-1" "bitecho_send" {"subnet_id" "bitecho.org/welcome-01" "text" "hello"})
                         :policy {:mutation-policy :allow-with-confirm}})]
-        (is (true? (:ok? d-confirm)))
-        (is (= :confirm-and-execute (:action d-confirm)))
-        (is (= :mutating (:safety d-confirm))))
+        (is (and (true? (:ok? d-confirm))
+                 (= :confirm-and-execute (:action d-confirm))
+                 (= :mutating (:safety d-confirm)))))
 
       (doseq [bad-cmd ["export-state" "import-state" "backup-put" "backup-restore" "save-identity"]]
         (let [d-forbid (bridge/evaluate-bridge-request
@@ -177,43 +177,43 @@
                     "params" {"name" "bitecho_storage"
                               "arguments" {"op" "artifact_get" "subnet_id" "bitecho.org/dev" "path" "plans/tracker.edn"}}})]
     (testing "unmatched source window, untrusted origin, wrong channel, and manifest violations fail closed"
-      (is (= :mcp-bridge-untrusted-source
-             (:error (bridge/evaluate-bridge-request
-                      {:transport :post-message
-                       :source-origin "https://bitecho.org"
-                       :self-origin "https://bitecho.org"
-                       :source-matched? false
-                       :envelope valid-env}))))
-      (is (= :mcp-bridge-origin-rejected
-             (:error (bridge/evaluate-bridge-request
-                      {:transport :post-message
-                       :source-origin "https://attacker.example"
-                       :self-origin "https://bitecho.org"
-                       :source-matched? true
-                       :envelope valid-env}))))
-      (is (= :invalid-bridge-envelope
-             (:error (bridge/evaluate-bridge-request
-                      {:transport :post-message
-                       :source-origin "https://bitecho.org"
-                       :self-origin "https://bitecho.org"
-                       :source-matched? true
-                       :envelope {"channel" "wrong-chan" "payload" {}}}))))
-      (is (= :mcp-bridge-tool-not-permitted
-             (:error (bridge/evaluate-bridge-request
-                      {:transport :post-message
-                       :source-origin "https://bitecho.org"
-                       :self-origin "https://bitecho.org"
-                       :source-matched? true
-                       :envelope valid-env
-                       :policy {:allowed-tools #{"bitecho_identity"}}}))))
-      (is (= :mcp-bridge-subnet-not-permitted
-             (:error (bridge/evaluate-bridge-request
-                      {:transport :post-message
-                       :source-origin "https://bitecho.org"
-                       :self-origin "https://bitecho.org"
-                       :source-matched? true
-                       :envelope valid-env
-                       :policy {:allowed-subnets #{"bitecho.org/infra"}}})))))
+      (is (and (= :mcp-bridge-untrusted-source
+                  (:error (bridge/evaluate-bridge-request
+                           {:transport :post-message
+                            :source-origin "https://bitecho.org"
+                            :self-origin "https://bitecho.org"
+                            :source-matched? false
+                            :envelope valid-env})))
+               (= :mcp-bridge-origin-rejected
+                  (:error (bridge/evaluate-bridge-request
+                           {:transport :post-message
+                            :source-origin "https://attacker.example"
+                            :self-origin "https://bitecho.org"
+                            :source-matched? true
+                            :envelope valid-env})))
+               (= :invalid-bridge-envelope
+                  (:error (bridge/evaluate-bridge-request
+                           {:transport :post-message
+                            :source-origin "https://bitecho.org"
+                            :self-origin "https://bitecho.org"
+                            :source-matched? true
+                            :envelope {"channel" "wrong-chan" "payload" {}}})))
+               (= :mcp-bridge-tool-not-permitted
+                  (:error (bridge/evaluate-bridge-request
+                           {:transport :post-message
+                            :source-origin "https://bitecho.org"
+                            :self-origin "https://bitecho.org"
+                            :source-matched? true
+                            :envelope valid-env
+                            :policy {:allowed-tools #{"bitecho_identity"}}})))
+               (= :mcp-bridge-subnet-not-permitted
+                  (:error (bridge/evaluate-bridge-request
+                           {:transport :post-message
+                            :source-origin "https://bitecho.org"
+                            :self-origin "https://bitecho.org"
+                            :source-matched? true
+                            :envelope valid-env
+                            :policy {:allowed-subnets #{"bitecho.org/infra"}}}))))))
 
     (testing "sandbox flags & app URL validator fail closed against sandbox escapes and /\\evil normalization"
       (is (and (false? (:ok? (bridge/validate-sandbox-flags "" nil)))
@@ -620,9 +620,9 @@
                     :source-origin "https://bitecho.org"
                     :self-origin "https://bitecho.org"
                     :envelope bad-reply-env})]
-        (is (false? (:ok? d-bad)))
-        (is (= :invalid-bridge-reply-channel (:error d-bad)))
-        (is (= -32600 (get-in d-bad [:rpc-response "error" "code"]))))
+        (is (and (false? (:ok? d-bad))
+                 (= :invalid-bridge-reply-channel (:error d-bad))
+                 (= -32600 (get-in d-bad [:rpc-response "error" "code"])))))
 
       (let [d-unscoped (bridge/evaluate-bridge-request
                         {:transport :broadcast-channel
@@ -630,9 +630,9 @@
                          :self-origin "https://bitecho.org"
                          :envelope unscoped-env
                          :policy {:require-scoped-bc-reply? true}})]
-        (is (false? (:ok? d-unscoped)))
-        (is (= :mcp-bridge-unscoped-reply-rejected (:error d-unscoped)))
-        (is (= -32600 (get-in d-unscoped [:rpc-response "error" "code"]))))
+        (is (and (false? (:ok? d-unscoped))
+                 (= :mcp-bridge-unscoped-reply-rejected (:error d-unscoped))
+                 (= -32600 (get-in d-unscoped [:rpc-response "error" "code"])))))
 
       (let [d-resp (bridge/evaluate-bridge-request
                     {:transport :broadcast-channel
@@ -758,11 +758,11 @@
                                 (= "statusz-tab-9" (get-in scoped-msgs [0 "client_id"]))
                                 (= false (get-in scoped-msgs [0 "payload" "result" "isError"]))))
                        (is (some #{"bitecho-mcp-v1/reply/scoped-req-123456"} @closed-chs)))
-                     (is (= -32600 (get-in @strict-posted [0 :msg "payload" "error" "code"])))
-                     (is (= "untrusted-artifact-base-url"
-                            (get-in @lb-posted [0 :msg "payload" "result" "structuredContent" "error"])))
-                     (is (= "bitecho-mcp-v1/reply/lb-req-12345678"
-                            (get-in @lb-posted [0 :ch])))
+                     (is (and (= -32600 (get-in @strict-posted [0 :msg "payload" "error" "code"]))
+                              (= "untrusted-artifact-base-url"
+                                 (get-in @lb-posted [0 :msg "payload" "result" "structuredContent" "error"]))
+                              (= "bitecho-mcp-v1/reply/lb-req-12345678"
+                                 (get-in @lb-posted [0 :ch]))))
                      (is (not (some #(re-find #"127\.0\.0\.1|localhost" %) @fetched-urls)))
                      (finally
                        ((gobj/get lb-ctrl "close"))
@@ -854,18 +854,18 @@
                                   "app_origin" "app://auth1/demo"
                                   "app_cid" "aabbcc"
                                   "payload" payload})]
-      (is (= :deny (:plan (bridge/plan-attributed-bc-request
-                           {:env-clj (base-env {"jsonrpc" "2.0" "id" "1" "method" "tools/call"
-                                                "params" {"name" "bitecho_discover" "arguments" {}}})
-                            :verify-app-fn bad-verify :prepare-rpc-fn prep}))))
-      (is (= :execute (:plan (bridge/plan-attributed-bc-request
-                              {:env-clj (base-env {"jsonrpc" "2.0" "id" "2" "method" "ping"})
-                               :verify-app-fn ok-verify :prepare-rpc-fn prep}))))
-      (is (= :deny (:plan (bridge/plan-attributed-bc-request
-                           {:env-clj (base-env {"jsonrpc" "2.0" "id" "3" "method" "tools/call"
-                                                "params" {"name" "bitecho_ctl"
-                                                          "arguments" {"cmd" "rpc" "args" {"session_id" "smuggled"}}}})
-                            :verify-app-fn ok-verify :prepare-rpc-fn prep}))))
+      (is (and (= :deny (:plan (bridge/plan-attributed-bc-request
+                                {:env-clj (base-env {"jsonrpc" "2.0" "id" "1" "method" "tools/call"
+                                                     "params" {"name" "bitecho_discover" "arguments" {}}})
+                                 :verify-app-fn bad-verify :prepare-rpc-fn prep})))
+               (= :execute (:plan (bridge/plan-attributed-bc-request
+                                   {:env-clj (base-env {"jsonrpc" "2.0" "id" "2" "method" "ping"})
+                                    :verify-app-fn ok-verify :prepare-rpc-fn prep})))
+               (= :deny (:plan (bridge/plan-attributed-bc-request
+                                {:env-clj (base-env {"jsonrpc" "2.0" "id" "3" "method" "tools/call"
+                                                     "params" {"name" "bitecho_ctl"
+                                                               "arguments" {"cmd" "rpc" "args" {"session_id" "smuggled"}}}})
+                                 :verify-app-fn ok-verify :prepare-rpc-fn prep})))))
       (let [prompt-res (bridge/plan-attributed-bc-request
                         {:env-clj (base-env {"jsonrpc" "2.0" "id" "4" "method" "tools/call"
                                              "params" {"name" "bitecho_send"

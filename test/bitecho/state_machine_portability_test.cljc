@@ -428,21 +428,21 @@
     (let [boundary (crypto/make-crypto-boundary)]
       ;; 1. sign-and-emit missing private key
       (let [res (crypto/sign-and-emit boundary {:payload {:data 123}})]
-        (is (false? (:ok? res)))
-        (is (= :missing-private-key-or-payload (:error res)))
-        (is (= :sign-and-emit-invalid-input (get-in res [:diagnose :reason]))))
+        (is (and (false? (:ok? res))
+                 (= :missing-private-key-or-payload (:error res))
+                 (= :sign-and-emit-invalid-input (get-in res [:diagnose :reason])))))
 
       ;; 2. seal-and-emit missing seal-fn
       (let [res (crypto/seal-and-emit boundary {:plaintext "secret"})]
-        (is (false? (:ok? res)))
-        (is (= :missing-seal-fn (:error res)))
-        (is (= :seal-and-emit-missing-seal-fn (get-in res [:diagnose :reason]))))
+        (is (and (false? (:ok? res))
+                 (= :missing-seal-fn (:error res))
+                 (= :seal-and-emit-missing-seal-fn (get-in res [:diagnose :reason])))))
 
       ;; 3. seal-and-emit missing plaintext/data
       (let [res (crypto/seal-and-emit boundary {:seal-fn #(str "sealed:" %)})]
-        (is (false? (:ok? res)))
-        (is (= :missing-seal-fn (:error res)))
-        (is (= :seal-and-emit-missing-seal-fn (get-in res [:diagnose :reason])))))))
+        (is (and (false? (:ok? res))
+                 (= :missing-seal-fn (:error res))
+                 (= :seal-and-emit-missing-seal-fn (get-in res [:diagnose :reason]))))))))
 
 (defspec ^{:doc "Property: M2a state.fressian encode-light-state / decode-light-state round-trips cleanly across JVM and CLJS while stripping sensitive/transient keys."}
   prop-light-state-fressian-persistence-roundtrip 30

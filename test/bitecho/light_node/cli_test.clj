@@ -123,9 +123,9 @@
                (true? (:deprecated? res))))
       (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map res))))
     (let [res2 (cli/parse-cli-command {:verb "transfer" :to "alice" :amount 100})]
-      (is (true? (:ok? res2)))
-      (is (= "transfer" (:verb res2)))
-      (is (= "alice" (get-in res2 [:cmd-map "to"])))))
+      (is (and (true? (:ok? res2))
+               (= "transfer" (:verb res2))
+               (= "alice" (get-in res2 [:cmd-map "to"]))))))
 
   (testing "Unknown verb rejected with structured error (Rule 5)"
     (let [res (cli/parse-cli-command "unknown-hack --flag 1")]
@@ -364,9 +364,9 @@
             s-after (sm/execute-finalized-blocks s-blk)]
         (is (= 995 (get-in s-after [:ledger (:hex receiver) :balance]))
             "B8-b: same-block lock-before-release + JSON mode normalization MUST credit receiver 995 ECH (1000 - 5 take)")
-        (is (= 4000 (get-in s-after [:ledger (:hex payer) :balance])))
-        (is (= 5 (:total-burned s-after)))
-        (is (= :released (get-in s-after [:escrows eid :status]))))))
+        (is (and (= 4000 (get-in s-after [:ledger (:hex payer) :balance]))
+                 (= 5 (:total-burned s-after))
+                 (= :released (get-in s-after [:escrows eid :status])))))))
 
   (testing "B8-c: verify-chain-state-snapshot preserves :puzzle-hash/:puzzle-source & receiver-safe local eval-puzzle pre-check"
     (let [val-kp (gen-kp)
@@ -642,9 +642,9 @@
                (= "invalid-patch-cid" (hub-common/fx-reply zero-cid-res "error"))))
       (is (= 5000 (get-in (:state zero-cid-res) [:account :spendable]))
           "S5.2: invalid-patch-cid MUST NOT deduct burn before validation")
-      (is (false? (hub-common/fx-reply bad-cid-res "ok")))
-      (is (= "invalid-patch-cid" (hub-common/fx-reply bad-cid-res "error")))
-      (is (= 5000 (get-in (:state bad-cid-res) [:account :spendable])))))
+      (is (and (false? (hub-common/fx-reply bad-cid-res "ok"))
+               (= "invalid-patch-cid" (hub-common/fx-reply bad-cid-res "error"))
+               (= 5000 (get-in (:state bad-cid-res) [:account :spendable]))))))
 
   (testing "B10-e (S5.3): dac-attach and dac-revoke parse all flags & are registered in known-command-flags"
     (let [attach-cmd (cli/build-cmd-map "dac-attach" ["--dac-file" "/tmp/d.json"])

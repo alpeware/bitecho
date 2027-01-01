@@ -16,6 +16,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]))
 
@@ -78,9 +79,7 @@
 
 (defn- bip043-parse-long
   [s]
-  #?(:clj (Long/parseLong ^String s)
-     :cljs (let [n (js/parseInt s 10)]
-             (when-not (js/isNaN n) n))))
+  (platform/parse-long s 10))
 
 ;; -----------------------------------------------------------------------------
 ;; GLEP 74 Working-Tree Manifest & Cross-Format Equivalence (§7.3)
@@ -374,11 +373,9 @@
                                                                          (pqc/mldsa65-pk-binding-bytes norm-ed64 norm-dsa)
                                                                          mldsa65-pk-sig)))
                                    dsa-pk-b (when bind-ok?
-                                              (try (fressian/hex->bytes norm-dsa)
-                                                   (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                              (platform/safe-try #(fressian/hex->bytes norm-dsa)))
                                    dsa-sig-b (when bind-ok?
-                                               (try (fressian/hex->bytes mldsa65-sig)
-                                                    (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                               (platform/safe-try #(fressian/hex->bytes mldsa65-sig)))
                                    dsa-res (when (and bind-ok? dsa-pk-b dsa-sig-b)
                                              (pqc/mldsa65-verify dsa-prov
                                                                  dsa-pk-b

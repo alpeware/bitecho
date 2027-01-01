@@ -260,9 +260,9 @@
 (deftest test-normalize-fingerprint-unit
   (testing "valid uppercase colon-separated fingerprint"
     (let [fp "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"]
-      (is (= fp (env2/normalize-fingerprint fp)))
-      (is (= fp (env2/normalize-fingerprint (str "sha-256:" fp))))
-      (is (= fp (env2/normalize-fingerprint (str "  " fp "  "))))))
+      (is (and (= fp (env2/normalize-fingerprint fp))
+               (= fp (env2/normalize-fingerprint (str "sha-256:" fp)))
+               (= fp (env2/normalize-fingerprint (str "  " fp "  ")))))))
   (testing "invalid fingerprints throw ExceptionInfo"
     (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint nil)))
     (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "")))
@@ -278,9 +278,9 @@
     (testing "mismatch returns false"
       (is (false? (env2/verify-peer-fingerprint? fp1 fp2))))
     (testing "nil/blank/invalid returns false without throwing"
-      (is (false? (env2/verify-peer-fingerprint? nil fp1)))
-      (is (false? (env2/verify-peer-fingerprint? fp1 nil)))
-      (is (false? (env2/verify-peer-fingerprint? "invalid" fp1))))))
+      (is (and (false? (env2/verify-peer-fingerprint? nil fp1))
+               (false? (env2/verify-peer-fingerprint? fp1 nil))
+               (false? (env2/verify-peer-fingerprint? "invalid" fp1)))))))
 
 (deftest test-pem-roundtrip
   (testing "PEM encode/decode round-trip with DTLS cert and key"
@@ -291,14 +291,14 @@
           key-pem (identity/encode-private-key-pem key)
           parsed-cert (identity/parse-cert-pem cert-pem)
           parsed-key (identity/parse-private-key-pem key-pem)]
-      (is (string? cert-pem))
-      (is (str/includes? cert-pem "-----BEGIN CERTIFICATE-----"))
-      (is (string? key-pem))
-      (is (str/includes? key-pem "-----BEGIN PRIVATE KEY-----"))
-      (is (some? parsed-cert))
-      (is (some? parsed-key))
-      (is (= (vec (.getEncoded cert)) (vec (.getEncoded parsed-cert))))
-      (is (= (vec (.getEncoded key)) (vec (.getEncoded parsed-key)))))))
+      (is (and (and (string? cert-pem)
+                    (str/includes? cert-pem "-----BEGIN CERTIFICATE-----")
+                    (string? key-pem)
+                    (str/includes? key-pem "-----BEGIN PRIVATE KEY-----"))
+               (and (some? parsed-cert)
+                    (some? parsed-key)
+                    (= (vec (.getEncoded cert)) (vec (.getEncoded parsed-cert))))
+               (= (vec (.getEncoded key)) (vec (.getEncoded parsed-key))))))))
 
 (deftest test-load-or-create-node-identity
   (testing "persistence lifecycle of node identity"
@@ -308,23 +308,23 @@
       (try
         (is (not (.exists id-file)))
         (let [id1 (identity/load-or-create-node-identity! state-dir :node-1)]
-          (is (.exists id-file))
-          (is (= :node-1 (:node-id id1)))
-          (is (string? (:pubkey-hex id1)))
-          (is (string? (:privkey-hex id1)))
-          (is (= 88 (count (:pubkey-hex id1))))
-          (is (bytes? (get-in id1 [:keypair :public])))
-          (is (bytes? (get-in id1 [:keypair :private])))
-          (is (re-matches #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$" (:fingerprint id1)))
-          (is (some? (:ice-creds id1)))
-          (is (some? (get-in id1 [:cert-data :cert])))
-          (is (some? (get-in id1 [:cert-data :key])))
+          (is (and (and (.exists id-file)
+                        (= :node-1 (:node-id id1))
+                        (string? (:pubkey-hex id1))
+                        (string? (:privkey-hex id1))
+                        (= 88 (count (:pubkey-hex id1)))
+                        (bytes? (get-in id1 [:keypair :public]))
+                        (bytes? (get-in id1 [:keypair :private])))
+                   (re-matches #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$" (:fingerprint id1))
+                   (and (some? (:ice-creds id1))
+                        (some? (get-in id1 [:cert-data :cert]))
+                        (some? (get-in id1 [:cert-data :key])))))
 
           ;; Second call loads exact same identity
           (let [id2 (identity/load-or-create-node-identity! state-dir :node-1)]
-            (is (= (:pubkey-hex id1) (:pubkey-hex id2)))
-            (is (= (:privkey-hex id1) (:privkey-hex id2)))
-            (is (= (:fingerprint id1) (:fingerprint id2)))
+            (is (and (= (:pubkey-hex id1) (:pubkey-hex id2))
+                     (= (:privkey-hex id1) (:privkey-hex id2))
+                     (= (:fingerprint id1) (:fingerprint id2))))
             (is (= (:ice-creds id1) (:ice-creds id2)))))
         (finally
           (rm-tree! temp-dir))))))
@@ -335,10 +335,10 @@
           rnd2 (crypto/generate-random-ice-creds)
           det (identity/deterministic-ice-creds :node-1)]
       ;; 1. Random generator shapes and entropy
-      (is (= 8 (count (:ufrag rnd1))))
-      (is (= 24 (count (:pwd rnd1))))
-      (is (re-matches #"^[0-9a-f]{8}$" (:ufrag rnd1)))
-      (is (re-matches #"^[0-9a-f]{24}$" (:pwd rnd1)))
+      (is (and (= 8 (count (:ufrag rnd1)))
+               (= 24 (count (:pwd rnd1)))
+               (re-matches #"^[0-9a-f]{8}$" (:ufrag rnd1))
+               (re-matches #"^[0-9a-f]{24}$" (:pwd rnd1))))
       (is (not= (:pwd rnd1) (:pwd rnd2)) "Consecutive random ICE creds must be distinct")
       (is (not= (:pwd rnd1) (:pwd det)) "Random ICE creds must not equal deterministic creds")
 
@@ -405,16 +405,16 @@
   (testing "extracts target hexes from commands"
     (let [pub-bytes (:public (crypto/generate-keypair))
           pub-hex (basalt/bytes->hex pub-bytes)]
-      (is (= ["hex-a" "hex-b"]
-             (core-mesh/extract-command-target-hexes {:type :send-gossip :targets ["hex-a" "hex-b"]})))
-      (is (= ["hex-a"]
-             (core-mesh/extract-command-target-hexes {:type :send-gossip :target "hex-a"})))
-      (is (= [pub-hex]
-             (core-mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey pub-bytes}]})))
-      (is (= ["hex-c"]
-             (core-mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey "hex-c"}]})))
-      (is (= []
-             (core-mesh/extract-command-target-hexes {:type :send-gossip}))))))
+      (is (and (= ["hex-a" "hex-b"]
+                  (core-mesh/extract-command-target-hexes {:type :send-gossip :targets ["hex-a" "hex-b"]}))
+               (= ["hex-a"]
+                  (core-mesh/extract-command-target-hexes {:type :send-gossip :target "hex-a"}))
+               (= [pub-hex]
+                  (core-mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey pub-bytes}]}))
+               (= ["hex-c"]
+                  (core-mesh/extract-command-target-hexes {:type :send-push-view :targets [{:pubkey "hex-c"}]}))
+               (= []
+                  (core-mesh/extract-command-target-hexes {:type :send-gossip})))))))
 
 (deftest test-build-initial-node-state
   (testing "build-initial-node-state shapes treasury, custody, validators, and mesh-nodes"
@@ -429,10 +429,10 @@
                          :validators [:node-1]}}
           state (core-mesh/build-initial-node-state cfg id)]
       (try
-        (is (= [(:pubkey-hex id)] (:validators state)))
-        (is (= {(:pubkey-hex id) 1.0} (:mesh-nodes state)))
-        (is (bytes? (:treasury-privkey state)))
-        (is (= (:pubkey-hex treasury-kp) (:treasury-pubkey state)))
+        (is (and (= [(:pubkey-hex id)] (:validators state))
+                 (= {(:pubkey-hex id) 1.0} (:mesh-nodes state))
+                 (bytes? (:treasury-privkey state))
+                 (= (:pubkey-hex treasury-kp) (:treasury-pubkey state))))
         ;; Verify state machine handles :tick with burns and treasury without throwing
         (let [state-with-burns (assoc state
                                       :epoch-burns {(:pubkey-hex id) 500}
@@ -455,23 +455,23 @@
                  :total-minted 2000
                  :epoch-burns {"abc1234567890abcdef" 50}}
           out (core-mesh/render-statusz state 2 3)]
-      (is (string? out))
-      (is (str/starts-with? out "role=validator"))
-      (is (str/includes? out "epoch=5"))
-      (is (str/includes? out "head=hash1"))
-      (is (str/includes? out "notarized=2"))
-      (is (str/includes? out "finalized=1"))
-      (is (str/includes? out "peers=2/3"))
-      (is (str/includes? out "supply=1000"))
-      (is (str/includes? out "minted=2000"))
-      (is (str/includes? out "burns=50"))
-      (is (str/includes? out "finalized_epoch=0"))
-      (is (str/includes? out "burn_digest="))
-      (is (str/includes? out "pending_receipts=0"))
-      (is (str/includes? out "failed_receipts=0"))
-      (is (str/includes? out "conn_dropped=0"))
-      (is (str/includes? out "conn_stale=0"))
-      (is (str/includes? out "k_bps=5000"))
+      (is (and (string? out)
+               (str/starts-with? out "role=validator")
+               (str/includes? out "epoch=5")
+               (str/includes? out "head=hash1")
+               (str/includes? out "notarized=2")
+               (str/includes? out "finalized=1")
+               (str/includes? out "peers=2/3")
+               (str/includes? out "supply=1000")
+               (str/includes? out "minted=2000")
+               (str/includes? out "burns=50")
+               (str/includes? out "finalized_epoch=0")
+               (str/includes? out "burn_digest=")
+               (str/includes? out "pending_receipts=0")
+               (str/includes? out "failed_receipts=0")
+               (str/includes? out "conn_dropped=0")
+               (str/includes? out "conn_stale=0")
+               (str/includes? out "k_bps=5000")))
       (is (str/ends-with? out "\n"))))
 
   (testing "statusz line format accounts for pruned counts"
@@ -528,13 +528,13 @@
                                        ss))))
               d (sm/compute-burn-map-digest st-a)]
           (doseq [st [st-a st-b st-c]]
-            (is (some? st))
-            (is (seq (:notarized-blocks st)))
-            (is (seq (:finalized-blocks st))))
-          (is (>= (:epoch st-a) 4))
-          (is (seq (:blocks st-a)))
-          (is (= d (sm/compute-burn-map-digest st-b) (sm/compute-burn-map-digest st-c)))
-          (is (string? d))
+            (is (and (some? st)
+                     (seq (:notarized-blocks st))
+                     (seq (:finalized-blocks st)))))
+          (is (and (>= (:epoch st-a) 4)
+                   (seq (:blocks st-a))
+                   (= d (sm/compute-burn-map-digest st-b) (sm/compute-burn-map-digest st-c))
+                   (string? d)))
           (is (= 16 (count d))))
         (finally
           (doseq [n [node-a node-b node-c]] ((:stop! n)))
@@ -586,9 +586,9 @@
               res (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
           (is (some? res) (str "Expected valid v2 unwrap for " t))
           (when res
-            (is (= (case t :peer-rpc-req :rpc-req :peer-rpc-res :rpc-res t) (:type res)))
-            (is (= (if (= :on-deliver t) pub pid) (:sender res)))
-            (is (= 2 (:envelope-version res)))))))
+            (is (and (= (case t :peer-rpc-req :rpc-req :peer-rpc-res :rpc-res t) (:type res))
+                     (= (if (= :on-deliver t) pub pid) (:sender res))
+                     (= 2 (:envelope-version res))))))))
     (testing "malformed :artifact-blob-chunk-req returns nil fail-closed"
       (let [env (env2-h/wrap-v2 {:type :artifact-blob-chunk-req :cid "not-64-hex"} pub priv)]
         (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))))))
@@ -638,26 +638,25 @@
               ;; 1. GET /accountz returns all accounts
               all-resp (edn/read-string (slurp (str base-url "/accountz")))
               _ (do
-                  (is (map? all-resp))
-                  (is (= 0 (:finalized-epoch all-resp)))
-                  (is (contains? (:accounts all-resp) pk-alice))
-                  (is (= 5000 (get-in all-resp [:accounts pk-alice :balance])))
+                  (is (and (map? all-resp)
+                           (= 0 (:finalized-epoch all-resp))
+                           (contains? (:accounts all-resp) pk-alice)
+                           (= 5000 (get-in all-resp [:accounts pk-alice :balance]))))
                   (is (= 2000 (get-in all-resp [:accounts pk-bob :balance]))))
 
               ;; 2. GET /accountz?pubkey=pk-alice returns single account with spendable balance
               alice-resp (edn/read-string (slurp (str base-url "/accountz?pubkey=" pk-alice)))
-              _ (do
-                  (is (= pk-alice (:pubkey alice-resp)))
-                  (is (= 5000 (:spendable alice-resp)))
-                  (is (= 1 (get-in alice-resp [:account :seq])))
-                  (is (= ["dep-a"] (get-in alice-resp [:account :deps])))
-                  (is (= 0 (:finalized-epoch alice-resp))))
+              _ (is (and (= pk-alice (:pubkey alice-resp))
+                         (= 5000 (:spendable alice-resp))
+                         (= 1 (get-in alice-resp [:account :seq]))
+                         (= ["dep-a"] (get-in alice-resp [:account :deps]))
+                         (= 0 (:finalized-epoch alice-resp))))
 
               ;; 3. GET /accountz?pubkey=unknown returns nil account and 0 spendable
               unknown-resp (edn/read-string (slurp (str base-url "/accountz?pubkey=unknown-hex")))]
-          (is (= "unknown-hex" (:pubkey unknown-resp)))
-          (is (nil? (:account unknown-resp)))
-          (is (= 0 (:spendable unknown-resp)))
+          (is (and (= "unknown-hex" (:pubkey unknown-resp))
+                   (nil? (:account unknown-resp))
+                   (= 0 (:spendable unknown-resp))))
           (is (= 0 (:finalized-epoch unknown-resp))))
         (finally
           ((:stop! node))
@@ -689,16 +688,16 @@
       (let [perms (Files/getPosixFilePermissions (.toPath snap-file) (into-array java.nio.file.LinkOption []))]
         (is (= "rw-------" (PosixFilePermissions/toString perms))))
       (let [loaded (mesh/load-state-from-disk (.getAbsolutePath snap-file))]
-        (is (= 7 (:epoch loaded)))
-        (is (nil? (:keypair loaded)))
-        (is (nil? (:node-private-key loaded)))
-        (is (nil? (:treasury-privkey loaded)))
-        (is (nil? (:custody-privkey loaded)))
+        (is (and (= 7 (:epoch loaded))
+                 (nil? (:keypair loaded))
+                 (nil? (:node-private-key loaded))
+                 (nil? (:treasury-privkey loaded))
+                 (nil? (:custody-privkey loaded))))
         (let [rebound (core-mesh/rebind-restored-state loaded cfg id-map)]
-          (is (= 7 (:epoch rebound)))
-          (is (some? (:keypair rebound)))
-          (is (some? (:node-private-key rebound)))
-          (is (some? (:treasury-privkey rebound)))
+          (is (and (= 7 (:epoch rebound))
+                   (some? (:keypair rebound))
+                   (some? (:node-private-key rebound))
+                   (some? (:treasury-privkey rebound))))
           (is (= (:pubkey-hex id-map) (:node-pubkey rebound)))))
       (finally
         (rm-tree! temp-dir)))))
@@ -731,14 +730,14 @@
       (is (= #{"b10" "b11" "b12"} (:executed-finalized-blocks rebound)))
 
       ;; Non-destructive merge: existing account state preserved exactly as-is
-      (is (= 4190000000 (get-in rebound [:ledger pk-custody :balance])))
-      (is (= 5 (get-in rebound [:ledger pk-custody :seq])))
-      (is (= ["prev-tx"] (get-in rebound [:ledger pk-custody :deps])))
+      (is (and (= 4190000000 (get-in rebound [:ledger pk-custody :balance]))
+               (= 5 (get-in rebound [:ledger pk-custody :seq]))
+               (= ["prev-tx"] (get-in rebound [:ledger pk-custody :deps]))))
 
       ;; Additive merge: new agent seeded from genesis-ledger as AccountState
-      (is (instance? bitecho.economy.account.AccountState (get-in rebound [:ledger pk-new-agent])))
-      (is (= 1000000 (get-in rebound [:ledger pk-new-agent :balance])))
-      (is (= 0 (get-in rebound [:ledger pk-new-agent :seq])))
+      (is (and (instance? bitecho.economy.account.AccountState (get-in rebound [:ledger pk-new-agent]))
+               (= 1000000 (get-in rebound [:ledger pk-new-agent :balance]))
+               (= 0 (get-in rebound [:ledger pk-new-agent :seq]))))
       (is (= [] (get-in rebound [:ledger pk-new-agent :deps])))))
 
   (testing "rebind-restored-state merges :protocol and :cluster :protocol overrides into :config"
@@ -754,9 +753,9 @@
                :protocol {:max-ancestor-sync-depth 16}
                :cluster {:protocol {:max-propose-wire-bytes 32768}}}
           rebound (core-mesh/rebind-restored-state loaded-state cfg id-map)]
-      (is (= 16 (get-in rebound [:config :max-ancestor-sync-depth])))
-      (is (= 32768 (get-in rebound [:config :max-propose-wire-bytes])))
-      (is (= 256 (get-in rebound [:config :streamlet-retention-epochs]))))))
+      (is (and (= 16 (get-in rebound [:config :max-ancestor-sync-depth]))
+               (= 32768 (get-in rebound [:config :max-propose-wire-bytes]))
+               (= 256 (get-in rebound [:config :streamlet-retention-epochs])))))))
 
 (deftest test-peer-init-malformed-fingerprint-resilient
   (let [temp-dir (make-temp-dir "bitecho-malformed-peer-")
@@ -852,11 +851,11 @@
         envelope (env2-h/wrap-v2 event agent-pub agent-priv)
         frozen (fressian/encode-wire envelope)
         unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed frozen))]
-    (is (some? unwrapped))
-    (is (= (:sender unwrapped) agent-pid))
-    (is (= 2 (:envelope-version unwrapped)))
-    (is (bytes? (get-in unwrapped [:message :payload])))
-    (is (bytes? (get-in unwrapped [:message :signature])))
+    (is (and (some? unwrapped)
+             (= (:sender unwrapped) agent-pid)
+             (= 2 (:envelope-version unwrapped))
+             (bytes? (get-in unwrapped [:message :payload]))
+             (bytes? (get-in unwrapped [:message :signature]))))
     (is (or (bytes? (get-in unwrapped [:message :sender]))
             (string? (get-in unwrapped [:message :sender]))))
 
@@ -869,9 +868,9 @@
             res (sm/handle-event state unwrapped)
             new-state (:state res)
             sender-bal (get-in new-state [:ledger agent-pub :balance])]
-        (is (= 900 sender-bal))
-        (is (= 100 (get-in new-state [:epoch-burns 0])))
-        (is (contains? (:messages new-state) (basalt/bytes->hex (crypto/sha256 payload))))))
+        (is (and (= 900 sender-bal)
+                 (= 100 (get-in new-state [:epoch-burns 0]))
+                 (contains? (:messages new-state) (basalt/bytes->hex (crypto/sha256 payload)))))))
 
     (testing "mutating 1 byte of payload causes unwrap to return nil"
       (let [thawed (fressian/decode-wire frozen)
@@ -892,9 +891,9 @@
     (with-redefs [api/send! (fn [node data cid]
                               (swap! sent conj {:node node :data (fressian/decode-wire data) :cid cid}))]
       (mesh/send-peer-keepalives! peer-conns)
-      (is (= 2 (count @sent)))
-      (is (= #{1 3} (set (map #(get-in % [:node :id]) @sent))))
-      (is (= #{10 20} (set (map :cid @sent))))
+      (is (and (= 2 (count @sent))
+               (= #{1 3} (set (map #(get-in % [:node :id]) @sent)))
+               (= #{10 20} (set (map :cid @sent)))))
       (is (every? #(and (= 2 (get-in % [:data :v]))
                         (= :chain/consensus (get-in % [:data :t]))
                         (= {:type :keepalive} (get-in % [:data :body :payload])))
@@ -973,9 +972,9 @@
           (Thread/sleep 2)
           (on-open {})
           (let [c (get @peer-conns peer-pk)]
-            (is (> (core-mesh/conn-last-rx-at c) t0))
-            (is (= 0 (core-mesh/conn-channel-id c)))
-            (is (= :open (:phase c)))
+            (is (and (> (core-mesh/conn-last-rx-at c) t0)
+                     (= 0 (core-mesh/conn-channel-id c))
+                     (= :open (:phase c))))
             (is (true? (:ok? c)))))
 
         ;; Test on-message with :keepalive updates last-rx-at and does not put to network-in
@@ -1010,9 +1009,9 @@
         ;; Test on-close clears channel-id and sets phase to :failed
         (on-close {})
         (let [c (get @peer-conns peer-pk)]
-          (is (nil? (core-mesh/conn-channel-id c)))
-          (is (= :failed (:phase c)))
-          (is (false? (:ok? c))))))))
+          (is (and (nil? (core-mesh/conn-channel-id c))
+                   (= :failed (:phase c))
+                   (false? (:ok? c)))))))))
 
 (def ^:private gen-mesh-event-type
   (gen/elements [:dial-started
@@ -1191,12 +1190,12 @@
     (let [peer-conns (atom {"peer1" (assoc (core-mesh/init-mesh-conn-state) :phase :open :ok? true :generation 1 :dropped 2 :ignored-stale 1)})
           agent-conns (atom {"agent1" (assoc (core-mesh/init-mesh-conn-state) :phase :open :ok? true :generation 2 :dropped 1 :ignored-stale 0)})
           summary (mesh/mesh-conn-diagnostics-summary @peer-conns @agent-conns)]
-      (is (= 3 (:conn_dropped summary)))
-      (is (= 1 (:conn_stale summary)))
-      (is (contains? (:peers summary) "peer1"))
-      (is (contains? (:agents summary) "agent1"))
-      (is (= "open" (get-in summary [:peers "peer1" :phase])))
-      (is (= 2 (get-in summary [:peers "peer1" :dropped])))
+      (is (and (= 3 (:conn_dropped summary))
+               (= 1 (:conn_stale summary))
+               (contains? (:peers summary) "peer1")
+               (contains? (:agents summary) "agent1")
+               (= "open" (get-in summary [:peers "peer1" :phase]))
+               (= 2 (get-in summary [:peers "peer1" :dropped]))))
       (is (= 1 (get-in summary [:peers "peer1" :ignored_stale]))))
     (let [temp-dir (make-temp-dir "bitecho-http-connz-test-")
           state-root (.getAbsolutePath temp-dir)
@@ -1214,11 +1213,11 @@
               base-url (str "http://127.0.0.1:" port)
               connz-resp (edn/read-string (slurp (str base-url "/connz")))
               statusz-resp (slurp (str base-url "/statusz"))]
-          (is (= 3 (:conn_dropped connz-resp)))
-          (is (= 4 (:conn_stale connz-resp)))
-          (is (= "open" (get-in connz-resp [:peers "peer1" :phase])))
-          (is (= "open" (get-in connz-resp [:agents "agent1" :phase])))
-          (is (str/includes? statusz-resp "conn_dropped=3"))
+          (is (and (= 3 (:conn_dropped connz-resp))
+                   (= 4 (:conn_stale connz-resp))
+                   (= "open" (get-in connz-resp [:peers "peer1" :phase]))
+                   (= "open" (get-in connz-resp [:agents "agent1" :phase]))
+                   (str/includes? statusz-resp "conn_dropped=3")))
           (is (str/includes? statusz-resp "conn_stale=4")))
         (finally
           ((:stop! node))
@@ -1246,25 +1245,25 @@
         ;; 1. First agent connection accepted and authenticates
         (handler node-1)
         ((:on-message (get @cbs-map node-1)) {:channel-id 1 :payload valid-env})
-        (is (= node-1 (get-in @agent-conns [agent-pid :node])))
-        (is (= :open (get-in @agent-conns [agent-pid :phase])))
-        (is (some? (async/poll! network-in)))
+        (is (and (= node-1 (get-in @agent-conns [agent-pid :node]))
+                 (= :open (get-in @agent-conns [agent-pid :phase]))
+                 (some? (async/poll! network-in))))
 
         ;; 2. Second agent connection from same sender accepted and authenticates
         (handler node-2)
         ((:on-message (get @cbs-map node-2)) {:channel-id 2 :payload valid-env-2})
-        (is (= [node-1] @closed-nodes))
-        (is (= node-2 (get-in @agent-conns [agent-pid :node])))
-        (is (= :open (get-in @agent-conns [agent-pid :phase])))
-        (is (some? (async/poll! network-in)))
+        (is (and (= [node-1] @closed-nodes)
+                 (= node-2 (get-in @agent-conns [agent-pid :node]))
+                 (= :open (get-in @agent-conns [agent-pid :phase]))
+                 (some? (async/poll! network-in))))
 
         ;; 3. Delayed :on-close and :on-message from superseded node-1 must be ignored without evicting node-2 or delivering duplicate events
         ((:on-close (get @cbs-map node-1)) {})
         ((:on-message (get @cbs-map node-1)) {:channel-id 1 :payload valid-env})
-        (is (= node-2 (get-in @agent-conns [agent-pid :node])))
-        (is (= :open (get-in @agent-conns [agent-pid :phase])))
-        (is (true? (get-in @agent-conns [agent-pid :ok?])))
-        (is (= 2 (get-in @agent-conns [agent-pid :ignored-stale])))
+        (is (and (= node-2 (get-in @agent-conns [agent-pid :node]))
+                 (= :open (get-in @agent-conns [agent-pid :phase]))
+                 (true? (get-in @agent-conns [agent-pid :ok?]))
+                 (= 2 (get-in @agent-conns [agent-pid :ignored-stale]))))
         (is (nil? (async/poll! network-in)))))))
 
 (deftest test-query-chain-state-does-not-evict-persistent-agent-connection
@@ -1315,9 +1314,9 @@
           (is (= 50000 (:balance resp-snapshot))))
 
         ;; 4. Persistent connection is NOT evicted or closed, while ephemeral query-node is cleanly closed (F-D29-16)
-        (is (= persistent-node (get-in @agent-conns [agent-pid :node])))
-        (is (not (contains? (set @closed-nodes) persistent-node)))
-        (is (contains? (set @closed-nodes) query-node))))))
+        (is (and (= persistent-node (get-in @agent-conns [agent-pid :node]))
+                 (not (contains? (set @closed-nodes) persistent-node))
+                 (contains? (set @closed-nodes) query-node)))))))
 
 (deftest test-record-sent-msg-fifo-eviction-at-1024-cap
   (testing "inserting the 1025th message ID evicts only the 1st message ID while retaining 2..1025"
@@ -1327,10 +1326,10 @@
                               (first (core-mesh/transition-mesh-conn c {:type :record-sent-msg :msg-id (str "msg-" i)})))
                             initial-conn
                             (range 1 1025))]
-      (is (= 1024 (count (:sent-msg-ids conn-1024))))
-      (is (= 1024 (count (:sent-msg-order conn-1024))))
-      (is (contains? (:sent-msg-ids conn-1024) "msg-1"))
-      (is (contains? (:sent-msg-ids conn-1024) "msg-1024"))
+      (is (and (= 1024 (count (:sent-msg-ids conn-1024)))
+               (= 1024 (count (:sent-msg-order conn-1024)))
+               (contains? (:sent-msg-ids conn-1024) "msg-1")
+               (contains? (:sent-msg-ids conn-1024) "msg-1024")))
       ;; Now insert the 1025th message ID: "msg-1025"
       (let [[conn-1025 _] (core-mesh/transition-mesh-conn conn-1024 {:type :record-sent-msg :msg-id "msg-1025"})]
         (is (= 1024 (count (:sent-msg-ids conn-1025))))
@@ -1340,9 +1339,9 @@
         ;; Newest message ID present
         (is (contains? (:sent-msg-ids conn-1025) "msg-1025"))
         ;; Message IDs 2 through 1024 still retained
-        (is (every? #(contains? (:sent-msg-ids conn-1025) (str "msg-" %)) (range 2 1026)))
-        (is (= "msg-2" (first (:sent-msg-order conn-1025))))
-        (is (= "msg-1025" (last (:sent-msg-order conn-1025))))))))
+        (is (and (every? #(contains? (:sent-msg-ids conn-1025) (str "msg-" %)) (range 2 1026))
+                 (= "msg-2" (first (:sent-msg-order conn-1025)))
+                 (= "msg-1025" (last (:sent-msg-order conn-1025)))))))))
 
 (deftest test-prune-closed-agent-tombstones-preserves-diagnostics
   (testing ">64 closed anonymous agent connections are pruned to bounded size while preserving cumulative dropped and stale counts"
@@ -1487,16 +1486,16 @@
     (testing "evaluate-cluster-convergence on 3 100% converged nodes and missing protocol_version fail-closed"
       (let [res (mesh/evaluate-cluster-convergence (snap3 {:conn_dropped 0 :conn_stale 0 :protocol_version 1}))
             bad (mesh/evaluate-cluster-convergence (snap3 {:conn_dropped 0 :conn_stale 0}))]
-        (is (= {:converged? true :window-burns-converged? true :burn-digest-converged? true
-                :accountz-converged? true :wire-version-converged? true :wire-version-status :converged
-                :common-finalized-epoch 8 :finalized-epoch-skew 0 :epoch-mismatches [] :minted-skew 0}
-               (select-keys res [:converged? :window-burns-converged? :burn-digest-converged?
-                                 :accountz-converged? :wire-version-converged? :wire-version-status
-                                 :common-finalized-epoch :finalized-epoch-skew :epoch-mismatches :minted-skew])))
-        (is (= {:max_failed_receipts 0 :finality_healthy? true}
-               (select-keys (:soak-summary res) [:max_failed_receipts :finality_healthy?])))
-        (is (= {:wire-version-converged? false :wire-version-status :unknown :converged? false}
-               (select-keys bad [:wire-version-converged? :wire-version-status :converged?])))))
+        (is (and (= {:converged? true :window-burns-converged? true :burn-digest-converged? true
+                     :accountz-converged? true :wire-version-converged? true :wire-version-status :converged
+                     :common-finalized-epoch 8 :finalized-epoch-skew 0 :epoch-mismatches [] :minted-skew 0}
+                    (select-keys res [:converged? :window-burns-converged? :burn-digest-converged?
+                                      :accountz-converged? :wire-version-converged? :wire-version-status
+                                      :common-finalized-epoch :finalized-epoch-skew :epoch-mismatches :minted-skew]))
+                 (= {:max_failed_receipts 0 :finality_healthy? true}
+                    (select-keys (:soak-summary res) [:max_failed_receipts :finality_healthy?]))
+                 (= {:wire-version-converged? false :wire-version-status :unknown :converged? false}
+                    (select-keys bad [:wire-version-converged? :wire-version-status :converged?]))))))
 
     (testing "accountz mismatch, identical EDN/map accountz, burn window/digest/skew/stall/failed-receipts"
       (let [r-acc-bad (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 0 [[10 100 0]] {:accounts {"alice" {:balance 100 :seq 0 :deps []}}})
@@ -1512,12 +1511,12 @@
             r-exec (let [s (mk {:epoch 100 :finalized 98 :finalized_epoch 94} "d1" 0 [[94 100 0]])]
                      (mesh/evaluate-cluster-convergence {"node1" s "node2" s}))
             r-fr (mesh/evaluate-cluster-convergence {"node1" (mk 10 "d1" 2 [[10 100 0]]) "node2" (mk 10 "d1" 0 [[10 100 0]])})]
-        (is (= [false false true true] [(:converged? r-acc-bad) (:accountz-converged? r-acc-bad) (:converged? r-acc-ok) (:accountz-converged? r-acc-ok)]))
-        (is (= [false false [9]] [(:converged? r-win) (:window-burns-converged? r-win) (:epoch-mismatches r-win)]))
-        (is (= [false false] [(:converged? r-dig) (:burn-digest-converged? r-dig)]))
-        (is (= [false 3 false] [(:converged? r-skew) (:finalized-epoch-skew r-skew) (get-in r-skew [:soak-summary :finality_healthy?])]))
-        (is (= [0 769 0 false false] [(:finalized-epoch-skew r-fin) (get-in r-fin [:soak-summary :max_finalization_lag]) (get-in r-fin [:soak-summary :max_execution_lag]) (get-in r-fin [:soak-summary :finality_healthy?]) (:converged? r-fin)]))
-        (is (= [0 6 4 false false] [(:finalized-epoch-skew r-exec) (get-in r-exec [:soak-summary :max_finalization_lag]) (get-in r-exec [:soak-summary :max_execution_lag]) (get-in r-exec [:soak-summary :finality_healthy?]) (:converged? r-exec)]))
+        (is (and (= [false false true true] [(:converged? r-acc-bad) (:accountz-converged? r-acc-bad) (:converged? r-acc-ok) (:accountz-converged? r-acc-ok)])
+                 (= [false false [9]] [(:converged? r-win) (:window-burns-converged? r-win) (:epoch-mismatches r-win)])
+                 (= [false false] [(:converged? r-dig) (:burn-digest-converged? r-dig)])
+                 (= [false 3 false] [(:converged? r-skew) (:finalized-epoch-skew r-skew) (get-in r-skew [:soak-summary :finality_healthy?])])
+                 (= [0 769 0 false false] [(:finalized-epoch-skew r-fin) (get-in r-fin [:soak-summary :max_finalization_lag]) (get-in r-fin [:soak-summary :max_execution_lag]) (get-in r-fin [:soak-summary :finality_healthy?]) (:converged? r-fin)])
+                 (= [0 6 4 false false] [(:finalized-epoch-skew r-exec) (get-in r-exec [:soak-summary :max_finalization_lag]) (get-in r-exec [:soak-summary :max_execution_lag]) (get-in r-exec [:soak-summary :finality_healthy?]) (:converged? r-exec)])))
         (is (= [false 2] [(:converged? r-fr) (get-in r-fr [:soak-summary :max_failed_receipts])]))))))
 
 (deftest test-evaluate-cluster-convergence-edge-cases
@@ -1527,9 +1526,9 @@
           s2 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
               :burnsz {:anchor-epoch 10 :window [[10 300 0]]}} ; silent at epoch 8!
           res (mesh/evaluate-cluster-convergence {"node1" s1 "node2" s2})]
-      (is (false? (:converged? res)))
-      (is (false? (:window-burns-converged? res)))
-      (is (= [8] (:epoch-mismatches res)))))
+      (is (and (false? (:converged? res))
+               (false? (:window-burns-converged? res))
+               (= [8] (:epoch-mismatches res))))))
 
   (testing "Fail-closed on unparseable /accountz"
     (let [s1 {:statusz {:finalized_epoch 10 :burn_digest "d1" :failed_receipts 0}
@@ -1580,9 +1579,9 @@
                           :epoch 1}
             env (env2-h/wrap-v2 valid-intent alice-pub-hex alice-priv)
             unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
-        (is (some? unwrapped))
-        (is (= alice-pid (:sender unwrapped)))
-        (is (= alice-pub-hex (:payer unwrapped)))))
+        (is (and (some? unwrapped)
+                 (= alice-pid (:sender unwrapped))
+                 (= alice-pub-hex (:payer unwrapped))))))
 
     (testing ":on-deliver rejects inner transfer with tampered signature"
       (let [tf (assoc (account/create-transfer bob-priv {:sender bob-pub-hex :receiver alice-pub-hex :amount 100 :seq 1 :deps []})
@@ -1603,9 +1602,9 @@
       (let [valid {:type :register-home-set :callee alice-pub-hex :candidates [{:node-id "node1" :price 10}] :price 10}
             env (env2-h/wrap-v2 valid alice-pub-hex alice-priv)
             unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
-        (is (some? unwrapped))
-        (is (= alice-pid (:sender unwrapped)))
-        (is (= alice-pub-hex (:callee unwrapped)))))
+        (is (and (some? unwrapped)
+                 (= alice-pid (:sender unwrapped))
+                 (= alice-pub-hex (:callee unwrapped))))))
 
     (testing ":submit-vouchers rejects forged or invalid DeliveryAck signature"
       (let [forged-ack (rendezvous/create-delivery-ack bob-priv alice-pub-hex :node1 1 "offer-hash" 1 10)
@@ -1617,17 +1616,17 @@
       (let [valid-ack (rendezvous/create-delivery-ack alice-priv alice-pub-hex :node1 1 "offer-hash" 1 10)
             env (env2-h/wrap-v2 {:type :submit-vouchers :vouchers [valid-ack] :epoch 1} alice-pub-hex alice-priv)
             unwrapped (:event (core-mesh/unwrap-authenticated-agent-event-detailed env))]
-        (is (some? unwrapped))
-        (is (= alice-pid (:sender unwrapped)))
-        (is (= 1 (count (:vouchers unwrapped))))))))
+        (is (and (some? unwrapped)
+                 (= alice-pid (:sender unwrapped))
+                 (= 1 (count (:vouchers unwrapped)))))))))
 
 (deftest test-ensure-fressian-wire-bytes-garbage-rejection
   (testing "ensure-fressian-wire-bytes accepts valid map and encodes to Fressian"
     (let [m {:type :gossip :id "msg-1" :payload "hello"}
           encoded (core-mesh/ensure-fressian-wire-bytes m)]
-      (is (bytes? encoded))
-      (is (not (fressian/nippy-payload? encoded)))
-      (is (= m (fressian/decode-wire encoded)))))
+      (is (and (bytes? encoded)
+               (not (fressian/nippy-payload? encoded))
+               (= m (fressian/decode-wire encoded))))))
 
   (testing "ensure-fressian-wire-bytes accepts valid Fressian-encoded map"
     (let [m {:type :test :num 42}
@@ -1645,11 +1644,11 @@
           random-bytes (let [ba (byte-array 64)]
                          (.nextBytes (java.security.SecureRandom.) ba)
                          ba)]
-      (is (nil? (core-mesh/ensure-fressian-wire-bytes garbage1)))
-      (is (nil? (core-mesh/ensure-fressian-wire-bytes garbage2)))
-      (is (nil? (core-mesh/ensure-fressian-wire-bytes random-bytes)))
-      (is (nil? (core-mesh/ensure-fressian-wire-bytes (byte-array 0))))
-      (is (nil? (core-mesh/ensure-fressian-wire-bytes nil)))
+      (is (and (nil? (core-mesh/ensure-fressian-wire-bytes garbage1))
+               (nil? (core-mesh/ensure-fressian-wire-bytes garbage2))
+               (nil? (core-mesh/ensure-fressian-wire-bytes random-bytes))
+               (nil? (core-mesh/ensure-fressian-wire-bytes (byte-array 0)))
+               (nil? (core-mesh/ensure-fressian-wire-bytes nil))))
       (is (nil? (core-mesh/ensure-fressian-wire-bytes "not-bytes")))))
 
   (testing "ensure-fressian-wire-bytes returns nil for non-map Fressian payloads"
@@ -1705,10 +1704,10 @@
           (let [st1 (send! :events-in {:type :exploding-event})
                 st2 (send! :events-in {:type :normal-event})
                 st3 (send! :network-in {:type :on-deliver})]
-            (is (= 1 (:event-errors-count st1)))
-            (is (re-find #"BOOM: simulated crash" (str (:last-event-error st1))))
-            (is (= :normal-event (:last-processed st2)))
-            (is (= 1 (:event-errors-count st2)))
+            (is (and (= 1 (:event-errors-count st1))
+                     (re-find #"BOOM: simulated crash" (str (:last-event-error st1)))
+                     (= :normal-event (:last-processed st2))
+                     (= 1 (:event-errors-count st2))))
             (is (= :on-deliver (:last-processed st3))))
           (with-redefs [sm/handle-event (fn [_ _] (throw (RuntimeException. "network crash")))]
             (let [st4 (send! :network-in {:type :settle-intent})]
@@ -1720,9 +1719,9 @@
 (deftest test-state-atom-and-query-node-state
   (testing "start-node returns :state-atom and query-node-state reads it in O(1)"
     (let [node (mesh/start-node (sm/init-state [] "test-pubkey") "/tmp/test-snap.edn" {:persist? false})]
-      (is (instance? clojure.lang.IDeref (:state-atom node)))
-      (is (= "test-pubkey" (:node-pubkey (mesh/query-node-state node))))
-      (is (= "test-pubkey" (:node-pubkey (mesh/query-node-state (dissoc node :state-atom) :timeout-ms 500))))
+      (is (and (instance? clojure.lang.IDeref (:state-atom node))
+               (= "test-pubkey" (:node-pubkey (mesh/query-node-state node)))
+               (= "test-pubkey" (:node-pubkey (mesh/query-node-state (dissoc node :state-atom) :timeout-ms 500)))))
       (mesh/stop-node node))))
 
 (deftest test-consensus-transfer-deduplicates-across-direct-and-gossip-message-ids
@@ -1739,9 +1738,9 @@
           payload-bytes (fressian/encode-canonical {:transfer (into {} tx)})
           s1 (:state (sm/handle-event init {:type :on-deliver :sender sender :message-id tx-hash :payload payload-bytes}))
           s2 (:state (sm/handle-event s1 {:type :on-deliver :sender sender :message-id "gossip-msg-id-different" :payload payload-bytes}))]
-      (is (= 1 (count (:pending-receipts s1))))
-      (is (= 1 (count (:pending-receipts s2))))
-      (is (= (str "transfer:" tx-hash) (:receipt-id (first (:pending-receipts s2))))))))
+      (is (and (= 1 (count (:pending-receipts s1)))
+               (= 1 (count (:pending-receipts s2)))
+               (= (str "transfer:" tx-hash) (:receipt-id (first (:pending-receipts s2)))))))))
 
 (deftest test-gate-0b-r9-jvm-validator-persist-before-send-and-fail-closed
   (let [run-r9! (fn [pk snap opts ch-k ev marker]
@@ -1783,10 +1782,10 @@
                   _ (async/>!! (:events-in node) {:type :query-state :reply-chan reply-ch})
                   [st _] (async/alts!! [reply-ch (async/timeout 2000)])
                   [cmd _] (async/alts!! [(:net-out node) (async/timeout 100)])]
-              (is (nil? cmd))
-              (is (not= :should-not-commit (:r9-marker st)))
-              (is (= 1 (long (or (:persist-errors-count st) 0))))
-              (is (= 1 (long (or (get-in st [:diagnostics :persist-failed]) 0))))
+              (is (and (nil? cmd)
+                       (not= :should-not-commit (:r9-marker st))
+                       (= 1 (long (or (:persist-errors-count st) 0)))
+                       (= 1 (long (or (get-in st [:diagnostics :persist-failed]) 0)))))
               (is (some? (:last-persist-error st))))
             (finally
               (mesh/stop-node node))))))))
@@ -1962,9 +1961,9 @@
         (doseq [ep [1 2 3 400 401]]
           (spit (io/file tmp (format "snapshot-n1-epoch-%012d.fressian" ep)) "x"))
         (let [res (mesh/prune-epoch-snapshots! (.getAbsolutePath tmp) "n1" 401 {:keep-epochs 10 :min-keep 2})]
-          (is (:ok? res))
-          (is (= 3 (:deleted res)))
-          (is (= 2 (:kept res)))
+          (is (and (:ok? res)
+                   (= 3 (:deleted res))
+                   (= 2 (:kept res))))
           (is (empty? (:errors res))))
         (finally
           (doseq [f (reverse (file-seq tmp))]
@@ -2108,9 +2107,9 @@
       ;; Stale generation event is counted & forwarded to on-diagnose-fn
       (server-shared/apply-shell-event! a {:type :failed :generation 0 :error :stale-err}
                                         #(swap! closed conj %) #(swap! diags conj %))
-      (is (= :running (:phase @a)))
-      (is (= 1 (:ignored-stale @a)))
-      (is (= :stale-generation-callback (:reason (last @diags))))
+      (is (and (= :running (:phase @a))
+               (= 1 (:ignored-stale @a))
+               (= :stale-generation-callback (:reason (last @diags)))))
       ;; Stop closes resources
       (server-shared/apply-shell-event! a {:type :stop} #(swap! closed conj %) #(swap! diags conj %))
       (is (= :stopped (:phase @a)))
@@ -2124,12 +2123,12 @@
           r-file (server-shared/resolve-tls-secret
                   {:tls-secret-file "/virtual/tls.secret"}
                   {:read-file-fn (fn [p] (when (= p "/virtual/tls.secret") (str "  " hex64 "\n")))})]
-      (is (fressian/bytes? r-hex))
-      (is (= 32 (fressian/count-bytes r-hex)))
-      (is (= 32 (fressian/count-bytes (server-shared/normalize-32-byte-secret r-hex))))
-      (is (= 32 (fressian/count-bytes (server-shared/normalize-32-byte-secret r-str))))
-      (is (= (basalt/bytes->hex r-hex) (basalt/bytes->hex r-file)))
-      (is (nil? (server-shared/resolve-tls-secret {})))
+      (is (and (fressian/bytes? r-hex)
+               (= 32 (fressian/count-bytes r-hex))
+               (= 32 (fressian/count-bytes (server-shared/normalize-32-byte-secret r-hex)))
+               (= 32 (fressian/count-bytes (server-shared/normalize-32-byte-secret r-str)))
+               (= (basalt/bytes->hex r-hex) (basalt/bytes->hex r-file))
+               (nil? (server-shared/resolve-tls-secret {}))))
       (is (thrown? clojure.lang.ExceptionInfo (server-shared/normalize-32-byte-secret nil)))))
   (testing "decrypt-tls-key-pem roundtrips with shell-infra/encrypt-tls-key-pem and fails closed on short ciphertext"
     (let [secret "wave23a-tls-secret"
@@ -2145,11 +2144,11 @@
     (let [json-bs (fressian/utf8->bytes "{\"release\":{\"version\":\"1.0\"},\"envelope\":{\"sig\":\"abc\"}}")
           edn-bs (fressian/utf8->bytes "{:release {:version \"1.0\"} :envelope {:sig \"abc\"}}")
           bad-bs (fressian/utf8->bytes "not-valid-payload")]
-      (is (= {:release {"version" "1.0"} :envelope {"sig" "abc"}}
-             (server-shared/parse-release-pointer-payload json-bs)))
-      (is (= {:release {:version "1.0"} :envelope {:sig "abc"}}
-             (server-shared/parse-release-pointer-payload edn-bs)))
-      (is (nil? (server-shared/parse-release-pointer-payload bad-bs)))))
+      (is (and (= {:release {"version" "1.0"} :envelope {"sig" "abc"}}
+                  (server-shared/parse-release-pointer-payload json-bs))
+               (= {:release {:version "1.0"} :envelope {:sig "abc"}}
+                  (server-shared/parse-release-pointer-payload edn-bs))
+               (nil? (server-shared/parse-release-pointer-payload bad-bs))))))
   (testing "hydrate-release-blobs! deduplicates header & asset CIDs"
     (let [bs1 (fressian/utf8->bytes "hdr")
           bs2 (fressian/utf8->bytes "app")
@@ -2192,13 +2191,13 @@
                           {:ok? false :error :missing-blob}))]
       (is (true? (:ok? (server-shared/resolve-path-blob! rt "ok.txt" 1000 resolve-cid))))
       (let [tomb-res (server-shared/resolve-path-blob! rt "tomb.txt" 1000 resolve-cid)]
-        (is (false? (:ok? tomb-res)))
-        (is (true? (:denied? tomb-res)))
-        (is (= :tombstoned (:error tomb-res))))
+        (is (and (false? (:ok? tomb-res))
+                 (true? (:denied? tomb-res))
+                 (= :tombstoned (:error tomb-res)))))
       (let [den-res (server-shared/resolve-path-blob! rt "bad.txt" 1000 resolve-cid)]
-        (is (false? (:ok? den-res)))
-        (is (true? (:denied? den-res)))
-        (is (= :denied-cid (:error den-res))))))
+        (is (and (false? (:ok? den-res))
+                 (true? (:denied? den-res))
+                 (= :denied-cid (:error den-res)))))))
   (testing "resolve-app-release-asset! falls back cleanly when ar-atom or release pointer absent"
     (is (= {:ok? false :fallback? true}
            (server-shared/resolve-app-release-asset!
@@ -2263,9 +2262,9 @@
        {:close-node! #(swap! closed conj %)
         :on-diagnose! #(swap! diags conj %)
         :diagnostics-atom ring})
-      (is (= [{:id :n1}] @closed))
-      (is (= [:test-diag :stale-gen] (mapv :reason @diags)))
-      (is (= 2 (count @ring))))))
+      (is (and (= [{:id :n1}] @closed)
+               (= [:test-diag :stale-gen] (mapv :reason @diags))
+               (= 2 (count @ring)))))))
 
 (deftest server-shared-resolve-cid-blob-test
   (testing "resolve-cid-blob! enforces blank/denied-cid fail-closed, hot hit, and cold hydration fallback"
@@ -2279,26 +2278,26 @@
       (is (= {:ok? false :error :not-found}
              (server-shared/resolve-cid-blob! rt "" 1000 {})))
       (let [den-res (server-shared/resolve-cid-blob! rt denied 1000 {})]
-        (is (false? (:ok? den-res)))
-        (is (true? (:denied? den-res)))
-        (is (= :denied-cid (:error den-res))))
+        (is (and (false? (:ok? den-res))
+                 (true? (:denied? den-res))
+                 (= :denied-cid (:error den-res)))))
       (let [hot-res (server-shared/resolve-cid-blob!
                      rt cid 1000
                      {:get-hot-fn (fn [_ _ _ _] {:hit? true :blob {:blob/bytes bs}})
                       :fetch-cold-fn (fn [_ _ _ _] (swap! cold-calls inc) {:ok? false})
                       :file-entry-fn (fn [_ c] {:file-path (str "/tmp/" c)})})]
-        (is (true? (:ok? hot-res)))
-        (is (= (str "/tmp/" cid) (:file-path hot-res)))
-        (is (= 0 @cold-calls)))
+        (is (and (true? (:ok? hot-res))
+                 (= (str "/tmp/" cid) (:file-path hot-res))
+                 (= 0 @cold-calls))))
       (let [cold-res (server-shared/resolve-cid-blob!
                       rt cid 1000
                       {:get-hot-fn (fn [_ _ _ _] {:hit? false})
                        :fetch-cold-fn (fn [_ c _ _]
                                         (swap! cold-calls inc)
                                         {:ok? true :blob {:blob/bytes bs} :file-path (str "/cold/" c)})})]
-        (is (true? (:ok? cold-res)))
-        (is (= (str "/cold/" cid) (:file-path cold-res)))
-        (is (= 1 @cold-calls))))))
+        (is (and (true? (:ok? cold-res))
+                 (= (str "/cold/" cid) (:file-path cold-res))
+                 (= 1 @cold-calls)))))))
 
 (deftest server-shared-forward-relay-agent-effect-and-gateway-init-test
   (testing "dispatch-relay-agent-forward! with :plan? true plans, dispatches WebRTC targets, and emits :subnet-read-denied"
@@ -2317,9 +2316,9 @@
         :channel-id-fn :channel-id
         :send-node! (fn [n bs cid] (swap! sent conj [n (fressian/count-bytes bs) cid]))
         :record-sent! (fn [_ p _ mid] (swap! recorded conj [p mid]))})
-      (is (= 1 (count @sent)))
-      (is (= 7 (nth (first @sent) 2)))
-      (is (some #(= [pk "m1"] %) @recorded))
+      (is (and (= 1 (count @sent))
+               (= 7 (nth (first @sent) 2))
+               (some #(= [pk "m1"] %) @recorded)))
       ;; Private-by-default subnet without read policy emits :subnet-read-denied and does not send
       (server-shared/dispatch-relay-agent-forward!
        acs
@@ -2353,16 +2352,16 @@
                   :make-atom-fn atom
                   :append-wal-fn (fn [_ _] nil)
                   :now-ms 1000})]
-        (is (true? @wal-called?))
-        (is (some? (:service-gateway-atom ctx)))
-        (is (fn? (:service-gateway-sign-fn ctx)))
+        (is (and (true? @wal-called?)
+                 (some? (:service-gateway-atom ctx))
+                 (fn? (:service-gateway-sign-fn ctx))))
         (is (fn? (:service-gateway-wal-fn ctx)))))))
 
 (deftest shell-http-core-infra-alias-parity-test
   (testing "shell/http.clj aliases match core-infra identically"
-    (is (= core-infra/extension->media-type core-infra/extension->media-type))
-    (is (= core-infra/default-extension-media-types core-infra/default-extension-media-types))
-    (is (= (core-infra/content-type-for-file "app.js") (core-infra/content-type-for-file "app.js")))
+    (is (and (= core-infra/extension->media-type core-infra/extension->media-type)
+             (= core-infra/default-extension-media-types core-infra/default-extension-media-types)
+             (= (core-infra/content-type-for-file "app.js") (core-infra/content-type-for-file "app.js"))))
     (is (= (core-infra/content-type-for-file "HEAD") (core-infra/content-type-for-file "HEAD")))))
 
 ;; =============================================================================
@@ -2438,14 +2437,14 @@
           sm1 (:state (sm/handle-event sm0 unwrapped-core))
           sm1-shell (:state (sm/handle-event sm0 unwrapped-shell))]
       (is (true? (hub-common/fx-reply cmd-res "ok")))
-      (is (some? unwrapped-core))
-      (is (some? unwrapped-shell))
-      (is (= (:principal-id payer) (:payer unwrapped-core)))
-      (is (= (:principal-id payer) (:payer unwrapped-shell)))
-      (is (some? (:protocol-version unwrapped-core)))
-      (is (= 9500 (get-in sm1 [:ledger (:principal-id payer) :balance])))
-      (is (= 9500 (get-in sm1-shell [:ledger (:principal-id payer) :balance])))
-      (is (> (get-in sm1 [:ledger (:principal-id receiver) :balance]) 1000))
+      (is (and (some? unwrapped-core)
+               (some? unwrapped-shell)
+               (= (:principal-id payer) (:payer unwrapped-core))
+               (= (:principal-id payer) (:payer unwrapped-shell))
+               (some? (:protocol-version unwrapped-core))
+               (= 9500 (get-in sm1 [:ledger (:principal-id payer) :balance]))
+               (= 9500 (get-in sm1-shell [:ledger (:principal-id payer) :balance]))
+               (> (get-in sm1 [:ledger (:principal-id receiver) :balance]) 1000)))
       ;; Tampered amount after signing must be rejected by both core/mesh and shell/mesh unwrap
       (let [tampered-ev (assoc (env-inner-event env) :amount 999)
             tampered-env (wrap-id-v2 tampered-ev payer)]
@@ -2497,14 +2496,14 @@
           ref-env (first (hub-common/fx-envelopes ref-res))
           u-ref (:event (core-mesh/unwrap-authenticated-agent-event-detailed ref-env {:current-epoch 155 :dsa-provider dsa-prov}))
           sm-refunded (:state (sm/handle-event (assoc sm-locked :epoch 155) u-ref))]
-      (is (true? (hub-common/fx-reply lock-res "ok")))
-      (is (= (:principal-id payer) (:payer u-lock)))
-      (is (= 9600 (get-in sm-locked [:ledger (:principal-id payer) :balance])))
-      (is (= :locked (:status (cell-shadow/get-escrow sm-locked escrow-id))))
-      (is (nil? (cell-shadow/get-escrow sm-released escrow-id)))
-      (is (> (get-in sm-released [:ledger (:principal-id receiver) :balance]) 1000))
-      (is (nil? (cell-shadow/get-escrow sm-refunded escrow-id)))
-      (is (= 10000 (get-in sm-refunded [:ledger (:principal-id payer) :balance]))))))
+      (is (and (true? (hub-common/fx-reply lock-res "ok"))
+               (and (= (:principal-id payer) (:payer u-lock))
+                    (= 9600 (get-in sm-locked [:ledger (:principal-id payer) :balance]))
+                    (= :locked (:status (cell-shadow/get-escrow sm-locked escrow-id)))
+                    (nil? (cell-shadow/get-escrow sm-released escrow-id))
+                    (> (get-in sm-released [:ledger (:principal-id receiver) :balance]) 1000)
+                    (nil? (cell-shadow/get-escrow sm-refunded escrow-id)))
+               (= 10000 (get-in sm-refunded [:ledger (:principal-id payer) :balance])))))))
 
 (deftest query-chain-state-accepts-valid-echp1-and-rejects-malformed
   (testing "core/mesh and shell/mesh :query-chain-state accept valid echp1... and reject malformed strings"
@@ -2522,11 +2521,11 @@
           u-valid-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed valid-env {:current-epoch 120}))
           u-ed-core (:event (core-mesh/unwrap-authenticated-agent-event-detailed ed-env {:current-epoch 120}))
           u-ed-shell (:event (core-mesh/unwrap-authenticated-agent-event-detailed ed-env {:current-epoch 120}))]
-      (is (= (:principal-id id) (:pubkey u-valid-core)))
-      (is (= (:principal-id id) (:pubkey u-valid-shell)))
-      (is (= (:ed-pub-hex id) (:pubkey u-ed-core)))
-      (is (= (:ed-pub-hex id) (:pubkey u-ed-shell)))
-      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad-env {:current-epoch 120}))))
+      (is (and (= (:principal-id id) (:pubkey u-valid-core))
+               (= (:principal-id id) (:pubkey u-valid-shell))
+               (= (:ed-pub-hex id) (:pubkey u-ed-core))
+               (= (:ed-pub-hex id) (:pubkey u-ed-shell))
+               (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad-env {:current-epoch 120})))))
       (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed bad-env {:current-epoch 120})))))))
 
 (defspec ^{:doc "Randomized PQC :settle-intent & :lock-intent round-trip with optional :dac & :protocol-version."}
@@ -2600,15 +2599,15 @@
                   :amount 500
                   :epoch 120
                   :principal-proof (:principal-proof signed-ev)}]
-        (is (false? (hub-common/fx-reply exec-res "ok")))
-        (is (= "cannot-settle-self" (hub-common/fx-reply exec-res "error")))
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))))
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))))
-        (is (= 10000 (get-in sm-nc [:ledger (:principal-id payer) :balance])))
-        (is (empty? (:pending-receipts sm-c)))
-        (is (false? (sm/validate-gossiped-receipt? sm-consensus rcpt)))
-        (is (= 10000 (get-in (#'sm/projected-ledger (assoc sm-consensus :pending-receipts [rcpt]))
-                             [(:principal-id payer) :balance])))))
+        (is (and (false? (hub-common/fx-reply exec-res "ok"))
+                 (= "cannot-settle-self" (hub-common/fx-reply exec-res "error"))
+                 (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov})))
+                      (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov})))
+                      (= 10000 (get-in sm-nc [:ledger (:principal-id payer) :balance]))
+                      (empty? (:pending-receipts sm-c))
+                      (false? (sm/validate-gossiped-receipt? sm-consensus rcpt)))
+                 (= 10000 (get-in (#'sm/projected-ledger (assoc sm-consensus :pending-receipts [rcpt]))
+                                  [(:principal-id payer) :balance]))))))
 
     (testing "HIGH-1: unrotated Ed25519 self-settle rejected at exec, both unwraps, state_machine, and validate-gossiped-receipt?"
       (let [ln-ed (-> (hub-pers/init-light-state {:pubkey ed-only-hex} {:network-uri "devnet.bitecho.org"})
@@ -2622,13 +2621,13 @@
             sm-nc (:state (sm/handle-event sm-base (assoc ev :sender ed-only-hex)))
             sm-c (:state (sm/handle-event sm-consensus (assoc ev :sender ed-only-hex)))
             rcpt {:receipt-id "self-ed-1" :type :settle-intent :payer ed-only-hex :receiver ed-only-hex :amount 500}]
-        (is (false? (hub-common/fx-reply exec-res "ok")))
-        (is (= "cannot-settle-self" (hub-common/fx-reply exec-res "error")))
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120}))))
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120}))))
-        (is (= 10000 (get-in sm-nc [:ledger ed-only-hex :balance])))
-        (is (empty? (:pending-receipts sm-c)))
-        (is (false? (sm/validate-gossiped-receipt? sm-consensus rcpt)))))
+        (is (and (false? (hub-common/fx-reply exec-res "ok"))
+                 (= "cannot-settle-self" (hub-common/fx-reply exec-res "error"))
+                 (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120})))
+                      (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120})))
+                      (= 10000 (get-in sm-nc [:ledger ed-only-hex :balance]))
+                      (empty? (:pending-receipts sm-c)))
+                 (false? (sm/validate-gossiped-receipt? sm-consensus rcpt))))))
 
     (testing "HIGH-1: retired-Ed-alias self-settle (payer=echp1, receiver=own retired Ed hex) rejected across all layers"
       (let [signed-ev (hub-econ/attach-event-principal-proof
@@ -2649,10 +2648,10 @@
                   :amount 500
                   :epoch 120
                   :principal-proof (:principal-proof signed-ev)}]
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))))
-        (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov}))))
-        (is (= 10000 (get-in sm-nc [:ledger (:principal-id payer) :balance])))
-        (is (empty? (:pending-receipts sm-c)))
+        (is (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov})))
+                 (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env {:current-epoch 120 :dsa-provider dsa-prov})))
+                 (= 10000 (get-in sm-nc [:ledger (:principal-id payer) :balance]))
+                 (empty? (:pending-receipts sm-c))))
         (is (false? (sm/validate-gossiped-receipt? sm-consensus rcpt)))))))
 
 (deftest consensus-mode-proof-preserving-and-cross-principal-rewrap
@@ -2760,9 +2759,9 @@
           ref-env (wrap-id-v2 extra-ref receiver)
           u-ref (:event (core-mesh/unwrap-authenticated-agent-event-detailed ref-env {:current-epoch 120 :dsa-provider dsa-prov}))
           res-ref (sm/handle-event sm-c u-ref)]
-      (is (empty? (get-in res-rel [:state :pending-receipts])))
-      (is (= 1 (long (get-in res-rel [:state :diagnostics :non-proof-preserving-pqc-receipt] 0))))
-      (is (empty? (get-in res-ref [:state :pending-receipts])))
+      (is (and (empty? (get-in res-rel [:state :pending-receipts]))
+               (= 1 (long (get-in res-rel [:state :diagnostics :non-proof-preserving-pqc-receipt] 0)))
+               (empty? (get-in res-ref [:state :pending-receipts]))))
       (is (= 1 (long (get-in res-ref [:state :diagnostics :non-proof-preserving-pqc-receipt] 0))))))
 
   (testing "Fold 39 Residual 2: light_node exec-bounty-create & exec-bounty-settle emit signed :bounty-create/:bounty-settle agent envelopes accepted by core/mesh, shell/mesh, and state_machine consensus staging -> execution"
@@ -2832,19 +2831,19 @@
                               :pending-receipts [])
                        (sm/execute-finalized-blocks))]
       (is (some? bc-env) "exec-bounty-create must emit signed :bounty-create agent envelope")
-      (is (= (:principal-id maint) (:maintainer-pubkey u-bc-core)))
-      (is (= (:principal-id maint) (:maintainer-pubkey u-bc-shell)))
-      (is (some? bc-staged-rcpt))
-      (is (true? (sm/validate-gossiped-receipt? sm-c bc-staged-rcpt)))
-      (is (= 8000 (get-in sm-after-bc [:ledger (:principal-id maint) :balance])))
+      (is (and (= (:principal-id maint) (:maintainer-pubkey u-bc-core))
+               (= (:principal-id maint) (:maintainer-pubkey u-bc-shell))
+               (some? bc-staged-rcpt)
+               (true? (sm/validate-gossiped-receipt? sm-c bc-staged-rcpt))
+               (= 8000 (get-in sm-after-bc [:ledger (:principal-id maint) :balance]))))
       (is (some? bs-env) "exec-bounty-settle must emit signed :bounty-settle agent envelope")
-      (is (= (:principal-id maint) (:maintainer-pubkey u-bs-core)))
-      (is (= (:principal-id maint) (:maintainer-pubkey u-bs-shell)))
-      (is (some? bs-staged-rcpt))
-      (is (true? (sm/validate-gossiped-receipt? sm-after-bc bs-staged-rcpt)))
-      (is (nil? (cell-shadow/get-bounty sm-final "b-fold39-1")))
-      (is (pos? (long (get-in sm-final [:ledger (:principal-id builder) :balance] 0))))
-      (is (pos? (long (get-in sm-final [:ledger (:principal-id auditor) :balance] 0))))))
+      (is (and (and (= (:principal-id maint) (:maintainer-pubkey u-bs-core))
+                    (= (:principal-id maint) (:maintainer-pubkey u-bs-shell))
+                    (some? bs-staged-rcpt)
+                    (true? (sm/validate-gossiped-receipt? sm-after-bc bs-staged-rcpt)))
+               (nil? (cell-shadow/get-bounty sm-final "b-fold39-1"))
+               (pos? (long (get-in sm-final [:ledger (:principal-id builder) :balance] 0)))
+               (pos? (long (get-in sm-final [:ledger (:principal-id auditor) :balance] 0)))))))
 
   (testing "Fold 39 Residual 3: :bounty-settle rejects resolved-alias Sybil builder==auditor in validate-gossiped-receipt? and updates ledger sequentially without losing builder_net"
     (let [maint (make-rotated-identity 100)
@@ -2954,10 +2953,10 @@
                          :known-receipt-ids #{})
           res-noncons (sm/handle-event st-noncons attacker-ev)
           res-cons (sm/handle-event st-cons attacker-ev)]
-      (is (false? (sm/validate-gossiped-receipt? st-noncons attacker-ev)))
-      (is (= :locked (:status (cell-shadow/get-bounty (:state res-noncons) "b-owned-1"))))
-      (is (= 0 (long (get-in res-noncons [:state :ledger (:principal-id builder) :balance] 0))))
-      (is (empty? (get-in res-cons [:state :pending-receipts])))
+      (is (and (false? (sm/validate-gossiped-receipt? st-noncons attacker-ev))
+               (= :locked (:status (cell-shadow/get-bounty (:state res-noncons) "b-owned-1")))
+               (= 0 (long (get-in res-noncons [:state :ledger (:principal-id builder) :balance] 0)))
+               (empty? (get-in res-cons [:state :pending-receipts]))))
       (is (= 1 (long (get-in res-cons [:state :diagnostics :invalid-bounty-settle] 0))))))
 
   (testing "Axiom r2 1M: ech1 vs SPKI unrotated alias & uppercase ECHP1 vs echp1 canonicalized before compare and credit across all paths"
@@ -3078,30 +3077,30 @@
           exec-upper-reject-st (run-exec "blk-u" "bs-upper-reject" (str/upper-case (:principal-id maint)))
           exec-canon-st (run-exec "blk-c" "bs-canon-credit" (:principal-id maint))]
       ;; Check ech1 vs SPKI rejection across ALL paths
-      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-ech1-spki {:current-epoch 120 :dsa-provider dsa-prov}))))
-      (is (false? (sm/validate-gossiped-receipt? st-v0 ev-ech1-spki)))
-      (is (= :locked (get-in res-v0-noncons [:state :bounty-escrows "b-alias-v0" :status])))
-      (is (nil? (get-in res-v0-noncons [:state :ledger ed-alias-ech1])))
-      (is (nil? (get-in res-v0-noncons [:state :ledger ed-alias-spki])))
-      (is (empty? (get-in res-v0-cons [:state :pending-receipts])))
-      (is (= :sybil-bounty-claim-rejected (:error gov-res-v0)))
+      (is (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-ech1-spki {:current-epoch 120 :dsa-provider dsa-prov})))
+               (false? (sm/validate-gossiped-receipt? st-v0 ev-ech1-spki))
+               (= :locked (get-in res-v0-noncons [:state :bounty-escrows "b-alias-v0" :status]))))
+      (is (and (nil? (get-in res-v0-noncons [:state :ledger ed-alias-ech1]))
+               (nil? (get-in res-v0-noncons [:state :ledger ed-alias-spki]))
+               (empty? (get-in res-v0-cons [:state :pending-receipts]))
+               (= :sybil-bounty-claim-rejected (:error gov-res-v0))))
       ;; Check uppercase ECHP1 vs lowercase echp1 rejection across ALL paths
-      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-upper-v1 {:current-epoch 120 :dsa-provider dsa-prov}))))
-      (is (false? (sm/validate-gossiped-receipt? st-v1 ev-upper-v1)))
-      (is (= :locked (:status (cell-shadow/get-bounty (:state res-v1-noncons) "b-alias-v1"))))
-      (is (nil? (get-in res-v1-noncons [:state :ledger upper-pid])))
-      (is (nil? (get-in res-v1-noncons [:state :ledger (:principal-id same-party)])))
-      (is (empty? (get-in res-v1-cons [:state :pending-receipts])))
-      (is (= :sybil-bounty-claim-rejected (:error gov-res-v1)))
+      (is (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-upper-v1 {:current-epoch 120 :dsa-provider dsa-prov})))
+               (false? (sm/validate-gossiped-receipt? st-v1 ev-upper-v1))
+               (= :locked (:status (cell-shadow/get-bounty (:state res-v1-noncons) "b-alias-v1")))))
+      (is (and (nil? (get-in res-v1-noncons [:state :ledger upper-pid]))
+               (nil? (get-in res-v1-noncons [:state :ledger (:principal-id same-party)]))
+               (empty? (get-in res-v1-cons [:state :pending-receipts]))
+               (= :sybil-bounty-claim-rejected (:error gov-res-v1))))
       ;; Uppercase ECHP1 unsigned NEVER exempt from PQC check
       (is (false? (sm/validate-gossiped-receipt? st-v1 ev-upper-unsigned)))
       ;; Uppercase ECHP1 fails closed in finalized execution too
       (is (= :locked (:status (cell-shadow/get-bounty exec-upper-reject-st "b-alias-v1"))))
       (is (nil? (get-in exec-upper-reject-st [:ledger ed-alias-spki])))
       ;; Finalized block execution canonicalizes ech1 -> SPKI before credit
-      (is (nil? (cell-shadow/get-bounty exec-canon-st "b-alias-v1")))
-      (is (nil? (get-in exec-canon-st [:ledger ed-alias-ech1])))
-      (is (= 845 (get-in exec-canon-st [:ledger ed-alias-spki :balance])))))
+      (is (and (nil? (cell-shadow/get-bounty exec-canon-st "b-alias-v1"))
+               (nil? (get-in exec-canon-st [:ledger ed-alias-ech1]))
+               (= 845 (get-in exec-canon-st [:ledger ed-alias-spki :balance]))))))
 
   (testing "Axiom r3 1M: SPKI + ed-derived echp1 alias collusion and maintainer self-deal rejected via alias-set distinctness across all paths"
     (let [maint (make-rotated-identity 100)
@@ -3221,22 +3220,22 @@
                  :diagnostics {}}
           res-rot-self (sm/handle-event st-v1 ev-rot-self)]
       ;; 1. SPKI + ed-derived echp1 builder/auditor rejected everywhere
-      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-spki-edpid {:current-epoch 120 :dsa-provider dsa-prov}))))
-      (is (false? (sm/validate-gossiped-receipt? st-v0 ev-spki-edpid)))
-      (is (= :locked (get-in res-ba-noncons [:state :bounty-escrows "b-edpid-v0" :status])))
-      (is (nil? (get-in res-ba-noncons [:state :ledger ed-alias-spki])))
-      (is (nil? (get-in res-ba-noncons [:state :ledger ed-alias-pid])))
-      (is (empty? (get-in res-ba-cons [:state :pending-receipts])))
-      (is (= :locked (get-in res-ba-exec [:bounty-escrows "b-edpid-v0" :status])))
-      (is (= :sybil-bounty-claim-rejected (:error gov-res-ba)))
+      (is (and (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-spki-edpid {:current-epoch 120 :dsa-provider dsa-prov})))
+                    (false? (sm/validate-gossiped-receipt? st-v0 ev-spki-edpid))
+                    (= :locked (get-in res-ba-noncons [:state :bounty-escrows "b-edpid-v0" :status])))
+               (and (nil? (get-in res-ba-noncons [:state :ledger ed-alias-spki]))
+                    (nil? (get-in res-ba-noncons [:state :ledger ed-alias-pid]))
+                    (empty? (get-in res-ba-cons [:state :pending-receipts])))
+               (= :locked (get-in res-ba-exec [:bounty-escrows "b-edpid-v0" :status]))
+               (= :sybil-bounty-claim-rejected (:error gov-res-ba))))
       ;; 2. Maintainer self-deal rejected everywhere
-      (is (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-maint-self {:current-epoch 120 :dsa-provider dsa-prov}))))
-      (is (false? (sm/validate-gossiped-receipt? st-v0 ev-maint-self)))
-      (is (= :locked (get-in res-ms-noncons [:state :bounty-escrows "b-edpid-v0" :status])))
-      (is (nil? (get-in res-ms-noncons [:state :ledger ed-maint-pid])))
-      (is (empty? (get-in res-ms-cons [:state :pending-receipts])))
-      (is (= :locked (get-in res-ms-exec [:bounty-escrows "b-edpid-v0" :status])))
-      (is (= :sybil-bounty-claim-rejected (:error gov-res-ms)))
+      (is (and (nil? (:event (core-mesh/unwrap-authenticated-agent-event-detailed env-maint-self {:current-epoch 120 :dsa-provider dsa-prov})))
+               (false? (sm/validate-gossiped-receipt? st-v0 ev-maint-self))
+               (= :locked (get-in res-ms-noncons [:state :bounty-escrows "b-edpid-v0" :status]))
+               (nil? (get-in res-ms-noncons [:state :ledger ed-maint-pid]))
+               (empty? (get-in res-ms-cons [:state :pending-receipts]))
+               (= :locked (get-in res-ms-exec [:bounty-escrows "b-edpid-v0" :status]))
+               (= :sybil-bounty-claim-rejected (:error gov-res-ms))))
       ;; 3. Rotated maintainer cannot self-deal via pre-rotation key's ed-derived echp1
       (is (false? (sm/validate-gossiped-receipt? st-v1 ev-rot-self)))
       (is (= :locked (get-in res-rot-self [:state :bounty-escrows "b-edpid-v1" :status]))))))
@@ -3278,25 +3277,25 @@
                              "auth-idle-hex" {:phase :open :generation 1 :created-at (- now-ms 350000) :last-rx-at (- now-ms 350000)}
                              "auth-active-hex" {:phase :open :generation 1 :created-at (- now-ms 350000) :last-rx-at (- now-ms 1000)}})
           reaped (mesh/reap-idle-anon-agent-conns! agent-conns 10000 300000)]
-      (is (= 2 reaped))
-      (is (= :down (get-in @agent-conns [[:anon 1] :phase])))
-      (is (= :down (get-in @agent-conns ["auth-idle-hex" :phase])))
+      (is (and (= 2 reaped)
+               (= :down (get-in @agent-conns [[:anon 1] :phase]))
+               (= :down (get-in @agent-conns ["auth-idle-hex" :phase]))))
       (is (= :open (get-in @agent-conns ["auth-active-hex" :phase])))))
 
   (testing "Layer 2: mesh/sample-jvm-memory-telemetry returns heap + BufferPoolMXBean direct-buffer metrics"
     (let [m (mesh/sample-jvm-memory-telemetry)]
-      (is (pos? (:heap-used-bytes m)))
-      (is (>= (:direct-buffer-bytes m) 0))
-      (is (vector? (:jvm-buffer-pools m)))))
+      (is (and (pos? (:heap-used-bytes m))
+               (>= (:direct-buffer-bytes m) 0)
+               (vector? (:jvm-buffer-pools m))))))
 
   (testing "Persistence sanitizer: strip-unserializable-state strips :shell/* runtime keys"
     (let [cleaned (mesh/strip-unserializable-state
                    {:epoch 42
                     :shell/http-waiters {:x 1}
                     :shell/registries {:r 2}})]
-      (is (= 42 (:epoch cleaned)))
-      (is (not (contains? cleaned :shell/http-waiters)))
-      (is (not (contains? cleaned :shell/registries)))))
+      (is (and (= 42 (:epoch cleaned))
+               (not (contains? cleaned :shell/http-waiters))
+               (not (contains? cleaned :shell/registries))))))
 
   (testing "light-node/admit-bounded-peer-entry! on ingress {:send-fn :close-fn} map closes evicted socket and counts :peer-registry-cap-evicted"
     (let [ingress (atom {})
@@ -3308,9 +3307,9 @@
          {:send-fn (fn [_] true)
           :close-fn (fn [] (swap! closed conj (str "ing-" i)))}
          2 :shell/ingress-peers st))
-      (is (= 2 (count @ingress)))
-      (is (= ["ing-0" "ing-1"] @closed))
-      (is (= 2 (get-in @st [:diagnostics :peer-registry-cap-evicted]))))))
+      (is (and (= 2 (count @ingress))
+               (= ["ing-0" "ing-1"] @closed)
+               (= 2 (get-in @st [:diagnostics :peer-registry-cap-evicted])))))))
 
 ;; Graduated from test/bitecho/wave46_gate3_pin_enforce_wiring_test.cljc (Wave 9B)
 
@@ -3322,13 +3321,13 @@
           (send-err! nil 403 "env2-downgrade-rejected")
           (send-err! nil 403 "missing-pop-headers" "status" "rejected")
           (send-err! nil 429 "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters")))
-      (is (= [403 403 429] (mapv :response/status @captured)))
-      (is (= {"ok" false "error" "env2-downgrade-rejected"}
-             (json/read-str (:response/body (nth @captured 0)))))
-      (is (= {"ok" false "error" "missing-pop-headers" "status" "rejected"}
-             (json/read-str (:response/body (nth @captured 1)))))
-      (is (= {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"}
-             (json/read-str (:response/body (nth @captured 2))))))))
+      (is (and (= [403 403 429] (mapv :response/status @captured))
+               (= {"ok" false "error" "env2-downgrade-rejected"}
+                  (json/read-str (:response/body (nth @captured 0))))
+               (= {"ok" false "error" "missing-pop-headers" "status" "rejected"}
+                  (json/read-str (:response/body (nth @captured 1))))
+               (= {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"}
+                  (json/read-str (:response/body (nth @captured 2)))))))))
 
 ;; Graduated from test/bitecho/wave47_gate4_pre_auth_cookie_test.cljc (Wave 9B)
 
@@ -3374,12 +3373,12 @@
         (let [un (deref udp-srv-node 2000 nil)
               tn (deref tcp-srv-node 2000 nil)
               ctrs (get-in @def-atom [:defense-state :counters])]
-          (is (true? (:pre-auth-verified? un)))
-          (is (true? (server-shared/should-bypass-agent-pre-auth-cookie? un)))
-          (is (= :tcp (:transport tn)))
-          (is (true? (:return-routable? tn)))
-          (is (true? (server-shared/should-bypass-agent-pre-auth-cookie? tn)))
-          (is (>= (long (or (:pre-auth-challenged ctrs) 0)) 1))
+          (is (and (true? (:pre-auth-verified? un))
+                   (true? (server-shared/should-bypass-agent-pre-auth-cookie? un))
+                   (= :tcp (:transport tn))
+                   (true? (:return-routable? tn))
+                   (true? (server-shared/should-bypass-agent-pre-auth-cookie? tn))
+                   (>= (long (or (:pre-auth-challenged ctrs) 0)) 1)))
           (is (>= (long (or (:pre-auth-verified ctrs) 0)) 1)))
         (finally
           (try (api/close! udp-cli) (catch Exception _ nil))
@@ -3417,9 +3416,9 @@
           (is (= :cli (deref udp-cli-opened 8000 :timeout)) "Shadow-mode UDP client should open without HRR retry")
           (let [un (deref udp-srv-node 2000 nil)
                 ctrs (get-in @def-atom [:defense-state :counters])]
-            (is (true? (:pre-auth-checked? un)))
-            (is (not (true? (:pre-auth-verified? un))))
-            (is (true? (server-shared/should-bypass-agent-pre-auth-cookie? un)))
+            (is (and (true? (:pre-auth-checked? un))
+                     (not (true? (:pre-auth-verified? un)))
+                     (true? (server-shared/should-bypass-agent-pre-auth-cookie? un))))
             (is (= 1 (long (or (:pre-auth-challenged ctrs) 0)))
                 "Shadow-mode single ClientHello must increment :pre-auth-challenged exactly once"))
           (finally
@@ -3647,9 +3646,9 @@
           _ (is (empty? effs2))
           [t3 effs3] (status-core/evaluate-os-thresholds t2 breach)
           reasons3 (set (map :reason effs3))]
-      (is (contains? reasons3 :close_wait_high))
-      (is (contains? reasons3 :cpu_steal_high))
-      (is (= 1 (get-in t3 [:counts :close_wait_high])))
+      (is (and (contains? reasons3 :close_wait_high)
+               (contains? reasons3 :cpu_steal_high)
+               (= 1 (get-in t3 [:counts :close_wait_high]))))
       (is (= 1 (get-in t3 [:counts :cpu_steal_high])))))
 
   (testing "open_fds_high, disk_free_low, and swap_used_high fire immediately on breach"
@@ -3661,9 +3660,9 @@
                   :swap_used_bytes (* 400 1024 1024)}
           [t1 effs] (status-core/evaluate-os-thresholds t0 sample)
           reasons (set (map :reason effs))]
-      (is (= #{:open_fds_high :disk_free_low :swap_used_high} reasons))
-      (is (= 1 (get-in t1 [:counts :open_fds_high])))
-      (is (= 1 (get-in t1 [:counts :disk_free_low])))
+      (is (and (= #{:open_fds_high :disk_free_low :swap_used_high} reasons)
+               (= 1 (get-in t1 [:counts :open_fds_high]))
+               (= 1 (get-in t1 [:counts :disk_free_low]))))
       (is (= 1 (get-in t1 [:counts :swap_used_high])))))
 
   (testing "merge-full-node-statusz-contract surfaces :os, memory off-heap/heap-limit, and off_heap_attribution; browser render-status omits :os"
@@ -3689,16 +3688,16 @@
                                            :array-buffers-bytes 25000
                                            :external-bytes 50000}})
           browser-st (status-core/render-status {} {:runtime :browser})]
-      (is (= "bitecho.status/v1" (:schema_version full-st)))
-      (is (map? (:os full-st)))
-      (is (= 2 (get-in full-st [:os "sockets" "close_wait"])))
-      (is (= 1.2 (get-in full-st [:os "cpu" "steal_pct"])))
-      (is (= 1048576 (get-in full-st [:os "swap" "used_bytes"])))
-      (is (= 25000 (get-in full-st [:memory :array_buffers_bytes])))
-      (is (= 50000 (get-in full-st [:memory :external_bytes])))
-      (is (= 384 (get-in full-st [:memory :max_old_space_mb])))
-      (is (= 3 (get-in full-st [:off_heap_attribution "agent_conns_count"])))
-      (is (= 5 (get-in full-st [:off_heap_attribution "peer_ice_pwds_count"])))
+      (is (and (and (= "bitecho.status/v1" (:schema_version full-st))
+                    (map? (:os full-st))
+                    (= 2 (get-in full-st [:os "sockets" "close_wait"]))
+                    (= 1.2 (get-in full-st [:os "cpu" "steal_pct"]))
+                    (= 1048576 (get-in full-st [:os "swap" "used_bytes"])))
+               (and (= 25000 (get-in full-st [:memory :array_buffers_bytes]))
+                    (= 50000 (get-in full-st [:memory :external_bytes]))
+                    (= 384 (get-in full-st [:memory :max_old_space_mb])))
+               (= 3 (get-in full-st [:off_heap_attribution "agent_conns_count"]))
+               (= 5 (get-in full-st [:off_heap_attribution "peer_ice_pwds_count"]))))
       (is (not (contains? browser-st "os"))
           "Browser nodes MUST omit :os"))))
 
@@ -4056,15 +4055,15 @@
                                                 :duration-ms 4
                                                 :max-bytes-per-record 512})
           rec (first (:records out-on))]
-      (is (= (:result out-off) (:result out-on)))
-      (is (empty? (:records out-off)))
-      (is (= 1 (count (:records out-on))))
-      (is (= "ns1" (:node-id rec)))
-      (is (= 1 (:seq rec)))
-      (is (= 49947 (:head-epoch rec)))
-      (is (= 34330 (:finalized-epoch rec)))
-      (is (= :relay-poll (:step rec)))
-      (is (<= (obs/estimate-record-bytes rec) 512)))))
+      (is (and (and (= (:result out-off) (:result out-on))
+                    (empty? (:records out-off))
+                    (= 1 (count (:records out-on))))
+               (= "ns1" (:node-id rec))
+               (and (= 1 (:seq rec))
+                    (= 49947 (:head-epoch rec))
+                    (= 34330 (:finalized-epoch rec))
+                    (= :relay-poll (:step rec)))
+               (<= (obs/estimate-record-bytes rec) 512))))))
 
 (deftest s-d38-2-sink-failure-isolation-test
   (testing "S-D38-2 (P-OBS-2): Disk full, network unreachable, IndexedDB quota exceeded isolate failures, expose seq gaps, and rotate disk within 50 MiB cap"
@@ -4088,22 +4087,22 @@
                       (range 8))
           idb-rec (obs/indexeddb-record-schema (assoc rec1 :seq 1))
           paths (obs/observability-paths "ns1")]
-      (is (= 4 (:next-seq r3)))
-      (is (some #(= :sink-write-failed (:reason %)) effs1))
-      (is (some #(= :sink-write-failed (:reason %)) effs2))
-      (is (some #(= :sink-write-failed (:reason %)) effs3))
+      (is (and (= 4 (:next-seq r3))
+               (some #(= :sink-write-failed (:reason %)) effs1)
+               (some #(= :sink-write-failed (:reason %)) effs2)
+               (some #(= :sink-write-failed (:reason %)) effs3)))
       ;; Seq gaps are visible in each sink
-      (is (pos? (count (get-in r3 [:sinks :disk :seq-gaps]))))
-      (is (pos? (count (get-in r3 [:sinks :network :seq-gaps]))))
-      (is (pos? (count (get-in r3 [:sinks :indexeddb :seq-gaps]))))
+      (is (and (pos? (count (get-in r3 [:sinks :disk :seq-gaps])))
+               (pos? (count (get-in r3 [:sinks :network :seq-gaps])))
+               (pos? (count (get-in r3 [:sinks :indexeddb :seq-gaps])))))
       ;; Disk rotation bounded to <= 5 files and <= 50 MiB
       (is (<= (count (:files rot)) 5))
       (is (<= (:total-bytes rot) (* 50 1024 1024)))
       ;; Browser IndexedDB schema matches canonical fields
-      (is (= "bitecho-obs-record-v1" (:schema idb-rec)))
-      (is (= "bitecho.org/observability" (:subnet paths)))
-      (is (= "telemetry/ns1/digest.edn" (:digest-path paths)))
-      (is (= "telemetry/ns1/crash-context.edn" (:crash-context-path paths)))
+      (is (and (= "bitecho-obs-record-v1" (:schema idb-rec))
+               (= "bitecho.org/observability" (:subnet paths))
+               (= "telemetry/ns1/digest.edn" (:digest-path paths))
+               (= "telemetry/ns1/crash-context.edn" (:crash-context-path paths))))
       (is (= "telemetry/index.edn" (:index-path paths))))))
 
 (deftest s-d38-3-restart-accountability-and-six-nines-sla-test
@@ -4133,19 +4132,19 @@
                    :downtime-events [{:cause :planned-deploy :duration-ms 4000}
                                      {:cause :sigkill :duration-ms 12000}]})
           sla (obs/compute-six-nines-sla [digest] {:window-ms 86400000})]
-      (is (<= (count crash-ctx) 64))
-      (is (<= (obs/estimate-record-bytes crash-ctx) 32768))
-      (is (= :respawn (:event sup-ev)))
-      (is (= 137 (:exit-code sup-ev)))
-      (is (= 49980 (:head-epoch digest)))
-      (is (= 34380 (:finalized-epoch digest)))
-      (is (<= (obs/estimate-record-bytes digest) 16384))
-      (is (not (str/includes? (pr-str digest) "198.51.100.42")))
-      (is (= 4000 (:deploy-downtime-ms sla)))
-      (is (= 12000 (:service-downtime-ms sla)))
-      (is (= 49980 (:head-epoch-max sla)))
-      (is (= 34380 (:finalized-epoch-max sla)))
-      (is (false? (:six-nines-met? sla))))))
+      (is (and (and (<= (count crash-ctx) 64)
+                    (<= (obs/estimate-record-bytes crash-ctx) 32768)
+                    (= :respawn (:event sup-ev))
+                    (= 137 (:exit-code sup-ev))
+                    (= 49980 (:head-epoch digest))
+                    (= 34380 (:finalized-epoch digest))
+                    (<= (obs/estimate-record-bytes digest) 16384))
+               (not (str/includes? (pr-str digest) "198.51.100.42"))
+               (and (= 4000 (:deploy-downtime-ms sla))
+                    (= 12000 (:service-downtime-ms sla))
+                    (= 49980 (:head-epoch-max sla))
+                    (= 34380 (:finalized-epoch-max sla)))
+               (false? (:six-nines-met? sla)))))))
 
 (deftest s-d38-4-ddos-defense-drill-test
   (testing "S-D38-4 (P-OBS-6): Unauthenticated flood triggers throttle -> drop -> ban; authenticated peers unaffected; detail sampling capped while counters stay exact"
@@ -4193,11 +4192,11 @@
                           :route "/relay/v1/poll"
                           :now-ms 70000})
           counters (defense/defense-digest-counters state2)]
-      (is (some #{:throttle} actions))
-      (is (some #{:drop} actions))
-      (is (some #{:ban} actions))
-      (is (= :allow (:action dec-val)))
-      (is (= :allow (:action dec-exp)))
+      (is (and (some #{:throttle} actions)
+               (some #{:drop} actions)
+               (some #{:ban} actions)
+               (= :allow (:action dec-val))
+               (= :allow (:action dec-exp))))
       ;; Exact counters match all 20 attack requests + 1 exempt validator request
       (is (= 20 (+ (:allowed counters) (:throttled counters) (:dropped counters) (:banned counters))))
       (is (= 1 (:exempt-allowed counters)))
@@ -4222,15 +4221,15 @@
                                            (:privkey-bytes id-a))
           env (first (hub-common/fx-envelopes res))
           resp (hub-common/fx-reply res)]
-      (is (not (true? (get-in restarted [:sessions "sess-old" :p2p :connected?]))))
-      (is (not (true? (get-in restarted [:sessions "sess-old" :p2p-meta :connected?]))))
-      (is (true? (get resp "ok")))
+      (is (and (not (true? (get-in restarted [:sessions "sess-old" :p2p :connected?])))
+               (not (true? (get-in restarted [:sessions "sess-old" :p2p-meta :connected?])))
+               (true? (get resp "ok"))))
       ;; CRITICAL F-BCAST-1 assertion: broadcast MUST NOT set :p2p-direct? true
-      (is (not (true? (:p2p-direct? env))))
-      (is (true? (:mesh-broadcast? env)))
-      (is (false? (get resp "p2p")))
-      (is (false? (get resp "mesh_submitted")))
-      (is (= "pending" (get-in resp ["fanout" "route"])))
+      (is (and (not (true? (:p2p-direct? env)))
+               (true? (:mesh-broadcast? env))
+               (false? (get resp "p2p"))
+               (false? (get resp "mesh_submitted"))
+               (= "pending" (get-in resp ["fanout" "route"]))))
       (is (false? (get-in resp ["fanout" "p2p_direct"]))))))
 
 (deftest s-d38-6-publish-then-fetch-replica-consistency-test
@@ -4280,15 +4279,15 @@
                                                  "path" "notes/round.edn"
                                                  "replicas" ["ns1" "ns2" "ns3"]}
                                                 (:privkey-bytes id-get))]
-      (is (false? (hub-common/fx-reply fail-pub "ok")))
-      (is (= "artifact-replica-quorum-unmet" (hub-common/fx-reply fail-pub "error")))
-      (is (true? (hub-common/fx-reply ok-pub "ok")))
-      (is (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply ok-pub "replicas")))
-      (is (true? (hub-common/fx-reply ok-get "ok")))
-      (is (= "ns2" (hub-common/fx-reply ok-get "served_by_replica")))
-      (is (false? (hub-common/fx-reply miss-get "ok")))
-      (is (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply miss-get "missing_replicas")))
-      (is (= "artifact-missing-on-replicas" (get-in (hub-common/fx-reply miss-get) ["diagnose" "reason"])))
+      (is (and (false? (hub-common/fx-reply fail-pub "ok"))
+               (= "artifact-replica-quorum-unmet" (hub-common/fx-reply fail-pub "error"))
+               (true? (hub-common/fx-reply ok-pub "ok"))
+               (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply ok-pub "replicas"))
+               (true? (hub-common/fx-reply ok-get "ok"))
+               (= "ns2" (hub-common/fx-reply ok-get "served_by_replica"))
+               (false? (hub-common/fx-reply miss-get "ok"))
+               (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply miss-get "missing_replicas"))
+               (= "artifact-missing-on-replicas" (get-in (hub-common/fx-reply miss-get) ["diagnose" "reason"]))))
       (is (pos? (long (get-in miss-get [:state :diagnostics :artifact-missing-on-replicas] 0)))))))
 
 (deftest s-d38-7-attest-fail-closed-test
@@ -4301,12 +4300,12 @@
           v-res (host/validate-attestation-manifest valid)
           m-missing (host/validate-attestation-manifest {:arch "amd64"})
           m-empty-app (host/validate-attestation-manifest (assoc-in valid [:layers :app-subtree] []))]
-      (is (true? (:ok? v-res)))
-      (is (= (:system-merkle-root valid) (:system-merkle-root (host/compute-system-merkle-root valid))))
-      (is (false? (:ok? m-missing)))
-      (is (= "invalid-manifest-missing-layers" (:error m-missing)))
-      (is (false? (:ok? m-empty-app)))
-      (is (= "invalid-manifest-missing-layers" (:error m-empty-app))))))
+      (is (and (and (true? (:ok? v-res))
+                    (= (:system-merkle-root valid) (:system-merkle-root (host/compute-system-merkle-root valid)))
+                    (false? (:ok? m-missing)))
+               (= "invalid-manifest-missing-layers" (:error m-missing))
+               (false? (:ok? m-empty-app))
+               (= "invalid-manifest-missing-layers" (:error m-empty-app)))))))
 
 (deftest s-d38-9-light-node-pointer-autoupdate-drill-test
   (testing "S-D38-9 (P-UPD-1): Verified pointer self-update, CID mismatch refusal, health-check rollback, --pin-version opt-out, proxy propagation, and telemetry transitions"
@@ -4347,23 +4346,23 @@
       (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:action %)) effs1)))))
       ;; Happy path transitions
       (is (= "0.23.16" (:current-version st3)))
-      (is (= v16-cid (:current-cid st3)))
-      (is (some #(= :stage-bundle (:op %)) effs2))
-      (is (some #(= :obs-record (:kind %)) effs1))
-      (is (some #(= :obs-record (:kind %)) effs2))
-      (is (some #(= :obs-record (:kind %)) effs3))
+      (is (and (= v16-cid (:current-cid st3))
+               (some #(= :stage-bundle (:op %)) effs2)
+               (some #(= :obs-record (:kind %)) effs1)
+               (some #(= :obs-record (:kind %)) effs2)
+               (some #(= :obs-record (:kind %)) effs3)))
       ;; CID mismatch refused
       (is (= "0.23.15" (:current-version st-bad)))
       (is (some #(= :light-update-hash-mismatch (:reason %)) effs-bad))
       ;; Rollback restores v15
-      (is (= :watching (:phase st-rb)))
-      (is (= "0.23.15" (:current-version st-rb)))
-      (is (= v15-cid (:current-cid st-rb)))
-      (is (some #(= :restore-lkg-light-bundle (:action %)) effs-rb))
+      (is (and (= :watching (:phase st-rb))
+               (= "0.23.15" (:current-version st-rb))
+               (= v15-cid (:current-cid st-rb))
+               (some #(= :restore-lkg-light-bundle (:action %)) effs-rb)))
       ;; Pinned node stays put
-      (is (= "0.23.15" (:current-version st-pin1)))
-      (is (= :watching (:phase st-pin1)))
-      (is (not (some #(= :fetch-bundle-blob (:action %)) effs-pin1)))
+      (is (and (= "0.23.15" (:current-version st-pin1))
+               (= :watching (:phase st-pin1))
+               (not (some #(= :fetch-bundle-blob (:action %)) effs-pin1))))
       (is (some #(= :obs-record (:kind %)) effs-pin1)))))
 
 (defn- make-streamlet-committee
@@ -4628,11 +4627,11 @@
                  :ttl 120}
                 true)
             resp (dns/resolve-query cfg st {:id 1 :questions [{:qname "app.devnet.bitecho.org" :qtype :A :qclass :IN}]} 1000)]
-        (is (= :noerror (:rcode resp)))
-        (is (= #{"ns1.devnet.bitecho.org" "ns2.devnet.bitecho.org"}
-               (set (map :rdata (:authority resp)))))
-        (is (= #{"198.51.100.1" "198.51.100.2"}
-               (set (map :rdata (:additional resp)))))))
+        (is (and (= :noerror (:rcode resp))
+                 (= #{"ns1.devnet.bitecho.org" "ns2.devnet.bitecho.org"}
+                    (set (map :rdata (:authority resp))))
+                 (= #{"198.51.100.1" "198.51.100.2"}
+                    (set (map :rdata (:additional resp))))))))
     (testing "Unverifiable dns/NS/<zone> pointer fails closed with SERVFAIL + :unverifiable-dns-ns-pointer (NO static fallback)"
       (let [st (make-dns-state-with-ns-pointer
                 "devnet"
@@ -5123,26 +5122,26 @@
                        {:diagnostics {}}
                        "0.23.11"
                        {:version config/version})]
-      (is (= 88 (count (:public-hex norm-reg))))
-      (is (str/starts-with? (:public-hex norm-reg) "302a300506032b6570032100"))
-      (is (true? (:ok? rec-from-get)))
-      (is (= (:public-hex norm-reg) (:public-hex rec-from-get)))
-      (is (= (:address norm-reg) (:address rec-from-get)))
-      (is (some? (get-in rec-from-get [:node-state :keypair :private-key])))
-      (is (true? (:ok? rec-from-create)))
-      (is (= (:public-hex norm-reg) (:public-hex rec-from-create)))
-      (is (some? (get-in rec-from-create [:node-state :keypair :private-key])))
-      (is (true? (:ok? rec-from-assertion)))
-      (is (= (:public-hex norm-reg) (:public-hex rec-from-assertion)))
+      (is (and (= 88 (count (:public-hex norm-reg)))
+               (str/starts-with? (:public-hex norm-reg) "302a300506032b6570032100")
+               (and (true? (:ok? rec-from-get))
+                    (= (:public-hex norm-reg) (:public-hex rec-from-get))
+                    (= (:address norm-reg) (:address rec-from-get))
+                    (some? (get-in rec-from-get [:node-state :keypair :private-key]))
+                    (true? (:ok? rec-from-create))
+                    (= (:public-hex norm-reg) (:public-hex rec-from-create))
+                    (some? (get-in rec-from-create [:node-state :keypair :private-key]))
+                    (true? (:ok? rec-from-assertion))
+                    (= (:public-hex norm-reg) (:public-hex rec-from-assertion)))))
       ;; Fresh bundle passes with 0 diagnostics
       (is (true? (:fresh? fresh-check)))
       (is (empty? (:effects fresh-check)))
       ;; Stale bundle emits counted :stale-browser-bundle diagnose (Rule 5)
-      (is (false? (:fresh? stale-check)))
-      (is (= 1 (get-in (:state stale-check) [:diagnostics :stale-browser-bundle])))
-      (is (some #(and (= :fx/diagnose (:fx/type %))
-                      (= :stale-browser-bundle (:reason %)))
-                (:effects stale-check))))))
+      (is (and (false? (:fresh? stale-check))
+               (= 1 (get-in (:state stale-check) [:diagnostics :stale-browser-bundle]))
+               (some #(and (= :fx/diagnose (:fx/type %))
+                           (= :stale-browser-bundle (:reason %)))
+                     (:effects stale-check)))))))
 
 (deftest scenario-s-d36-3-spend-dac-allowance-enforcement-and-fee-from-allowance-test
   (testing "S-D36-3 (P-FAUCET-2): Spend-DAC enforcement: overspend beyond cap rejected, spend after expiry rejected, revoked allowance rejected, non-holder signature rejected; burns and transfers both debit :spent; fee-from-allowance leaves no dust"
@@ -5244,22 +5243,22 @@
                    :epoch 121
                    :nonce "tx-rev"})
           res-rev (spend-dac/validate-and-apply-spend-dac-debit (assoc (:state rev-res) :epoch 121) tx-rev)]
-      (is (true? (spend-dac/verify-spend-dac-signature dac)))
-      (is (true? (:ok? res1)))
-      (is (true? (:ok? res2)))
-      (is (= 350200 (get-in st2 [:spend-dacs "dac-s3-1" :spent])))
-      (is (= 300000 (get-in st2 [:ledger recip-pk :balance])))
-      (is (= (- 25000000 350200) (get-in st2 [:ledger issuer-pk :balance])))
-      (is (= 0 (get-in st2 [:ledger holder-pk :balance])))
-      (is (false? (:ok? res-over)))
-      (is (= :allowance-cap-exceeded (:error res-over)))
-      (is (false? (:ok? res-wrong-sig)))
-      (is (= :invalid-holder-signature (:error res-wrong-sig)))
-      (is (false? (:ok? res-exp)))
-      (is (= :allowance-expired (:error res-exp)))
-      (is (true? (:ok? rev-res)))
-      (is (false? (:ok? res-rev)))
-      (is (= :allowance-revoked (:error res-rev))))))
+      (is (and (and (true? (spend-dac/verify-spend-dac-signature dac))
+                    (true? (:ok? res1))
+                    (true? (:ok? res2)))
+               (= 350200 (get-in st2 [:spend-dacs "dac-s3-1" :spent]))
+               (and (= 300000 (get-in st2 [:ledger recip-pk :balance]))
+                    (= (- 25000000 350200) (get-in st2 [:ledger issuer-pk :balance]))
+                    (= 0 (get-in st2 [:ledger holder-pk :balance]))
+                    (false? (:ok? res-over))
+                    (= :allowance-cap-exceeded (:error res-over))
+                    (false? (:ok? res-wrong-sig))
+                    (= :invalid-holder-signature (:error res-wrong-sig))
+                    (false? (:ok? res-exp))
+                    (= :allowance-expired (:error res-exp))
+                    (true? (:ok? rev-res))
+                    (false? (:ok? res-rev)))
+               (= :allowance-revoked (:error res-rev)))))))
 
 (deftest scenario-s-d36-4-faucet-claim-pow-attestation-dedup-and-audit-test
   (testing "S-D36-4 (P-FAUCET-1): Attested claim issues an allowance; duplicate credential-id claim denied; bogus attestation denied pre-parse by PoW/challenge gate; every decision appears in published audit artifacts"
@@ -5305,15 +5304,15 @@
                                :pow-nonce "000-bad-pow")
           res-bad-pow (faucet/process-faucet-claim (:state res-dup) claim-bad-pow)
           st-final (:state res-bad-pow)]
-      (is (true? (:ok? res1)))
-      (is (= 1000000 (get-in res1 [:spend-dac :cap])))
-      (is (= (+ 200 241920) (get-in res1 [:spend-dac :expiry-epoch])))
-      (is (contains? (:claimed-keys st-final) ["2fc0579f-8113-47ea-b116-bb5a8db9202a" "yk5-cred-001"]))
-      (is (false? (:ok? res-dup)))
-      (is (= :duplicate-hardware-credential (:error res-dup)))
-      (is (false? (:ok? res-bad-pow)))
-      (is (= :pow-or-challenge-failed (:error res-bad-pow)))
-      (is (true? (:rejected-pre-parse? res-bad-pow)))
+      (is (and (and (true? (:ok? res1))
+                    (= 1000000 (get-in res1 [:spend-dac :cap]))
+                    (= (+ 200 241920) (get-in res1 [:spend-dac :expiry-epoch])))
+               (contains? (:claimed-keys st-final) ["2fc0579f-8113-47ea-b116-bb5a8db9202a" "yk5-cred-001"])
+               (and (false? (:ok? res-dup))
+                    (= :duplicate-hardware-credential (:error res-dup))
+                    (false? (:ok? res-bad-pow))
+                    (= :pow-or-challenge-failed (:error res-bad-pow))
+                    (true? (:rejected-pre-parse? res-bad-pow)))))
       ;; Every decision (1 grant + 2 denials = 3) appears in published signed audit trail
       (is (= 3 (count (:audit-trail st-final))))
       (is (every? #(faucet/verify-faucet-audit-artifact % faucet-pk) (:audit-trail st-final))))))
@@ -5375,13 +5374,13 @@
               {:spend-dac-id dac-id :holder holder-pk :recipient recip-pk
                :op :transfer :amount 100000 :burn-fee 100 :epoch 313 :nonce "s4"})
           a1-over (spend-dac/validate-and-apply-spend-dac-debit (:state a1-ok) s4)]
-      (is (true? (:ok? mig)))
-      (is (= 400200 (get-in sm-st1 [:spend-dacs dac-id :spent])))
-      (is (= 599800 (:remaining-cap mig)))
-      (is (true? (:ok? a1-ok)))
-      (is (= 900300 (get-in (:state a1-ok) [:spend-dacs dac-id :spent])))
-      (is (= 750000 (get-in (:state a1-ok) [:ledger recip-pk :balance])))
-      (is (false? (:ok? a1-over)))
+      (is (and (true? (:ok? mig))
+               (= 400200 (get-in sm-st1 [:spend-dacs dac-id :spent]))
+               (= 599800 (:remaining-cap mig))
+               (true? (:ok? a1-ok))
+               (= 900300 (get-in (:state a1-ok) [:spend-dacs dac-id :spent]))
+               (= 750000 (get-in (:state a1-ok) [:ledger recip-pk :balance]))
+               (false? (:ok? a1-over))))
       (is (= :allowance-cap-exceeded (:error a1-over))))))
 
 ;; Graduated from test/bitecho/d35_bip009_cluster_deployment_test.clj (Wave 9B)
@@ -5712,22 +5711,22 @@
                       audit-trail
                       {:window-seconds 2592000
                        :target-availability 0.999999})]
-      (is (true? (:ok? sim-res)))
-      (is (true? (:completed? sim-res)))
-      (is (= 0 (:finalization-stall-epochs sim-res)))
-      (is (= 1.0 (:delivery-ratio sim-res)))
-      (is (= 0 (:deploy-attributable-downtime-seconds sla-report)))
-      (is (>= (:rolling-30d-availability sla-report) 0.999999))
-      (is (true? (:meets-six-nines-target? sla-report)))
-      (is (pos? (get-in sla-report [:velocity :total-ratified-to-live-ms])))
+      (is (and (true? (:ok? sim-res))
+               (true? (:completed? sim-res))
+               (= 0 (:finalization-stall-epochs sim-res))
+               (= 1.0 (:delivery-ratio sim-res))
+               (= 0 (:deploy-attributable-downtime-seconds sla-report))
+               (>= (:rolling-30d-availability sla-report) 0.999999)
+               (true? (:meets-six-nines-target? sla-report))
+               (pos? (get-in sla-report [:velocity :total-ratified-to-live-ms]))))
       ;; Reconstruct history mid-rollout (canary active, rest on old code) and post-rollout
       (let [mid-history (deploy/reconstruct-cluster-history-from-audit-trail audit-trail 104)
             end-history (deploy/reconstruct-cluster-history-from-audit-trail audit-trail 130)]
-        (is (true? (:chain-valid? mid-history)))
-        (is (= 1 (count (filter #(= (:target-code-cid plan) (:active-code-cid %))
-                                (vals (:nodes-at-epoch mid-history))))))
-        (is (= 6 (count (filter #(= (:target-code-cid plan) (:active-code-cid %))
-                                (vals (:nodes-at-epoch end-history))))))))))
+        (is (and (true? (:chain-valid? mid-history))
+                 (= 1 (count (filter #(= (:target-code-cid plan) (:active-code-cid %))
+                                     (vals (:nodes-at-epoch mid-history)))))
+                 (= 6 (count (filter #(= (:target-code-cid plan) (:active-code-cid %))
+                                     (vals (:nodes-at-epoch end-history)))))))))))
 
 (deftest scenario-s-d35-2-canary-gate-failure-auto-rollback-and-seed-capture-test
   (testing "S-D35-2 (P-DEPLOY-3, P-DEPLOY-4): Canary fault triggers automatic mechanical rollback without human intervention and captures replayable regression scenario"
@@ -5750,13 +5749,13 @@
                     :fault-schedule {:fault-type :byzantine-wrong-code-hash
                                      :stage :canary}})
           reg-eff (first (filter #(= :regression-seed-capture (:kind %)) (:effects sim-res)))]
-      (is (true? (:halted? sim-res)))
-      (is (true? (:rolled-back? sim-res)))
-      (is (true? (:quorum-preserved? sim-res)))
-      (is (= 1.0 (:delivery-ratio sim-res)))
-      (is (= old-code (:final-cluster-code-cid sim-res)))
-      (is (some? reg-eff))
-      (is (= 20261119 (:seed reg-eff)))
+      (is (and (true? (:halted? sim-res))
+               (true? (:rolled-back? sim-res))
+               (true? (:quorum-preserved? sim-res))
+               (= 1.0 (:delivery-ratio sim-res))
+               (= old-code (:final-cluster-code-cid sim-res))
+               (some? reg-eff)
+               (= 20261119 (:seed reg-eff))))
       ;; Replay with the captured regression seed produces the exact same rollback verdict deterministically
       (let [replay-res (deploy/simulate-rollout-plan
                         cluster-spec
@@ -5795,11 +5794,11 @@
                       (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
                       [{:id :validator-udp :available? true :send-ok? false}
                        {:id :https-relay :available? true :send-ok? false}])]
-      (is (true? (:delivered? route-ok)))
-      (is (= [:https-relay] (:succeeded-transports route-ok)))
-      (is (= "open" (get-in (:state lumen-rx) [:sessions sid :state])))
-      (is (false? (:delivered? route-fail)))
-      (is (= 1 (get-in (:state route-fail) [:diagnostics :control-plane-transports-exhausted])))
+      (is (and (true? (:delivered? route-ok))
+               (= [:https-relay] (:succeeded-transports route-ok))
+               (= "open" (get-in (:state lumen-rx) [:sessions sid :state]))
+               (false? (:delivered? route-fail))
+               (= 1 (get-in (:state route-fail) [:diagnostics :control-plane-transports-exhausted]))))
       (is (some #(= :control-plane-transports-exhausted (:reason %)) (:effects route-fail))))))
 
 (defn- sync-query-state [node]

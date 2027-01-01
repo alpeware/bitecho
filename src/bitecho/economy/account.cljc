@@ -7,6 +7,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defrecord ^{:doc "Account ledger state record holding balance, seq, and transaction dependency hashes."} AccountState [balance seq deps])
@@ -75,8 +76,7 @@
                   (let [sig-col (:signature transfer)]
                     (basalt/bytes->hex (if (fressian/bytes? sig-col)
                                          sig-col
-                                         #?(:clj (byte-array (map byte sig-col))
-                                            :cljs (js/Uint8Array. (clj->js sig-col)))))))
+                                         (platform/bytes-from sig-col)))))
         safe-transfer (assoc (fressian/strip-untrusted-crypto-tags (reduce-kv assoc {} transfer)) :signature sig-hex)]
     (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical safe-transfer)))))
 
@@ -87,58 +87,54 @@
   ([current-state transfer]
    (validate-transfer current-state transfer nil))
   ([current-state transfer opts]
-   (try
-     (let [expected-uri (when (map? opts) (:network-uri opts))
-           strict-uri? (or (boolean (when (map? opts) (:strict-network-uri? opts)))
-                           (= "mainnet.bitecho.org" expected-uri))
-           tx-uri (or (:network-uri transfer) (get transfer "network-uri") (get transfer "network_uri"))
-           valid-network-uri? (cond
-                                (and strict-uri? (or (nil? tx-uri) (str/blank? (str tx-uri))))
-                                false
+   (platform/safe-try #(let [expected-uri (when (map? opts) (:network-uri opts))
+                             strict-uri? (or (boolean (when (map? opts) (:strict-network-uri? opts)))
+                                             (= "mainnet.bitecho.org" expected-uri))
+                             tx-uri (or (:network-uri transfer) (get transfer "network-uri") (get transfer "network_uri"))
+                             valid-network-uri? (cond
+                                                  (and strict-uri? (or (nil? tx-uri) (str/blank? (str tx-uri))))
+                                                  false
 
-                                (and (string? expected-uri) (not (str/blank? expected-uri))
-                                     (string? tx-uri) (not (str/blank? tx-uri)))
-                                (= (str/trim expected-uri) (str/trim tx-uri))
+                                                  (and (string? expected-uri) (not (str/blank? expected-uri))
+                                                       (string? tx-uri) (not (str/blank? tx-uri)))
+                                                  (= (str/trim expected-uri) (str/trim tx-uri))
 
-                                :else true)
-           sender (:sender transfer)
-           rot-reg (:rotation-registry opts)
-           not-retired? (if rot-reg
-                          (true? (:ok? (principal/check-dual-identity-write rot-reg sender)))
-                          true)
-           valid-seq? (= (:seq transfer) (inc (:seq current-state)))
-           valid-deps? (= (:deps transfer) (:deps current-state))
-           valid-balance? (>= (:balance current-state) (:amount transfer))
+                                                  :else true)
+                             sender (:sender transfer)
+                             rot-reg (:rotation-registry opts)
+                             not-retired? (if rot-reg
+                                            (true? (:ok? (principal/check-dual-identity-write rot-reg sender)))
+                                            true)
+                             valid-seq? (= (:seq transfer) (inc (:seq current-state)))
+                             valid-deps? (= (:deps transfer) (:deps current-state))
+                             valid-balance? (>= (:balance current-state) (:amount transfer))
 
-           principal-proof (:principal-proof transfer)
-           valid-signature?
-           (if principal-proof
-             (let [unsigned-tx (reduce-kv assoc (sorted-map)
-                                          (fressian/strip-untrusted-crypto-tags
-                                           (dissoc (reduce-kv assoc {} transfer) :signature :principal-proof)))
-                   tx-bytes (fressian/encode-canonical unsigned-tx)
-                   dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-                   ver (principal/verify-principal-proof sender tx-bytes principal-proof dsa-prov
-                                                         {:context :tx
-                                                          :allow-v0? (boolean (:allow-v0? opts))})]
-               (true? (:ok? ver)))
+                             principal-proof (:principal-proof transfer)
+                             valid-signature?
+                             (if principal-proof
+                               (let [unsigned-tx (reduce-kv assoc (sorted-map)
+                                                            (fressian/strip-untrusted-crypto-tags
+                                                             (dissoc (reduce-kv assoc {} transfer) :signature :principal-proof)))
+                                     tx-bytes (fressian/encode-canonical unsigned-tx)
+                                     dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                                     ver (principal/verify-principal-proof sender tx-bytes principal-proof dsa-prov
+                                                                           {:context :tx
+                                                                            :allow-v0? (boolean (:allow-v0? opts))})]
+                                 (true? (:ok? ver)))
              ;; Wave 1D H1 / L4: fail closed on legacy :signature branch when :allow-v0? is false.
              ;; `apply-transfer` delegates all authorization to `validate-transfer`, so this gate
              ;; also protects every ledger mutation path under `:require-pqc-identity?`.
-             (if (= false (:allow-v0? opts))
-               false
-               (let [unsigned-transfer (reduce-kv assoc (sorted-map)
-                                                  (fressian/strip-untrusted-crypto-tags
-                                                   (dissoc (reduce-kv assoc {} transfer) :signature)))
-                     sig-bytes (if (coll? (:signature transfer))
-                                 #?(:clj (byte-array (map byte (:signature transfer)))
-                                    :cljs (js/Uint8Array. (clj->js (:signature transfer))))
-                                 (:signature transfer))]
-                 (:ok? (principal/verify sender unsigned-transfer sig-bytes)))))]
+                               (if (= false (:allow-v0? opts))
+                                 false
+                                 (let [unsigned-transfer (reduce-kv assoc (sorted-map)
+                                                                    (fressian/strip-untrusted-crypto-tags
+                                                                     (dissoc (reduce-kv assoc {} transfer) :signature)))
+                                       sig-bytes (if (coll? (:signature transfer))
+                                                   (platform/bytes-from (:signature transfer))
+                                                   (:signature transfer))]
+                                   (:ok? (principal/verify sender unsigned-transfer sig-bytes)))))]
 
-       (and valid-network-uri? not-retired? valid-seq? valid-deps? valid-balance? (boolean valid-signature?)))
-     (catch #?(:clj Exception :cljs :default) _
-       false))))
+                         (and valid-network-uri? not-retired? valid-seq? valid-deps? valid-balance? (boolean valid-signature?))) false)))
 
 (defn apply-transfer
   "Applies a transfer to the given ledger (a map of pubkeys to AccountState).

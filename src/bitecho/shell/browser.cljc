@@ -15,7 +15,6 @@
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record :as core-record]
@@ -31,9 +30,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
@@ -44,6 +41,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -1460,7 +1458,7 @@
                        (map? (:governance state)) (update :governance dissoc :blobs))
                      {})
          clean-state (sanitize-state-for-persistence core-only)
-         encoded-bytes (try (fressian/encode-wire clean-state) (catch #?(:clj Exception :cljs :default) _ nil))
+         encoded-bytes (platform/safe-try #(fressian/encode-wire clean-state))
          mem-put! (fn [_]
                     (swap! *in-memory-idb-store* assoc "light-node-state" encoded-bytes)
                     (when cb (cb nil {:ok? true :in-memory? true})))]
@@ -2195,8 +2193,7 @@
   [v]
   (when (schema/non-blank-str? v)
     (when-let [parts (seq (str/split (first (str/split (str/replace (str/trim v) #"^v" "") #"[-+]")) #"\."))]
-      (mapv #(try #?(:clj (Long/parseLong %) :cljs (js/parseInt % 10))
-                  (catch #?(:clj Exception :cljs :default) _ 0))
+      (mapv #(platform/safe-try (fn [] #?(:clj (Long/parseLong %) :cljs (js/parseInt % 10))) 0)
             parts))))
 
 (defn check-browser-bundle-freshness
@@ -2502,30 +2499,6 @@
                    {:cause cause-str
                     :target_peer_id (when (some? target) (str target))})))
       diags)))
-
-(defn format-statusz-result
-  "Pure Sans-IO formatter for `query-statusz!` results across wire, explicit HTTP,
-   and HTTP-fallback outcomes:
-   - Preserves `:ok` if already present in `payload`, defaulting to `true`.
-   - Always sets `:transport` (`\"wire\"` or `\"http\"`) and `:fallback` (`true`/`false`).
-   - When `diag` is non-nil (HTTP fallback on either `:target-peer-not-open` or `:wire-rpc-failed`),
-     attaches `:fallback_cause` (canonical string) and `:target_peer_id` (when known)."
-  [payload transport diag]
-  (let [base (if (map? payload) payload {})
-        ok-val (if (contains? base :ok) (boolean (:ok base)) true)
-        tr-str (if (keyword? transport) (name transport) (str transport))]
-    (if (map? diag)
-      (cond-> (assoc base
-                     :ok ok-val
-                     :transport tr-str
-                     :fallback true
-                     :fallback_cause (normalize-statusz-cause (:cause diag)))
-        (some? (:target-peer-id diag))
-        (assoc :target_peer_id (str (:target-peer-id diag))))
-      (assoc base
-             :ok ok-val
-             :transport tr-str
-             :fallback false))))
 
 (defn build-chain-state-rpc-req
   "Constructs a canonical `:rpc-req` frame for `:chain-state`."
@@ -3024,8 +2997,7 @@
                      "Invalid echp1 principal_id cannot bind :live-mldsa65; verify keystore principal_id or re-run rotatePrincipal.")
                (let [norm-exp (:principal-id v1-chk)
                      pk (when (map? live-mldsa65) (schema/kget live-mldsa65 :mldsa65-pk-hex :public-key))
-                     try-pid #(when %2 (try (let [r (principal/derive-principal-id %1 %2)] (when (:ok? r) (:principal-id r)))
-                                            (catch #?(:clj Throwable :cljs :default) _ nil)))
+                     try-pid #(when %2 (platform/safe-try (fn [] (let [r (principal/derive-principal-id %1 %2)] (when (:ok? r) (:principal-id r))))))
                      dsa-pid (try-pid :mldsa65 pk)
                      hyb-pid (when (and pk ed25519-pk) (try-pid :hybrid-ed25519-mldsa65 {:ed25519-pk ed25519-pk :mldsa65-pk pk}))]
                  (if (and dsa-pid (or (= norm-exp dsa-pid) (= norm-exp hyb-pid)))
@@ -3199,8 +3171,7 @@
                       (str/lower-case (basalt/bytes->hex pk))))
           chk (verify-live-mldsa65-principal-binding exp-pid live ed-pk)
           pk-bytes (or (schema/kget live :mldsa65-pubkey-bytes :public-key) (when-let [hex (:mldsa65-pk-hex live)]
-                                                                              (try (basalt/hex->bytes hex)
-                                                                                   (catch #?(:clj Throwable :cljs :default) _ nil))))
+                                                                              (platform/safe-try #(basalt/hex->bytes hex))))
           sk-bytes (schema/kget live :mldsa65-privkey-bytes :private-key)]
       (when (and (:ok? chk) pk-bytes sk-bytes)
         (cond-> {:signer-alg :mldsa65
@@ -3469,19 +3440,6 @@
   {:sub-id (or (schema/kget opts :subnet-id :subnet_id :subnetId) "bitecho.org/infra")
    :relay-base (browser-artifact-base-url (or (schema/kget opts :relay-url :relay_url :relayUrl) (:relay-url node)))})
 
-(defn format-statusz-node-entry
-  "Normalizes a raw CLJ/JS `query-statusz!` response map into a canonical CLI statusz entry."
-  [peer rj]
-  (let [ok? (true? (get rj "ok"))
-        cause (get rj "fallback_cause")]
-    (cond-> {:ok ok?
-             :peer peer
-             :transport (get rj "transport")
-             :fallback (boolean (get rj "fallback"))}
-      (some? cause) (assoc :fallback_cause cause)
-      ok? (assoc :statusz rj)
-      (not ok?) (assoc :error (or (get rj "error") "statusz-failed")))))
-
 (defn effective-dev-subnet
   "Returns non-blank `subnet-id` or defaults to `bitecho.org/dev`."
   [subnet-id]
@@ -3501,47 +3459,6 @@
                :pointer/target cid
                :pointer/proof {:proof/type :self}
                :pointer/sig (schema/kget matched "sig" :sig)}}))
-
-(defn storage-rpc-error->http-status
-  "Wave 42 D1a (`Lumen 715 L1`): Canonical fail-closed HTTP status mapper for Storage RPC errors:
-   preserves explicit `:status`, defaults `429` for `:rate-limited`, `401` for
-   `:storage-rpc-async-sign-failed`, and `402` otherwise."
-  [rpc-res]
-  (let [eff-rpc-err (schema/kget rpc-res :rpc-error :error)]
-    (or (:status rpc-res)
-        (case eff-rpc-err
-          :rate-limited 429
-          :storage-rpc-async-sign-failed 401
-          402))))
-
-(defn format-backup-restore-payment-error
-  "Builds canonical fail-closed wire payload for a `402`/rate-limit/async-sign-refused backup restore RPC."
-  [rpc-res]
-  (let [eff-rpc-err (schema/kget rpc-res :rpc-error :error)
-        st-code (storage-rpc-error->http-status rpc-res)]
-    {:status st-code
-     :error-name (when eff-rpc-err (name eff-rpc-err))
-     :wire (cond-> {"ok" false "error" "backup-blob-fetch-failed" "status" st-code}
-             eff-rpc-err (assoc "rpc_error" (name eff-rpc-err)))}))
-
-(defn format-backup-put-success
-  "Builds canonical wire payload for a succeeded backup put."
-  [next-seq packed transport]
-  (cond-> {"ok" true
-           "seq" next-seq
-           "cid" (:cid packed)
-           "path" (:path packed)}
-    transport (assoc "transport" (name transport))))
-
-(defn format-backup-restore-success
-  "Builds canonical wire payload for a succeeded backup restore."
-  [unpacked merged]
-  {"ok" true
-   "restored" true
-   "seq" (:seq unpacked)
-   "cid" (:cid unpacked)
-   "path" (:path unpacked)
-   "summary" (:summary merged)})
 
 (defn build-legacy-backup-pointer-body
   "Builds canonical wire map for legacy HTTP `POST /artifact/v1/pointer` backup fallback."
@@ -3615,28 +3532,6 @@
       (seq live-matches) nil
       :else cached)))
 
-(defn format-app-grant-modal-body
-  "Pure modal permission prompt text formatter (extracted from `browser_main.cljs`)."
-  [{:keys [app-origin cid authority scope tool cmd op peer paid-summary]}]
-  (let [paid? (= :paid-mutation scope)]
-    (str "App Origin: " app-origin "\n"
-         "Author: " authority "\n"
-         "Verified CID: " cid "\n"
-         "Scope: " (name scope) "\n"
-         "Tool: " tool (when-not (str/blank? (str cmd)) (str " / " cmd))
-         (when-not (str/blank? (str op)) (str " (" op ")"))
-         (when-not (str/blank? (str peer)) (str "\nTarget Peer: " peer))
-         (when (and paid? (map? paid-summary))
-           (str "\nService ID: " (or (:service-id paid-summary) "unknown")
-                "\nOp: " (or (:op paid-summary) op)
-                "\nMax Price (ECH): " (or (:max-price-ech paid-summary) "unspecified")
-                "\nSettlement Mode: " (or (:settlement-mode paid-summary) "unspecified")
-                "\nRecipient Principal: "
-                (or (:recipient-principal paid-summary)
-                    (if (= "burn" (str (:settlement-mode paid-summary)))
-                      "burn"
-                      "UNSPECIFIED (INVALID)")))))))
-
 (defn prepare-attributed-app-rpc
   "Pure request normalizer for attributed artifact-app BroadcastChannel RPCs."
   [raw-req safe-params tool-name cmd id-chk]
@@ -3681,8 +3576,7 @@
          eff-pk (or pubkey-hex
                     (:pubkey light-st)
                     (when-let [pk (get-in node [:keypair :public-key])]
-                      (try (str/lower-case (basalt/bytes->hex pk))
-                           (catch #?(:clj Throwable :cljs :default) _ nil))))
+                      (platform/safe-try #(str/lower-case (basalt/bytes->hex pk)))))
          live (when (map? node) (:live-mldsa65 node))
          chk (when (map? live)
                (verify-live-mldsa65-principal-binding ls-pid live eff-pk))
@@ -3691,8 +3585,7 @@
                     (or (when (schema/non-blank-str? (:principal-id chk)) (:principal-id chk))
                         (when (schema/non-blank-str? (:principal-id live)) (:principal-id live))
                         (when-let [pk (schema/kget live :mldsa65-pk-hex :public-key)]
-                          (let [d (try (principal/derive-principal-id :mldsa65 pk)
-                                       (catch #?(:clj Throwable :cljs :default) _ nil))]
+                          (let [d (platform/safe-try #(principal/derive-principal-id :mldsa65 pk))]
                             (when (:ok? d) (:principal-id d))))))
          eff-pid (or ls-pid live-pid)
          eff-alg (or ls-alg (when live-pid "mldsa65"))]
@@ -3882,19 +3775,6 @@
                         "broadcastInbox" (redact (or (:broadcast-inbox light-st) []))
                         "chatHistory" (or (:chat-history node) [])}]
     (status-core/project-browser-status canonical-with-diags browser-extras)))
-
-(defn format-http-fallback-error
-  "Vector 2028: Formats a non-OK raw HTTP artifact fallback error preserving any parsed JSON
-   `\"error\"` string alongside `\"http-<status>\"` instead of collapsing to bare `\"http-402\"`."
-  [status body-text]
-  (let [base (str "http-" status)
-        err-tok (when (schema/non-blank-str? body-text)
-                  (let [m (re-find #"\"error\"\s*:\s*\"([^\"\\]+)\"" body-text)]
-                    (when (and (vector? m) (schema/non-blank-str? (second m)))
-                      (str/trim (second m)))))]
-    (if err-tok
-      (str base ":" err-tok)
-      base)))
 
 ;; =============================================================================
 ;; G-D2: Pure Inbound Wire Projection, Keybox Planning, Chain-State/Statusz,
@@ -4180,29 +4060,6 @@
           {:ok? false :error (name (:error init-res)) :diagnostics []}
           {:ok? true :init-res init-res :diagnostics []})))))
 
-(defn format-chunked-artifact-emit-result
-  "Pure formatter mapping `:chunked-artifact-complete` or `:chunked-artifact-failed`
-   effects into their canonical browser result map."
-  [eff st pool assembled-bytes]
-  (case (:event eff)
-    :chunked-artifact-complete
-    {"ok" true
-     "manifestCid" (:manifest-cid st)
-     "totalSha256" (:total-sha256 st)
-     "totalBytes" (:total-bytes st)
-     "bytes" assembled-bytes
-     "diagnostics" (:diagnostics st)
-     "relayPoolDiagnostics" (:diagnostics pool)}
-
-    :chunked-artifact-failed
-    {"ok" false
-     "error" (name (or (:reason eff) :chunked-artifact-failed))
-     "manifestCid" (:manifest-cid st)
-     "diagnostics" (:diagnostics st)
-     "relayPoolDiagnostics" (:diagnostics pool)}
-
-    nil))
-
 (defn validate-backup-blob-sig
   "Pure validator for legacy browser backup blob-auth signature outcomes."
   [blob-sig]
@@ -4223,16 +4080,6 @@
     (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
             "X-Bitecho-Blob-Cid" (:blob/cid blob)}
            auth-hdrs)))
-
-(defn format-backup-put-payment-error
-  "Pure formatter for fail-closed browser backup PUT Storage-RPC payment/enforce errors."
-  [rpc-res status]
-  (let [stage (or (:stage rpc-res) :storage-rpc)
-        eff-rpc-err (schema/kget rpc-res :rpc-error :error)
-        err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})]
-    {:diag-detail {:stage stage :status status :error (when eff-rpc-err (name eff-rpc-err))}
-     :wire (cond-> (errors/canonical-error->wire err)
-             eff-rpc-err (assoc "rpc_error" (name eff-rpc-err)))}))
 
 (defn plan-backup-restore-request
   "Pure planner for `browser-backup-restore-v1` deciding between `:inline`,
@@ -4316,7 +4163,7 @@
         expected-cid (:cid plan)
         id-map (or (schema/kget opts-clj :storage-rpc-identity) (:identity node-snap))
         rpc-pk (or (schema/kget id-map :pubkey-hex :pubkey) (get-in node-snap [:light-state :pubkey]) (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
-                                                                                                        (try (fressian/bytes->hex pub-bytes) (catch #?(:clj Exception :cljs :default) _ nil))))
+                                                                                                        (platform/safe-try #(fressian/bytes->hex pub-bytes))))
         rpc-sk (or (:privkey-bytes id-map) (get-in node-snap [:keypair :private-key]))
         rpc-base (or (schema/kget opts-clj :relay-url "relayUrl" :base-url "baseUrl")
                      (:relay-url node-snap)
@@ -4372,29 +4219,6 @@
 
       :else {:action :noop})))
 
-(defn format-remote-artifact-fallback-response
-  "Pure formatter for verified remote artifact fallback responses (derives `signature_verified`
-   strictly from `data/verify-pointer`)."
-  [{:keys [target-cid resolved-sub resolved-path ptr-meta blen txt b64 raw-ct
-           res-cid chunked? manifest-cid total-sha256 transport]}]
-  (let [mt (hub-storage/infer-artifact-media-type resolved-path raw-ct)
-        sig-verified? (boolean (and (map? ptr-meta) (true? (:ok? (data/verify-pointer ptr-meta)))))
-        eff-cid (str/lower-case (str (or res-cid target-cid "")))]
-    {:sig-verified? sig-verified?
-     :eff-cid eff-cid
-     :response (cond-> {"ok" true "cid" (or res-cid target-cid) "subnet_id" resolved-sub
-                        "bytes_length" blen "media_type" mt
-                        "signature_verified" sig-verified? "remote" true}
-                 resolved-path (assoc "path" resolved-path)
-                 (some? txt) (assoc "text" txt)
-                 (some? b64) (assoc "bytes_base64" b64)
-                 (:pointer/authority ptr-meta) (assoc "authority" (:pointer/authority ptr-meta))
-                 (some? (:pointer/seq ptr-meta)) (assoc "seq" (:pointer/seq ptr-meta))
-                 (true? chunked?) (assoc "chunked" true)
-                 (some? manifest-cid) (assoc "manifest_cid" manifest-cid)
-                 (some? total-sha256) (assoc "total_sha256" total-sha256)
-                 (some? transport) (assoc "transport" transport))}))
-
 (defn classify-directory-post-response
   "Pure classifier for `POST /directory/v1/...` HTTP outcomes (`:commit` vs `:retry`)."
   [status body-text parsed]
@@ -4449,40 +4273,6 @@
       (and (string? raw-q) (> (count raw-q) tracker-dashboard/max-tracker-query-chars)) :invalid-query
       (schema/non-blank-str? raw-q) (try (read-edn-fn raw-q) (catch #?(:clj Exception :cljs :default) _ :invalid-query))
       :else nil)))
-
-(defn format-tracker-live-fold-response
-  "Pure fold + freshness response formatter for browser `tracker-live-fold`."
-  [entries {:keys [now-ms prev-seqs parsed-q]}]
-  (let [required-actors (set (keep (fn [[actor-str _]]
-                                     (let [kw (keyword actor-str)]
-                                       (when-not (tracker/optional-actor-tolerated? kw now-ms (some? (get prev-seqs kw)))
-                                         kw)))
-                                   tracker/canonical-actor-paths))
-        fold-res (tracker-dashboard/live-fold-pinned-actor-logs
-                  entries (cond-> {:now-ms now-ms :prev-seqs prev-seqs} (some? parsed-q) (assoc :query parsed-q)))
-        af (:actor-freshness fold-res)
-        next-seqs (tracker-dashboard/advance-actor-high-water-seqs prev-seqs af)
-        verified-cnt (count (filter :verified? (vals af)))
-        verified-req (count (filter (fn [[a f]] (and (contains? required-actors a) (:verified? f))) af))
-        freshness-out (into {}
-                            (map (fn [[a f]]
-                                   [(name a)
-                                    (cond-> {"seq" (:seq f) "cid" (:cid f)
-                                             "verified" (boolean (:verified? f)) "event_count" (:event-count f)}
-                                      (:optional? f) (assoc "optional" true)
-                                      (:missing? f) (assoc "missing" true)
-                                      (:error f) (assoc "error" (name (:error f))))]))
-                            af)]
-    {:next-seqs next-seqs
-     :changed? (not= next-seqs prev-seqs)
-     :response (cond-> {"ok" (boolean (:ok? fold-res))
-                        "partial" (< verified-req (count required-actors))
-                        "verified_actors" verified-cnt
-                        "actor_freshness" freshness-out
-                        "diagnostics_count" (count (:diagnostics fold-res))}
-                 (:snapshot fold-res) (assoc "text" (pr-str (:snapshot fold-res)))
-                 (:query-rows fold-res) (assoc "query_rows" (:query-rows fold-res))
-                 (:error fold-res) (assoc "error" (name (:error fold-res))))}))
 
 (defn- mk-boot-node
   [nid ip host pk fp ufrag pwd]

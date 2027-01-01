@@ -26,6 +26,7 @@
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -45,8 +46,7 @@
 
 (defn- math-ceil
   [n]
-  #?(:clj (long (Math/ceil (double n)))
-     :cljs (long (js/Math.ceil (double n)))))
+  (long (platform/ceil (double n))))
 
 ;; =============================================================================
 ;; 1. P-DEPLOY-5: Full Hash-Chained On-Network Audit Trail
@@ -124,21 +124,17 @@
                   (and (string? signer)
                        (str/starts-with? (schema/lower-trim signer) "echp1")
                        (map? (:principal-proof record)))
-                  (try
-                    (true? (:ok? (principal/verify-principal-proof
-                                  signer
-                                  (fressian/encode-canonical canon-vec)
-                                  (:principal-proof record)
-                                  (pqc/default-mldsa65-provider)
-                                  {:context :pointer :allow-v0? false})))
-                    (catch #?(:clj Exception :cljs :default) _ false))
+                  (platform/safe-try #(true? (:ok? (principal/verify-principal-proof
+                                                    signer
+                                                    (fressian/encode-canonical canon-vec)
+                                                    (:principal-proof record)
+                                                    (pqc/default-mldsa65-provider)
+                                                    {:context :pointer :allow-v0? false}))) false)
 
                   (and (string? signer)
                        (or (= 64 (count signer)) (= 88 (count signer)))
                        (re-matches #"^[0-9a-fA-F]+$" signer))
-                  (try
-                    (boolean (:ok? (principal/verify signer canon-vec sig)))
-                    (catch #?(:clj Exception :cljs :default) _ false))
+                  (platform/safe-try #(boolean (:ok? (principal/verify signer canon-vec sig))) false)
 
                   :else
                   false)]
@@ -560,15 +556,13 @@
         sig-ok? (boolean
                  (when (and norm-target norm-bip norm-auth
                             (string? pointer-sig) (not (str/blank? pointer-sig)))
-                   (try
-                     (boolean (:ok? (principal/verify
-                                     norm-auth
-                                     (canonical-code-pointer-signing-payload
-                                      {:target-cid norm-target
-                                       :ratified-bip-cid norm-bip
-                                       :authority-pubkey norm-auth})
-                                     pointer-sig)))
-                     (catch #?(:clj Exception :cljs :default) _ false))))]
+                   (platform/safe-try #(boolean (:ok? (principal/verify
+                                                       norm-auth
+                                                       (canonical-code-pointer-signing-payload
+                                                        {:target-cid norm-target
+                                                         :ratified-bip-cid norm-bip
+                                                         :authority-pubkey norm-auth})
+                                                       pointer-sig))) false)))]
     (if (and hash-ok? bip-ok? auth-ok? sig-ok?)
       (let [cur-ep (schema/long0 (:epoch state))
             staged {:target-cid norm-target
@@ -828,7 +822,7 @@
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
             st' (-> rollout-state
-                    (update :dropped (fnil inc 0))
+                    (update :dropped schema/inc0)
                     (fx/record-diag :stale-generation-callback))]
         [st' [diag]])
       (case (:type event)
@@ -1055,13 +1049,13 @@
                          st' (-> (:state a-ep)
                                  (assoc :epoch ep)
                                  (cond-> has-quorum?
-                                   (-> (update :finalized-blocks-count (fnil inc 0))
+                                   (-> (update :finalized-blocks-count schema/inc0)
                                        (assoc :consecutive-stall-epochs 0)
                                        (cond-> hetero?
-                                         (update :finalized-blocks-during-heterogeneous-window (fnil inc 0)))))
+                                         (update :finalized-blocks-during-heterogeneous-window schema/inc0))))
                                  (cond-> (not has-quorum?)
-                                   (-> (update :finalization-stall-epochs (fnil inc 0))
-                                       (update :consecutive-stall-epochs (fnil inc 0))))
+                                   (-> (update :finalization-stall-epochs schema/inc0)
+                                       (update :consecutive-stall-epochs schema/inc0)))
                                  (update :messages-broadcast (fnil + 0) 6)
                                  (update :messages-delivered (fnil + 0) (if has-quorum? 6 0)))]
                      [(assoc st' :max-consecutive-stall-epochs

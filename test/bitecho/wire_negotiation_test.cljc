@@ -84,9 +84,9 @@
           chunked-bytes-fixture (fressian/hex->bytes "d8024142d143")
           dec-str (fressian/decode-wire chunked-str-fixture)
           dec-bytes (fressian/decode-wire chunked-bytes-fixture)]
-      (is (= "ABC" dec-str))
-      (is (fressian/bytes? dec-bytes))
-      (is (= "414243" (basalt/bytes->hex dec-bytes))))
+      (is (and (= "ABC" dec-str)
+               (fressian/bytes? dec-bytes)
+               (= "414243" (basalt/bytes->hex dec-bytes)))))
     ;; 2. Full 66,000-byte JVM org.clojure/data.fressian wire-exact chunked fixtures:
     ;;    - String (66,000 'A's): e2 69 00 00 (STRING_CHUNK len=65536) + 65536*'A' + e3 51 d0 (STRING len=464) + 464*'A'
     ;;    - Bytes  (66,000 0x2a): d8 68 ff ff (BYTES_CHUNK  len=65535) + 65535*0x2a + d9 51 d1 (BYTES  len=465) + 465*0x2a
@@ -104,12 +104,12 @@
           dec-jvm-str (fressian/decode-wire jvm-str-fixture)
           dec-jvm-bytes (fressian/decode-wire jvm-bytes-fixture)]
       #?(:clj (do
-                (is (= (basalt/bytes->hex (fressian/encode-wire-uncompressed expected-str))
-                       (basalt/bytes->hex jvm-str-fixture)))
-                (is (= (basalt/bytes->hex (fressian/encode-wire-uncompressed (byte-array 66000 (byte 42))))
-                       (basalt/bytes->hex jvm-bytes-fixture)))
-                (is (fressian/btec-compressed-frame? (fressian/encode-wire expected-str)))
-                (is (= expected-str (fressian/decode-wire (fressian/encode-wire expected-str))))))
+                (is (and (= (basalt/bytes->hex (fressian/encode-wire-uncompressed expected-str))
+                            (basalt/bytes->hex jvm-str-fixture))
+                         (= (basalt/bytes->hex (fressian/encode-wire-uncompressed (byte-array 66000 (byte 42))))
+                            (basalt/bytes->hex jvm-bytes-fixture))
+                         (fressian/btec-compressed-frame? (fressian/encode-wire expected-str))
+                         (= expected-str (fressian/decode-wire (fressian/encode-wire expected-str)))))))
       (is (and (= 66000 (count dec-jvm-str))
                (= expected-str dec-jvm-str)
                (fressian/bytes? dec-jvm-bytes)))
@@ -148,9 +148,9 @@
           _ (is (> (fressian/count-bytes large-bytes) 65536))
           enc (fressian/encode-wire large-bytes)
           dec (fressian/decode-wire enc)]
-      (is (fressian/bytes? dec))
-      (is (= (fressian/count-bytes large-bytes) (fressian/count-bytes dec)))
-      (is (= (basalt/bytes->hex large-bytes) (basalt/bytes->hex dec))))))
+      (is (and (fressian/bytes? dec)
+               (= (fressian/count-bytes large-bytes) (fressian/count-bytes dec))
+               (= (basalt/bytes->hex large-bytes) (basalt/bytes->hex dec)))))))
 
 (deftest test-wire-codec-record-normalization
   (testing "records are normalized into standard persistent maps during wire encoding"
@@ -181,9 +181,9 @@
    (deftest test-legacy-nippy-wire-decoding-on-jvm
      (testing "JVM decode-wire and decode reject legacy Nippy-encoded payloads fail-closed"
        (let [nippy-bytes (byte-array [78 80 89 0 1 2 3 4])]
-         (is (fressian/nippy-payload? nippy-bytes))
-         (is (nil? (fressian/decode-wire nippy-bytes)))
-         (is (nil? (fressian/decode nippy-bytes)))))))
+         (is (and (fressian/nippy-payload? nippy-bytes)
+                  (nil? (fressian/decode-wire nippy-bytes))
+                  (nil? (fressian/decode nippy-bytes))))))))
 
 ;; =============================================================================
 ;; 2. Step 9B: Wire Format Versioning & Rolling Upgrade Rejection Tests
@@ -193,9 +193,9 @@
   (testing "check-wire-format-compatibility correctly classifies supported, unversioned, and reserved formats"
     ;; Unversioned legacy messages default to fressian-v1
     (let [unver (hub-pers/check-wire-format-compatibility {:some "msg"})]
-      (is (:ok? unver))
-      (is (= "fressian-v1" (:wire-format unver)))
-      (is (:legacy-unversioned? unver)))
+      (is (and (:ok? unver)
+               (= "fressian-v1" (:wire-format unver))
+               (:legacy-unversioned? unver))))
 
     ;; Supported formats (BIP-046 W1a: fressian-v1 only; legacy-nippy rejected fail-closed)
     (let [f-str (hub-pers/check-wire-format-compatibility {:wire-format "fressian-v1"})
@@ -238,9 +238,9 @@
                (= "transit-json" (get-in (:state res) [:wire-version-diagnostics :last-unsupported-format]))
                (= "unsupported-wire-format" (get-in (:state res) [:wire-version-diagnostics :last-error]))))
       (let [stdout-evt (first (hub-common/fx-stdout-events res))]
-        (is (= "wire-format-rejected" (get stdout-evt "event")))
-        (is (= "unsupported-wire-format" (get stdout-evt "error")))
-        (is (= "transit-json" (get stdout-evt "wire_format")))))))
+        (is (and (= "wire-format-rejected" (get stdout-evt "event"))
+                 (= "unsupported-wire-format" (get stdout-evt "error"))
+                 (= "transit-json" (get stdout-evt "wire_format"))))))))
 
 (deftest test-status-surfaces-wire-protocol-format
   (testing "exec-status exposes wire_format, supported_formats, and drop count under wire_protocol"
@@ -286,9 +286,9 @@
             ct (:ciphertext sealed)
             dec-4 (sealed/open-message key 1 ct aad)
             dec-5 (sealed/open-message key 1 ct aad "suite-v1-aes256gcm")]
-        (is (= "d3bffcebb31e1b4b7d56b3115a0d9acf436381dabe5f5cc9bfe3d118a2" (basalt/bytes->hex ct)))
-        (is (= "hello bitecho" (fressian/bytes->utf8 dec-4)))
-        (is (= "hello bitecho" (fressian/bytes->utf8 dec-5)))))))
+        (is (and (= "d3bffcebb31e1b4b7d56b3115a0d9acf436381dabe5f5cc9bfe3d118a2" (basalt/bytes->hex ct))
+                 (= "hello bitecho" (fressian/bytes->utf8 dec-4))
+                 (= "hello bitecho" (fressian/bytes->utf8 dec-5))))))))
 
 (deftest test-aes256gcm-tamper-resistance
   (testing "AES-256-GCM fails closed (returns nil) on any tampered ciphertext, wrong tag, or wrong AAD"
@@ -305,9 +305,9 @@
                         b)
           ;; Tamper 2: tamper AAD
           tampered-aad (fressian/utf8->bytes "aad-bound-tampered")]
-      (is (nil? (sealed/open-message key seq-num tampered-ct aad "suite-v1-aes256gcm")))
-      (is (nil? (sealed/open-message key seq-num ct tampered-aad "suite-v1-aes256gcm")))
-      (is (nil? (sealed/open-message key (inc seq-num) ct aad "suite-v1-aes256gcm"))))))
+      (is (and (nil? (sealed/open-message key seq-num tampered-ct aad "suite-v1-aes256gcm"))
+               (nil? (sealed/open-message key seq-num ct tampered-aad "suite-v1-aes256gcm"))
+               (nil? (sealed/open-message key (inc seq-num) ct aad "suite-v1-aes256gcm")))))))
 
 ;; =============================================================================
 ;; 4. Step 9C: Crypto-Suite Negotiation & Generative Property Tests
@@ -886,7 +886,7 @@
                          :quorum-size 2})
             _ (is (true? (:ok? quorum-res)))
             alice-synced (hub-sync/apply-verified-chain-state-snapshot (:state tf-res) (:snapshot quorum-res))]
-        (is (= 74500 (get-in alice-synced [:account :balance])))
-        (is (= 74500 (get-in alice-synced [:account :spendable])))
-        (is (= 1 (get-in alice-synced [:account :seq])))))))
+        (is (and (= 74500 (get-in alice-synced [:account :balance]))
+                 (= 74500 (get-in alice-synced [:account :spendable]))
+                 (= 1 (get-in alice-synced [:account :seq]))))))))
 

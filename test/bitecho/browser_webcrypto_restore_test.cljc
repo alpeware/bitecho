@@ -1,18 +1,20 @@
 (ns bitecho.browser-webcrypto-restore-test
-  (:require    [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch] [bitecho.hub.persistence :as hub-pers]
-               [clojure.string :as str]
-               #?(:cljs [cljs.test :refer [deftest is testing async]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]
-               #?(:cljs [bitecho.basalt.core :as basalt])
-               #?(:cljs [bitecho.browser-main :as browser-main])
-               #?(:cljs [bitecho.crypto :as crypto])
-               #?(:cljs [bitecho.crypto.key-provider :as kp])
-               #?(:cljs [bitecho.fressian :as fressian])
-               #?(:cljs [goog.object :as gobj])))
+  (:require #?(:cljs [bitecho.browser-ui :as browser-ui])
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [clojure.string :as str]
+            #?(:cljs [cljs.test :refer [deftest is testing async]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            #?(:cljs [bitecho.basalt.core :as basalt])
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [bitecho.crypto :as crypto])
+            #?(:cljs [bitecho.crypto.key-provider :as kp])
+            #?(:cljs [bitecho.fressian :as fressian])
+            #?(:cljs [goog.object :as gobj])))
 
 (defspec ^{:doc "Invoking signing verbs with nil privkey-bytes fails closed with keystore-locked + accurate tier & hint (incl. string tier coercion)"}
   prop-nil-privkey-surfaces-accurate-tier-and-hint-test
@@ -118,9 +120,9 @@
                                                                                 :keystore-security-tier :ephemeral-readonly-orphaned}
                                                                                {})})]
                 ;; M1: raw 64-hex normalizes to canonical 88-hex SPKI; malformed non-hex returns nil (L1)
-                (is (and (= spki-hex (browser-main/normalize-ed25519-spki-hex raw-hex))
-                         (= spki-hex (browser-main/normalize-ed25519-spki-hex spki-hex))
-                         (nil? (browser-main/normalize-ed25519-spki-hex "not-hex-garbage!"))))
+                (is (and (= spki-hex (browser-ui/normalize-ed25519-spki-hex raw-hex))
+                         (= spki-hex (browser-ui/normalize-ed25519-spki-hex spki-hex))
+                         (nil? (browser-ui/normalize-ed25519-spki-hex "not-hex-garbage!"))))
                 (gobj/set js/globalThis "indexedDB" mock-idb)
                 ;; Production wiring check (Axiom M1): save-state-to-indexed-db wraps active seed into IDB
                 (let [na-live (atom {:pubkey spki-hex

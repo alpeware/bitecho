@@ -533,14 +533,14 @@
             (if (= :fx/diagnose (:fx/type fx))
               (let [code (or (:code fx) :unknown-diagnostic)]
                 (if (= :info (:severity fx))
-                  (update-in st [:diagnostics :info code] (fnil inc 0))
+                  (update-in st [:diagnostics :info code] schema/inc0)
                   (let [ts (or (:now-ms fx) fallback-now)]
                     (update st :diagnostics
                             (fn [d]
                               (let [d0 (or d {:dropped 0 :causes {} :info {}})
                                     d1 (-> d0
-                                           (update :dropped (fnil inc 0))
-                                           (update-in [:causes code] (fnil inc 0)))]
+                                           (update :dropped schema/inc0)
+                                           (update-in [:causes code] schema/inc0))]
                                 (if (and (number? ts) (pos? (long ts)))
                                   (update d1 :recent-drop-timestamps obs/record-windowed-drop (long ts))
                                   d1)))))))
@@ -1250,7 +1250,7 @@
         op (:op event)]
     (cond
       (not (integer? ev-gen))
-      [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+      [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped schema/inc0))
        [{:fx/type :fx/diagnose
          :code :conn-missing-generation
          :op op
@@ -1260,8 +1260,8 @@
       (or (zero? cur-gen) (not= (long ev-gen) cur-gen))
       [(assoc-in state [:ephemeral :conns peer-id]
                  (-> entry
-                     (update :ignored-stale (fnil inc 0))
-                     (update :dropped (fnil inc 0))))
+                     (update :ignored-stale schema/inc0)
+                     (update :dropped schema/inc0)))
        [{:fx/type :fx/diagnose
          :code :conn-stale-generation-ignored
          :op op
@@ -1277,7 +1277,7 @@
         entry (merge (init-conn-entry) (get-in state [:ephemeral :conns peer-id]))
         cur-gen (long (:generation entry 0))]
     (if (:shutdown? entry)
-      [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+      [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped schema/inc0))
        [{:fx/type :fx/diagnose
          :code :conn-dial-after-shutdown
          :op (:op event)
@@ -1334,7 +1334,7 @@
                :event {:type :conn/opened
                        :peer-id peer-id
                        :generation (:generation entry)}}]])
-          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped schema/inc0))
            [{:fx/type :fx/diagnose
              :code :conn-open-unexpected-phase
              :peer-id peer-id
@@ -1350,14 +1350,14 @@
           (let [err (or (:error event) (:code event) :dial-failed)
                 next-entry (-> entry
                                (assoc :phase :degraded :last-error err)
-                               (update :dial-failures (fnil inc 0)))]
+                               (update :dial-failures schema/inc0))]
             [(assoc-in state [:ephemeral :conns peer-id] next-entry)
              [{:fx/type :fx/diagnose
                :code (or (:code event) :conn-dial-failed)
                :peer-id peer-id
                :generation (:generation entry)
                :error err}]])
-          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped schema/inc0))
            [{:fx/type :fx/diagnose
              :code :conn-fail-unexpected-phase
              :peer-id peer-id
@@ -1370,14 +1370,14 @@
         entry (merge (init-conn-entry) (get-in state [:ephemeral :conns peer-id]))]
     (or (conn-stale-or-missing-gen state peer-id entry event)
         (if (= :idle (:phase entry))
-          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped (fnil inc 0)))
+          [(assoc-in state [:ephemeral :conns peer-id] (update entry :dropped schema/inc0))
            [{:fx/type :fx/diagnose
              :code :conn-close-while-idle
              :peer-id peer-id
              :generation (:generation entry)}]]
           (let [next-entry (-> entry
                                (assoc :phase :closed)
-                               (update :close-count (fnil inc 0)))]
+                               (update :close-count schema/inc0))]
             [(assoc-in state [:ephemeral :conns peer-id] next-entry)
              [{:fx/type :fx/stream
                :op :close
@@ -1398,7 +1398,7 @@
              next-gen (inc cur-gen)
              next-entry (-> entry
                             (assoc :phase :closed :generation next-gen :shutdown? true)
-                            (update :close-count (fnil inc 0)))
+                            (update :close-count schema/inc0))
              fx' (if (#{:dialing :open} (:phase entry))
                    (conj fx {:fx/type :fx/stream
                              :op :close
@@ -1418,6 +1418,13 @@
 (defmethod apply-verb :sync/tick [state ev] (sync-core/step-quorum-chain-state state ev))
 (defmethod apply-verb :sync/quorum-ok [state ev] (sync-core/step-quorum-chain-state state ev))
 (defmethod apply-verb :sync/failed [state ev] (sync-core/step-quorum-chain-state state ev))
+;; BIP-081 W7 (CC-3b): Kernel Read-Through Hydration & Connection Redial/Backoff Reducers
+(defmethod apply-verb :hydration/start [state ev] (sync-core/step-hydration state ev))
+(defmethod apply-verb :hydration/chunk-ok [state ev] (sync-core/step-hydration state ev))
+(defmethod apply-verb :hydration/failed [state ev] (sync-core/step-hydration state ev))
+(defmethod apply-verb :conn/redial-tick [state ev] (sync-core/step-conn-redial state ev))
+(defmethod apply-verb :conn/redial-ok [state ev] (sync-core/step-conn-redial state ev))
+(defmethod apply-verb :conn/redial-failed [state ev] (sync-core/step-conn-redial state ev))
 
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.
@@ -1829,7 +1836,7 @@
     (if-let [t (:exception res)]
       (let [msg (schema/err-msg t)]
         [(-> root0
-             (update-in [:durable :chain :event-errors-count] (fnil inc 0))
+             (update-in [:durable :chain :event-errors-count] schema/inc0)
              (assoc-in [:durable :chain :last-event-error] msg))
          [{:fx/type :fx/diagnose :code :validator-event-error :event-type (:type ev) :detail msg}]])
       (let [{new-state :state effects :effects k1 :kernel} res

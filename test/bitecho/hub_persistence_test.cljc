@@ -90,11 +90,11 @@
 
 (deftest ^:fast hub-persistence-shim-parity-and-inband-fallback-test
   (testing "bitecho.hub.persistence exposes all canonical persistence fns"
-    (is (every? fn? [hub-pers/freeze-payload hub-pers/thaw-payload
-                     hub-pers/sanitize-core-state-for-persistence hub-pers/strip-sensitive-keys
-                     hub-pers/extract-legacy-inline-blobs hub-pers/dedup-light-state-for-persistence
-                     hub-pers/hydrate-light-state-after-decode hub-pers/encode-light-state
-                     hub-pers/decode-light-state hub-pers/migrate-light-state
-                     hub-pers/init-light-state config/rolling-upgrade-compatible?]))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
-    (is (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"})))))
+    (is (and (every? fn? [hub-pers/freeze-payload hub-pers/thaw-payload
+                          hub-pers/sanitize-core-state-for-persistence hub-pers/strip-sensitive-keys
+                          hub-pers/extract-legacy-inline-blobs hub-pers/dedup-light-state-for-persistence
+                          hub-pers/hydrate-light-state-after-decode hub-pers/encode-light-state
+                          hub-pers/decode-light-state hub-pers/migrate-light-state
+                          hub-pers/init-light-state config/rolling-upgrade-compatible?])
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? true}))
+             (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport "connect"}))))))

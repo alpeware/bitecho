@@ -579,8 +579,8 @@
                                            :governance-replication-rejected 0
                                            :pqc-suite-required-rejected 0}
                                           (:diagnostics opts))
-                             legacy-global? (update :legacy-global-subnet-rejected (fnil inc 0))
-                             invalid-sub? (update :subscribe-subnets-invalid (fnil inc 0))))
+                             legacy-global? (update :legacy-global-subnet-rejected schema/inc0)
+                             invalid-sub? (update :subscribe-subnets-invalid schema/inc0)))
             :governance (or (:governance opts) (gov/init-governance-state))
             :crypto-suites (or (:crypto-suites opts) sealed/default-crypto-suites)
             :principal-id (or (:principal-id opts) (:principal-id identity-pub-map))

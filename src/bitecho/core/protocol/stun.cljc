@@ -4,6 +4,7 @@
 
    Zero I/O, zero side effects (Rule 2). Shared across JVM and Node.js/CLJS shells."
   (:require [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def default-stun-port
@@ -93,7 +94,7 @@
       (when (= 4 (count parts))
         (let [nums (keep (fn [p]
                            (when (re-matches #"\d{1,3}" p)
-                             (let [n (#?(:clj Integer/parseInt :cljs js/parseInt) p 10)]
+                             (let [n (platform/parse-long p 10)]
                                (when (<= 0 n 255) n))))
                          parts)]
           (when (= 4 (count nums))
@@ -110,7 +111,7 @@
       (when (<= (count halves) 2)
         (let [parse-group (fn [g]
                             (when (re-matches #"[0-9a-fA-F]{1,4}" g)
-                              (#?(:clj Integer/parseInt :cljs js/parseInt) g 16)))
+                              (platform/parse-long g 16)))
               left-parts (if (str/blank? (first halves)) [] (str/split (first halves) #":"))
               right-parts (if (or (= 1 (count halves)) (str/blank? (second halves)))
                             []
@@ -348,8 +349,7 @@
                    (when (seq s)
                      (if-let [idx (str/last-index-of s ":")]
                        (let [h (str/trim (subs s 0 idx))
-                             p (try (#?(:clj Integer/parseInt :cljs js/parseInt) (str/trim (subs s (inc idx))) 10)
-                                    (catch #?(:clj Exception :cljs :default) _ nil))]
+                             p (platform/parse-long (subs s (inc idx)) 10)]
                          (when (and (seq h) p (pos? p))
                            {:host h :port (int p)}))
                        {:host s :port default-stun-port})))))

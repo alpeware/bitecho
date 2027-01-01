@@ -59,26 +59,26 @@
    jvm-light 7957->7936, node-full 21624->21622, jvm-full 11365->11321,
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 161
-   :max-total-sexprs 321030
+   :max-namespaces 163
+   :max-total-sexprs 320414
    :max-sexprs-per-cap 6873.1
-   :min-cljc-share 0.7908
+   :min-cljc-share 0.7913
    :max-ns-sexprs 14352
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W2/W3/W5/W6)
-   :max-shell-total-sexprs 99192
-   :max-non-shell-sexprs 221838
-   :max-shell-browser-sexprs 22454
-   :max-shell-node-light-sexprs 25140
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W2/W3/W5/W6/W7)
+   :max-shell-total-sexprs 98605
+   :max-non-shell-sexprs 221818
+   :max-shell-browser-sexprs 21891
+   :max-shell-node-light-sexprs 25133
    :max-shell-jvm-light-sexprs 7497
-   :max-shell-node-full-sexprs 20901
+   :max-shell-node-full-sexprs 20886
    :max-shell-jvm-full-sexprs 10933
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 3
-   :max-total-atoms 6
+   :max-total-atoms 5
    :max-crypto-atoms 0
-   :max-shell-atoms 6
+   :max-shell-atoms 5
    :max-economy-atoms 0
    :max-volatiles 21
    ;; P9-P11: Kernel Sans-IO purity, duplicate defns, Rule-5 hygiene
@@ -88,24 +88,24 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 98
-   :max-reachable-node-light 96
-   :max-reachable-node-full 111
-   :max-reachable-jvm-light 94
+   :max-reachable-browser 100
+   :max-reachable-node-light 97
+   :max-reachable-node-full 112
+   :max-reachable-jvm-light 95
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W2)
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W2/W7)
    :max-test-files 154
-   :max-test-sexprs 330958
-   :max-test-prod-sexpr-ratio 1.03100
+   :max-test-sexprs 330239
+   :max-test-prod-sexpr-ratio 1.03070
    :max-historical-test-files 0
    :max-test-slurp-calls 162
    :max-test-private-var-pokes 49
-   :min-defspec-share 0.42670})
+   :min-defspec-share 0.42850})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.

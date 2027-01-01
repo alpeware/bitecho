@@ -23,6 +23,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- bump-relay-diag
@@ -615,14 +616,9 @@
     (string? v)
     (let [s (str/trim v)]
       (when (re-matches #"[0-9]+" s)
-        (try
-          (let [parsed #?(:clj (BigInteger. s)
-                          :cljs (js/Number s))]
-            (when #?(:clj (and (pos? (.signum parsed))
-                               (<= (.compareTo parsed (BigInteger/valueOf max-safe-poll-epoch)) 0))
-                     :cljs (and (js/Number.isSafeInteger parsed) (pos? parsed)))
-              (long parsed)))
-          (catch #?(:clj Exception :cljs :default) _ nil))))
+        (when-let [parsed (platform/parse-long s 10)]
+          (when (and (pos? parsed) (<= parsed max-safe-poll-epoch))
+            (long parsed)))))
 
     :else nil))
 
@@ -1084,7 +1080,7 @@
         raw-gen (snap-get snapshot :network-generation)
         snap-gen (cond (integer? raw-gen) (long raw-gen)
                        (and (string? raw-gen) (re-matches #"-?\d+" (str/trim raw-gen)))
-                       #?(:clj (Long/parseLong (str/trim raw-gen)) :cljs (js/parseInt (str/trim raw-gen) 10))
+                       (or (platform/parse-long raw-gen 10) 1)
                        :else 1)
         raw-gcid (snap-get snapshot :network-genesis-cid)
         snap-gcid (when (and (some? raw-gcid) (not (str/blank? (str raw-gcid)))) (schema/lower-trim (str raw-gcid)))]
@@ -1144,7 +1140,7 @@
                         (reduce-kv (fn [acc k v]
                                      (let [ek (cond (integer? k) (long k)
                                                     (and (string? k) (re-matches #"-?\d+" k))
-                                                    #?(:clj (Long/parseLong k) :cljs (js/parseInt k 10))
+                                                    (or (platform/parse-long k 10) k)
                                                     :else k)]
                                        (assoc acc ek (l0 v))))
                                    {} raw-epoch-spent))]
@@ -1275,8 +1271,8 @@
             max-total (long (get state :max-total-queued-bytes 16777216))
             wire-bytes (cond
                          (fressian/bytes? raw-env) raw-env
-                         (string? raw-env) (try (basalt/hex->bytes raw-env) (catch #?(:clj Exception :cljs :default) _ nil))
-                         (map? raw-env) (try (fressian/encode-canonical raw-env) (catch #?(:clj Exception :cljs :default) _ nil))
+                         (string? raw-env) (platform/safe-try #(basalt/hex->bytes raw-env))
+                         (map? raw-env) (platform/safe-try #(fressian/encode-canonical raw-env))
                          :else nil)
             payload-size (if wire-bytes (fressian/count-bytes wire-bytes) 0)
             reject! (fn [err diag-k extra & [resp-extra]]
@@ -2286,19 +2282,17 @@
          max-bytes (long (or (:max-bytes decode-opts) (:max-raw-bytes decode-opts)
                              (get fressian/wire-class-max-bytes (:class decode-opts))
                              (:cas-chunk fressian/wire-class-max-bytes)))
-         wire-bytes (try (cond
-                           (fressian/bytes? raw-env) raw-env
-                           (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes))) (basalt/hex->bytes raw-env)
-                           (map? raw-env) (fressian/encode-canonical raw-env))
-                         (catch #?(:clj Exception :cljs :default) _ nil))
+         wire-bytes (platform/safe-try #(cond
+                                          (fressian/bytes? raw-env) raw-env
+                                          (and (string? raw-env) (<= (count raw-env) (* 2 max-bytes))) (basalt/hex->bytes raw-env)
+                                          (map? raw-env) (fressian/encode-canonical raw-env)))
          size-ok? (boolean (and wire-bytes (<= (fressian/count-bytes wire-bytes) max-bytes)))
          bounded-res (when size-ok?
-                       (try (fressian/decode-wire-bounded wire-bytes decode-opts)
-                            (catch #?(:clj Exception :cljs :default) _ nil)))
+                       (platform/safe-try #(fressian/decode-wire-bounded wire-bytes decode-opts)))
          decoded (when (and (:ok? bounded-res) (map? (:value bounded-res))) (:value bounded-res))
          v2? (= 2 (:v decoded))
          v2-sender (when (and v2? (fn? (:verify-v2-fn opts)))
-                     (let [r (try ((:verify-v2-fn opts) (or wire-bytes raw-env)) (catch #?(:clj Exception :cljs :default) _ nil))
+                     (let [r (platform/safe-try (fn [] ((:verify-v2-fn opts) (or wire-bytes raw-env))))
                            s (when (and (:ok? r) (= 2 (:wire-version r)))
                                (or (:verified-sender r) (get-in r [:envelope :from]) (:from r)))]
                        (when (schema/non-blank-str? s) (schema/lower-trim s))))
@@ -2408,9 +2402,7 @@
             parse-num (fn [x]
                         (cond
                           (number? x) (long x)
-                          (string? x) (try (let [n (#?(:clj Long/parseLong :cljs js/parseInt) (str/trim x) 10)]
-                                             (when (and (number? n) (not (NaN? n))) (long n)))
-                                           (catch #?(:clj Exception :cljs :default) _ nil))
+                          (string? x) (platform/parse-long x 10)
                           :else nil))
             ra-ms (or (parse-num raw-ms) (when-let [s (parse-num raw-s)] (* 1000 s)) 0)
             exp-ms (min cap (* 1000 (long (bit-shift-left 1 (min 5 (dec next-err))))))]

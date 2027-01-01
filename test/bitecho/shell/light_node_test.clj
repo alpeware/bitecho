@@ -79,9 +79,9 @@
                    (some? (:cert-data id1))))
           ;; 2. Subsequent load returns identical keys
           (let [id2 (light-shell/load-or-create-light-identity! state-dir ks-opts)]
-            (is (= (:pubkey-hex id1) (:pubkey-hex id2)))
-            (is (= (:fingerprint id1) (:fingerprint id2)))
-            (is (= (vec (:privkey-bytes id1)) (vec (:privkey-bytes id2)))))
+            (is (and (= (:pubkey-hex id1) (:pubkey-hex id2))
+                     (= (:fingerprint id1) (:fingerprint id2))
+                     (= (vec (:privkey-bytes id1)) (vec (:privkey-bytes id2))))))
           ;; 3. Corruption test: overwrite keystore file with invalid junk
           (let [id-file (io/file state-dir "identity" "keystore.enc.edn")]
             (spit id-file "JUNK CORRUPTED CONTENT NOT VALID EDN")
@@ -237,41 +237,41 @@
   (testing "CLI parser for serve and one-shot modes with flags, defaults, and json args"
     ;; Defaults
     (let [p-def (light-shell/parse-light-node-args ["get"])]
-      (is (= :one-shot (:mode p-def)))
-      (is (= (str (System/getProperty "user.home") "/.bitecho/light-node") (:state-dir p-def)))
-      (is (= "https://bitecho.org/devnet/bootstrap.txt" (:bootstrap p-def))))
+      (is (and (= :one-shot (:mode p-def))
+               (= (str (System/getProperty "user.home") "/.bitecho/light-node") (:state-dir p-def))
+               (= "https://bitecho.org/devnet/bootstrap.txt" (:bootstrap p-def)))))
 
     ;; Leading "light-node" token
     (let [p-leading (light-shell/parse-light-node-args ["light-node" "get"])]
-      (is (= :one-shot (:mode p-leading)))
-      (is (= "get" (:verb p-leading)))
-      (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map p-leading))))
+      (is (and (= :one-shot (:mode p-leading))
+               (= "get" (:verb p-leading))
+               (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map p-leading)))))
 
     ;; JSON string args
     (let [p-json (light-shell/parse-light-node-args ["connect" "{\"callee\":\"deadbeef\",\"price\":25}"])]
-      (is (= :one-shot (:mode p-json)))
-      (is (= "deadbeef" (get-in p-json [:cmd-map "callee"])))
-      (is (= 25 (get-in p-json [:cmd-map "price"]))))
+      (is (and (= :one-shot (:mode p-json))
+               (= "deadbeef" (get-in p-json [:cmd-map "callee"]))
+               (= 25 (get-in p-json [:cmd-map "price"])))))
 
     ;; Serve mode
     (let [p-serve (light-shell/parse-light-node-args ["serve" "--state-dir" "custom/dir" "--autonomous"])]
-      (is (= :serve (:mode p-serve)))
-      (is (= "custom/dir" (:state-dir p-serve)))
-      (is (= true (:autonomous? p-serve))))
+      (is (and (= :serve (:mode p-serve))
+               (= "custom/dir" (:state-dir p-serve))
+               (= true (:autonomous? p-serve)))))
 
     ;; One-shot connect (offer)
     (let [p-offer (light-shell/parse-light-node-args ["connect" "--callee" "deadbeef" "--price" "25" "--burn" "600"])]
-      (is (= :one-shot (:mode p-offer)))
-      (is (= "connect" (:verb p-offer)))
-      (is (= {"cmd" "offer" "callee" "deadbeef" "price" 25 "burn" 600
-              "canonical_cmd" "connect"}
-             (:cmd-map p-offer))))
+      (is (and (= :one-shot (:mode p-offer))
+               (= "connect" (:verb p-offer))
+               (= {"cmd" "offer" "callee" "deadbeef" "price" 25 "burn" 600
+                   "canonical_cmd" "connect"}
+                  (:cmd-map p-offer)))))
 
     ;; One-shot send
     (let [p-send (light-shell/parse-light-node-args ["send" "--session" "sess1" "--text" "hello" "--burn" "500"])]
-      (is (= :one-shot (:mode p-send)))
-      (is (= "send" (:verb p-send)))
-      (is (= {"cmd" "send" "session_id" "sess1" "text" "hello" "burn" 500} (:cmd-map p-send))))
+      (is (and (= :one-shot (:mode p-send))
+               (= "send" (:verb p-send))
+               (= {"cmd" "send" "session_id" "sess1" "text" "hello" "burn" 500} (:cmd-map p-send)))))
 
     ;; One-shot canonical get (and deprecated top-level status fails closed)
     (let [p-get (light-shell/parse-light-node-args ["get"])
@@ -285,9 +285,9 @@
     (let [p-tcp (light-shell/parse-light-node-args ["get" "--transport" "tcp"])
           p-udp (light-shell/parse-light-node-args ["get" "--transport" "udp"])
           p-def (light-shell/parse-light-node-args ["get"])]
-      (is (= :tcp (:transport p-tcp)))
-      (is (= :udp (:transport p-udp)))
-      (is (= :udp (:transport p-def))))))
+      (is (and (= :tcp (:transport p-tcp))
+               (= :udp (:transport p-udp))
+               (= :udp (:transport p-def)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; 5. Real UDP WebRTC DataChannel End-to-End Two-Party Conversation
@@ -1257,15 +1257,15 @@
       (try
         ;; 1. Valid explicit node ID succeeds
         (let [res-valid (hub-dispatch/handle-command st {"cmd" "register-home-set" "home_nodes" ["node1"]} (:privkey-bytes id))]
-          (is (= true (hub-common/fx-reply res-valid "ok")))
-          (is (= ["node1"] (hub-common/fx-reply res-valid "home_nodes")))
-          (is (seq (hub-common/fx-envelopes res-valid))))
+          (is (and (= true (hub-common/fx-reply res-valid "ok"))
+                   (= ["node1"] (hub-common/fx-reply res-valid "home_nodes"))
+                   (seq (hub-common/fx-envelopes res-valid)))))
 
         ;; 2. Bogus node ID fails closed with "unknown-home-node" and [] envelopes
         (let [res-bogus (hub-dispatch/handle-command st {"cmd" "register-home-set" "home_nodes" ["bogus-node-99"]} (:privkey-bytes id))]
-          (is (= false (hub-common/fx-reply res-bogus "ok")))
-          (is (= "unknown-home-node" (hub-common/fx-reply res-bogus "error")))
-          (is (= [] (hub-common/fx-envelopes res-bogus))))
+          (is (and (= false (hub-common/fx-reply res-bogus "ok"))
+                   (= "unknown-home-node" (hub-common/fx-reply res-bogus "error"))
+                   (= [] (hub-common/fx-envelopes res-bogus)))))
         (finally
           (run! #(try (.delete ^java.io.File %) (catch Exception _ nil))
                 (reverse (file-seq (io/file state-dir)))))))))
@@ -1430,13 +1430,13 @@
 (deftest test-resolve-relay-url-env-fallback
   (testing "F-Rem-1: resolve-relay-url prefers explicit CLI flag over BITECHO_RELAY_URL and normalizes URL"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/poll"}]
-      (is (= "https://cli-relay.bitecho.org"
-             (light-args/resolve-relay-url "https://cli-relay.bitecho.org/relay/v1" fake-env)))
-      (is (= "https://env-relay.bitecho.org"
-             (light-args/resolve-relay-url nil fake-env)))
-      (is (= "https://env-relay.bitecho.org"
-             (light-args/resolve-relay-url "" fake-env)))
-      (is (nil? (light-args/resolve-relay-url nil {})))))
+      (is (and (= "https://cli-relay.bitecho.org"
+                  (light-args/resolve-relay-url "https://cli-relay.bitecho.org/relay/v1" fake-env))
+               (= "https://env-relay.bitecho.org"
+                  (light-args/resolve-relay-url nil fake-env))
+               (= "https://env-relay.bitecho.org"
+                  (light-args/resolve-relay-url "" fake-env))
+               (nil? (light-args/resolve-relay-url nil {}))))))
 
   (testing "F-Rem-1: parse-light-node-args uses getenv-fn to resolve :relay-url"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/"}
@@ -1456,27 +1456,27 @@
                         :node2 {:node-id :node2 :ip "127.0.0.2" :agent-port 5010}
                         :node3 {:node-id :node3 :ip "127.0.0.3" :agent-port 5010}}}]
       ;; 1. Empty home-set -> sorted by name (:node1, :node2, :node3)
-      (let [cands-base (ln-shared/ordered-validator-candidates desc [] 0)
+      (let [cands-base (conn-core/ordered-validator-candidates desc [] 0)
             ids-base (mapv :node-id cands-base)]
         (is (= [:node1 :node2 :node3] ids-base)))
 
       ;; 2. Home-set [:node2] -> :node2 first, then remainder sorted [:node1 :node3]
-      (let [cands-hs (ln-shared/ordered-validator-candidates desc [:node2] 0)
+      (let [cands-hs (conn-core/ordered-validator-candidates desc [:node2] 0)
             ids-hs (mapv :node-id cands-hs)]
         (is (= [:node2 :node1 :node3] ids-hs)))
 
       ;; 3. Normalization: supports strings and map forms in home-set
-      (let [cands-str (ln-shared/ordered-validator-candidates desc ["node2"] 0)]
+      (let [cands-str (conn-core/ordered-validator-candidates desc ["node2"] 0)]
         (is (= [:node2 :node1 :node3] (mapv :node-id cands-str))))
-      (let [cands-map (ln-shared/ordered-validator-candidates desc [{:node-id :node3}] 0)]
+      (let [cands-map (conn-core/ordered-validator-candidates desc [{:node-id :node3}] 0)]
         (is (= [:node3 :node1 :node2] (mapv :node-id cands-map))))
 
       ;; 4. Cursor rotation
-      (let [cands-cur1 (ln-shared/ordered-validator-candidates desc [:node2] 1)]
+      (let [cands-cur1 (conn-core/ordered-validator-candidates desc [:node2] 1)]
         (is (= [:node1 :node3 :node2] (mapv :node-id cands-cur1))))
-      (let [cands-cur2 (ln-shared/ordered-validator-candidates desc [:node2] 2)]
+      (let [cands-cur2 (conn-core/ordered-validator-candidates desc [:node2] 2)]
         (is (= [:node3 :node2 :node1] (mapv :node-id cands-cur2))))
-      (let [cands-cur3 (ln-shared/ordered-validator-candidates desc [:node2] 3)]
+      (let [cands-cur3 (conn-core/ordered-validator-candidates desc [:node2] 3)]
         (is (= [:node2 :node1 :node3] (mapv :node-id cands-cur3)))))))
 
 (defspec ^{:doc "Property: Multi-peer failover rotation, failover count diagnostics, and cursor tracking"}
@@ -1588,9 +1588,9 @@
         (is (= orig-msg-id replayed-msg-id))
         (is (= orig-env replayed-env))
         ;; 3. Command succeeded
-        (is (= true (get resp "ok")))
-        (is (contains? #{"ok" "degraded"} (get resp "status")))
-        (is (= ["node1"] (get resp "home_nodes")))))))
+        (is (and (= true (get resp "ok"))
+                 (contains? #{"ok" "degraded"} (get resp "status"))
+                 (= ["node1"] (get resp "home_nodes"))))))))
 
 (deftest test-attempt-proactive-reconnect-bounded-retries
   (testing "attempt-proactive-reconnect! retries up to max-attempts and returns on success or exhaustion"
@@ -1611,9 +1611,9 @@
                            (swap! attempts inc)
                            {:ok? false :error "timeout"})
           res (light-shell/attempt-proactive-reconnect! mock-reconnect {:reconnect-max-attempts 3 :reconnect-backoff-ms 0})]
-      (is (= 3 @attempts))
-      (is (= false (:ok? res)))
-      (is (= "timeout" (:error res))))))
+      (is (and (= 3 @attempts)
+               (= false (:ok? res))
+               (= "timeout" (:error res)))))))
 
 (deftest test-build-reconnect-recovery-envelopes-pure-helper
   (testing "build-reconnect-recovery-envelopes combines register-home-set envelopes and unacked session replay envelopes preserving message-ids"
@@ -1895,9 +1895,9 @@
         (light-shell/handle-serve-line! (json/write-str {"cmd" "account" "sync" true}) ctx)
         (let [line (last (str/split-lines (.toString sw)))
               parsed (json/read-str line)]
-          (is (= true (get parsed "ok")))
-          (is (= 5000 (get parsed "balance")))
-          (is (= 4500 (get parsed "spendable"))))
+          (is (and (= true (get parsed "ok"))
+                   (= 5000 (get parsed "balance"))
+                   (= 4500 (get parsed "spendable")))))
 
         ;; (b) escrows --sync
         (light-shell/handle-serve-line! (json/write-str {"cmd" "escrows" "sync" true}) ctx)
@@ -1914,9 +1914,9 @@
         (light-shell/handle-serve-line! (json/write-str {"cmd" "sync-account"}) ctx)
         (let [line (last (str/split-lines (.toString sw)))
               parsed (json/read-str line)]
-          (is (= true (get parsed "ok")))
-          (is (= 5000 (get parsed "balance")))
-          (is (= 4500 (get parsed "spendable"))))
+          (is (and (= true (get parsed "ok"))
+                   (= 5000 (get parsed "balance"))
+                   (= 4500 (get parsed "spendable")))))
 
         ;; (d) Fail-closed on bad sync in handle-serve-line!
         (let [disagree-snap-1 (hub-sync/sign-chain-state-snapshot
@@ -2015,9 +2015,9 @@
           (light-shell/handle-serve-line! serve-line ctx)
           (let [line (last (str/split-lines (.toString sw)))
                 serve-res (json/read-str line)]
-            (is (true? (get serve-res "ok")))
-            (is (= "nexus" (get serve-res "nickname")))
-            (is (contains? (:directory-cache @state-atom) "nexus"))))
+            (is (and (true? (get serve-res "ok"))
+                     (= "nexus" (get serve-res "nickname"))
+                     (contains? (:directory-cache @state-atom) "nexus")))))
         (finally
           (run! #(try (.delete ^java.io.File %) (catch Exception _ nil))
                 (reverse (file-seq (io/file state-dir)))))))))
@@ -2226,9 +2226,9 @@
                                                 :min-seq 11
                                                 :timeout-ms 500
                                                 :out-writer pw})]
-          (is (:ok? res))
-          (is (= 11 (get-in res [:event "seq"])))
-          (is (= "target" (get (json/read-str (str/trim (str sw))) "text"))))
+          (is (and (:ok? res)
+                   (= 11 (get-in res [:event "seq"]))
+                   (= "target" (get (json/read-str (str/trim (str sw))) "text")))))
 
         ;; 2. Async live arrival while wait-event blocks at EOF (no --min-seq / --after-ts)
         (let [sw (StringWriter.)
@@ -2243,9 +2243,9 @@
                                                 :timeout-ms 1500
                                                 :out-writer pw})]
           @fut
-          (is (:ok? res))
-          (is (= "offer-received" (get-in res [:event "event"])))
-          (is (= "s-new" (get (json/read-str (str/trim (str sw))) "session_id"))))
+          (is (and (:ok? res)
+                   (= "offer-received" (get-in res [:event "event"]))
+                   (= "s-new" (get (json/read-str (str/trim (str sw))) "session_id")))))
 
         ;; 3. Timeout returns {:ok? false :error "timeout"} cleanly
         (let [sw (StringWriter.)
@@ -2256,9 +2256,9 @@
                                                 :min-seq 999
                                                 :timeout-ms 120
                                                 :out-writer pw})]
-          (is (false? (:ok? res)))
-          (is (= "timeout" (:error res)))
-          (is (= "timeout" (get (json/read-str (str/trim (str sw))) "error"))))
+          (is (and (false? (:ok? res))
+                   (= "timeout" (:error res))
+                   (= "timeout" (get (json/read-str (str/trim (str sw))) "error")))))
 
         ;; 4. Incremental cmd-file reader skips pre-existing offset and drains newly appended commands
         (spit cmd-path "{\"cmd\":\"stale\"}\n")
@@ -2879,7 +2879,7 @@
                 wrong-pw (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" "wrong-pass"} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
                 rot-res (stage-c! "rotate-principal" {"cmd" "rotate-principal" "passphrase" pass} sa loaded nil {:state-dir (.getAbsolutePath tmp-dir)})
                 reloaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
-                live-pqc (conn-core/identity->pqc-cmd-opts loaded)]
+                live-pqc (ln-shared/identity->pqc-cmd-opts loaded)]
             (is (and (nil? (:principal-id loaded))
                      (false? (hub-common/fx-reply missing-pw "ok"))
                      (false? (hub-common/fx-reply wrong-pw "ok"))

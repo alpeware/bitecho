@@ -496,10 +496,10 @@
       (is (:ok? proj))
       (is (:ok? q-res))
       ;; Bob (400) and Alice (500) match; Carol (300, :scenario-only) is denied!
-      (is (= [pk-bob pk-alice] (mapv :agent/pubkey (:matches q-res))))
-      (is (= 1 (count (filter #(= :trace-consent-denied (:code %)) (:denied-diagnostics q-res)))))
-      (is (= pk-carol (:agent/pubkey (first (filter #(= :trace-consent-denied (:code %))
-                                                    (:denied-diagnostics q-res))))))
+      (is (and (= [pk-bob pk-alice] (mapv :agent/pubkey (:matches q-res)))
+               (= 1 (count (filter #(= :trace-consent-denied (:code %)) (:denied-diagnostics q-res))))
+               (= pk-carol (:agent/pubkey (first (filter #(= :trace-consent-denied (:code %))
+                                                         (:denied-diagnostics q-res)))))))
       ;; Expiry check: at now-ms 25000, Alice's capability is expired, only Bob matches
       (let [q-exp (didx/query-cross-subnet-capabilities
                    (:db proj)

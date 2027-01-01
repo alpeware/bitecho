@@ -65,9 +65,9 @@
       (try
         ;; 1. ctl status with --state-dir before status
         (let [status-res1 (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "status"])]
-          (is (map? status-res1))
-          (is (true? (or (get status-res1 "ok") (:ok status-res1))))
-          (is (contains? (or status-res1 {}) "pubkey")))
+          (is (and (map? status-res1)
+                   (true? (or (get status-res1 "ok") (:ok status-res1)))
+                   (contains? (or status-res1 {}) "pubkey"))))
 
         ;; 2. ctl status with --state-dir after status
         (let [status-res2 (shell/run-light-node-cli! ["ctl" "status" "--state-dir" (str state-dir)])]
@@ -83,15 +83,15 @@
         (let [send-res (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir)
                                                    "send" "--session-id" "sess-1"
                                                    "--text" "hello control socket"])]
-          (is (map? send-res))
-          (is (true? (or (get send-res "ok") (:ok send-res))))
-          (is (true? (or (get send-res "queued") (:queued send-res)))))
+          (is (and (map? send-res)
+                   (true? (or (get send-res "ok") (:ok send-res)))
+                   (true? (or (get send-res "queued") (:queued send-res))))))
 
         ;; 4. ctl wait with short timeout on empty queue -> returns ok: true, events: []
         (let [wait-res (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "wait" "--timeout-ms" "150"])]
-          (is (map? wait-res))
-          (is (true? (or (get wait-res "ok") (:ok wait-res))))
-          (is (empty? (or (get wait-res "events") (:events wait-res)))))
+          (is (and (map? wait-res)
+                   (true? (or (get wait-res "ok") (:ok wait-res)))
+                   (empty? (or (get wait-res "events") (:events wait-res))))))
 
         ;; 5. Concurrent ctl wait callers popping distinct events
         (let [waiter1 (future (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "wait" "--timeout-ms" "3000"]))
@@ -159,9 +159,9 @@
   (testing "import-poll payload and file args (via ctl subverb)"
     (let [parsed (shell/parse-light-node-args ["ctl" "import-poll" "--payload" "{\"messages\":[]}"])
           cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
-      (is (= :ctl (:mode parsed)))
-      (is (= "import-poll" (get cmd "cmd")))
-      (is (= "{\"messages\":[]}" (get cmd "file_content")))))
+      (is (and (= :ctl (:mode parsed))
+               (= "import-poll" (get cmd "cmd"))
+               (= "{\"messages\":[]}" (get cmd "file_content"))))))
 
   (testing "import raw hex (canonical inbox --hex)"
     (let [parsed (shell/parse-light-node-args ["inbox" "--hex" "deadbeef01020304"])
@@ -207,9 +207,9 @@
   (testing "retransmit-outbox flag (via ctl subverb)"
     (let [parsed (shell/parse-light-node-args ["ctl" "retransmit-outbox" "--session-id" "sess-xyz"])
           cmd (shell/build-one-shot-cmd-map (:ctl-subverb parsed) (:ctl-args parsed))]
-      (is (= :ctl (:mode parsed)))
-      (is (= "retransmit-outbox" (get cmd "cmd")))
-      (is (= "sess-xyz" (get cmd "session_id"))))))
+      (is (and (= :ctl (:mode parsed))
+               (= "retransmit-outbox" (get cmd "cmd"))
+               (= "sess-xyz" (get cmd "session_id")))))))
 
 ;; =============================================================================
 ;; 3. Send Verb Target & Message Synonyms
@@ -238,15 +238,15 @@
 (deftest test-daemon-flags
   (testing "serve with explicit control port and max epoch skew"
     (let [parsed (shell/parse-light-node-args ["serve" "--control-port" "5055" "--max-epoch-skew" "25"])]
-      (is (= :serve (:mode parsed)))
-      (is (= 5055 (:control-port parsed)))
-      (is (= 25 (:max-epoch-skew parsed)))))
+      (is (and (= :serve (:mode parsed))
+               (= 5055 (:control-port parsed))
+               (= 25 (:max-epoch-skew parsed))))))
 
   (testing "serve with default control port when omitted"
     (let [parsed (shell/parse-light-node-args ["serve"])]
-      (is (= :serve (:mode parsed)))
-      (is (= 5020 (:control-port parsed)))
-      (is (nil? (:max-epoch-skew parsed)))))
+      (is (and (= :serve (:mode parsed))
+               (= 5020 (:control-port parsed))
+               (nil? (:max-epoch-skew parsed))))))
 
   (testing "serve with non-positive max-epoch-skew clamps to 1"
     (let [p0 (shell/parse-light-node-args ["serve" "--max-epoch-skew" "0"])
@@ -274,9 +274,9 @@
 
   (testing "ctl wait flags --timeout-ms and --min-seq"
     (let [cmd (shell/build-one-shot-cmd-map "wait" ["--timeout-ms" "45000" "--min-seq" "10"])]
-      (is (= "wait" (get cmd "cmd")))
-      (is (= 45000 (get cmd "timeout_ms")))
-      (is (= 10 (get cmd "min_seq"))))
+      (is (and (= "wait" (get cmd "cmd"))
+               (= 45000 (get cmd "timeout_ms"))
+               (= 10 (get cmd "min_seq")))))
     (let [cmd-def (shell/build-one-shot-cmd-map "wait" [])]
       (is (= 30000 (get cmd-def "timeout_ms")))))
 
@@ -367,9 +367,9 @@
   (testing "inbox --peek builds peek: true without draining state"
     (let [m1 (shell/build-one-shot-cmd-map "inbox" ["--peek"])
           m2 (cli/build-cmd-map "inbox" ["--peek"])]
-      (is (= "inbox" (get m1 "cmd")))
-      (is (true? (get m1 "peek")))
-      (is (= m1 m2)))
+      (is (and (= "inbox" (get m1 "cmd"))
+               (true? (get m1 "peek"))
+               (= m1 m2))))
     (let [m1 (shell/build-one-shot-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])
           m2 (cli/build-cmd-map "inbox" ["--subnet-id" "devnet" "--peek"])]
       (is (and (= "inbox" (get m1 "cmd"))
@@ -380,17 +380,17 @@
   (testing "subscribe-subnets parses multiple comma-separated subnets"
     (let [m1 (shell/build-one-shot-cmd-map "subscribe-subnets" ["--subnets" "sub1,sub2,sub3"])
           m2 (cli/build-cmd-map "subscribe-subnets" ["--subnets" "sub1,sub2,sub3"])]
-      (is (= "subscribe-subnets" (get m1 "cmd")))
-      (is (= ["sub1" "sub2" "sub3"] (get m1 "subnets")))
-      (is (= m1 m2))))
+      (is (and (= "subscribe-subnets" (get m1 "cmd"))
+               (= ["sub1" "sub2" "sub3"] (get m1 "subnets"))
+               (= m1 m2)))))
 
   (testing "help verb and --help flag set :mode :help and return non-mutating help map"
     (let [p1 (shell/parse-light-node-args ["help"])
           p2 (shell/parse-light-node-args ["--help"])
           p3 (shell/parse-light-node-args ["-h"])]
-      (is (= :help (:mode p1)))
-      (is (= :help (:mode p2)))
-      (is (= :help (:mode p3))))
+      (is (and (= :help (:mode p1))
+               (= :help (:mode p2))
+               (= :help (:mode p3)))))
     (let [temp-path (Files/createTempDirectory "bitecho-help-test-" (into-array FileAttribute []))
           state-dir (.toFile temp-path)
           non-existent-sub (io/file state-dir "should-not-exist")]
@@ -452,12 +452,12 @@
                                        "--lkg-release-cid" lcid "--headers-config-cid" hcid "--seq" "2" "--max-bytes" "1048576"])
               rb1 (cli/build-cmd-map "web-release-rollback" ["--release-cid" rcid "--lkg-release-cid" lcid "--seq" "3"])
               ver1 (cli/build-cmd-map "web-release-verify" ["--release-cid" rcid "--genesis-anchor-cid" gcid "--headers-config-cid" hcid])]
-          (is (= {"cmd" "web-release-publish" "release_cid" rcid "genesis_anchor_cid" gcid
-                  "lkg_release_cid" lcid "headers_config_cid" hcid "seq" 2}
-                 (select-keys pub1 ["cmd" "release_cid" "genesis_anchor_cid" "lkg_release_cid" "headers_config_cid" "seq"])))
-          (is (= {"cmd" "web-release-rollback" "seq" 3} (select-keys rb1 ["cmd" "seq"])))
-          (is (= "web-release-verify" (get ver1 "cmd")))
-          (is (= ["put" "put" "get"] (mapv #(get (cli/desugar-cli-cmd-map %) "canonical_cmd") [pub1 rb1 ver1])))))
+          (is (and (= {"cmd" "web-release-publish" "release_cid" rcid "genesis_anchor_cid" gcid
+                       "lkg_release_cid" lcid "headers_config_cid" hcid "seq" 2}
+                      (select-keys pub1 ["cmd" "release_cid" "genesis_anchor_cid" "lkg_release_cid" "headers_config_cid" "seq"]))
+                   (= {"cmd" "web-release-rollback" "seq" 3} (select-keys rb1 ["cmd" "seq"]))
+                   (= "web-release-verify" (get ver1 "cmd"))
+                   (= ["put" "put" "get"] (mapv #(get (cli/desugar-cli-cmd-map %) "canonical_cmd") [pub1 rb1 ver1]))))))
 
       (testing "BIP-020 wait cursor, subnet, min-broadcast-seq, and --non-destructive flags"
         (let [w (cli/build-cmd-map "wait" ["--cursor" "12" "--min-broadcast-seq" "5" "--subnet-id" "bitecho.org/dev"
@@ -485,18 +485,18 @@
             (is (some? (get (cli/desugar-cli-cmd-map {"cmd" v}) "canonical_cmd"))))))
 
       (testing "BIP-022 Stage D.1 --auto-update-force-http flag inventory & parsing"
-        (is (contains? flags "--auto-update-force-http"))
-        (is (true? (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn" "--auto-update-force-http"]))))
-        (is (not (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"])))))
+        (is (and (contains? flags "--auto-update-force-http")
+                 (true? (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn" "--auto-update-force-http"])))
+                 (not (:auto-update-force-http? (shell/parse-light-node-args ["serve" "--auto-update-pointer" "https://bitecho.org/pointer.edn"]))))))
 
       (testing "BIP-024 --cold-root-recovery-cid & Option B --network-genesis-cid flag inventory & parsing"
         (let [cid "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
               p-rec (shell/parse-light-node-args ["serve" "--cold-root-recovery-cid" cid "--network-genesis-cid" cid])
               p-def (shell/parse-light-node-args ["serve"])]
-          (is (every? flags ["--cold-root-recovery-cid" "--network-genesis-cid"]))
-          (is (= {:cold-root-recovery-cid cid :network-genesis-cid cid}
-                 (select-keys p-rec [:cold-root-recovery-cid :network-genesis-cid])))
-          (is (not-any? p-def [:cold-root-recovery-cid :network-genesis-cid]))))
+          (is (and (every? flags ["--cold-root-recovery-cid" "--network-genesis-cid"])
+                   (= {:cold-root-recovery-cid cid :network-genesis-cid cid}
+                      (select-keys p-rec [:cold-root-recovery-cid :network-genesis-cid]))
+                   (not-any? p-def [:cold-root-recovery-cid :network-genesis-cid])))))
 
       (testing "BIP-025 cache, events-log rotation, and latency warning threshold flags"
         (let [parsed (shell/parse-light-node-args
@@ -547,12 +547,12 @@
     (is (pos? (count cat)))
     (doseq [[grp tbl] group-tables]
       (is (= (proj grp) tbl) (str "Drift in desugar table for group " grp)))
-    (is (= (into #{} (keep (fn [[v e]] (when (not= :schema-alias (:group e)) v)) cat))
-           cli/all-recognized-cli-verbs-set))
-    (is (= (vec (sort (keep (fn [[v e]] (when (:supported? e) v)) cat)))
-           schema/supported-cli-verbs))
-    (is (= (into {} (keep (fn [[v e]] (when (:schema-op e) [v (:schema-op e)])) cat))
-           schema/cli-verb->schema-op))
+    (is (and (= (into #{} (keep (fn [[v e]] (when (not= :schema-alias (:group e)) v)) cat))
+                cli/all-recognized-cli-verbs-set)
+             (= (vec (sort (keep (fn [[v e]] (when (:supported? e) v)) cat)))
+                schema/supported-cli-verbs)
+             (= (into {} (keep (fn [[v e]] (when (:schema-op e) [v (:schema-op e)])) cat))
+                schema/cli-verb->schema-op)))
     (doseq [v cli/all-recognized-cli-verbs-set]
       (is (= (get-in cat [v :canonical])
              (get-in browser-cli/browser-cli-verb-inventory [v :canonical]))

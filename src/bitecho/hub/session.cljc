@@ -20,11 +20,10 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
-(def ^:private empty-bytes
-  #?(:clj (byte-array 0)
-     :cljs (js/Uint8Array. 0)))
+(def ^:private empty-bytes (platform/make-bytes 0))
 
 (def ^:private max-safe-js-seq 9007199254740991)
 
@@ -722,7 +721,7 @@
                 kem-enc (when hybrid-selected?
                           (let [ek-hex (:caller-mlkem-ek offer)
                                 ek-bytes (when (and (string? ek-hex) (= (* 2 pqc/mlkem768-ek-bytes) (count ek-hex)))
-                                           (try (basalt/hex->bytes ek-hex) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                           (platform/safe-try #(basalt/hex->bytes ek-hex)))]
                             (if ek-bytes
                               (pqc/mlkem768-encapsulate (pqc/default-mlkem768-provider) ek-bytes)
                               {:ok? false :error :pqc-kem-invalid-key})))
@@ -1714,13 +1713,13 @@
              [state []]
 
              :else
-             (let [callee-eph (try (basalt/hex->bytes (:callee-ephemeral-pub msg)) (catch #?(:clj Exception :cljs :default) _ nil))
+             (let [callee-eph (platform/safe-try #(basalt/hex->bytes (:callee-ephemeral-pub msg)))
                    prf-root (:offer-prf-root opts)
                    eph-priv (or (:ephemeral-priv session)
                                 (when (and (:offer-nonce session) prf-root)
                                   (:private (sealed/derive-offer-x25519-keypair prf-root (:offer-nonce session) (:caller msg) (:callee msg)))))
                    keys-res (if hybrid-effective?
-                              (let [ct-bytes (try (basalt/hex->bytes callee-mlkem-ct) (catch #?(:clj Exception :cljs :default) _ nil))
+                              (let [ct-bytes (platform/safe-try #(basalt/hex->bytes callee-mlkem-ct))
                                     kem-dk (or (:ephemeral-kem-dk session)
                                                (when (and (:offer-nonce session) prf-root)
                                                  (:private-key (sealed/derive-offer-mlkem768-keypair prf-root (:offer-nonce session) (:caller msg) (:callee msg)))))
@@ -1804,7 +1803,7 @@
                  chk (sealed/check-and-advance-replay-window (:replay-window session) msg-seq)]
              (cond
                (:accepted? chk)
-               (let [ct (try (basalt/hex->bytes (:ciphertext msg)) (catch #?(:clj Exception :cljs :default) _ nil))
+               (let [ct (platform/safe-try #(basalt/hex->bytes (:ciphertext msg)))
                      pqc-req? (boolean (:require-pqc? state))
                      decrypted (when ct (sealed/open-message (:rx-key session) msg-seq ct (fressian/utf8->bytes session-id)
                                                              (:suite session) (:suite msg) {:require-pqc? pqc-req?}))]
@@ -1826,9 +1825,9 @@
                                         (let [n (fressian/count-bytes decrypted)]
                                           (and (pos? n)
                                                (or (= 0xc0 (bit-and 0xff (int #?(:clj (aget ^bytes decrypted 0) :cljs (aget decrypted 0)))))
-                                                   (and (>= n 5) (= "BPR1:" (try (subs (fressian/bytes->utf8 decrypted) 0 5) (catch #?(:clj Exception :cljs :default) _ nil))))))))
+                                                   (and (>= n 5) (= "BPR1:" (platform/safe-try #(subs (fressian/bytes->utf8 decrypted) 0 5))))))))
                          text (when-not (or rpc-frame rpc-like?)
-                                (try (fressian/bytes->utf8 decrypted) (catch #?(:clj Exception :cljs :default) _ nil)))
+                                (platform/safe-try #(fressian/bytes->utf8 decrypted)))
                          sender-pname (common/pubkey->petname state (:sender msg))
                          next-hashes (-> (or (:rx-ciphertext-hashes session) {})
                                          (assoc msg-seq incoming-ct-sha256)
@@ -2191,7 +2190,7 @@
               (if-not (and ack-valid? sig-valid?)
                 [state []]
                 (let [session-id (:session-id outbound)
-                      callee-eph (try (basalt/hex->bytes callee-x25519) (catch #?(:clj Exception :cljs :default) _ nil))
+                      callee-eph (platform/safe-try #(basalt/hex->bytes callee-x25519))
                       keys (when callee-eph
                              (sealed/derive-session-keys (:caller-x25519-priv outbound) callee-eph
                                                          (:caller outbound) (:callee outbound)
@@ -2299,7 +2298,7 @@
                                   (rdv-reveal-payload sid caller callee offer-hash caller-x25519 ep) (:signature msg))]
                      (if-not (true? (:ok? sig-ver))
                        [state []]
-                       (let [caller-eph (try (basalt/hex->bytes caller-x25519) (catch #?(:clj Exception :cljs :default) _ nil))
+                       (let [caller-eph (platform/safe-try #(basalt/hex->bytes caller-x25519))
                              keys (when caller-eph
                                     (sealed/derive-session-keys (:callee-x25519-priv pending) caller-eph
                                                                 caller callee offer-hash :responder))]

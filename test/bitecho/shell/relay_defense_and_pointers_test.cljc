@@ -292,9 +292,9 @@
                           :now-ms 8100
                           :decode-fn (fn [] bad-msg)
                           :verify-sig-fn (fn [_] true)})]
-      (is (= :allow (:action dec-ok)))
-      (is (not= :allow (:action dec-bad)))
-      (is (= :unpermitted-relay-target (:violation dec-bad))))))
+      (is (and (= :allow (:action dec-ok))
+               (not= :allow (:action dec-bad))
+               (= :unpermitted-relay-target (:violation dec-bad)))))))
 
 (deftest model-based-policy-generation-and-status-telemetry-test
   (testing "Rules 1, 4, 5: generation-tagged policy update ignores stale generations with counted :diagnose,
@@ -353,9 +353,9 @@
                                                                :traffic-class :zero-burn-relay-unanchored
                                                                :authenticated? false
                                                                :now-ms 7000})]
-      (is (= :ban (:action dec-ban)))
-      (is (= :ban (:action dec-mid)))
-      (is (= :allow (:action dec-after)))))
+      (is (and (= :ban (:action dec-ban))
+               (= :ban (:action dec-mid))
+               (= :allow (:action dec-after))))))
 
   (testing "Axiom F4 (§3 item 4): model-based command-sequence test interleaving floods, strikes, policy updates, and expiry"
     (let [cmd-gen (gen/one-of
@@ -736,9 +736,9 @@
                          parsed (status/parse-proc-self-limits-nofile txt)]
                      (and (= (:soft parsed) (when (number? soft) (long soft)))
                           (= (:hard parsed) (when (number? hard) (long hard)))))))
-    (is (= {:soft nil :hard nil} (status/parse-proc-self-limits-nofile nil)))
-    (is (= {:soft nil :hard nil} (status/parse-proc-self-limits-nofile "")))
-    (is (= {:soft nil :hard nil} (status/parse-proc-self-limits-nofile "garbage\nno limits here")))))
+    (is (and (= {:soft nil :hard nil} (status/parse-proc-self-limits-nofile nil))
+             (= {:soft nil :hard nil} (status/parse-proc-self-limits-nofile ""))
+             (= {:soft nil :hard nil} (status/parse-proc-self-limits-nofile "garbage\nno limits here"))))))
 
 (deftest prop-compute-fd-utilization-pct-bounds-and-monotonicity
   (testing "compute-fd-utilization-pct is non-negative, monotonic, exact at 75% boundary, and nil on missing/invalid inputs"
@@ -833,9 +833,9 @@
     (testing "missing fd_limit_soft does not spuriously fire :fd-pressure-high"
       (let [t0 (status/init-os-threshold-state)
             [t1 effs] (status/evaluate-os-thresholds t0 {:open_fds 900})]
-        (is (not (some #(= :fd-pressure-high (:reason %)) effs)))
-        (is (= 0 (get-in t1 [:counts :fd_pressure_high])))
-        (is (false? (get-in t1 [:active :fd_pressure_high])))))))
+        (is (and (not (some #(= :fd-pressure-high (:reason %)) effs))
+                 (= 0 (get-in t1 [:counts :fd_pressure_high]))
+                 (false? (get-in t1 [:active :fd_pressure_high]))))))))
 
 (deftest prop-status-contracts-surface-fd-telemetry-and-pressure
   (testing "full-node merge-full-node-statusz-contract and light-node render-status surface uniform os FD fields and diagnostics.fd_pressure_high"
@@ -857,19 +857,17 @@
           browser-st (status/render-status
                       {:pubkey "abc" :subnet-id "devnet.bitecho.org"}
                       {:runtime :browser})]
-      (is (and (= 3200 (get-in full-st [:os "open_fds"]))
-               (= 4096 (get-in full-st [:os "fd_limit_soft"]))
-               (= 78.13 (get-in full-st [:os "fd_utilization_pct"]))
-               (true? (get-in full-st [:os "fd_pressure"]))
-               (= 1 (get-in full-st [:diagnostics :fd_pressure_high]))))
-
-      (is (and (= 3200 (get-in light-st ["os" "open_fds"]))
-               (= 4096 (get-in light-st ["os" "fd_limit_soft"]))
-               (= 78.13 (get-in light-st ["os" "fd_utilization_pct"]))
-               (true? (get-in light-st ["os" "fd_pressure"]))
-               (= 2 (get-in light-st ["diagnostics" "fd_pressure_high"]))))
-
-      (is (not (contains? browser-st "os")))))
+      (is (and (and (= 3200 (get-in full-st [:os "open_fds"]))
+                    (= 4096 (get-in full-st [:os "fd_limit_soft"]))
+                    (= 78.13 (get-in full-st [:os "fd_utilization_pct"]))
+                    (true? (get-in full-st [:os "fd_pressure"]))
+                    (= 1 (get-in full-st [:diagnostics :fd_pressure_high])))
+               (and (= 3200 (get-in light-st ["os" "open_fds"]))
+                    (= 4096 (get-in light-st ["os" "fd_limit_soft"]))
+                    (= 78.13 (get-in light-st ["os" "fd_utilization_pct"]))
+                    (true? (get-in light-st ["os" "fd_pressure"]))
+                    (= 2 (get-in light-st ["diagnostics" "fd_pressure_high"])))
+               (not (contains? browser-st "os"))))))
 
   (testing "build-fd-pressure-event emits structured auto-sync JSONL event iff pressure >= threshold"
     (let [ev-high (status/build-fd-pressure-event {:open_fds 3072 :fd_limit_soft 4096})
@@ -1106,9 +1104,9 @@
                                             "holder" (env2-h/kp->pk-hex holder-kp)}
                                            (:private issuer-kp))
           resp (hub-common/fx-reply res)]
-      (is (true? (get resp "ok")))
-      (is (= 1000000 (get resp "cap")))
-      (is (= 820 (get resp "expiry_epoch"))))))
+      (is (and (true? (get resp "ok"))
+               (= 1000000 (get resp "cap"))
+               (= 820 (get resp "expiry_epoch")))))))
 
 (deftest d4-cli-verb-inventory-and-desugar-test
   (testing "Rule 6: All 5 D4 verbs are registered in supported-cli-verbs, desugar cleanly, and parse via parse-cli-command"
@@ -1659,9 +1657,9 @@
       (let [warm (storage/unpack-delta-chain {:privkey priv :pubkey pub :pointer (:pointer r2)
                                               :blobs-by-cid {(:cid r2) (:blob r2)}
                                               :cached-entry {:cid (:cid r1) :data doc1}})]
-        (is (true? (:ok? warm)))
-        (is (= doc2 (:data warm)))
-        (is (= 1 (:hops warm))))
+        (is (and (true? (:ok? warm))
+                 (= doc2 (:data warm))
+                 (= 1 (:hops warm)))))
 
       ;; Missing ancestor fails closed
       (let [miss (storage/unpack-delta-chain {:privkey priv :pubkey pub :pointer (:pointer r2)
@@ -1733,7 +1731,7 @@
           big-doc {:cfg (apply str (repeat 250 "config-")) :count 1 :tags #{"init"}}
           prep0 (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep0)))
-          com0 (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep0) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+          com0 (hub-common/fx-ok (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep0) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
           _ (is (true? (:ok? com0)))
           st1 (:state com0)
           ;; Swap! move on the same slot without needing explicit :seq
@@ -1741,7 +1739,7 @@
           prep1 (hub-dispatch/prepare-storage-put st1 {"cmd" "storage-put" "slot" "cfg" "mode" "swap" "data" doc2 "burn" 0} priv "devnet")
           _ (is (true? (:ok? prep1)))
           _ (is (= :delta (get-in prep1 [:publish-intent :mode])))
-          com1 (hub-dispatch/commit-storage-put-compat st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+          com1 (hub-common/fx-ok (hub-storage/commit-storage-put-outcome st1 (:publish-intent prep1) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
           _ (is (true? (:ok? com1)))
           st2 (:state com1)
           ;; Simulate cold cache hydration after strip-sensitive-keys drops inline blobs & read-cache
@@ -1761,13 +1759,13 @@
       (is (= doc2 (hub-common/fx-reply get-res "data")))
       ;; normalize-artifact-pointer preserves BIP-035 optional scalar fields cleanly
       (let [norm-v2 (core-infra/normalize-artifact-pointer (hub-common/fx-reply com1 "pointer"))]
-        (is (= :delta (:pointer/mode norm-v2)))
-        (is (= 1 (:pointer/chain-depth norm-v2)))
-        (is (= b0-cid (:pointer/anchor-cid norm-v2))))
+        (is (and (= :delta (:pointer/mode norm-v2))
+                 (= 1 (:pointer/chain-depth norm-v2))
+                 (= b0-cid (:pointer/anchor-cid norm-v2)))))
       ;; Live BIP-034 clj-datalog read-index tracks delta scalars on swap! and retracts on reset!
       (let [idx-delta (first (read-index/query-pointers (:read-index st2) {:kind :storage :subnet "devnet"}))
             prep-rst (hub-dispatch/prepare-storage-put st2 {"cmd" "storage-put" "slot" "cfg" "mode" "reset" "data" (assoc doc2 :count 3) "burn" 0} priv "devnet")
-            com-rst (hub-dispatch/commit-storage-put-compat st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]})
+            com-rst (hub-common/fx-ok (hub-storage/commit-storage-put-outcome st2 (:publish-intent prep-rst) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
             st3 (:state com-rst)
             idx-full (first (read-index/query-pointers (:read-index st3) {:kind :storage :subnet "devnet"}))]
         (is (and (= :delta (:pointer/mode idx-delta))
@@ -1784,10 +1782,10 @@
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           ;; C1: failed commit-storage-put-outcome returns integer seq, never fn object
           prep-fail (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "err" "mode" "reset" "data" {:x 1} "burn" 0} priv "devnet")
-          com-fail (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"})]
-      (is (false? (:ok? com-fail)))
-      (is (integer? (hub-common/fx-reply com-fail "seq")))
-      (is (= 1 (hub-common/fx-reply com-fail "seq"))))
+          com-fail (hub-common/fx-ok (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep-fail) {:ok? false :status 503 :error "unavailable"}))]
+      (is (and (false? (:ok? com-fail))
+               (integer? (hub-common/fx-reply com-fail "seq"))
+               (= 1 (hub-common/fx-reply com-fail "seq")))))
 
     ;; H1: Same-CID reset! keeps pin count at 1 without leaking, and delta cycle rejects duplicate CID
     (let [{:keys [priv pub]} (make-kp)
@@ -1859,13 +1857,13 @@
           st0 {:pubkey pub :subnet-id "devnet" :balance 50000 :economy-enabled? true}
           big-doc {:cfg (apply str (repeat 200 "z-")) :v 1}
           p0 (hub-dispatch/prepare-storage-put st0 {"cmd" "storage-put" "slot" "cold" "mode" "reset" "data" big-doc "burn" 0} priv "devnet")
-          st1 (:state (hub-dispatch/commit-storage-put-compat st0 (:publish-intent p0) {:ok? true :endpoints ["https://ns1.bitecho.org"]}))
+          st1 (:state (hub-common/fx-ok (hub-storage/commit-storage-put-outcome st0 (:publish-intent p0) {:ok? true :endpoints ["https://ns1.bitecho.org"]})))
           st-cold (hub-pers/strip-sensitive-keys st1)]
-      (is (= [(:cid (:publish-intent p0))]
-             (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "swap" "subnet_id" "devnet"})))
-      (is (= [(:cid (:publish-intent p0))]
-             (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "auto" "subnet_id" "devnet"})))
-      (is (empty? (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "reset" "subnet_id" "devnet"}))))
+      (is (and (= [(:cid (:publish-intent p0))]
+                  (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "swap" "subnet_id" "devnet"}))
+               (= [(:cid (:publish-intent p0))]
+                  (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "auto" "subnet_id" "devnet"}))
+               (empty? (cache/resolve-read-chain-cids st-cold "storage-put" {"cmd" "storage-put" "slot" "cold" "mode" "reset" "subnet_id" "devnet"})))))
 
     ;; M1 & L3: handle-wire-payload rejects non-numeric wire chain-depth cleanly and prunes obsolete blobs on full reset
     (let [{:keys [priv pub]} (make-kp)
@@ -1892,9 +1890,9 @@
           _ (is (some? (get-in s-rep1 [:storage-blobs (:cid r0)])))
           ok-msg2 (assoc hdr :path (:pointer/path (:pointer r1)) :blob (:blob r1) :pointer (:pointer r1))
           s-rep2 (:state (hub-dispatch/handle-wire-payload s-rep1 ok-msg2 priv))]
-      (is (nil? (get-in s-rep2 [:storage-blobs (:cid r0)])))
-      (is (nil? (get-in s-rep2 [:blobs (:cid r0)])))
-      (is (some? (get-in s-rep2 [:storage-blobs (:cid r1)]))))
+      (is (and (nil? (get-in s-rep2 [:storage-blobs (:cid r0)]))
+               (nil? (get-in s-rep2 [:blobs (:cid r0)]))
+               (some? (get-in s-rep2 [:storage-blobs (:cid r1)])))))
 
     ;; L4 & L7: omitted base-bytes/chain-bytes accounting in :delta and specific swap error propagation
     (let [{:keys [priv pub]} (make-kp)

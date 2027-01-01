@@ -277,7 +277,7 @@
                            [{:fx/type :fx/diagnose
                              :reason reason
                              :behavior-cid (:behavior-cid outcome)}]))
-            st' (update-in state [:diagnostics reason] (fnil inc 0))]
+            st' (update-in state [:diagnostics reason] schema/inc0)]
         {:state st'
          :committed? false
          :error reason
@@ -291,7 +291,7 @@
                   :reason :store-write-denied
                   :behavior-cid (:behavior-cid outcome)
                   :detail (str "forbidden-proposal-effect:" (pr-str (or (:op bad) (:effect bad) (:type bad))))}
-            st' (update-in state [:diagnostics :store-write-denied] (fnil inc 0))]
+            st' (update-in state [:diagnostics :store-write-denied] schema/inc0)]
         {:state st'
          :committed? false
          :error :store-write-denied
@@ -300,7 +300,7 @@
          :effects [diag]})
 
       :else
-      (let [st' (update-in state [:diagnostics :executor-ok] (fnil inc 0))]
+      (let [st' (update-in state [:diagnostics :executor-ok] schema/inc0)]
         {:state st'
          :committed? true
          :proposal proposal

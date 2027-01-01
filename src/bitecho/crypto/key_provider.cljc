@@ -8,6 +8,7 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str])
   #?(:clj (:import [javax.crypto SecretKeyFactory]
                    [javax.crypto.spec PBEKeySpec])))
@@ -327,11 +328,10 @@
         raw-sk (or (:privkey-bytes ident) (get-in ident [:keypair :private-key]) (get-in ident [:keypair :private]))]
     (when (and (not rotated?) (not (:disable-derived-mldsa65? ident)) (or prov raw-sk))
       (when-let [seed (or (when prov
-                            (try (derive-domain-key prov "bitecho-bip047-mldsa65-seed-v2")
-                                 (catch #?(:clj Throwable :cljs :default) _ nil)))
+                            (platform/safe-try #(derive-domain-key prov "bitecho-bip047-mldsa65-seed-v2")))
                           (when (fressian/bytes? raw-sk)
                             (crypto/sha256 (fressian/concat-bytes (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2:") raw-sk))))]
-        (let [dkp (try (pqc/mldsa65-keygen-deterministic seed) (catch #?(:clj Throwable :cljs :default) _ nil))]
+        (let [dkp (platform/safe-try #(pqc/mldsa65-keygen-deterministic seed))]
           (when (:ok? dkp)
             {:signer-alg :mldsa65
              :signer-pk (:public-key dkp)
@@ -351,8 +351,7 @@
          seed-hex (:mldsa65-seed-hex meta-m)]
      (if (str/blank? (str seed-hex))
        {:ok? true :present? false}
-       (let [seed-bytes (try (fressian/hex->bytes (str seed-hex))
-                             (catch #?(:clj Exception :cljs :default) _ nil))]
+       (let [seed-bytes (platform/safe-try #(fressian/hex->bytes (str seed-hex)))]
          (if (or (nil? seed-bytes) (not= 32 (fressian/count-bytes seed-bytes)))
            {:ok? false :error :invalid-mldsa65-seed}
            (let [dsa-kp (pqc/mldsa65-keygen-deterministic seed-bytes)]
@@ -694,8 +693,7 @@
        {:ok? false :error :mldsa65-not-present}
 
        :else
-       (let [seed-bytes (try (fressian/hex->bytes (str (get-in opened-ks [:metadata :mldsa65-seed-hex])))
-                             (catch #?(:clj Exception :cljs :default) _ nil))]
+       (let [seed-bytes (platform/safe-try #(fressian/hex->bytes (str (get-in opened-ks [:metadata :mldsa65-seed-hex]))))]
          (if (or (nil? seed-bytes) (not= 32 (fressian/count-bytes seed-bytes)))
            {:ok? false :error :invalid-mldsa65-seed}
            (build-v0-to-mldsa65-rotation-bundle
@@ -927,8 +925,8 @@
                           (not (str/blank? (str stored-digest))))]
      (if-not any-present?
        {:ok? true :present? false}
-       (let [x-bytes (try (fressian/hex->bytes (str x-hex)) (catch #?(:clj Exception :cljs :default) _ nil))
-             m-bytes (try (fressian/hex->bytes (str m-hex)) (catch #?(:clj Exception :cljs :default) _ nil))]
+       (let [x-bytes (platform/safe-try #(fressian/hex->bytes (str x-hex)))
+             m-bytes (platform/safe-try #(fressian/hex->bytes (str m-hex)))]
          (cond
            (or (str/blank? (str x-hex))
                (str/blank? (str m-hex))

@@ -12,6 +12,7 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [edamame.core :as edamame]
             [sci.core :as sci]))
@@ -265,11 +266,8 @@
   "Parses puzzle-source string using edamame, strips comments, whitespace, and line/col metadata,
    and constructs a canonical tagged tree for deterministic content-addressing."
   [puzzle-source]
-  (try
-    (let [forms (edamame/parse-string-all (str puzzle-source) {:all true})]
-      [:puzzle-ast-v1 (mapv canonicalize-node forms)])
-    (catch #?(:clj Throwable :cljs :default) _
-      nil)))
+  (platform/safe-try #(let [forms (edamame/parse-string-all (str puzzle-source) {:all true})]
+                        [:puzzle-ast-v1 (mapv canonicalize-node forms)])))
 
 (defn puzzle-cid
   "Computes canonical lowercase 64-character SHA-256 hex CID for a puzzle source string
@@ -303,7 +301,7 @@
 (defn standard-htlc-cid
   "Returns the canonical CID of the standard HTLC puzzle source."
   []
-  @standard-htlc-puzzle-cid)
+  (force standard-htlc-puzzle-cid))
 
 (defn bounty-claim-message
   "Constructs the canonical signing payload string for a 3-of-3 bounty settlement claim (`BIP-005` / `D31.5`)."
@@ -323,7 +321,7 @@
 (defn canonical-bounty-cid
   "Returns the canonical 64-char SHA-256 hex CID of `canonical-bounty-puzzle-source`."
   []
-  @canonical-bounty-puzzle-cid)
+  (force canonical-bounty-puzzle-cid))
 
 (def ^:private metered-fn-macro
   (with-meta
@@ -380,26 +378,24 @@
                  (boolean (:ok? (principal/verify pubkey-hex msg-data sig-hex))))
         sla-verify-fn (fn [oracle-pubkey att]
                         (step! 25)
-                        (try
-                          (let [pk (str (or (when (map? att) (:oracle-pubkey att)) oracle-pubkey))
-                                att-ep (long (or (:epoch att) -1))
-                                att-seq (long (or (:vault-seq att) -1))
-                                score-bps (long (or (:score-bps att) -1))
-                                sig (:signature att)
-                                net-uri (str (:network-uri norm-env))
-                                gen-cid (str (:network-genesis-cid norm-env))
-                                vid (str (or (:vault-id att) (:vault-id norm-env)))
-                                tuple (if (some? (:metric-id att))
-                                        ["bitecho-sla-attestation-v1" net-uri gen-cid vid att-seq att-ep (str (:metric-id att)) score-bps]
-                                        ["bitecho-sla-attestation-v1" net-uri gen-cid vid att-seq att-ep score-bps])]
-                            (boolean
-                             (and (map? att)
-                                  (= vid (str (:vault-id norm-env)))
-                                  (= att-seq (long (or (:vault-seq norm-env) -2)))
-                                  (<= 0 score-bps 10000)
-                                  (string? sig)
-                                  (:ok? (principal/verify pk (fressian/encode-canonical tuple) sig)))))
-                          (catch #?(:clj Throwable :cljs :default) _ false)))
+                        (platform/safe-try #(let [pk (str (or (when (map? att) (:oracle-pubkey att)) oracle-pubkey))
+                                                  att-ep (long (or (:epoch att) -1))
+                                                  att-seq (long (or (:vault-seq att) -1))
+                                                  score-bps (long (or (:score-bps att) -1))
+                                                  sig (:signature att)
+                                                  net-uri (str (:network-uri norm-env))
+                                                  gen-cid (str (:network-genesis-cid norm-env))
+                                                  vid (str (or (:vault-id att) (:vault-id norm-env)))
+                                                  tuple (if (some? (:metric-id att))
+                                                          ["bitecho-sla-attestation-v1" net-uri gen-cid vid att-seq att-ep (str (:metric-id att)) score-bps]
+                                                          ["bitecho-sla-attestation-v1" net-uri gen-cid vid att-seq att-ep score-bps])]
+                                              (boolean
+                                               (and (map? att)
+                                                    (= vid (str (:vault-id norm-env)))
+                                                    (= att-seq (long (or (:vault-seq norm-env) -2)))
+                                                    (<= 0 score-bps 10000)
+                                                    (string? sig)
+                                                    (:ok? (principal/verify pk (fressian/encode-canonical tuple) sig))))) false))
         verdict-verify-fn (fn
                             ([verifier-pubkey sig-hex]
                              (step! 20)
@@ -731,8 +727,7 @@
    (let [max-steps (schema/long0 (:max-steps opts) default-max-steps)
          max-bytes (schema/long0 (:max-bytes opts) default-max-bytes)
          src-bytes (when (string? puzzle-source) (fressian/utf8->bytes puzzle-source))
-         sol-bytes (try (fressian/encode-canonical (or solution {}))
-                        (catch #?(:clj Throwable :cljs :default) _ nil))]
+         sol-bytes (platform/safe-try #(fressian/encode-canonical (or solution {})))]
      (cond
        (or (not (string? puzzle-source))
            (nil? src-bytes)
@@ -778,7 +773,7 @@
                  res (if (fn? raw-res)
                        (raw-res (or env-ctx {}) (or solution {}))
                        raw-res)]
-             (assoc (normalize-conditions res env-ctx) :steps (long @steps)))
+             (assoc (normalize-conditions res env-ctx) :steps (long (vswap! steps identity))))
            (catch #?(:clj Throwable :cljs :default) e
              (let [d (ex-data e)
                    cause-d (when-let [c #?(:clj (.getCause ^Throwable e) :cljs (.-cause e))]
@@ -786,9 +781,9 @@
                    budget-exceeded? (or (= :puzzle-budget-exceeded (:reason d))
                                         (= :puzzle-budget-exceeded (:reason cause-d)))]
                (if budget-exceeded?
-                 {:valid? false :error :puzzle-budget-exceeded :steps (long @steps)}
+                 {:valid? false :error :puzzle-budget-exceeded :steps (long (vswap! steps identity))}
                  {:valid? false :error :puzzle-eval-error
-                  :steps (long @steps)
+                  :steps (long (vswap! steps identity))
                   :message #?(:clj (.getMessage ^Throwable e) :cljs (str e))})))))))))
 
 (defmethod puzzle-ops/dispatch-sci-op :canonicalize-puzzle-ast

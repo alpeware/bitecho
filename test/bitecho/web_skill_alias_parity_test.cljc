@@ -24,22 +24,22 @@
 
 (deftest web-subpath-candidates-skill-alias-and-special-routes-test
   (testing "root and blog preserve canonical index resolution order"
-    (is (= ["web/index.html" "web/index.md"]
-           (infra/web-subpath-candidates "")))
-    (is (= ["web/index.html" "web/index.md"]
-           (infra/web-subpath-candidates "" {:include-bare? true})))
-    (is (= ["web/blog/index.html" "web/blog/index.md"]
-           (infra/web-subpath-candidates "blog")))
-    (is (= ["web/blog/index.html" "web/blog/index.md"]
-           (infra/web-subpath-candidates "blog" {:include-bare? true}))))
+    (is (and (= ["web/index.html" "web/index.md"]
+                (infra/web-subpath-candidates ""))
+             (= ["web/index.html" "web/index.md"]
+                (infra/web-subpath-candidates "" {:include-bare? true}))
+             (= ["web/blog/index.html" "web/blog/index.md"]
+                (infra/web-subpath-candidates "blog"))
+             (= ["web/blog/index.html" "web/blog/index.md"]
+                (infra/web-subpath-candidates "blog" {:include-bare? true})))))
 
   (testing "/skill aliases web/SKILL.md first across both JVM and CLJS modes"
-    (is (= ["web/SKILL.md" "web/skill"]
-           (infra/web-subpath-candidates "skill")))
-    (is (= ["web/SKILL.md" "web/skill" "skill"]
-           (infra/web-subpath-candidates "skill" {:include-bare? true})))
-    (is (= "web/SKILL.md"
-           (first (infra/web-subpath-candidates "SKILL" {:include-bare? true})))))
+    (is (and (= ["web/SKILL.md" "web/skill"]
+                (infra/web-subpath-candidates "skill"))
+             (= ["web/SKILL.md" "web/skill" "skill"]
+                (infra/web-subpath-candidates "skill" {:include-bare? true}))
+             (= "web/SKILL.md"
+                (first (infra/web-subpath-candidates "SKILL" {:include-bare? true}))))))
 
   (testing "public-web-http-read-allowed? permits both /skill and /SKILL.md"
     (let [opts {:public-blob-cids #{} :allow-unauthenticated-blob-get? false}]

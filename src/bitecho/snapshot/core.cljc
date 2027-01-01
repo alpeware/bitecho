@@ -8,7 +8,8 @@
    - Single-authority generation-tagged coalescing async writer reducer (Rules 4 & 5):
      at most 1 in-flight write + at most 1 latest pending epoch, stale-gen callbacks
      ignored and counted, failed writes never prune prior snapshots."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.util.platform :as platform]
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; Constants
@@ -55,9 +56,7 @@
 (defn- parse-nonneg-long
   [s]
   (when (and (string? s) (re-matches #"[0-9]+" s))
-    #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
-       :cljs (let [n (js/parseInt s 10)]
-               (when-not (js/isNaN n) n)))))
+    (platform/parse-long s 10)))
 
 (defn snapshot-filename
   "Returns deterministic immutable epoch-addressed snapshot filename:

@@ -3,8 +3,8 @@
    Memento Agent Continuity (Run-2: BIP-A Rolodex, BIP-B Circles, BIP-C Memory Chain).
    Satisfies Axiom's Flag F-1: single source of truth for domain tags, pre-decode ceilings,
    walk-back depth caps, and cold-wake thresholds."
-  (:require [bitecho.fressian :as fressian])
-  #?(:clj (:import [java.nio ByteBuffer])))
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]))
 
 ;; =============================================================================
 ;; Domain Separation Tags
@@ -119,8 +119,7 @@
   "Computes operational rotation grace window: N = max(N-min, ceil(1.5 * max-sleep-epochs))."
   [max-sleep-epochs]
   (let [sleep (max 0.0 (double (or max-sleep-epochs 0)))
-        scaled (long #?(:clj (Math/ceil (* 1.5 sleep))
-                        :cljs (js/Math.ceil (* 1.5 sleep))))]
+        scaled (long (platform/ceil (* 1.5 sleep)))]
     (max min-rotation-grace-epochs scaled)))
 
 (defn effective-grace-epochs
@@ -260,40 +259,26 @@
 (defn be64-bytes
   "Encodes a non-negative 64-bit integer as 8 big-endian bytes."
   [n]
-  (let [v (long n)]
-    #?(:clj (let [bb (ByteBuffer/allocate 8)]
-              (.putLong bb v)
-              (.array bb))
-       :cljs (let [buf (js/Uint8Array. 8)
-                   dv (js/DataView. (.-buffer buf))]
-               (.setBigUint64 dv 0 (js/BigInt (str v)))
-               buf))))
+  (let [buf (platform/make-bytes 8)]
+    (platform/write-u64-be! buf 0 n)
+    buf))
 
 (defn be32-bytes
   "Encodes a non-negative 32-bit integer as 4 big-endian bytes."
   [n]
-  (let [v (int n)]
-    #?(:clj (let [bb (ByteBuffer/allocate 4)]
-              (.putInt bb v)
-              (.array bb))
-       :cljs (let [buf (js/Uint8Array. 4)
-                   dv (js/DataView. (.-buffer buf))]
-               (.setUint32 dv 0 v false)
-               buf))))
+  (let [buf (platform/make-bytes 4)]
+    (platform/write-u32-be! buf 0 n)
+    buf))
 
 (defn read-be64
   "Reads an unsigned 64-bit big-endian integer from bytes at offset."
   [bs offset]
-  #?(:clj (.getLong (ByteBuffer/wrap ^bytes bs (int offset) 8))
-     :cljs (let [dv (js/DataView. (.-buffer bs) (+ (.-byteOffset bs) offset) 8)]
-             (js/Number (.getBigUint64 dv 0 false)))))
+  (platform/read-u64-be bs offset))
 
 (defn read-be32
   "Reads an unsigned 32-bit big-endian integer from bytes at offset."
   [bs offset]
-  #?(:clj (bit-and (long (.getInt (ByteBuffer/wrap ^bytes bs (int offset) 4))) 0xFFFFFFFF)
-     :cljs (let [dv (js/DataView. (.-buffer bs) (+ (.-byteOffset bs) offset) 4)]
-             (.getUint32 dv 0 false))))
+  (platform/read-be-u32 bs offset))
 
 (defn bytes-contain-subseq?
   "Returns true if byte-array haystack contains non-empty byte-array needle."

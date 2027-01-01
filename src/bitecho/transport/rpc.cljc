@@ -24,6 +24,7 @@
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -111,8 +112,7 @@
 
 (defn- byte-array?
   [x]
-  #?(:clj (bytes? x)
-     :cljs (instance? js/Uint8Array x)))
+  (platform/bytes-buf? x))
 
 (defn- byte-array-len
   [b]
@@ -574,7 +574,7 @@
             (if-not (:ok? chk)
               [(if (fn? voucher-record-stat-fn)
                  (voucher-record-stat-fn st (:diag-key chk) (:pruned-buckets chk))
-                 (cond-> (update-in st [:voucher-stats (:diag-key chk)] (fnil inc 0))
+                 (cond-> (update-in st [:voucher-stats (:diag-key chk)] schema/inc0)
                    (:pruned-buckets chk) (assoc :seen-nullifiers-by-epoch (:pruned-buckets chk))))
                (:result chk)]
               [(if (fn? voucher-record-charge-fn)
@@ -592,7 +592,7 @@
                        ep-seen (conj (set (or (get pruned ep) #{})) [(:dac-id chk) (str (:nonce chk))])]
                    (-> st
                        (assoc :seen-nullifiers-by-epoch (assoc pruned ep ep-seen))
-                       (update-in [:voucher-stats :charged] (fnil inc 0)))))
+                       (update-in [:voucher-stats :charged] schema/inc0))))
                {:ok? true :charged? true :op op :dac-id (:dac-id chk)
                 :epoch (:cur-ep chk) :spent (:next-spent chk) :remaining (:remaining chk)}])))))))
 
@@ -1412,7 +1412,7 @@
           auth (norm-identity-str (:pointer/authority pointer))
           norm64 (when (and auth (not (str/starts-with? auth "echp1"))) (principal/canonical-raw32-hex auth))
           opt64 (kp/normalize-pubkey-hex (or (:pubkey-hex opts) (:pubkey opts)
-                                             (when-let [p (:key-provider opts)] (try (kp/public-key p) (catch #?(:clj Throwable :cljs :default) _ nil)))))
+                                             (when-let [p (:key-provider opts)] (platform/safe-try #(kp/public-key p)))))
           signer (when (and norm64 (= norm64 opt64) (not (contains? #{:quorum :directory-entity} ptype)) (not (map? (:pointer/principal-proof pointer))))
                    (or (:mldsa65-signer opts) (:signer opts) (kp/derive-cold-boot-mldsa65-signer opts opts)))
           rpk (:signer-pk signer)
@@ -1421,14 +1421,12 @@
         pointer
         (let [csig (norm-identity-str (or (:mldsa65-pk-sig opts) (:mldsa65-pk-sig signer)))
               sig-hex (or (when (and csig (= 128 (count csig))) csig)
-                          (try
-                            (let [msg (pqc/mldsa65-pk-binding-bytes norm64 dsa-pk)
-                                  priv (or (:privkey-bytes opts) (get-in opts [:keypair :private-key]) (get-in opts [:keypair :private]))
-                                  sb (cond priv (:sig-bytes (principal/prove priv msg))
-                                           (:key-provider opts) (let [r (kp/sign (:key-provider opts) msg)] (when (fressian/bytes? r) r)))]
-                              (when (and (fressian/bytes? sb) (= 64 (fressian/count-bytes sb)))
-                                (str/lower-case (basalt/bytes->hex sb))))
-                            (catch #?(:clj Throwable :cljs :default) _ nil)))]
+                          (platform/safe-try #(let [msg (pqc/mldsa65-pk-binding-bytes norm64 dsa-pk)
+                                                    priv (or (:privkey-bytes opts) (get-in opts [:keypair :private-key]) (get-in opts [:keypair :private]))
+                                                    sb (cond priv (:sig-bytes (principal/prove priv msg))
+                                                             (:key-provider opts) (let [r (kp/sign (:key-provider opts) msg)] (when (fressian/bytes? r) r)))]
+                                                (when (and (fressian/bytes? sb) (= 64 (fressian/count-bytes sb)))
+                                                  (str/lower-case (basalt/bytes->hex sb))))))]
           (if sig-hex (assoc pointer :pointer/mldsa65-pk dsa-pk :pointer/mldsa65-pk-sig sig-hex) pointer))))))
 
 (defn pointer-sender-authorized?
@@ -1772,13 +1770,11 @@
    Fressian decode so `:v 2` frames ALWAYS undergo strict v2 Fressian bounds per Vector M1)
    or passes through an already-decoded map."
   [raw-env]
-  (try
-    (cond
-      (map? raw-env) raw-env
-      (string? raw-env) (basalt/hex->bytes (str/trim raw-env))
-      (fressian/bytes? raw-env) raw-env
-      :else nil)
-    (catch #?(:clj Throwable :cljs :default) _ nil)))
+  (platform/safe-try #(cond
+                        (map? raw-env) raw-env
+                        (string? raw-env) (basalt/hex->bytes (str/trim raw-env))
+                        (fressian/bytes? raw-env) raw-env
+                        :else nil)))
 
 (defn encode-rpc-res-v2-bytes
   "BIP-060 W3-B: Encodes `:rpc-res` into canonical Envelope v2 (`:v 2`) `:rpc/reply` bytes."

@@ -10,6 +10,8 @@
             [bitecho.fx :as fx]
             [bitecho.observability.core :as obs]
             [bitecho.schema :as schema]
+            [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.util.registry :as registry]
             [clojure.string :as str]))
 
 (def default-sync-interval-ms
@@ -416,8 +418,8 @@
     [state []]
     (let [diag (fx/diag-fx :shadow-divergence {:scope scope :legacy legacy-summary :kernel kernel-summary})
           st' (-> state
-                  (update-in [:diagnostics :dropped] (fnil inc 0))
-                  (update-in [:diagnostics :causes :shadow-divergence] (fnil inc 0)))]
+                  (update-in [:diagnostics :dropped] schema/inc0)
+                  (update-in [:diagnostics :causes :shadow-divergence] schema/inc0))]
       [st' [diag]])))
 
 (def ^:private relay-wire-admit-stages
@@ -427,14 +429,18 @@
        [st {:verdict :admit :ok? true} []]
        [st {:verdict :deny :ok? false :error :relay-frame-malformed}
         [(fx/diag-fx :relay-frame-malformed {:frame-len (if (string? hex-frame) (count hex-frame) 0)})]]))
-   (fn [st {:keys [frame-id]}]
-     (let [seen (or (get-in st [:durable :relay-client :seen-window]) {})]
-       (if (contains? seen frame-id)
+   (fn [st {:keys [frame-id now-ms]}]
+     (let [cap (long (or (get-in st [:durable :relay-client :seen-window-cap]) 2048))
+           raw (get-in st [:durable :relay-client :seen-window])
+           reg (if (and (map? raw) (map? (:entries raw)))
+                 raw
+                 (registry/create-registry {:name :relay/seen-window :max-entries cap :policy :fifo}))]
+       (if (registry/contains-key? reg frame-id)
          [st {:verdict :deny :ok? false :error :relay-frame-duplicate}
           [(fx/diag-fx :relay-frame-duplicate {:frame-id frame-id})]]
-         (let [s' (assoc seen frame-id true)]
-           [(assoc-in st [:durable :relay-client :seen-window] (if (> (count s') 2048) (dissoc s' (first (keys s'))) s'))
-            {:verdict :admit :ok? true} []]))))])
+         (let [[reg' evict-fx] (registry/put reg frame-id true (schema/long0 now-ms))]
+           [(assoc-in st [:durable :relay-client :seen-window] reg')
+            {:verdict :admit :ok? true} evict-fx]))))])
 
 (defn step-relay-client
   "BIP-081 W6 (CC-3a): Pure Sans-IO kernel relay-client reducer (`:relay/{tick,poll-ok,ack-ok,failed}`)."
@@ -517,3 +523,132 @@
                       {:relay-url (:relay-url ev) :phase ph :status-code (:status-code ev) :error (:error ev)})]])
 
       [state []])))
+
+(def ^:const max-hydration-depth
+  "BIP-081 W7 (CC-3b): Hard ceiling on P5 Record delta-chain hydration walk depth."
+  16)
+
+(defn- hydration-fetch-fx
+  [req-id cid relay-url peer]
+  (let [cas-fx {:fx/type :fx/cas :op :get :tier :hot :cid cid :req-id req-id}
+        net-fx (if (schema/non-blank-str? relay-url)
+                 {:fx/type :fx/http :op :request :pool :bulk
+                  :url (str (str/replace (str/trim relay-url) #"/+$" "") "/artifact/v1/blob/" cid)
+                  :method :get :req-id req-id}
+                 {:fx/type :fx/send :op :envelope :to (or peer :validators)
+                  :envelope {:type :hydration-fetch :req-id req-id :cid cid}})]
+    [cas-fx net-fx]))
+
+(defn step-hydration
+  "BIP-081 W7 (CC-3b): Pure Sans-IO kernel read-through hydration reducer
+   (`:hydration/{start,chunk-ok,failed}`). Walks P5 Record delta chain (depth <= 16),
+   validates `:bitecho/tree-v1` manifests via `chunk-constants/validate-tree-v1` +
+   `chunk-constants/tree-v1-cid`, and emits `:fx/cas` + `:fx/send` / `:fx/http`."
+  [state {:keys [op req-id tree cid depth relay-url peer now-ms] :as ev}]
+  (let [d (schema/long0 depth)
+        ts (schema/long0 now-ms)]
+    (case op
+      :hydration/start
+      (cond
+        (> d max-hydration-depth)
+        [state [(fx/diag-fx :hydration-depth-exceeded {:req-id req-id :depth d :max-depth max-hydration-depth})]]
+
+        (some? tree)
+        (let [vres (chunk-const/validate-tree-v1 tree)]
+          (if-not (:ok? vres)
+            [state [(fx/diag-fx :hydration-invalid-tree-v1 {:req-id req-id :reason (or (:reason vres) :invalid-tree-v1)})]]
+            (let [norm-tree (:tree vres)
+                  tcid (chunk-const/tree-v1-cid norm-tree)
+                  first-cid (or (:cid (first (:leaves norm-tree))) cid tcid)
+                  st' (assoc-in state [:ephemeral :hydration :active req-id]
+                                {:req-id req-id :tree-cid tcid :leaf-count (count (:leaves norm-tree))
+                                 :depth d :relay-url relay-url :peer peer :started-ms ts})]
+              [st' (hydration-fetch-fx req-id first-cid relay-url peer)])))
+
+        (schema/non-blank-str? cid)
+        [(assoc-in state [:ephemeral :hydration :active req-id]
+                   {:req-id req-id :cid cid :depth d :relay-url relay-url :peer peer :started-ms ts})
+         (hydration-fetch-fx req-id cid relay-url peer)]
+
+        :else
+        [state [(fx/diag-fx :hydration-invalid-tree-v1 {:req-id req-id :reason :missing-tree-or-cid})]])
+
+      :hydration/chunk-ok
+      (let [cur (get-in state [:ephemeral :hydration :active req-id])
+            next-d (max d (inc (schema/long0 (:depth cur))))
+            next-cid (:next-delta-cid ev)]
+        (if (> next-d max-hydration-depth)
+          [(update-in state [:ephemeral :hydration :active] dissoc req-id)
+           [(fx/diag-fx :hydration-depth-exceeded {:req-id req-id :depth next-d :max-depth max-hydration-depth})]]
+          (let [put-fx (cond-> {:fx/type :fx/cas :op :put :tier :hot :cid (or cid (:cid cur) "") :req-id req-id}
+                         (some? (:bytes ev)) (assoc :bytes (:bytes ev)))
+                eff-relay (or relay-url (:relay-url cur))
+                eff-peer (or peer (:peer cur))]
+            (if (schema/non-blank-str? next-cid)
+              [(assoc-in state [:ephemeral :hydration :active req-id :depth] next-d)
+               (into [put-fx] (hydration-fetch-fx req-id next-cid eff-relay eff-peer))]
+              [(-> state
+                   (update-in [:ephemeral :hydration :active] dissoc req-id)
+                   (assoc-in [:ephemeral :hydration :last-completed-ms] ts))
+               [put-fx {:fx/type :fx/emit :op :event :topic :stdout
+                        :event {:type :hydration/completed :req-id req-id :cid cid :depth next-d}}]]))))
+
+      :hydration/failed
+      [(-> state
+           (update-in [:ephemeral :hydration :active] dissoc req-id)
+           (assoc-in [:ephemeral :hydration :last-error] (str (or (:error ev) "hydration-failed"))))
+       [(fx/diag-fx :hydration-failed {:req-id req-id :cid cid :error (or (:error ev) "hydration-failed")})]]
+
+      [state [(fx/diag-fx :unknown-hydration-op {:op op})]])))
+
+(defn redial-backoff-ms
+  "Pure monotonic exponential backoff `min(max-ms, base-ms * 2^(max(1, fails) - 1))`."
+  [consecutive-failures base-ms max-ms]
+  (let [b (long (max 100 (or base-ms 500)))
+        cap (long (max b (or max-ms 30000)))
+        shift (min 12 (max 0 (dec (long (max 1 consecutive-failures)))))]
+    (long (min cap (* b (bit-shift-left 1 shift))))))
+
+(defn step-conn-redial
+  "BIP-081 W7 (CC-3b): Unified single-authority generation-tagged connection redial
+   & exponential backoff kernel reducer (`:conn/{redial-tick,redial-ok,redial-failed}`)."
+  [state {:keys [op generation peer base-backoff-ms max-backoff-ms now-ms] :as ev}]
+  (let [conn (or (get-in state [:ephemeral :conn])
+                 {:generation 0 :phase :down :consecutive-failures 0 :ignored-stale 0 :next-backoff-ms 0})
+        cur-gen (schema/long0 (:generation conn))
+        ev-gen (when (some? generation) (long generation))
+        stale? (and (not= op :conn/redial-tick) (some? ev-gen) (< ev-gen cur-gen))]
+    (if stale?
+      [(update-in state [:ephemeral :conn :ignored-stale] schema/inc0)
+       [(fx/diag-fx :ignore-stale {:scope :conn :op op :generation ev-gen :current-generation cur-gen})]]
+      (case op
+        :conn/redial-tick
+        (let [next-gen (inc cur-gen)
+              prev-peer (:peer conn)
+              fx (cond-> []
+                   (and (= :open (:phase conn)) (schema/non-blank-str? prev-peer))
+                   (conj {:fx/type :fx/stream :op :close :peer prev-peer :generation cur-gen})
+                   true (conj {:fx/type :fx/stream :op :open :peer (or peer "default") :generation next-gen}))]
+          [(assoc-in state [:ephemeral :conn]
+                     (assoc conn :generation next-gen :phase :dialing :peer (or peer prev-peer)
+                            :last-tick-ms (schema/long0 now-ms)))
+           fx])
+
+        :conn/redial-ok
+        [(assoc-in state [:ephemeral :conn]
+                   (assoc conn :phase :open :peer (or peer (:peer conn))
+                          :consecutive-failures 0 :next-backoff-ms 0 :last-error nil
+                          :opened-ms (schema/long0 now-ms)))
+         [{:fx/type :fx/timer :op :cancel :timer-id :conn/redial}]]
+
+        :conn/redial-failed
+        (let [fails (inc (schema/long0 (:consecutive-failures conn)))
+              delay-ms (redial-backoff-ms fails base-backoff-ms max-backoff-ms)
+              err (str (or (:error ev) "redial-failed"))]
+          [(assoc-in state [:ephemeral :conn]
+                     (assoc conn :phase :failed :consecutive-failures fails
+                            :next-backoff-ms delay-ms :last-error err))
+           [{:fx/type :fx/timer :op :set :timer-id :conn/redial :delay-ms delay-ms :generation cur-gen}
+            (fx/diag-fx :redial-failed {:peer (or peer (:peer conn)) :attempt fails :delay-ms delay-ms :error err})]])
+
+        [state [(fx/diag-fx :unknown-conn-redial-op {:op op})]]))))

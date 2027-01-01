@@ -5,6 +5,7 @@
   (:require [bitecho.index.statusz-dashboard :as statusz-dash]
             [bitecho.index.tracker :as tracker]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def dashboard-stats-schema
@@ -53,7 +54,7 @@
   [coll]
   (reduce (fn [acc k]
             (let [k* (if (nil? k) :unassigned k)]
-              (update acc k* (fnil inc 0))))
+              (update acc k* schema/inc0)))
           {}
           coll))
 
@@ -238,7 +239,7 @@
                               (take 15)
                               vec)
            waiting-freqs (reduce (fn [acc it]
-                                   (reduce (fn [a w] (update a w (fnil inc 0)))
+                                   (reduce (fn [a w] (update a w schema/inc0))
                                            acc
                                            (set (:waiting-on it))))
                                  {}
@@ -500,8 +501,7 @@
   [s]
   (when (string? s)
     (when-let [[_ num-str unit-str] (re-find #"(?i)(?:^|[^0-9a-z])(\d+)\s*(d|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)(?:$|[^0-9a-z])" s)]
-      (let [n #?(:clj (Long/parseLong num-str)
-                 :cljs (js/parseInt num-str 10))
+      (let [n (platform/parse-long num-str 10)
             u (str/lower-case unit-str)]
         (when (pos? n)
           (cond
@@ -526,8 +526,7 @@
 
 (defn- parse-int-strict
   [s]
-  #?(:clj (Long/parseLong s)
-     :cljs (js/parseInt s 10)))
+  (platform/parse-long s 10))
 
 (defn parse-soak-deadline-ms
   "Purely parses an explicit UTC ISO-8601 deadline timestamp embedded in a soak gate/text
@@ -560,7 +559,7 @@
                                                   java.time.ZoneOffset/UTC)
                       .toInstant
                       .toEpochMilli)
-             :cljs (js/Date.UTC y (dec mo) d h mi sec ms)))))))
+             :cljs (platform/utc-millis y mo d h mi sec ms)))))))
 
 (defn extract-soak-gates
   "Returns vector of normalized soak-related blocking gate strings from tracker `item`."

@@ -2,13 +2,11 @@
   "Shared pure Sans-IO CLI parser and verb inventory for Bitecho light-node and browser shells.
    Provides canonical verb list, pure string tokenizer, and structured command parser conforming
    to Rules 1, 2, 5, and 6."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
-            [bitecho.crypto :as crypto]
-            [bitecho.errors.core :as errors]
-            [bitecho.fressian :as fressian]
-            [bitecho.schema :as schema]
-            [clojure.string :as str]))
+  (:require
+   [bitecho.config.flags :as flags]
+   [bitecho.schema :as schema]
+   [bitecho.util.platform :as platform]
+   [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Canonical Supported CLI Verbs Inventory (Rule 6)
@@ -236,9 +234,7 @@
   (cond
     (number? v) (long v)
     (string? v) (try
-                  #?(:clj (Long/parseLong (str/trim v))
-                     :cljs (let [n (js/parseInt (str/trim v) 10)]
-                             (if (js/isNaN n) default-val (long n))))
+                  (or (platform/parse-long v 10) default-val)
                   (catch #?(:clj Exception :cljs :default) _ default-val))
     :else default-val))
 
@@ -799,7 +795,7 @@
           now-val (when now-flag?
                     (or (cli-extract-long-flag clean-tokens "--now-ms" nil)
                         (cli-extract-long-flag clean-tokens "--now" nil)
-                        #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
+                        (platform/wall-clock-ms)))
           sub (when subcommand? (subcommand-token clean-tokens))
           init (cond-> (merge {"cmd" verb} defaults)
                  canonical-cmd (assoc "canonical_cmd" canonical-cmd)
@@ -1579,14 +1575,6 @@
 (defn- cli-non-blank-str? [x]
   (schema/non-blank-str? x))
 
-(defn- cli-resp-ok? [resp]
-  (if (map? resp)
-    (true? (cond
-             (contains? resp :ok?) (:ok? resp)
-             (contains? resp :ok) (:ok resp)
-             :else (get resp "ok")))
-    (true? resp)))
-
 (defn effective-artifact-domain-verb
   "Resolves CLI alias verbs (`put`/`get`/`list`/`lock`/`spend`/`connect`/`wait-event`)
    to their effective domain verb via `desugar-cli-cmd-map`."
@@ -1640,81 +1628,3 @@
            m3))
        m3))))
 
-(defn maybe-write-artifact-out-file!
-  "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
-   via `(:write-bytes-atomic! io)` (`0600` + `fsync` + `.tmp` rename on POSIX shells) and
-   returns `{:applied? true :ok? true :response <compact-receipt>}`.
-   On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
-   and counted Rule 5 `:diagnose` (zero silent catch)."
-  [verb cmd-map resp state-atom io]
-  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
-        out-file (schema/kget cmd-map "out_file" "out")
-        fail-out! (fn [detail]
-                    (let [err (errors/canonical-error :artifact-out-write-failed detail)]
-                      (when state-atom (swap! state-atom errors/record-error-diagnostic err))
-                      {:applied? true :ok? false :response (errors/canonical-error->wire err)}))
-        ex-msg (fn [e] #?(:clj (.getMessage ^Throwable e)
-                          :cljs (or (.-message e) (str e))))]
-    (cond
-      (and (= eff-verb "vcs")
-           (map? resp)
-           (cli-resp-ok? resp)
-           (= "export-git" (get resp "op"))
-           (cli-non-blank-str? (get resp "out"))
-           (string? (get resp "stream")))
-      (let [dest (get resp "out")]
-        (try
-          ((:write-bytes-atomic! io) dest (fressian/utf8->bytes (get resp "stream")))
-          {:applied? true
-           :ok? true
-           :response (-> resp (dissoc "stream") (assoc "written" true))}
-          (catch #?(:clj Throwable :cljs :default) e
-            (fail-out! {:out-file dest :message (ex-msg e)}))))
-
-      (and (= eff-verb "vcs")
-           (map? resp)
-           (cli-resp-ok? resp)
-           (= "checkout" (get resp "op"))
-           (map? (get resp "_vcs_plan"))
-           (string? (get resp "out_dir")))
-      (let [plan (get resp "_vcs_plan")
-            dest (get resp "out_dir")
-            mat-fn (:materialize-vcs-checkout! io)]
-        (if-not (fn? mat-fn)
-          {:applied? false :ok? true :response (dissoc resp "_vcs_plan")}
-          (try
-            (let [mres (mat-fn plan dest)]
-              (if (:ok? mres)
-                {:applied? true
-                 :ok? true
-                 :response (-> resp (dissoc "_vcs_plan") (assoc "materialized" true))}
-                (fail-out! {:out-dir dest :reason (name (or (:error mres) :vcs-checkout-failed))})))
-            (catch #?(:clj Throwable :cljs :default) e
-              (fail-out! {:out-dir dest :message (ex-msg e)})))))
-
-      (and (= eff-verb "artifact-get")
-           (map? resp)
-           (cli-resp-ok? resp)
-           (cli-non-blank-str? out-file)
-           (string? (get resp "hex")))
-      (try
-        (let [hex->bytes-fn (or (:hex->bytes io) basalt/hex->bytes)
-              raw-bytes (hex->bytes-fn (get resp "hex"))
-              expected-cid (or (get resp "total_sha256") (get resp "cid") (:cid resp))
-              actual-cid (when (cli-non-blank-str? expected-cid)
-                           (str/lower-case (or (when-let [sha-fn (:sha256-hex io)]
-                                                 (sha-fn raw-bytes))
-                                               (basalt/bytes->hex (crypto/sha256 raw-bytes)))))]
-          (if (and actual-cid (not= (str/lower-case expected-cid) actual-cid))
-            (fail-out! {:out-file out-file :reason "cid-mismatch"})
-            (do
-              ((:write-bytes-atomic! io) out-file raw-bytes)
-              {:applied? true
-               :ok? true
-               :response (flags/format-artifact-get-out-receipt
-                          resp out-file (fressian/count-bytes raw-bytes))})))
-        (catch #?(:clj Throwable :cljs :default) e
-          (fail-out! {:out-file out-file :message (ex-msg e)})))
-
-      :else
-      {:applied? false :ok? true :response (if (map? resp) (dissoc resp "_vcs_plan") resp)})))

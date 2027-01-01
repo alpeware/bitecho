@@ -179,7 +179,7 @@
                   :actual-cid actual-cid}
             st' (update-in (or state {:diagnostics {}})
                            [:diagnostics :binpkg-verification-failed]
-                           (fnil inc 0))]
+                           schema/inc0)]
         {:ok? false
          :error :binpkg-verification-failed
          :cause cause
@@ -234,7 +234,7 @@
                    :errors (:errors schema-res)}
              st' (update-in (or state {:diagnostics {}})
                             [:diagnostics :invalid-host-target-schema]
-                            (fnil inc 0))]
+                            schema/inc0)]
          {:ok? false
           :error :invalid-host-target-schema
           :errors (:errors schema-res)
@@ -510,7 +510,7 @@
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
             st' (-> host-state
-                    (update :dropped (fnil inc 0))
+                    (update :dropped schema/inc0)
                     (fx/record-diag :stale-generation-callback))]
         [st' [diag]])
       (case (:type event)
@@ -803,7 +803,7 @@
                   :event-generation (long ev-gen)
                   :current-generation cur-gen}
             st' (-> watcher-state
-                    (update :dropped (fnil inc 0))
+                    (update :dropped schema/inc0)
                     (fx/record-diag :stale-generation-callback))]
         [st' [diag]])
       (case (:type event)

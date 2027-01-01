@@ -528,9 +528,9 @@
              (= :ed25519 pqc/default-signature-suite)))
     (let [mlkem-ss (fressian/hex->bytes "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
           res (sealed/derive-hybrid-session-keys "not-valid-hex" "also-bad" mlkem-ss "sess-x" :initiator)]
-      (is (false? (:ok? res)))
-      (is (= :pqc-x25519-failed (:error res)))
-      (is (= :fx/diagnose (get-in res [:diagnose :fx/type])))))
+      (is (and (false? (:ok? res))
+               (= :pqc-x25519-failed (:error res))
+               (= :fx/diagnose (get-in res [:diagnose :fx/type]))))))
 
   (testing "Default ML-KEM-768 provider roundtrip & deterministic FIPS 203 KAT"
     (let [prov (pqc/default-mlkem768-provider)
@@ -644,9 +644,9 @@
                       (= :pqc-kem-invalid-ciphertext (:error bad-ct))))
              (is (= :fx/diagnose (get-in bad-ct [:diagnose :fx/type]))))
            (let [unavail (pqc/mlkem768-keygen jdk-kem)]
-             (is (false? (:ok? unavail)))
-             (is (= :pqc-provider-unavailable (:error unavail)))
-             (is (= :fx/diagnose (get-in unavail [:diagnose :fx/type])))))
+             (is (and (false? (:ok? unavail))
+                      (= :pqc-provider-unavailable (:error unavail))
+                      (= :fx/diagnose (get-in unavail [:diagnose :fx/type]))))))
          (when (pqc/jdk-mldsa65-available?)
            (let [jdk-dsa (pqc/make-jdk-mldsa65-provider)
                  jdk-dsa-kp (pqc/mldsa65-keygen jdk-dsa)

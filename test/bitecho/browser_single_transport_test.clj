@@ -49,8 +49,8 @@
   (testing "browser_main.cljs poll-tick! routes through pure browser/should-poll-http-relay? using [:conn :phase] and :mesh-conns"
     (let [src (slurp "src/bitecho/browser_main.cljs")
           start-idx (str/index-of src "poll-tick!")
-          end-idx (when start-idx (str/index-of src "(defn- kw-or-str->name" start-idx))
-          body (when (and start-idx end-idx) (subs src start-idx end-idx))]
+          end-idx (when start-idx (str/index-of src "(defn- get-peers-status-view" start-idx))
+          body (when start-idx (subs src start-idx (or end-idx (min (count src) (+ start-idx 4000)))))]
       (is (string? body) "poll-tick! block must exist in browser_main.cljs")
       (is (str/includes? body "browser/should-poll-http-relay?")
           "poll-tick! must delegate single-transport decision to pure browser/should-poll-http-relay?")

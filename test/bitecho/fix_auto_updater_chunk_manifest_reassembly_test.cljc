@@ -214,9 +214,9 @@
                                 [st4 []]
                                 (:chunks fix))
             stage-eff (first (filter #(= :stage-bundle (:op %)) effs5))]
-        (is (= :health-checking (:phase st5)))
-        (is (= (:total-sha fix) (:cid stage-eff)))
-        (is (bytes-equal? (:full-bytes fix) (:bytes stage-eff)))))))
+        (is (and (= :health-checking (:phase st5))
+                 (= (:total-sha fix) (:cid stage-eff))
+                 (bytes-equal? (:full-bytes fix) (:bytes stage-eff))))))))
 
 (deftest chunk-manifest-tamper-and-corrupt-chunk-fail-closed-test
   (let [kp (crypto/generate-keypair "updater-chunk-tamper-seed")

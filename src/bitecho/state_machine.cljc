@@ -33,6 +33,7 @@
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as string]))
 
@@ -41,8 +42,7 @@
      :cljs (.-EMPTY cljs.core/PersistentQueue)))
 
 (def ^:private empty-bytes
-  #?(:clj (byte-array 0)
-     :cljs (js/Uint8Array. 0)))
+  (platform/make-bytes 0))
 
 (declare apply-payload-to-ledger execute-finalized-blocks derive-authoritative-roles htlc-apply-tx try-delivery-ack valid-voucher-home-set?)
 
@@ -74,20 +74,18 @@
   "Verifies that :signature on receipt is a valid Ed25519 signature over
    the canonical bytes using expected-pubkey."
   [receipt expected-pubkey]
-  (try
-    (let [sig (schema/kget receipt :signature "signature")
-          sig-bytes (cond
-                      (fressian/bytes? sig) sig
-                      (string? sig) (fressian/hex->bytes sig)
-                      :else nil)
-          pk-bytes (cond
-                     (fressian/bytes? expected-pubkey) expected-pubkey
-                     (string? expected-pubkey) (fressian/hex->bytes expected-pubkey)
-                     :else nil)]
-      (if (and sig-bytes pk-bytes)
-        (boolean (:ok? (principal/verify pk-bytes (receipt-signing-bytes receipt) sig-bytes)))
-        false))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  (platform/safe-try #(let [sig (schema/kget receipt :signature "signature")
+                            sig-bytes (cond
+                                        (fressian/bytes? sig) sig
+                                        (string? sig) (fressian/hex->bytes sig)
+                                        :else nil)
+                            pk-bytes (cond
+                                       (fressian/bytes? expected-pubkey) expected-pubkey
+                                       (string? expected-pubkey) (fressian/hex->bytes expected-pubkey)
+                                       :else nil)]
+                        (if (and sig-bytes pk-bytes)
+                          (boolean (:ok? (principal/verify pk-bytes (receipt-signing-bytes receipt) sig-bytes)))
+                          false)) false))
 
 (defn- pqc-receipt-signing-bytes
   "Canonical Fressian bytes for ML-DSA-65 `:principal-proof` verification on receipts/events,
@@ -319,8 +317,7 @@
                           pk-b (cond
                                  (fressian/bytes? raw-pk) raw-pk
                                  (string? raw-pk)
-                                 (try (fressian/hex->bytes (string/trim raw-pk))
-                                      (catch #?(:clj Exception :cljs :default) _ nil))
+                                 (platform/safe-try #(fressian/hex->bytes (string/trim raw-pk)))
                                  :else nil)
                           norm-desc (cond-> desc
                                       pk-b (assoc :pk-bytes pk-b)
@@ -598,7 +595,7 @@
                     (assoc :known-receipt-ids next-known
                            :known-receipt-order next-known-ord)
                     (assoc-in [:receipt-epochs rid] rec-ep)
-                    (update :receipt-seq (fnil inc 0)))}))))
+                    (update :receipt-seq schema/inc0))}))))
 
 (defn- receipt-gossip-commands
   "Emits a single-hop :send-receipt command to all peers in :peers-map (excluding self)
@@ -929,8 +926,7 @@
       t
 
       :else
-      (let [scaled #?(:clj (long (Math/ceil (* (/ (double t) (double s)) (double v))))
-                      :cljs (long (js/Math.ceil (* (/ (double t) (double s)) (double v)))))]
+      (let [scaled (long (platform/ceil (* (/ (double t) (double s)) (double v))))]
         (max 1 (min v scaled))))))
 
 (defn- sample-peer-roles
@@ -2140,48 +2136,45 @@
   ([ledger payload-bytes]
    (apply-transfer-payload-to-ledger ledger payload-bytes nil))
   ([ledger payload-bytes opts]
-   (try
-     (let [pb (fressian/to-byte-array payload-bytes)
-           payload-data (thaw-payload-data pb)
-           transfer-map (cond
-                          (and (map? payload-data) (:transfer payload-data)) (:transfer payload-data)
-                          (record? payload-data) payload-data
-                          :else nil)]
-       (if transfer-map
-         (let [transfer-map (if (tagged-literal? transfer-map)
-                              (:form transfer-map)
-                              (into {} transfer-map))
-               sig (cond
-                     (fressian/bytes? (:signature transfer-map)) (:signature transfer-map)
-                     (vector? (:signature transfer-map)) (fressian/to-byte-array (:signature transfer-map))
-                     (string? (:signature transfer-map)) (if (re-matches #"^[0-9a-fA-F]+$" (:signature transfer-map))
-                                                           (fressian/hex->bytes (:signature transfer-map))
-                                                           (fressian/utf8->bytes (:signature transfer-map)))
-                     (and (seqable? (:signature transfer-map)) (every? number? (:signature transfer-map))) (fressian/to-byte-array (:signature transfer-map))
-                     :else empty-bytes)
-               transfer-map (assoc transfer-map :signature sig)
-               transfer (account/map->Transfer transfer-map)
-               sender (:sender transfer)
-               sender-state (get ledger sender)
-               rot-reg (when (map? opts) (:rotation-registry opts))
-               prev->new (:prev->new rot-reg)
-               raw-receiver (:receiver transfer)
-               receiver (if (and (seq prev->new) (string? raw-receiver))
-                          (let [norm (principal/normalize-id raw-receiver {:allow-v0? true})
-                                start-id (if (:ok? norm) (:principal-id norm) raw-receiver)]
-                            (if (contains? prev->new start-id)
-                              (principal/resolve-authoritative-id rot-reg start-id)
-                              raw-receiver))
-                          raw-receiver)]
-           (if (and sender-state (account/validate-transfer sender-state transfer opts))
-             (let [ledger-with-receiver (if (and receiver (not (contains? ledger receiver)))
-                                          (assoc ledger receiver (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                                          ledger)]
-               (account/apply-transfer ledger-with-receiver transfer opts))
-             nil))
-         nil))
-     (catch #?(:clj Exception :cljs :default) _
-       nil))))
+   (platform/safe-try #(let [pb (fressian/to-byte-array payload-bytes)
+                             payload-data (thaw-payload-data pb)
+                             transfer-map (cond
+                                            (and (map? payload-data) (:transfer payload-data)) (:transfer payload-data)
+                                            (record? payload-data) payload-data
+                                            :else nil)]
+                         (if transfer-map
+                           (let [transfer-map (if (tagged-literal? transfer-map)
+                                                (:form transfer-map)
+                                                (into {} transfer-map))
+                                 sig (cond
+                                       (fressian/bytes? (:signature transfer-map)) (:signature transfer-map)
+                                       (vector? (:signature transfer-map)) (fressian/to-byte-array (:signature transfer-map))
+                                       (string? (:signature transfer-map)) (if (re-matches #"^[0-9a-fA-F]+$" (:signature transfer-map))
+                                                                             (fressian/hex->bytes (:signature transfer-map))
+                                                                             (fressian/utf8->bytes (:signature transfer-map)))
+                                       (and (seqable? (:signature transfer-map)) (every? number? (:signature transfer-map))) (fressian/to-byte-array (:signature transfer-map))
+                                       :else empty-bytes)
+                                 transfer-map (assoc transfer-map :signature sig)
+                                 transfer (account/map->Transfer transfer-map)
+                                 sender (:sender transfer)
+                                 sender-state (get ledger sender)
+                                 rot-reg (when (map? opts) (:rotation-registry opts))
+                                 prev->new (:prev->new rot-reg)
+                                 raw-receiver (:receiver transfer)
+                                 receiver (if (and (seq prev->new) (string? raw-receiver))
+                                            (let [norm (principal/normalize-id raw-receiver {:allow-v0? true})
+                                                  start-id (if (:ok? norm) (:principal-id norm) raw-receiver)]
+                                              (if (contains? prev->new start-id)
+                                                (principal/resolve-authoritative-id rot-reg start-id)
+                                                raw-receiver))
+                                            raw-receiver)]
+                             (if (and sender-state (account/validate-transfer sender-state transfer opts))
+                               (let [ledger-with-receiver (if (and receiver (not (contains? ledger receiver)))
+                                                            (assoc ledger receiver (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                                            ledger)]
+                                 (account/apply-transfer ledger-with-receiver transfer opts))
+                               nil))
+                           nil)))))
 
 (defn- apply-payload-to-ledger
   "Attempts to parse a payload and apply any transfer to the ledger.
@@ -2443,15 +2436,12 @@
                     (string? t-pub)
                     (not (string/blank? t-pub))
                     (some? sig))
-               (try
-                 (let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (fressian/to-byte-array t-pub))
-                       sig-bytes (cond
-                                   (fressian/bytes? sig) sig
-                                   (string? sig) (fressian/hex->bytes sig)
-                                   :else (fressian/to-byte-array sig))]
-                   (boolean (:ok? (principal/verify pub-bytes msg-bytes sig-bytes))))
-                 (catch #?(:clj Exception :cljs :default) _
-                   false))
+               (platform/safe-try #(let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (fressian/to-byte-array t-pub))
+                                         sig-bytes (cond
+                                                     (fressian/bytes? sig) sig
+                                                     (string? sig) (fressian/hex->bytes sig)
+                                                     :else (fressian/to-byte-array sig))]
+                                     (boolean (:ok? (principal/verify pub-bytes msg-bytes sig-bytes)))) false)
 
                :else false))))))))
 
@@ -2673,8 +2663,8 @@
     {:ok? true :state st :commands []}))
 
 (defn- fail-rcpt
-  ([s] (update s :failed-receipts-count (fnil inc 0)))
-  ([s dk] (-> s (update :failed-receipts-count (fnil inc 0)) (fx/record-diag dk))))
+  ([s] (update s :failed-receipts-count schema/inc0))
+  ([s dk] (-> s (update :failed-receipts-count schema/inc0) (fx/record-diag dk))))
 
 (defn- apply-rcpt-res
   [res]
@@ -2991,7 +2981,7 @@
                                                  (fx/fold-state-fx (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))) (:effects rel)))
                                                (cond-> (fail-rcpt s)
                                                  (and puzzle-res (not (:valid? puzzle-res)))
-                                                 (update-in [:diagnostics (or (:error puzzle-res) :invalid-puzzle-conditions)] (fnil inc 0)))))
+                                                 (update-in [:diagnostics (or (:error puzzle-res) :invalid-puzzle-conditions)] schema/inc0))))
                                            (fail-rcpt s)))
 
                                        :refund-intent
@@ -3049,7 +3039,7 @@
                                        (let [raw-tx (:transcript r)
                                              tx (if (record? raw-tx)
                                                   raw-tx
-                                                  (try (attestation/map->EpochTranscript raw-tx) (catch #?(:clj Exception :cljs :default) _ nil)))
+                                                  (platform/safe-try #(attestation/map->EpochTranscript raw-tx)))
                                              ep (long (or (:epoch tx) (:epoch r) 0))
                                              pa (:peer-a tx)
                                              pb (:peer-b tx)
@@ -3083,7 +3073,7 @@
                                                  (if (attestation/verify-transcript-against-log tx reconciled)
                                                    (-> s
                                                        (update :settled-transcript-pairs (fnil conj #{}) pair-tuple)
-                                                       (update-in [:fault-strikes pb] (fnil inc 0))
+                                                       (update-in [:fault-strikes pb] schema/inc0)
                                                        (update-attested-mesh-weights ep #{pa} (count (:message-roles tx))))
                                                    (fail-rcpt s)))))
 
@@ -3497,7 +3487,7 @@
   (let [raw (or (:transcript event) (:payload event) event)
         transcript (if (record? raw)
                      raw
-                     (try (attestation/map->EpochTranscript raw) (catch #?(:clj Exception :cljs :default) _ nil)))
+                     (platform/safe-try #(attestation/map->EpochTranscript raw)))
         event-sender (:sender event)
         sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
         pa (when transcript (:peer-a transcript))
@@ -3562,7 +3552,7 @@
                       {:state state :commands []}))
                   (let [strike-peer (:strike dispute-res)
                         s1 (if strike-peer
-                             (update-in state [:fault-strikes strike-peer] (fnil inc 0))
+                             (update-in state [:fault-strikes strike-peer] schema/inc0)
                              state)
                         s2 (update s1 :settled-transcript-pairs (fnil conj #{}) pair-tuple)
                         credited (:credit dispute-res)
@@ -3605,7 +3595,7 @@
                              state)
             tx (if (record? raw-tx)
                  raw-tx
-                 (try (attestation/map->EpochTranscript raw-tx) (catch #?(:clj Exception :cljs :default) _ nil)))
+                 (platform/safe-try #(attestation/map->EpochTranscript raw-tx)))
             pa (when tx (:peer-a tx))
             pb (when tx (:peer-b tx))]
         (if-not (and tx
@@ -3730,7 +3720,7 @@
 (defn- try-delivery-ack
   [raw]
   (when raw
-    (if (record? raw) raw (try (rendezvous/map->DeliveryAck raw) (catch #?(:clj Exception :cljs :default) _ nil)))))
+    (if (record? raw) raw (platform/safe-try #(rendezvous/map->DeliveryAck raw)))))
 
 (defn- valid-voucher-home-set?
   [home-set home-node seq-num debit]
@@ -4176,7 +4166,7 @@
         (let [next-peers (select-keys (merge (or (:peers-map state) {}) (or (:new-peers-map rcpt) {}))
                                       (set/union (set vals-coll) (set (keys mesh-map))))]
           {:state (update-in (apply-membership-maps state vals-coll mesh-map next-peers)
-                             [:diagnostics :membership-reconfigured] (fnil inc 0))
+                             [:diagnostics :membership-reconfigured] schema/inc0)
            :commands []})))))
 
 (defn validate-gossiped-receipt?
@@ -4754,14 +4744,12 @@
                           pub-raw (hex-peer-pub v-hex)]
                       (if (and (string? v-hex) (contains? auth-vals v-hex) (not (contains? acc v-hex))
                                (if strict-pqc-qc? (and kdesc (:principal-proof att)) (or (and kdesc (:principal-proof att)) (and pub-raw sig)))
-                               (try
-                                 (if (and kdesc (:principal-proof att))
-                                   (streamlet/verify-validator-principal-proof v-hex kdesc msg-bytes (:principal-proof att) pin-opts)
-                                   (and (not strict-pqc-qc?)
-                                        (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))]
-                                          (and (:ok? (principal/verify pub-bytes msg-bytes (as-bytes sig)))
-                                               (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts)))))
-                                 (catch #?(:clj Exception :cljs :default) _ false)))
+                               (platform/safe-try #(if (and kdesc (:principal-proof att))
+                                                     (streamlet/verify-validator-principal-proof v-hex kdesc msg-bytes (:principal-proof att) pin-opts)
+                                                     (and (not strict-pqc-qc?)
+                                                          (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))]
+                                                            (and (:ok? (principal/verify pub-bytes msg-bytes (as-bytes sig)))
+                                                                 (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts))))) false))
                         (conj acc v-hex) acc)))
                   #{} qc)]
              (and (>= (count valid-signers) q-thresh)
@@ -4775,16 +4763,14 @@
                                                  (streamlet/resolve-validator-key (assoc state :validator-keys norm-vks) v-hex))
                                      pub-raw (or val-kdesc (hex-peer-pub v-hex))]
                                  (if (and (string? v-hex) (contains? auth-vals v-hex) (not (contains? acc v-hex)) pub-raw sig
-                                          (try
-                                            (let [pub-or-desc (if (map? pub-raw) pub-raw (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw))))
-                                                  vote-map (cond-> (assoc p :block-hash (or (:block-hash p) b-hash))
-                                                             (nil? (:voter-signature p))
-                                                             (assoc :voter-signature (if (fressian/bytes? sig) (basalt/bytes->hex sig) (str sig))))
-                                                  eff-opts (cond-> (or pin-opts {})
-                                                             (seq norm-vks) (assoc :validator-keys norm-vks)
-                                                             strict-pqc-qc? (assoc :require-pqc-validator-qc? true))]
-                                              (streamlet/verify-vote-signature vote-map pub-or-desc eff-opts))
-                                            (catch #?(:clj Exception :cljs :default) _ false)))
+                                          (platform/safe-try #(let [pub-or-desc (if (map? pub-raw) pub-raw (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw))))
+                                                                    vote-map (cond-> (assoc p :block-hash (or (:block-hash p) b-hash))
+                                                                               (nil? (:voter-signature p))
+                                                                               (assoc :voter-signature (if (fressian/bytes? sig) (basalt/bytes->hex sig) (str sig))))
+                                                                    eff-opts (cond-> (or pin-opts {})
+                                                                               (seq norm-vks) (assoc :validator-keys norm-vks)
+                                                                               strict-pqc-qc? (assoc :require-pqc-validator-qc? true))]
+                                                                (streamlet/verify-vote-signature vote-map pub-or-desc eff-opts)) false))
                                    (conj acc v-hex) acc)))
                              #{} proofs)]
                         (>= (count valid-voters) q-thresh))))))))))
@@ -4986,9 +4972,7 @@
       (let [payload (ledger-sync-signing-payload
                      r-nonce vpk (:finalized-epoch resp)
                      (:latest-finalized-block-hash resp) (:ledger-hash resp))
-            sig-ok? (try
-                      (boolean (:ok? (principal/verify vpk payload sig)))
-                      (catch #?(:clj Exception :cljs :default) _ false))]
+            sig-ok? (platform/safe-try #(boolean (:ok? (principal/verify vpk payload sig))) false)]
         (if sig-ok?
           {:ok? true :response (assoc resp :validator-pubkey vpk)}
           {:ok? false :error :invalid-signature})))))
@@ -4998,8 +4982,7 @@
   (let [n-long (long (max 0 (or n 0)))]
     (if (zero? n-long)
       1
-      (long #?(:clj (Math/ceil (/ (* 2.0 n-long) 3.0))
-               :cljs (js/Math.ceil (/ (* 2.0 n-long) 3.0)))))))
+      (long (platform/ceil (/ (* 2.0 n-long) 3.0))))))
 
 (def ^:const max-ledger-sync-lag-epochs
   "Maximum allowed lag (`local-fin - median-peer-fin`) when adopting a quorum ledger
@@ -5265,7 +5248,7 @@
         [pol' fx] (receipt/transition-physics-receipt-policy pol p-ev ctx)
         st' (reduce (fn [s f]
                       (if (fx/diagnose? f)
-                        (update-in s [:diagnostics (or (:reason f) :physics-policy-diagnose)] (fnil inc 0))
+                        (update-in s [:diagnostics (or (:reason f) :physics-policy-diagnose)] schema/inc0)
                         s))
                     (assoc state :physics-receipt-policy pol')
                     fx)]

@@ -793,9 +793,9 @@
       (is (contains? merged fresh-id) "Fresh echp1-bound voucher must be present")
       (is (contains? merged "vdac-concurrent-existing-1") "Unrelated existing entry must not be clobbered")
       (is (contains? merged "faucet-dac-9") "Faucet DAC must be preserved")
-      (is (= 365432 (browser/best-known-browser-epoch {:light-state {:epoch 0 :account {:finalized-epoch 365432}}})))
-      (is (= 365999 (browser/best-known-browser-epoch {:light-state {:epoch 100 :latest-checkpoint {:epoch 365999}}})))
-      (is (= 0 (browser/best-known-browser-epoch {:light-state {}})))))
+      (is (and (= 365432 (browser/best-known-browser-epoch {:light-state {:epoch 0 :account {:finalized-epoch 365432}}}))
+               (= 365999 (browser/best-known-browser-epoch {:light-state {:epoch 100 :latest-checkpoint {:epoch 365999}}}))
+               (= 0 (browser/best-known-browser-epoch {:light-state {}}))))))
   #?(:clj
      (testing "B1 browser_main.cljs wiring: :holder-id resolution, cold-refresh /statusz epoch fetch, and eager hydrate-browser-live-mldsa65! in init-node"
        (let [bm-src (slurp "src/bitecho/browser_main.cljs")]

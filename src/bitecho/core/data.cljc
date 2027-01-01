@@ -20,6 +20,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def default-max-hot-bytes
@@ -1398,13 +1399,11 @@
                                                                                                       (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex)
                                                                                                       pk-sig-hex))))
                                                        dsa-pk-b (when bind-ok?
-                                                                  (try (fressian/hex->bytes dsa-pk-hex)
-                                                                       (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                                                  (platform/safe-try #(fressian/hex->bytes dsa-pk-hex)))
                                                        dsa-sig-b (when (and bind-ok?
                                                                             (string? dsa-sig-hex)
                                                                             (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex)))
-                                                                   (try (fressian/hex->bytes dsa-sig-hex)
-                                                                        (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                                                   (platform/safe-try #(fressian/hex->bytes dsa-sig-hex)))
                                                        res (when (and dsa-pk-b dsa-sig-b)
                                                              (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
                                                                                  dsa-pk-b
@@ -1466,10 +1465,8 @@
                    (not (contains? #{:quorum :directory-entity} ptype))
                    (not (map? (:pointer/principal-proof pointer)))
                    (verify-pointer-mldsa65-pk-binding (or (kp/pubkey-hex->spki-hex norm64) auth) norm64 dsa-pk pk-sig))
-          (try
-            (let [d (principal/derive-principal-id :mldsa65 (fressian/hex->bytes dsa-pk))]
-              (and (:ok? d) (principal/principal-equal? verified-sender (:principal-id d) rot-reg)))
-            (catch #?(:clj Throwable :cljs :default) _ false))))))))
+          (platform/safe-try #(let [d (principal/derive-principal-id :mldsa65 (fressian/hex->bytes dsa-pk))]
+                                (and (:ok? d) (principal/principal-equal? verified-sender (:principal-id d) rot-reg))) false)))))))
 
 (defn sign-pointer-hybrid
   "BIP-047 Phase 2B: Signs a Pointer with BOTH Ed25519 (`:pointer/sig`, N+1 compatible with v1
@@ -1634,10 +1631,7 @@
             (aset out 0 (byte b))
             (System/arraycopy bs 0 out 1 (alength ^bytes bs))
             out)
-     :cljs (let [out (js/Uint8Array. (inc (.-length bs)))]
-             (.set out (js/Uint8Array. #js [(byte b)]) 0)
-             (.set out (js/Uint8Array. bs) 1)
-             out)))
+     :cljs (platform/byte-concat (platform/bytes-from [(byte b)]) bs)))
 
 (defn list-pointers
   "Returns active Pointers in `state` filtered by optional `:subnet`/`:prefix`/`:now-ms`/`:anchor-epoch`,

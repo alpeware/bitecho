@@ -21,6 +21,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
@@ -337,24 +338,21 @@
           [st-miss fx-miss] (hub-msg/handle-wire-broadcast (:state receiver-dac) bcast-msg)
           ;; 4. Valid sig + non-map wire-dac (even when requires-dac? is false!)
           [st-nm fx-nm] (hub-msg/handle-wire-broadcast (:state receiver-nodac) (assoc bcast-msg :dac "not-a-map"))]
-      (is (and (= 1 (get-in st-mal [:diagnostics :broadcast-malformed]))
-               (= 1 (get-in st-mal [:diagnostics :broadcast-rejected]))
-               (zero? (long (get-in st-mal [:diagnostics :broadcast-sig-invalid] 0)))))
-
-      (is (and (= 1 (get-in st-bad [:diagnostics :broadcast-sig-invalid]))
-               (= 1 (get-in st-bad [:diagnostics :broadcast-rejected]))
-               (zero? (long (get-in st-bad [:diagnostics :broadcast-dac-missing] 0)))
-               (= "broadcast-sig-invalid" (get (first (hub-common/fx-stdout-events fx-bad)) "reason"))))
-
-      (is (and (= 1 (get-in st-miss [:diagnostics :broadcast-dac-missing]))
-               (= 1 (get-in st-miss [:diagnostics :broadcast-rejected]))
-               (zero? (long (get-in st-miss [:diagnostics :broadcast-sig-invalid] 0)))
-               (= "dac-required-missing" (get (first (hub-common/fx-stdout-events fx-miss)) "reason"))))
-
-      (is (and (= 1 (get-in st-nm [:diagnostics :broadcast-dac-invalid]))
-               (= 1 (get-in st-nm [:diagnostics :broadcast-rejected]))
-               (zero? (long (get-in st-nm [:diagnostics :broadcast-sig-invalid] 0)))
-               (= "broadcast-dac-invalid" (get (first (hub-common/fx-stdout-events fx-nm)) "reason"))))
+      (is (and (and (= 1 (get-in st-mal [:diagnostics :broadcast-malformed]))
+                    (= 1 (get-in st-mal [:diagnostics :broadcast-rejected]))
+                    (zero? (long (get-in st-mal [:diagnostics :broadcast-sig-invalid] 0))))
+               (and (= 1 (get-in st-bad [:diagnostics :broadcast-sig-invalid]))
+                    (= 1 (get-in st-bad [:diagnostics :broadcast-rejected]))
+                    (zero? (long (get-in st-bad [:diagnostics :broadcast-dac-missing] 0)))
+                    (= "broadcast-sig-invalid" (get (first (hub-common/fx-stdout-events fx-bad)) "reason")))
+               (and (= 1 (get-in st-miss [:diagnostics :broadcast-dac-missing]))
+                    (= 1 (get-in st-miss [:diagnostics :broadcast-rejected]))
+                    (zero? (long (get-in st-miss [:diagnostics :broadcast-sig-invalid] 0)))
+                    (= "dac-required-missing" (get (first (hub-common/fx-stdout-events fx-miss)) "reason")))
+               (and (= 1 (get-in st-nm [:diagnostics :broadcast-dac-invalid]))
+                    (= 1 (get-in st-nm [:diagnostics :broadcast-rejected]))
+                    (zero? (long (get-in st-nm [:diagnostics :broadcast-sig-invalid] 0)))
+                    (= "broadcast-dac-invalid" (get (first (hub-common/fx-stdout-events fx-nm)) "reason")))))
 
       ;; Actionable event types registration
       (is (and (contains? hub-common/actionable-event-types "broadcast-rejected")
@@ -497,9 +495,9 @@
 
       ;; Rule 4: liveness keys must NEVER survive persistence sanitization
       (let [sanitized (browser/sanitize-state-for-persistence degraded-relay)]
-        (is (not (contains? sanitized :connected?)))
-        (is (not (contains? sanitized :connection-error)))
-        (is (not (contains? sanitized :auto-sync-in-flight?))))))
+        (is (and (not (contains? sanitized :connected?))
+                 (not (contains? sanitized :connection-error))
+                 (not (contains? sanitized :auto-sync-in-flight?)))))))
 
   (testing "allowed-persistence-keys allows new BIP-021 non-liveness keys"
     (doseq [k [:rekey-required? :reoffer-recommended? :tx-tainted? :auto-sync-last-error
@@ -546,9 +544,9 @@
 
   (testing "Global max-draining-pairs cap evicts oldest with counted :passthrough-drain-cap-evicted"
     (let [res (core-infra/enforce-draining-pair-cap ["p1" "p2" "p3"] "p4" 3)]
-      (is (= ["p2" "p3" "p4"] (:draining-order res)))
-      (is (= "p1" (:evicted-pair-id res)))
-      (is (has-diag? (:effects res) :passthrough-drain-cap-evicted)))))
+      (is (and (= ["p2" "p3" "p4"] (:draining-order res))
+               (= "p1" (:evicted-pair-id res))
+               (has-diag? (:effects res) :passthrough-drain-cap-evicted))))))
 
 ;; =============================================================================
 ;; §2.6.2 Pure Sans-IO Chunked Mesh-First Auto-Updater
@@ -1091,7 +1089,7 @@
                       outcome (if net-ok?
                                 {:ok? true :endpoints ["https://ns1.bitecho.org"]}
                                 {:ok? false :status 503 :error "relay-unavailable"})
-                      committed (hub-dispatch/commit-storage-put-compat st0 (:publish-intent prep) outcome)
+                      committed (hub-common/fx-ok (hub-storage/commit-storage-put-outcome st0 (:publish-intent prep) outcome))
                       st1 (:state committed)
                       resp (hub-common/fx-reply committed)]
                   (and no-premature-commit?
@@ -1221,9 +1219,9 @@
       (is (= :status-only (:status (get reg "--envelope-v2-pin-enforce"))))
       (is (= :status-only (:status (get reg "--enable-vault-dac-issuance")))))
     (testing "N5: light-node-only enforcing flags do not falsely declare :browser or :full-node"
-      (is (= #{:node-light :jvm-light} (:shells (get reg "--enable-plugin-rpc"))))
-      (is (= #{:node-light :jvm-light} (:shells (get reg "--plugin-allow-describe"))))
-      (is (= #{:node-light :jvm-light} (:shells (get reg "--enable-peer-devops-admin")))))
+      (is (and (= #{:node-light :jvm-light} (:shells (get reg "--enable-plugin-rpc")))
+               (= #{:node-light :jvm-light} (:shells (get reg "--plugin-allow-describe")))
+               (= #{:node-light :jvm-light} (:shells (get reg "--enable-peer-devops-admin"))))))
     (testing "Nexus 2914 obs-1: status/core security_flags projects :enable-peer-devops-admin?"
       (let [st-off (status-core/render-status {:enable-peer-devops-admin? false} {})
             st-on (status-core/render-status {:enable-peer-devops-admin? true} {})]
@@ -1970,9 +1968,9 @@
            (reset! clock-atom 95000)
            (shell-light/run-auto-sync-tick! state-atom {} {:pubkey "abcd"} nil conn-opts)
            (let [st-rec (:payload (first (second (hub-ops/exec-status @state-atom @clock-atom))))]
-             (is (false? (get-in st-rec ["sync" "stalled"])))
-             (is (false? (get st-rec "stalled")))
-             (is (nil? (get-in st-rec ["sync" "last_error"])))))))))
+             (is (and (false? (get-in st-rec ["sync" "stalled"]))
+                      (false? (get st-rec "stalled"))
+                      (nil? (get-in st-rec ["sync" "last_error"]))))))))))
 
 ;; =============================================================================
 ;; Section: d51_bip022_stage_c_state_identity
@@ -2519,32 +2517,32 @@
            (let [migrated (shell-identity/load-key-provider-identity! state-dir "node-test-1"
                                                                       {:passphrase "correct-horse-battery-staple"
                                                                        :kdf-iterations 100})]
-             (is (and (= :encrypted-keystore-0600 (:keystore-security-tier migrated))
-                      (.exists (io/file state-dir "identity" "keystore.enc.edn"))
-                      (some #(= :keystore-migrated-to-encrypted (:reason %)) (:diagnostics migrated))))
-             (is (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
-                    (kp/public-key (:key-provider migrated))))
-             (is (and (= (:fingerprint legacy-id) (:fingerprint migrated))
-                      (= (:ice-creds legacy-id) (:ice-creds migrated))
-                      (= (:cert (:cert-data legacy-id)) (:cert (:cert-data migrated)))))
+             (is (and (and (= :encrypted-keystore-0600 (:keystore-security-tier migrated))
+                           (.exists (io/file state-dir "identity" "keystore.enc.edn"))
+                           (some #(= :keystore-migrated-to-encrypted (:reason %)) (:diagnostics migrated)))
+                      (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
+                         (kp/public-key (:key-provider migrated)))
+                      (and (= (:fingerprint legacy-id) (:fingerprint migrated))
+                           (= (:ice-creds legacy-id) (:ice-creds migrated))
+                           (= (:cert (:cert-data legacy-id)) (:cert (:cert-data migrated))))))
 
              ;; 2b. Second boot from migrated keystore.enc.edn preserves exact DTLS fingerprint, ICE creds, and cert-data (F7)
              (let [second-boot (shell-identity/load-key-provider-identity! state-dir "node-test-1"
                                                                            {:passphrase "correct-horse-battery-staple"})]
-               (is (= :encrypted-keystore-0600 (:keystore-security-tier second-boot)))
-               (is (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
-                      (kp/public-key (:key-provider second-boot))))
-               (is (and (= (:fingerprint legacy-id) (:fingerprint second-boot))
-                        (= (:ice-creds legacy-id) (:ice-creds second-boot))
-                        (= (:cert (:cert-data legacy-id)) (:cert (:cert-data second-boot)))))
-               (is (= (:key (:cert-data legacy-id)) (:key (:cert-data second-boot))))))
+               (is (and (= :encrypted-keystore-0600 (:keystore-security-tier second-boot))
+                        (= (kp/normalize-pubkey-hex (:pubkey-hex legacy-id))
+                           (kp/public-key (:key-provider second-boot)))
+                        (and (= (:fingerprint legacy-id) (:fingerprint second-boot))
+                             (= (:ice-creds legacy-id) (:ice-creds second-boot))
+                             (= (:cert (:cert-data legacy-id)) (:cert (:cert-data second-boot))))
+                        (= (:key (:cert-data legacy-id)) (:key (:cert-data second-boot)))))))
 
            ;; 3. Wrong passphrase on existing keystore.enc.edn -> fails closed with :keystore-unlock-failed
            (let [failed (shell-identity/load-key-provider-identity! state-dir "node-test-1"
                                                                     {:passphrase "wrong-passphrase"})]
-             (is (false? (:ok? failed)))
-             (is (= :keystore-unlock-failed (:error failed)))
-             (is (some #(= :keystore-unlock-failed (:reason %)) (:diagnostics failed)))))))))
+             (is (and (false? (:ok? failed))
+                      (= :keystore-unlock-failed (:error failed))
+                      (some #(= :keystore-unlock-failed (:reason %)) (:diagnostics failed))))))))))
 
 #?(:clj
    (deftest test-jvm-backup-put-fail-closed-on-503-and-corrupt-local-fallback
@@ -2583,9 +2581,9 @@
          (let [loaded (shell-light/load-light-state! (.getAbsolutePath corrupt-file)
                                                      {:state-atom st-atom
                                                       :diagnostics-atom diags-atom})]
-           (is (nil? loaded))
-           (is (= 1 (get-in @st-atom [:diagnostics :local-state-corrupt-fallback])))
-           (is (some #(= :local-state-corrupt-fallback (:reason %)) @diags-atom)))))))
+           (is (and (nil? loaded)
+                    (= 1 (get-in @st-atom [:diagnostics :local-state-corrupt-fallback]))
+                    (some #(= :local-state-corrupt-fallback (:reason %)) @diags-atom))))))))
 
 (deftest test-self-path-owner-blob-rate-limit-and-unreferenced-gc
   (testing "F8: :self-path-owner-blob enforces per-sender unreferenced cap with counted :diagnose, and GC-evicts expired unreferenced blobs"
@@ -2761,20 +2759,20 @@
           fin (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep sig-bytes))
           bad-err (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep {:ok? false :error :async-sign-required}))
           bad-len (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep #?(:clj (byte-array 3) :cljs (js/Uint8Array. 3))))]
-      (is (and (true? (:ok? sync-packed))
-               (true? (:ok? prep))
-               (some? (:pointer-signing-bytes prep))
-               (true? (:ok? fin))
-               (= (:cid sync-packed) (:cid fin))
-               (= (:path sync-packed) (:path fin))
-               (= (:pointer sync-packed) (:pointer fin))))
-      (is (true? (:ok? (backup/unpack-encrypted-backup
-                        {:key-provider provider
-                         :blob (:blob fin)
-                         :pointer (:pointer fin)
-                         :slot backup/default-backup-slot
-                         :min-expected-seq 5}))))
-      (is (and (false? (:ok? bad-err))
-               (= :async-sign-required (:error bad-err))
-               (false? (:ok? bad-len))))
-      (is (= :invalid-pointer-signature (:error bad-len))))))
+      (is (and (and (true? (:ok? sync-packed))
+                    (true? (:ok? prep))
+                    (some? (:pointer-signing-bytes prep))
+                    (true? (:ok? fin))
+                    (= (:cid sync-packed) (:cid fin))
+                    (= (:path sync-packed) (:path fin))
+                    (= (:pointer sync-packed) (:pointer fin)))
+               (true? (:ok? (backup/unpack-encrypted-backup
+                             {:key-provider provider
+                              :blob (:blob fin)
+                              :pointer (:pointer fin)
+                              :slot backup/default-backup-slot
+                              :min-expected-seq 5})))
+               (and (false? (:ok? bad-err))
+                    (= :async-sign-required (:error bad-err))
+                    (false? (:ok? bad-len)))
+               (= :invalid-pointer-signature (:error bad-len)))))))

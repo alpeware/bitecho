@@ -198,9 +198,9 @@
 (deftest prism-dev-acl-and-least-privilege-test
   (testing "K_prism / k-prism-agent-pubkey is pinned identically across core/infra, shell/infra, and config/default-circle-member-pubkeys"
     (let [expected (:prism config/default-circle-member-pubkeys)]
-      (is (= expected core-infra/k-prism-agent-pubkey))
-      (is (= expected core-infra/K_prism))
-      (is (contains? shell-infra/default-dev-signers expected))))
+      (is (and (= expected core-infra/k-prism-agent-pubkey)
+               (= expected core-infra/K_prism)
+               (contains? shell-infra/default-dev-signers expected)))))
 
   (testing "core/infra and shell/infra authorize Prism for doc-blog-signers paths and preserve Prism on merge-upgraded-policy"
     (let [anchor-kp (env2-h/make-kp-pub-priv "prism-acl-anchor")

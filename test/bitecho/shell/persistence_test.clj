@@ -402,17 +402,17 @@
           ;; Even when ALL snapshots are older than cutoff (current-epoch 10000, keep-epochs 10)
           ;; and caller passes min-keep 0, hard floor min-keep >= 2 preserves 50 and 40!
           plan2 (snap/plan-snapshot-retention :node1 files 10000 {:keep-epochs 10 :min-keep 0})]
-      (is (= [(snap/snapshot-filename :node1 50)
-              (snap/snapshot-filename :node1 40)]
-             (:keep plan1)))
-      (is (= [(snap/snapshot-filename :node1 30)
-              (snap/snapshot-filename :node1 20)
-              (snap/snapshot-filename :node1 10)]
-             (:delete plan1)))
-      (is (= [(snap/snapshot-filename :node1 50)
-              (snap/snapshot-filename :node1 40)]
-             (:keep plan2)))
-      (is (= 3 (count (:delete plan2)))))))
+      (is (and (= [(snap/snapshot-filename :node1 50)
+                   (snap/snapshot-filename :node1 40)]
+                  (:keep plan1))
+               (= [(snap/snapshot-filename :node1 30)
+                   (snap/snapshot-filename :node1 20)
+                   (snap/snapshot-filename :node1 10)]
+                  (:delete plan1))
+               (= [(snap/snapshot-filename :node1 50)
+                   (snap/snapshot-filename :node1 40)]
+                  (:keep plan2))
+               (= 3 (count (:delete plan2))))))))
 
 (deftest s-d39-3-coalescing-writer-stale-gen-and-write-failure-injection-test
   (testing "S-D39-3: Coalescing async writer + stale-gen rejection + write-failure injection"
@@ -569,9 +569,9 @@
                (not (record? (get-in stripped [:blocks "b1"])))
                (= 51954 (get-in stripped [:blocks "b1" :epoch]))))
       ;; TaggedObject record maps unwrap losslessly back to real AccountState/Block records
-      (is (= 50734898 (:balance (get-in restored [:ledger "k1"]))))
-      (is (= 13 (:seq (get-in restored [:ledger "k1"]))))
-      (is (= 51954 (:epoch (get-in restored [:blocks "b1"])))))))
+      (is (and (= 50734898 (:balance (get-in restored [:ledger "k1"])))
+               (= 13 (:seq (get-in restored [:ledger "k1"])))
+               (= 51954 (:epoch (get-in restored [:blocks "b1"]))))))))
 
 (deftest s-d39-10-ephemeral-sets-reinitialized-and-list-healed-on-restore-and-tick-test
   (testing "S-D39-10: strip+restore re-initializes ephemeral Bracha/Sieve sets/maps and heals list-corrupted sets across :tick"
@@ -737,10 +737,10 @@
       ;; Different bundle SHA on ns3 flags version-converged? false
       (is (false? (:version-converged? sla)))
       ;; Pure operational metric helpers
-      (is (= 1 (:epoch-finality-gap d-node1)))
-      (is (= 99.0 (obs/p99-ms (range 1 101))))
-      (is (= 60000.0 (obs/compute-heap-slope-bytes-per-min [{:ts-ms 0 :heap-used 100000}
-                                                            {:ts-ms 60000 :heap-used 160000}])))))
+      (is (and (= 1 (:epoch-finality-gap d-node1))
+               (= 99.0 (obs/p99-ms (range 1 101)))
+               (= 60000.0 (obs/compute-heap-slope-bytes-per-min [{:ts-ms 0 :heap-used 100000}
+                                                                 {:ts-ms 60000 :heap-used 160000}]))))))
   (testing "S-D39-12: single-node :finalization-stall stays per-node diagnostic while >=3 simultaneous stalls breach cluster SLA"
     (let [win-ms 86400000
           t0 1795210600000

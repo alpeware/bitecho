@@ -355,10 +355,10 @@
                (= :invalid-policy-update (:error res-tomb))
                (:applied? res-put)))
       (is (:applied? res-retry) "Re-publishing the same Pointer at seq 1 after put-blob must succeed")
-      (is (= (:blob/cid next-blob)
-             (:pointer/target (data/resolve-pointer (get-in res-retry [:state :data]) "bitecho.org/infra" "subnet/policy"))))
-      (is (data/blob-pinned? (get-in res-retry [:state :data :blobs]) (:blob/cid next-blob)))
-      (is (contains? (get-in res-retry [:state :policy :subnet/gate :gate/trust-anchors]) new-pub)))))
+      (is (and (= (:blob/cid next-blob)
+                  (:pointer/target (data/resolve-pointer (get-in res-retry [:state :data]) "bitecho.org/infra" "subnet/policy")))
+               (data/blob-pinned? (get-in res-retry [:state :data :blobs]) (:blob/cid next-blob))
+               (contains? (get-in res-retry [:state :policy :subnet/gate :gate/trust-anchors]) new-pub))))))
 
 (deftest test-f3-f4-dac-per-event-expiry-and-gate-admission-enum
   (testing "F3 & F4: validate-subnet-policy enforces :gate/admission enum and DAC-admitted keys are never permanently cached past :expires-epoch"
@@ -567,9 +567,9 @@
           ok-ptr (d58-make-signed-ptr custom-kp "bitecho.org/ws2-test" "ws2/policy-v1.edn" (:blob/cid blob) 1)
           rogue-ptr (d58-make-signed-ptr rogue-kp "bitecho.org/ws2-test" "ws2/policy-v1.edn" (:blob/cid blob) 1)
           upgraded (core-infra/merge-upgraded-policy base-pol (dissoc base-pol :subnet/hosted-subnets))]
-      (is (true? (:applied? (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer ok-ptr :sender (:pubkey-hex custom-kp) :now-ms d58-test-now-ms}))))
-      (is (false? (:applied? (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer rogue-ptr :sender (:pubkey-hex rogue-kp) :now-ms d58-test-now-ms}))))
-      (is (contains? (:subnet/hosted-subnets upgraded) "bitecho.org/dev"))))
+      (is (and (true? (:applied? (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer ok-ptr :sender (:pubkey-hex custom-kp) :now-ms d58-test-now-ms})))
+               (false? (:applied? (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer rogue-ptr :sender (:pubkey-hex rogue-kp) :now-ms d58-test-now-ms})))
+               (contains? (:subnet/hosted-subnets upgraded) "bitecho.org/dev")))))
 
   (testing "verify-fetched-artifact-pointer validates Ed25519 signature, subnet, and path fail-closed"
     (let [kp (d58-make-test-kp)

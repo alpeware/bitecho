@@ -6,7 +6,8 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto.principal :as principal]
-            [bitecho.fressian :as fressian]))
+            [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]))
 
 (defn- signing-bytes
   "Returns payload when burn-amount is nil, or payload concatenated with
@@ -37,11 +38,8 @@
    When :burn-amount is present, verifies signature against payload bound with :burn-amount.
    Returns the message if the signature is valid, nil otherwise."
   [message]
-  (try
-    (when (:ok? (principal/verify (:sender message) (signing-bytes (:payload message) (:burn-amount message)) (:signature message)))
-      message)
-    (catch #?(:clj Exception :cljs :default) _
-      nil)))
+  (platform/safe-try #(when (:ok? (principal/verify (:sender message) (signing-bytes (:payload message) (:burn-amount message)) (:signature message)))
+                        message)))
 
 (defn sign-control-frame
   "Signs a canonical control payload for frame-type and message-id.
@@ -60,17 +58,14 @@
   ([event expected-type]
    (validate-control-frame event expected-type false))
   ([event expected-type require-signed?]
-   (try
-     (let [{:keys [sender signature message-id payload]} event]
-       (cond
-         (some? signature)
-         (boolean (and (some? sender)
-                       (or (some? message-id) (some? payload))
-                       (:ok? (principal/verify (fressian/to-bytes sender)
-                                               (or payload {:type expected-type :message-id message-id})
-                                               (fressian/to-bytes signature)))))
+   (platform/safe-try #(let [{:keys [sender signature message-id payload]} event]
+                         (cond
+                           (some? signature)
+                           (boolean (and (some? sender)
+                                         (or (some? message-id) (some? payload))
+                                         (:ok? (principal/verify (fressian/to-bytes sender)
+                                                                 (or payload {:type expected-type :message-id message-id})
+                                                                 (fressian/to-bytes signature)))))
 
-         require-signed? false
-         :else true))
-     (catch #?(:clj Exception :cljs :default) _
-       false))))
+                           require-signed? false
+                           :else true)) false)))

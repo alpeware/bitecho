@@ -308,7 +308,7 @@
                                 :ice-ufrag "ufrag"
                                 :ice-pwd "pwd"}]}
                  signed (boot-codec/sign-bootstrap-descriptor (:private kp) desc)
-                 txt-rendered (hub-fed/format-bootstrap-txt-pure signed)
+                 txt-rendered (boot-codec/format-bootstrap-txt-pure signed)
                  edn-rendered (pr-str signed)
           ;; 1. Valid before expiration (map, EDN string, and bootstrap.txt string)
                  v-valid (hub-fed/verify-bootstrap-descriptor pub signed (+ issued 1))
@@ -746,9 +746,9 @@
                  (= sid-an (:p2p-session-id relay-env))))
         ;; Deliver fan-out envelope to Axiom
         (let [axiom-res (rx-v2 axiom-0 relay-env (:private kp-axiom))]
-          (is (= 1 (count (:broadcast-inbox (:state axiom-res)))))
-          (is (= "fan-out-hello" (:text (first (:broadcast-inbox (:state axiom-res))))))
-          (is (= pub-browser (:from (first (:broadcast-inbox (:state axiom-res)))))))))))
+          (is (and (= 1 (count (:broadcast-inbox (:state axiom-res))))
+                   (= "fan-out-hello" (:text (first (:broadcast-inbox (:state axiom-res)))))
+                   (= pub-browser (:from (first (:broadcast-inbox (:state axiom-res))))))))))))
 
 (deftest test-p2p-offer-answer-signaling-burn
   (testing "exec-p2p-offer and exec-p2p-answer apply :min-signaling-burn floor when closed, and 0 burn when direct P2P is open"
@@ -784,9 +784,9 @@
 
       ;; 3. Custom burn parameter
       (let [off-res-3 (hub-dispatch/handle-command base-a {"cmd" "p2p-offer" "session_id" sid "burn" 250} (:private kp-a))]
-        (is (= true (hub-common/fx-reply off-res-3 "ok")))
-        (is (= 250 (hub-common/fx-reply off-res-3 "burn")))
-        (is (= 250 (get-in (first (hub-common/fx-envelopes off-res-3)) [:event :message :burn-amount]))))
+        (is (and (= true (hub-common/fx-reply off-res-3 "ok"))
+                 (= 250 (hub-common/fx-reply off-res-3 "burn"))
+                 (= 250 (get-in (first (hub-common/fx-envelopes off-res-3)) [:event :message :burn-amount])))))
 
       ;; 4. Negative burn rejected
       (let [off-res-4 (hub-dispatch/handle-command base-a {"cmd" "p2p-offer" "session_id" sid "burn" -50} (:private kp-a))]
@@ -1077,7 +1077,7 @@
                                 :fingerprint "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
                                 :ice-ufrag "ufrag"
                                 :ice-pwd "pwd"}}}
-          formatted (hub-fed/format-bootstrap-txt-pure desc)
+          formatted (boot-codec/format-bootstrap-txt-pure desc)
           parsed (hub-fed/parse-bootstrap-descriptor-pure formatted)]
       (is (= true (:economy-enabled? parsed)) "parse-bootstrap-descriptor-pure must parse :economy-enabled?")
       (is (= 250 (:burn-floor parsed)) "parse-bootstrap-descriptor-pure must parse :burn-floor")

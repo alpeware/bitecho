@@ -19,6 +19,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.walk :as walk]))
@@ -48,67 +49,26 @@
   [x]
   (and (integer? x) (not (boolean? x))
        #?(:clj (or (instance? Long x) (instance? Integer x) (instance? clojure.lang.BigInt x) (instance? java.math.BigInteger x))
-          :cljs (and (js/Number.isSafeInteger x) true))))
+          :cljs (platform/safe-int? x))))
 
 (defn- nonneg-int? [x] (and (strict-int? x) (>= x 0)))
 (defn- exact-pos-int? [x] (and (strict-int? x) (> x 0)))
 
-(defn- exact+
-  [a b]
-  #?(:clj (+' (bigint a) (bigint b))
-     :cljs (if (exists? js/BigInt)
-             (let [s (js* "BigInt(~{}) + BigInt(~{})" (str a) (str b))]
-               (if (js* "~{} <= BigInt(Number.MAX_SAFE_INTEGER)" s) (js/Number s) s))
-             (+ a b))))
-
-(defn- exact-
-  [a b]
-  #?(:clj (-' (bigint a) (bigint b))
-     :cljs (if (exists? js/BigInt)
-             (let [s (js* "BigInt(~{}) - BigInt(~{})" (str a) (str b))]
-               (if (js* "~{} >= BigInt(-Number.MAX_SAFE_INTEGER) && ~{} <= BigInt(Number.MAX_SAFE_INTEGER)" s s)
-                 (js/Number s)
-                 s))
-             (- a b))))
-
+(defn- exact+ [a b] (platform/bigint-add-safe a b))
+(defn- exact- [a b] (platform/bigint-sub-safe a b))
 (defn- exact->num
   [x]
   #?(:clj (let [bx (bigint x)] (if (and (>= bx Long/MIN_VALUE) (<= bx Long/MAX_VALUE)) (long bx) bx))
-     :cljs (if (and (exists? js/BigInt) (not (number? x)))
-             (if (js* "~{} >= BigInt(-Number.MAX_SAFE_INTEGER) && ~{} <= BigInt(Number.MAX_SAFE_INTEGER)" x x)
-               (js/Number x)
-               (str x))
-             x)))
-
-(defn- exact<=
-  [a b]
-  #?(:clj (<= (bigint a) (bigint b))
-     :cljs (if (exists? js/BigInt)
-             (js* "BigInt(~{}) <= BigInt(~{})" (str a) (str b))
-             (<= a b))))
-
-(defn- exact>
-  [a b]
-  #?(:clj (> (bigint a) (bigint b))
-     :cljs (if (exists? js/BigInt)
-             (js* "BigInt(~{}) > BigInt(~{})" (str a) (str b))
-             (> a b))))
+     :cljs (platform/bigint-clamp-safe-int x)))
+(defn- exact<= [a b] (platform/bigint-le? a b))
+(defn- exact> [a b] (not (platform/bigint-le? a b)))
 
 (defn safe-mul-quot-10000
   "Exact `floor((bal * bps) / 10000)` without signed 64-bit Long overflow (JVM BigInt) or JS precision loss."
   [bal bps]
-  (when (and #?(:clj (and (integer? bal) (>= bal 0))
-                :cljs (and (or (integer? bal) (and (exists? js/BigInt) (identical? (type bal) js/BigInt)))
-                           (exact<= 0 bal)))
-             (integer? bps) (>= bps 0))
-    #?(:clj (let [q (quot (*' (bigint bal) (bigint bps)) 10000N)]
-              (if (<= q Long/MAX_VALUE) (long q) q))
-       :cljs (if (exists? js/BigInt)
-               (let [q (js* "(BigInt(~{}) * BigInt(~{})) / 10000n" (str bal) (str bps))]
-                 (if (js* "~{} <= BigInt(Number.MAX_SAFE_INTEGER)" q)
-                   (js/Number q)
-                   q))
-               (Math/floor (/ (* bal bps) 10000))))))
+  (when (and (platform/bigint-int-or-big? bal) (exact<= 0 bal) (integer? bps) (>= bps 0))
+    (let [q (platform/bigint-bps-mul bal bps)]
+      #?(:clj (if (<= q Long/MAX_VALUE) (long q) q) :cljs q))))
 
 (defn match-path-pattern
   "Matches `:pointer/path` against ACL `:pattern` (exact, `prefix/*`, or `.../<pubkey>/*` extraction)."
@@ -333,7 +293,7 @@
 (defn- ed25519-priv->spki
   [priv]
   (let [bs (cond (fressian/bytes? priv) priv
-                 (string? priv) (try (basalt/hex->bytes priv) (catch #?(:clj Exception :cljs :default) _ nil)))
+                 (string? priv) (platform/safe-try #(basalt/hex->bytes priv)))
         n (when bs (fressian/count-bytes bs))
         seed32 (cond (= n 32) bs
                      (= n 48) (fressian/hex->bytes (subs (basalt/bytes->hex bs) 32 96)))]

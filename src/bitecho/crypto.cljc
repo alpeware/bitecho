@@ -6,7 +6,8 @@
    - Canonical signing bytes & N/N-1 rolling-upgrade verification (Decision A(i) / Standing Constraint 4)
    - Shell-boundary crypto protocol (ICryptoBoundary) for async envelope pre-verification and egress effects."
   (:require [bitecho.crypto.pqc :as pqc]
-            [bitecho.fressian :as fressian])
+            [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform])
   #?(:clj
      (:import [java.io ByteArrayInputStream]
               [java.security MessageDigest KeyPairGenerator KeyFactory Signature]
@@ -342,7 +343,7 @@
   ([seed]
    #?(:clj
       (let [s (long (cond
-                      (instance? SplitMix64PRNG seed) @seed
+                      (instance? SplitMix64PRNG seed) (random-state seed)
                       (instance? Random seed) (.nextLong ^Random seed)
                       (number? seed) (.longValue ^Number seed)
                       (string? seed) (try (Long/parseLong seed) (catch Exception _ (branch-id->long seed)))
@@ -351,7 +352,7 @@
         (SplitMix64PRNG. (AtomicLong. s)))
       :cljs
       (let [s (cond
-                (instance? SplitMix64PRNG seed) @seed
+                (instance? SplitMix64PRNG seed) (random-state seed)
                 (js* "typeof ~{} === 'bigint'" seed) seed
                 (number? seed) (js/BigInt (str (long seed)))
                 (string? seed) (try (js/BigInt seed) (catch :default _ (branch-id->bi seed)))
@@ -897,31 +898,28 @@
   "Verifies an Ed25519 signature of a message using a public key byte array (X.509 SPKI DER or raw 32-byte key).
    Returns true if valid, false otherwise."
   [public-key message signature]
-  (try
-    (let [msg-bytes (if (string? message) (fressian/utf8->bytes message) (ensure-bytes message))
-          raw-pub (ensure-bytes public-key)
-          pub-bytes (if (= 32 (fressian/count-bytes raw-pub))
-                      (fressian/concat-bytes (fressian/hex->bytes "302a300506032b6570032100") raw-pub)
-                      raw-pub)
-          sig-bytes (ensure-bytes signature)]
-      #?(:clj
-         (let [kf (KeyFactory/getInstance "Ed25519")
-               ks (X509EncodedKeySpec. ^bytes pub-bytes)
-               pub (.generatePublic kf ks)
-               sig (Signature/getInstance "Ed25519")]
-           (.initVerify sig pub)
-           (.update sig ^bytes msg-bytes)
-           (.verify sig ^bytes sig-bytes))
-         :cljs
-         (if node-crypto
-           (let [create-pub-fn (or (aget node-crypto "createPublicKey") (.-createPublicKey node-crypto))
-                 verify-fn (or (aget node-crypto "verify") (.-verify node-crypto))
-                 key-obj (.call create-pub-fn node-crypto #js {:key (js/Buffer.from pub-bytes) :format "der" :type "spki"})
-                 ok (.call verify-fn node-crypto nil (js/Buffer.from msg-bytes) key-obj (js/Buffer.from sig-bytes))]
-             (boolean ok))
-           (pure-ed25519-verify pub-bytes msg-bytes sig-bytes))))
-    (catch #?(:clj Exception :cljs :default) _
-      false)))
+  (platform/safe-try #(let [msg-bytes (if (string? message) (fressian/utf8->bytes message) (ensure-bytes message))
+                            raw-pub (ensure-bytes public-key)
+                            pub-bytes (if (= 32 (fressian/count-bytes raw-pub))
+                                        (fressian/concat-bytes (fressian/hex->bytes "302a300506032b6570032100") raw-pub)
+                                        raw-pub)
+                            sig-bytes (ensure-bytes signature)]
+                        #?(:clj
+                           (let [kf (KeyFactory/getInstance "Ed25519")
+                                 ks (X509EncodedKeySpec. ^bytes pub-bytes)
+                                 pub (.generatePublic kf ks)
+                                 sig (Signature/getInstance "Ed25519")]
+                             (.initVerify sig pub)
+                             (.update sig ^bytes msg-bytes)
+                             (.verify sig ^bytes sig-bytes))
+                           :cljs
+                           (if node-crypto
+                             (let [create-pub-fn (or (aget node-crypto "createPublicKey") (.-createPublicKey node-crypto))
+                                   verify-fn (or (aget node-crypto "verify") (.-verify node-crypto))
+                                   key-obj (.call create-pub-fn node-crypto #js {:key (js/Buffer.from pub-bytes) :format "der" :type "spki"})
+                                   ok (.call verify-fn node-crypto nil (js/Buffer.from msg-bytes) key-obj (js/Buffer.from sig-bytes))]
+                               (boolean ok))
+                             (pure-ed25519-verify pub-bytes msg-bytes sig-bytes)))) false))
 
 ;; =============================================================================
 ;; Canonical Signing Bytes & Strict Canonical Verification (BIP-046 W1b)
@@ -1465,11 +1463,9 @@
                   :else nil)
         verified? (boolean
                    (and sender sig (some? payload)
-                        (try
-                          (if (fressian/bytes? payload)
-                            (verify sender payload sig)
-                            (verify-canonical sender payload sig))
-                          (catch #?(:clj Exception :cljs :default) _ false))))]
+                        (platform/safe-try #(if (fressian/bytes? payload)
+                                              (verify sender payload sig)
+                                              (verify-canonical sender payload sig)) false)))]
     (if verified?
       (assoc clean-env :crypto/verified? true :crypto/verification-status :ok)
       (assoc clean-env :crypto/verified? false
@@ -1655,24 +1651,22 @@
    using a DER SPKI public key (`spki-bytes`). Fails closed (`false`) on error or when
    unsupported in the current runtime."
   [spki-bytes msg-bytes sig-bytes]
-  (try
-    #?(:clj
-       (let [kf (KeyFactory/getInstance "EC")
-             pub (.generatePublic kf (X509EncodedKeySpec. ^bytes spki-bytes))
-             verifier (Signature/getInstance "SHA256withECDSA")]
-         (.initVerify verifier pub)
-         (.update verifier ^bytes msg-bytes)
-         (boolean (.verify verifier ^bytes sig-bytes)))
-       :cljs
-       (if node-crypto
-         (boolean (.verify node-crypto "sha256"
-                           (js/Buffer.from msg-bytes)
-                           #js {:key (js/Buffer.from spki-bytes)
-                                :format "der"
-                                :type "spki"}
-                           (js/Buffer.from sig-bytes)))
-         false))
-    (catch #?(:clj Throwable :cljs :default) _ false)))
+  (platform/safe-try (fn [] #?(:clj
+                               (let [kf (KeyFactory/getInstance "EC")
+                                     pub (.generatePublic kf (X509EncodedKeySpec. ^bytes spki-bytes))
+                                     verifier (Signature/getInstance "SHA256withECDSA")]
+                                 (.initVerify verifier pub)
+                                 (.update verifier ^bytes msg-bytes)
+                                 (boolean (.verify verifier ^bytes sig-bytes)))
+                               :cljs
+                               (if node-crypto
+                                 (boolean (.verify node-crypto "sha256"
+                                                   (js/Buffer.from msg-bytes)
+                                                   #js {:key (js/Buffer.from spki-bytes)
+                                                        :format "der"
+                                                        :type "spki"}
+                                                   (js/Buffer.from sig-bytes)))
+                                 false))) false))
 
 (defn verify-x5c-chain-and-sig
   "Fail-closed platform X.509 `x5c` certificate chain, validity-window, and `attStmt.sig`

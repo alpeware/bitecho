@@ -18,9 +18,9 @@
         digest-1 (attestation/compute-exchange-digest 1 pub-a pub-b roles)
         digest-2 (attestation/compute-exchange-digest 1 pub-b pub-a (reverse roles))]
     (testing "Produces a 64-character SHA-256 hex string"
-      (is (string? digest-1))
-      (is (= 64 (count digest-1)))
-      (is (re-matches #"^[0-9a-fA-F]{64}$" digest-1)))
+      (is (and (string? digest-1)
+               (= 64 (count digest-1))
+               (re-matches #"^[0-9a-fA-F]{64}$" digest-1))))
 
     (testing "Digest is bilaterally symmetric and invariant to peer order and role list order"
       (is (= digest-1 digest-2)))
@@ -204,15 +204,15 @@
         fabricated-half (attestation/create-transcript 1 pub-a pub-b [["invented" :echo]] (:private kp-a))]
     (testing "Mutually signed transcript matching frozen log settles with credit to both and no strikes"
       (let [res (attestation/evaluate-transcript-dispute valid-mutual frozen-roles)]
-        (is (= :settled (:status res)))
-        (is (= #{pub-a pub-b} (:credit res)))
-        (is (nil? (:strike res)))))
+        (is (and (= :settled (:status res))
+                 (= #{pub-a pub-b} (:credit res))
+                 (nil? (:strike res))))))
 
     (testing "Log-verified half-signed transcript credits reporting peer A and strikes non-signing peer B"
       (let [res (attestation/evaluate-transcript-dispute valid-half frozen-roles)]
-        (is (= :half-signed-fault (:status res)))
-        (is (= #{pub-a} (:credit res)))
-        (is (= pub-b (:strike res)))))
+        (is (and (= :half-signed-fault (:status res))
+                 (= #{pub-a} (:credit res))
+                 (= pub-b (:strike res))))))
 
     (testing "Fabricated unilateral report earns no credit and NEVER strikes the honest counterparty"
       (let [res (attestation/evaluate-transcript-dispute fabricated-half frozen-roles)]
@@ -275,9 +275,9 @@
         (is (false? (attestation/verify-frozen-log (assoc signed-log :peer other-pub))))))
 
     (testing "Rejects tampered or modified frozen-ids"
-      (is (false? (attestation/verify-frozen-log (assoc signed-log :frozen-ids ["msg-a" "msg-b"]))))
-      (is (false? (attestation/verify-frozen-log (assoc signed-log :frozen-ids ["msg-a" "msg-b" "msg-c" "msg-d"]))))
-      (is (false? (attestation/verify-frozen-log (assoc signed-log :frozen-ids ["msg-a" "msg-b" "msg-tampered"])))))
+      (is (and (false? (attestation/verify-frozen-log (assoc signed-log :frozen-ids ["msg-a" "msg-b"])))
+               (false? (attestation/verify-frozen-log (assoc signed-log :frozen-ids ["msg-a" "msg-b" "msg-c" "msg-d"])))
+               (false? (attestation/verify-frozen-log (assoc signed-log :frozen-ids ["msg-a" "msg-b" "msg-tampered"]))))))
 
     (testing "Rejects corrupted signature"
       (let [sig (:signature signed-log)

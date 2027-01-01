@@ -5,6 +5,7 @@
      channel-meta derivation, and dry-run quotes live in `bitecho.rpc.pipeline`."
   (:require [bitecho.hub.common :as hub-common]
             [bitecho.physics.receipt :as receipt]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def quote-schema
@@ -47,7 +48,7 @@
 (defn- parse-pos-ech-int-strict
   [raw flag-name]
   (let [s (str/trim (str raw))
-        n (when (re-matches #"[0-9]+" s) #?(:clj (Long/parseLong s) :cljs (js/parseInt s 10)))]
+        n (when (re-matches #"[0-9]+" s) (platform/parse-long s 10))]
     (if (and (number? n) (receipt/safe-nat-int? n) (pos? n))
       n
       (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected positive integer)")

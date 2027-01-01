@@ -13,6 +13,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -37,26 +38,8 @@
                    :else privkey-bytes-or-hex)
          prefix (fressian/utf8->bytes "bitecho-e2ee-storage-v1:")
          sep (fressian/utf8->bytes ":")
-         ctx-bytes (fressian/utf8->bytes (str (or context-str "default")))
-         p-len (fressian/count-bytes p-bytes)
-         pref-len (fressian/count-bytes prefix)
-         sep-len (fressian/count-bytes sep)
-         ctx-len (fressian/count-bytes ctx-bytes)
-         total-len (+ pref-len p-len sep-len ctx-len)
-         combined #?(:clj (byte-array total-len) :cljs (js/Uint8Array. total-len))]
-     #?(:clj
-        (do
-          (System/arraycopy prefix 0 combined 0 pref-len)
-          (System/arraycopy p-bytes 0 combined pref-len p-len)
-          (System/arraycopy sep 0 combined (+ pref-len p-len) sep-len)
-          (System/arraycopy ctx-bytes 0 combined (+ pref-len p-len sep-len) ctx-len))
-        :cljs
-        (do
-          (.set combined prefix 0)
-          (.set combined p-bytes pref-len)
-          (.set combined sep (+ pref-len p-len))
-          (.set combined ctx-bytes (+ pref-len p-len sep-len))))
-     (crypto/sha256 combined))))
+         ctx-bytes (fressian/utf8->bytes (str (or context-str "default")))]
+     (crypto/sha256 (platform/byte-concat prefix p-bytes sep ctx-bytes)))))
 
 (defn encrypt-storage-payload
   "Encrypts plaintext using XSalsa20-Poly1305 and prepends the 24-byte nonce
@@ -67,37 +50,16 @@
                   (throw (ex-info "encrypt-storage-payload requires explicit 24-byte nonce"
                                   {:error :missing-nonce-bytes})))
         pt (if (string? plaintext-bytes) (fressian/utf8->bytes plaintext-bytes) plaintext-bytes)
-        boxed (crypto/secretbox key-32-bytes nonce pt)
-        n-len (fressian/count-bytes nonce)
-        b-len (fressian/count-bytes boxed)
-        total-len (+ n-len b-len)
-        res #?(:clj (byte-array total-len) :cljs (js/Uint8Array. total-len))]
-    #?(:clj
-       (do
-         (System/arraycopy nonce 0 res 0 n-len)
-         (System/arraycopy boxed 0 res n-len b-len))
-       :cljs
-       (do
-         (.set res nonce 0)
-         (.set res boxed n-len)))
-    res))
+        boxed (crypto/secretbox key-32-bytes nonce pt)]
+    (platform/byte-concat nonce boxed)))
 
 (defn- decrypt-storage-payload-with
   [open-fn key-32-bytes packed-ciphertext-bytes]
   (let [total-len (if packed-ciphertext-bytes (fressian/count-bytes packed-ciphertext-bytes) 0)]
     (if (< total-len 40)
       {:ok? false :error :decryption-failed}
-      (let [nonce #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))
-            ct-len (- total-len 24)
-            boxed #?(:clj (byte-array ct-len) :cljs (js/Uint8Array. ct-len))]
-        #?(:clj
-           (do
-             (System/arraycopy packed-ciphertext-bytes 0 nonce 0 24)
-             (System/arraycopy packed-ciphertext-bytes 24 boxed 0 ct-len))
-           :cljs
-           (do
-             (.set nonce (.subarray packed-ciphertext-bytes 0 24) 0)
-             (.set boxed (.subarray packed-ciphertext-bytes 24 total-len) 0)))
+      (let [nonce (fressian/slice-bytes packed-ciphertext-bytes 0 24)
+            boxed (fressian/slice-bytes packed-ciphertext-bytes 24 total-len)]
         (if-let [pt (open-fn key-32-bytes nonce boxed)]
           {:ok? true :plaintext pt}
           {:ok? false :error :decryption-failed})))))
@@ -146,7 +108,7 @@
                                      doc-or-bytes
                                      (fressian/encode-canonical doc-or-bytes))
                                 nonce (or nonce-bytes
-                                          (when rng (crypto/next-bytes rng #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))))
+                                          (when rng (crypto/next-bytes rng (platform/make-bytes 24)))
                                           (fressian/slice-bytes
                                            (crypto/sha256 (fressian/encode ["bitecho-storage-siv-v1" sym-key sub-id path seq-num bs]))
                                            0 24))
@@ -333,15 +295,12 @@
    `clj-fressian` may return partial/tagged garbage on corrupted trailing bytes
    instead of throwing."
   [pt]
-  (try
-    (let [res (fressian/decode-wire-bounded pt :large)]
-      (when (:ok? res)
-        (let [decoded (:value res)
-              re-encoded (fressian/encode-canonical decoded)]
-          (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
-            {:ok? true :decoded decoded}))))
-    (catch #?(:clj Throwable :cljs :default) _
-      nil)))
+  (platform/safe-try #(let [res (fressian/decode-wire-bounded pt :large)]
+                        (when (:ok? res)
+                          (let [decoded (:value res)
+                                re-encoded (fressian/encode-canonical decoded)]
+                            (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
+                              {:ok? true :decoded decoded}))))))
 
 (defn decrypt-and-decode-canonical-payload
   "Decrypts and strictly Fressian-decodes a canonical storage/backup blob.

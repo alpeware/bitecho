@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W6.1"
+{:wave "BIP-081-W7"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -34,6 +34,11 @@
                  "admit-witness-pointer"
                  "admit-keybox-fetch"
                  "legacy-v0238-state?"
-                 "legacy-http-upload-artifact!"]
- :min-delta-total-sexprs 0
- :note "W6.1 Canary Hotfix (Vector 2533): Restore :fetch-relay-chain-state! IO map key in node_main/maybe-sync-account-state! (+ regression test)."}
+                 "legacy-http-upload-artifact!"
+                 "prepare-send-compat"
+                 "prepare-broadcast-compat"
+                 "commit-storage-put-compat"
+                 "commit-artifact-put-compat"
+                 "commit-pointer-replication-compat"]
+ :min-delta-total-sexprs -500
+ :note "W7 (CC-6a, CC-3b, browser-ui split, Test Diet, W6.1 compat): Added portable bitecho.util.platform leaf and drove :core-host-interop-count 0, :core-mutation-count 0, :core-io-calls-count 728->0 with split Ratchet v3.2 scanners; implemented pure kernel :hydration/* & :conn/redial-* reducers + Prism 430 deterministic FIFO registry eviction; burned all 5 overdue hub.dispatch/*-compat shims (:shim-registry-count 23->18, :overdue-shims 0); extracted pure bitecho.browser-ui projection ns (:shell-browser-sexprs 22454->21892, :relocation-neutral-p4-sexprs 260698->~201621); compressed shells & test suite (:test-sexprs 330958->330227); preserved W6.1 :fetch-relay-chain-state! IO-map fix & regression test."}

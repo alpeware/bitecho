@@ -18,12 +18,12 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- math-abs
   [n]
-  #?(:clj (Math/abs (long n))
-     :cljs (js/Math.abs n)))
+  (platform/abs (long n)))
 
 ;; -----------------------------------------------------------------------------
 ;; Inbound Wire Unwrapping
@@ -34,8 +34,7 @@
   [raw-payload-or-event]
   (cond
     (fressian/bytes? raw-payload-or-event)
-    (if-let [thawed (try (hub-common/thaw-payload raw-payload-or-event)
-                         (catch #?(:clj Exception :cljs :default) _ nil))]
+    (if-let [thawed (platform/safe-try #(hub-common/thaw-payload raw-payload-or-event))]
       (recur thawed)
       nil)
 
@@ -461,22 +460,20 @@
                     (when (and (hub-common/valid-pubkey-hex? sender)
                                (not (str/blank? sig-hex))
                                (contains? #{:bip-submit :bip-response :bounty-create :bounty-settle} op))
-                      (try
-                        (let [sender-bytes (basalt/hex->bytes sender)
-                              sig-bytes (basalt/hex->bytes sig-hex)
-                              cand-bodies (distinct
-                                           (cond-> [body]
-                                             (and (map? body) (number? (:weight body)))
-                                             (conj (assoc body :weight (long (:weight body)))
-                                                   (assoc body :weight (double (:weight body))))))]
-                          (and sender-bytes sig-bytes
-                               (some (fn [b]
-                                       (:ok? (principal/verify
-                                              sender-bytes
-                                              (hub-sync/canonical-governance-replicate-payload subnet op sender ep b)
-                                              sig-bytes)))
-                                     cand-bodies)))
-                        (catch #?(:clj Exception :cljs :default) _ false))))
+                      (platform/safe-try #(let [sender-bytes (basalt/hex->bytes sender)
+                                                sig-bytes (basalt/hex->bytes sig-hex)
+                                                cand-bodies (distinct
+                                                             (cond-> [body]
+                                                               (and (map? body) (number? (:weight body)))
+                                                               (conj (assoc body :weight (long (:weight body)))
+                                                                     (assoc body :weight (double (:weight body))))))]
+                                            (and sender-bytes sig-bytes
+                                                 (some (fn [b]
+                                                         (:ok? (principal/verify
+                                                                sender-bytes
+                                                                (hub-sync/canonical-governance-replicate-payload subnet op sender ep b)
+                                                                sig-bytes)))
+                                                       cand-bodies))) false)))
         diag (fn [st' k extra]
                [(hub-common/bump-diag st' :governance-replication-rejected)
                 [(hub-common/stdout-fx (merge {"event" "diagnostic" "reason" (name k) "subnet_id" subnet} extra))]])]

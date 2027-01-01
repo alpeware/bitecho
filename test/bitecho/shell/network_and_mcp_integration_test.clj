@@ -335,13 +335,13 @@
             sealed-msgs (remove :broadcast? (get ax-inbox "messages"))
             bcast-msgs (get ax-inbox "broadcasts")]
         (is (= 0 (hub-common/fx-reply msg-udp "burn")) "Direct P2P leg uses 0-burn routing")
-        (is (= 3 (count sealed-msgs)))
-        (is (= ["msg-over-udp-leg" "msg-over-connect-leg" "msg-over-http-relay-leg"]
-               (mapv #(or (:text %) (get % "text")) sealed-msgs)))
-        (is (= 1 (count bcast-msgs)))
-        (is (= "msg-over-offline-shuttle-leg"
-               (let [b0 (first bcast-msgs)]
-                 (or (:text b0) (get b0 "text")))))))))
+        (is (and (= 3 (count sealed-msgs))
+                 (= ["msg-over-udp-leg" "msg-over-connect-leg" "msg-over-http-relay-leg"]
+                    (mapv #(or (:text %) (get % "text")) sealed-msgs))
+                 (= 1 (count bcast-msgs))
+                 (= "msg-over-offline-shuttle-leg"
+                    (let [b0 (first bcast-msgs)]
+                      (or (:text b0) (get b0 "text"))))))))))
 
 ;; =============================================================================
 ;; 3. Scenario S-D31-2: `:sync-pointer` Convergence & Rolling v0.23.8 <-> v0.23.9
@@ -417,9 +417,9 @@
                          axiom-st2
                          (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "blog/v0238.md"])
                          (env2-h/kp->sk axiom-kp))]
-            (is (true? (hub-common/fx-reply ax-get2 "ok")))
-            (is (= "legacy-v0238-artifact" (hub-common/fx-reply ax-get2 "text")))
-            (is (some? (get-in axiom-st2 [:pointers [subnet "blog/v0238.md"]]))))
+            (is (and (true? (hub-common/fx-reply ax-get2 "ok"))
+                     (= "legacy-v0238-artifact" (hub-common/fx-reply ax-get2 "text"))
+                     (some? (get-in axiom-st2 [:pointers [subnet "blog/v0238.md"]])))))
 
           ;; 3. F-U5: Loading a v0.23.8 state.fressian automatically creates state.fressian.v0238.bak
           ;;    and migrates legacy stores into unified `:pointers` and `:blobs`
@@ -503,10 +503,10 @@
       (let [refund-sol {:mode :refund}
             early-res (puzzle/eval-puzzle puzzle/canonical-bounty-puzzle-source refund-sol (assoc env :epoch 30))
             expired-res (puzzle/eval-puzzle puzzle/canonical-bounty-puzzle-source refund-sol (assoc env :epoch 55))]
-        (is (false? (:valid? early-res)))
-        (is (true? (:valid? expired-res)))
-        (is (= [{:type :refund :receiver m-pk :amount gross}]
-               (:conditions expired-res)))))))
+        (is (and (false? (:valid? early-res))
+                 (true? (:valid? expired-res))
+                 (= [{:type :refund :receiver m-pk :amount gross}]
+                    (:conditions expired-res))))))))
 
 ;; =============================================================================
 ;; 5. Scenario S-D31-4: Pointer-Backed Tri-Circle Governance & Policy Upgrade Merge
@@ -631,10 +631,10 @@
 
 (deftest scenario-s-d31-5-cli-desugaring-advanced-bundle-put-and-broadcast-drop
   (testing "S-D31-5a: All 12 canonical verbs + all 73/73 supported-cli-verbs + 8/8 runner aliases desugar deterministically"
-    (is (= 13 (count cli/canonical-cli-verbs)))
-    (is (= ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"]
-           cli/canonical-cli-verbs))
-    (is (= 74 (count cli/supported-cli-verbs)))
+    (is (and (= 13 (count cli/canonical-cli-verbs))
+             (= ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"]
+                cli/canonical-cli-verbs)
+             (= 74 (count cli/supported-cli-verbs))))
     (doseq [v cli/supported-cli-verbs]
       (is (contains? cli/legacy-verb-desugar-table v) (str "Missing legacy verb in desugar table: " v))
       (let [entry (get cli/legacy-verb-desugar-table v)]
@@ -1538,9 +1538,9 @@
                                 {"cmd" "register-home-set" "home_nodes" ["node1" "node2"] "price" 10}
                                 {}
                                 {:ok? false :error "not-found"})]
-        (is (false? (get-in out-fail [:resp "ok"])))
-        (is (= "not-found" (get-in out-fail [:resp "error"])))
-        (is (empty? (:home-set (:state out-fail)))))
+        (is (and (false? (get-in out-fail [:resp "ok"]))
+                 (= "not-found" (get-in out-fail [:resp "error"]))
+                 (empty? (:home-set (:state out-fail))))))
 
       ;; 3. Cold artifact-list triggers read-through hydration in standalone MCP mode
       (let [out-art (run-sync! (atom (:state n))
@@ -1769,9 +1769,9 @@
          {"cmd" "inbox"} {}
          (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
          #(deliver res-box %))
-        (is (= 1 (count @diags)))
-        (is (= "mcp-standalone-poll-failed" (:reason (first @diags))))
-        (is (true? (get @res-box "ok")))))))
+        (is (and (= 1 (count @diags))
+                 (= "mcp-standalone-poll-failed" (:reason (first @diags)))
+                 (true? (get @res-box "ok"))))))))
 
 ;; =============================================================================
 ;; Section: d33_bip007_low_latency_and_infra
@@ -2103,10 +2103,10 @@
                     (is (false? @udp-dialed?) "Must resolve peer snapshot over HTTP local_only=true without dialing UDP :5010")
                     (is (true? (:ok? q-res)))
                     (is (= 950000 (get-in q-res [:snapshot :balance])))))]
-          (is (= 200 (.statusCode resp-local)))
-          (is (= 1 (count snaps-local)))
-          (is (= val2-pk (or (get (first snaps-local) "validator_pubkey")
-                             (get (first snaps-local) "validator-pubkey")))))
+          (is (and (= 200 (.statusCode resp-local))
+                   (= 1 (count snaps-local))
+                   (= val2-pk (or (get (first snaps-local) "validator_pubkey")
+                                  (get (first snaps-local) "validator-pubkey"))))))
         ;; 3. Also verify mesh /accountz?pubkey=<pk>&nonce=<n> includes signed :snapshot when identity is in ctx
         (let [val-st @(:state-atom vnode1)
               handler (mesh/make-http-handler {:shell-node vnode1
@@ -2420,10 +2420,10 @@
                         (.build))
                 resp (.send client req (HttpResponse$BodyHandlers/ofByteArray))
                 ct (.orElse (.firstValue (.headers resp) "content-type") "")]
-            (is (= 200 (.statusCode resp)))
-            (is (= "application/fressian" ct))
-            (is (= "devnet.bitecho.org/root/protocol"
-                   (:uri (fressian/decode-wire (.body resp)))))))
+            (is (and (= 200 (.statusCode resp))
+                     (= "application/fressian" ct)
+                     (= "devnet.bitecho.org/root/protocol"
+                        (:uri (fressian/decode-wire (.body resp))))))))
 
         (testing "MUT-11: /faucet/v1/claim rejects client-supplied authenticator_verified=true without valid attestation"
           (let [ch-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/faucet/v1/challenge")))
@@ -2442,9 +2442,9 @@
                            (.build))
                 cl-resp (.send client cl-req (HttpResponse$BodyHandlers/ofString))
                 cl-json (json/read-str (.body cl-resp))]
-            (is (= 400 (.statusCode cl-resp)))
-            (is (false? (get cl-json "ok")))
-            (is (= "faucet-attestation-required" (get cl-json "error")))))
+            (is (and (= 400 (.statusCode cl-resp))
+                     (false? (get cl-json "ok"))
+                     (= "faucet-attestation-required" (get cl-json "error"))))))
 
         (testing "Valid real CBOR + X.509 x5c hardware attestation over /faucet/v1/claim succeeds with 200 (F1)"
           (let [ch-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/faucet/v1/challenge")))
@@ -2536,9 +2536,9 @@
               (assoc base-snap :vaults {"vault:root" {:balance 5000 :vault-seq 1}}))
           d2 (sm/compute-checkpoint-state-digest
               (assoc base-snap :validator-set-history {10 {:committee ["v1" "v2" "v3" "v4"] :quorum-threshold 3 :descriptor-cid "abc"}}))]
-      (is (not= d0 d1))
-      (is (not= d0 d2))
-      (is (not= d1 d2))))
+      (is (and (not= d0 d1)
+               (not= d0 d2)
+               (not= d1 d2)))))
 
   (testing "verify-ancestor-quorum catches up across 3 consecutive committee rotations using :validator-set-history"
     (let [kps (vec (repeatedly 7 gen-kp))
@@ -2894,10 +2894,11 @@
                                                               (:privkey n)
                                                               "devnet.bitecho.org")
                       commit (when (:ok? prep)
-                               (hub-dispatch/commit-artifact-put-compat (:state n)
-                                                                        (:publish-intent prep)
-                                                                        {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]}))
-                      reported-burn (long (get-in commit [:response "burn"] -1))
+                               (hub-common/fx-ok
+                                (hub-storage/commit-artifact-put-outcome (:state n)
+                                                                         (:publish-intent prep)
+                                                                         {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})))
+                      reported-burn (long (get (hub-common/fx-reply commit) "burn" -1))
                       bal-after (long (get-in (:state commit) [:account :balance] -1))
                       spendable-after (long (get-in (:state commit) [:account :spendable] -1))
                       acct-burned (long (get-in (:state commit) [:local-accounting :burned-ech] 0))]
@@ -2915,11 +2916,11 @@
           prep-omit (hub-dispatch/prepare-artifact-put (:state n)
                                                        {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "plans/omit.txt" "hex" hex "seq" 1}
                                                        (:privkey n) "bitecho.org/dev")
-          commit-omit (hub-dispatch/commit-artifact-put-compat (:state n) (:publish-intent prep-omit) {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
+          commit-omit (hub-common/fx-ok (hub-storage/commit-artifact-put-outcome (:state n) (:publish-intent prep-omit) {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]}))
           prep-100 (hub-dispatch/prepare-artifact-put (:state n)
                                                       {"cmd" "artifact-put" "subnet_id" "devnet.bitecho.org" "path" "plans/b100.txt" "hex" hex "burn" 100 "seq" 1}
                                                       (:privkey n) "devnet.bitecho.org")
-          fail-100 (hub-dispatch/commit-artifact-put-compat (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []})]
+          fail-100 (hub-common/fx-ok (hub-storage/commit-artifact-put-outcome (:state n) (:publish-intent prep-100) {:ok? false :confirmed-replicas []}))]
       (is (and (= 0 (hub-common/fx-reply commit-omit "burn"))
                (= 5000 (get-in (:state commit-omit) [:account :spendable]))
                (false? (:ok? fail-100))
@@ -3138,9 +3139,9 @@
                 cmd {"cmd" "capability-resolve" "subnet_id" "bitecho.org/infra" "capability_id" "transport"}
                 _ (light-shell/hydrate-pointer-readthrough! sa "capability-resolve" cmd [relay-url])
                 res (hub-dispatch/handle-command @sa cmd (:privkey consumer))]
-            (is (true? (hub-common/fx-reply res "ok")))
-            (is (= cap-cid (hub-common/fx-reply res "cid")))
-            (is (= cap-path (hub-common/fx-reply res "path"))))
+            (is (and (true? (hub-common/fx-reply res "ok"))
+                     (= cap-cid (hub-common/fx-reply res "cid"))
+                     (= cap-path (hub-common/fx-reply res "path")))))
 
           ;; 3. capability-resolve WITH --authority on non-transport cap: primary subnet/<sid>/capability/<pk>/relay-v1 404s -> falls back to :fallback-path capability/<pk>/relay-v1
           (let [packed-fb (storage/pack-capability-descriptor {:privkey (:privkey provider)
@@ -3169,9 +3170,9 @@
                       _ (is (= fb-path (:fallback-path plan)))
                       _ (light-shell/hydrate-pointer-readthrough! sa "capability-resolve" cmd [fb-relay-url])
                       res (hub-dispatch/handle-command @sa cmd (:privkey consumer))]
-                  (is (true? (hub-common/fx-reply res "ok")))
-                  (is (= fb-cid (hub-common/fx-reply res "cid")))
-                  (is (= fb-path (hub-common/fx-reply res "path")))))))))
+                  (is (and (true? (hub-common/fx-reply res "ok"))
+                           (= fb-cid (hub-common/fx-reply res "cid"))
+                           (= fb-path (hub-common/fx-reply res "path"))))))))))
 
       ;; 4. Failure injection: list failure -> :remote-capability-list-failed; blob failure -> :remote-capability-blob-failed (Rule 5)
       (with-mock-artifact-server {:pointers pointers :blobs blobs :fail-list? true}

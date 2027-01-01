@@ -8,6 +8,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- normalize-relay-base-url
@@ -232,8 +233,7 @@
          pproof (when pp-raw
                   (let [raw-pp (str/trim pp-raw)
                         parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
-                                    (try (:value (fressian/decode-wire-bounded (fressian/hex->bytes raw-pp) :local-persistence))
-                                         (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                    (platform/safe-try #(:value (fressian/decode-wire-bounded (fressian/hex->bytes raw-pp) :local-persistence))))]
                     (when-not (map? parsed-pp)
                       (throw (ex-info "Invalid descriptor: Authority Principal Proof hex is invalid or oversized"
                                       {:error :invalid-descriptor :field "principal-proof"})))
@@ -334,9 +334,7 @@
                                 (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
                                                 {:error :invalid-descriptor} e))))
                             :cljs
-                            (if (exists? js/Buffer)
-                              (.toString (js/Buffer.from b64 "base64") "utf8")
-                              (js/atob b64)))]
+                            (platform/decode-utf8 (platform/base64-decode b64)))]
              (parse-bootstrap-edn decoded opts)))
 
          (str/starts-with? trimmed ";;")
@@ -546,4 +544,34 @@
                    {:ok? true :valid? true :descriptor desc}
                    {:ok? false :valid? false :error "invalid-authority-signature"}))))))
        (catch #?(:clj Exception :cljs :default) e
-         {:ok? false :valid? false :error (str "verification-failed: " #?(:clj (.getMessage e) :cljs (.-message e)))})))))
+         {:ok? false :valid? false :error (str "verification-failed: " (schema/err-msg e))})))))
+
+(def ^:private bootstrap-txt-headers
+  [[:domain "Domain"] [:authority-pubkey "Authority Pubkey"]
+   [:issued-epoch "Issued Epoch"] [:expires-epoch "Expires Epoch"]
+   [:signature "Authority Signature"] [:treasury-pubkey "Treasury Public Key"]
+   [:custody-pubkey "Custody Public Key"] [:directory-pubkey "Directory Authority Public Key"]
+   [:relay-url "Relay URL"] [:burn-floor "Burn Floor"]
+   [:min-signaling-burn "Min Signaling Burn"]])
+
+(defn format-bootstrap-txt-pure
+  "Renders a bootstrap descriptor map into canonical bootstrap.txt string format in pure .cljc."
+  [desc]
+  (let [header-lines (cond-> (into [(str "Network: " (name (or (:network desc) :devnet)))]
+                                   (keep (fn [[k lbl]] (when-let [v (get desc k)] (str lbl ": " v))))
+                                   bootstrap-txt-headers)
+                       (map? (:principal-proof desc))
+                       (conj (str "Authority Principal Proof: " (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
+                       (contains? desc :economy-enabled?)
+                       (conj (str "Economy Enabled: " (boolean (:economy-enabled? desc)))))
+        node-blocks (map (fn [n]
+                           (str "Node: " (:node-id n) "\n"
+                                "Cluster Address: " (:ip n) ":" (:port n) "\n"
+                                "Agent Ingress: " (:ip n) ":" (:agent-port n) "\n"
+                                (when-let [atp (:agent-tcp-port n)] (str "Agent TCP Ingress: " (:ip n) ":" atp "\n"))
+                                (when-let [ih (:ingress-host n)] (str "Agent HTTPS/Proxy Ingress: " ih ":" (or (:ingress-port n) 443) "\n"))
+                                "Ed25519 Pubkey: " (:pubkey n) "\n"
+                                "DTLS Fingerprint: " (:fingerprint n) "\n"
+                                "ICE Credentials: ufrag=" (:ice-ufrag n) " pwd=" (:ice-pwd n) "\n"))
+                         (normalize-nodes-for-bootstrap (:nodes desc)))]
+    (str (str/join "\n" header-lines) "\n\n" (str/join "\n" node-blocks))))

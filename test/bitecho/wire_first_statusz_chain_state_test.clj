@@ -145,9 +145,9 @@
                                       (cb {"snapshots" (make-signed-chain-state-snapshots
                                                         val-kps holder-pk (:nonce ropts) 125 6000)}))}
          #(deliver res2 %))
-        (is (= 1 @wire-calls-2))
-        (is (= 1 @http-calls-2))
-        (is (= 1 (get-in @st2 [:diagnostics :chain-state-http-fallback]))))
+        (is (and (= 1 @wire-calls-2)
+                 (= 1 @http-calls-2)
+                 (= 1 (get-in @st2 [:diagnostics :chain-state-http-fallback])))))
 
       ;; 3. Explicit :relay-only? true -> skips wire completely, 0 fallback diagnostics
       (let [st3 (atom (hub-pers/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
@@ -166,9 +166,9 @@
                                       (swap! http-calls-3 inc)
                                       (cb {"snapshots" []}))}
          #(deliver res3 %))
-        (is (= 0 @wire-calls-3))
-        (is (= 1 @http-calls-3))
-        (is (nil? (get-in @st3 [:diagnostics :chain-state-http-fallback])))))))
+        (is (and (= 0 @wire-calls-3)
+                 (= 1 @http-calls-3)
+                 (nil? (get-in @st3 [:diagnostics :chain-state-http-fallback]))))))))
 
 (deftest test-query-statusz-wire-first-and-http-fallback
   (testing "query-statusz-wire-first! prefers wire :rpc-req :statusz, falls back to HTTP with counted :statusz-http-fallback, and honors :relay-only?"

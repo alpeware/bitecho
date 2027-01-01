@@ -5,6 +5,7 @@
    100% pure `.cljc` portable across JVM and Node.js (AGENTS.md Rule 2)."
   (:require [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (def mcp-protocol-version
@@ -789,9 +790,7 @@
    Delivers `{:status <int> :body <map-or-nil>}` (`400` on parse error, `200` on JSON-RPC response,
    `202` with `nil` body on JSON-RPC notifications) to `(on-http-resp res)`."
   [raw-body-str parse-json-fn exec-cmd-async-fn json-str-fn on-http-resp]
-  (let [req-map (try
-                  (parse-json-fn (str/trim (str raw-body-str)))
-                  (catch #?(:clj Throwable :cljs :default) _ nil))]
+  (let [req-map (platform/safe-try #(parse-json-fn (str/trim (str raw-body-str))))]
     (if-not (map? req-map)
       (on-http-resp {:status 400
                      :body {"jsonrpc" "2.0"
@@ -829,17 +828,10 @@
   [cl-raw]
   (let [s (when (string? cl-raw) (str/trim cl-raw))]
     (if (and (string? s) (re-matches #"^[0-9]+$" s))
-      #?(:clj (try
-                (let [n (Long/parseLong s)]
-                  (min n (inc max-mcp-http-body-bytes)))
-                (catch NumberFormatException _
-                  (inc max-mcp-http-body-bytes)))
-         :cljs (let [n (js/parseInt s 10)]
-                 (if (or (js/isNaN n)
-                         (not (js/Number.isFinite n))
-                         (> n max-mcp-http-body-bytes))
-                   (inc max-mcp-http-body-bytes)
-                   n)))
+      (let [n (platform/parse-long s 10)]
+        (if (or (nil? n) (not (platform/finite? n)) (> n max-mcp-http-body-bytes))
+          (inc max-mcp-http-body-bytes)
+          n))
       0)))
 
 (def ^:private allowed-loopback-hosts

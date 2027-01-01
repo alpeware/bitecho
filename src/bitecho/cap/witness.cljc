@@ -11,6 +11,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             #?(:clj [bitecho.state.root-manifest :as rm])
             [clojure.string :as str])
   #?(:cljs (:require-macros [bitecho.state.root-manifest :as rm])))
@@ -991,11 +992,7 @@
                (re-matches #"^witness/([a-z0-9._-]+(?:/[a-z0-9._-]+)*)/(committee|batch)/([0-9]+)$"
                            (str/trim path))]
       (when-not (str/includes? sub "..")
-        (let [ep (try
-                   #?(:clj (Long/parseLong ep-s)
-                      :cljs (let [n (js/parseInt ep-s 10)]
-                              (when-not (js/isNaN n) n)))
-                   (catch #?(:clj Exception :cljs :default) _ nil))]
+        (let [ep (platform/parse-long ep-s 10)]
           (when (some? ep)
             {:kind (keyword kind)
              :subnet-id sub
@@ -1015,8 +1012,7 @@
                         (or (schema/normalize-hex (:descriptor-cid desc)) "")
                         (or (normalize-witness-subnet-id (:subnet-id desc)) "")]))
             off-prefix (subs seed-hex 0 4)
-            off #?(:clj (Integer/parseInt off-prefix 16)
-                   :cljs (js/parseInt off-prefix 16))
+            off (platform/parse-long off-prefix 16)
             idx (mod (+ (long off) (long epoch)) n)]
         (nth members idx)))))
 
@@ -1468,15 +1464,13 @@
 
 (defn- decode-wire-hex-manifest
   [hex-str]
-  (try
-    (when (and (string? hex-str)
-               (pos? (count hex-str))
-               (even? (count hex-str))
-               (re-matches #"^[0-9a-fA-F]+$" hex-str))
-      (let [txt (fressian/bytes->utf8 (fressian/hex->bytes (str/lower-case hex-str)))
-            parsed (fressian/read-edn-bounded txt)]
-        (when (map? parsed) parsed)))
-    (catch #?(:clj Exception :cljs :default) _ nil)))
+  (platform/safe-try #(when (and (string? hex-str)
+                                 (pos? (count hex-str))
+                                 (even? (count hex-str))
+                                 (re-matches #"^[0-9a-fA-F]+$" hex-str))
+                        (let [txt (fressian/bytes->utf8 (fressian/hex->bytes (str/lower-case hex-str)))
+                              parsed (fressian/read-edn-bounded txt)]
+                          (when (map? parsed) parsed)))))
 
 (defn extract-bundle-trusted-root-manifest
   "Extracts the single embedded `:trusted-root-anchors` manifest from raw bundle text or bytes.
@@ -1484,8 +1478,7 @@
   [payload]
   (let [txt (cond
               (string? payload) payload
-              (fressian/bytes? payload) (try (fressian/bytes->utf8 payload)
-                                             (catch #?(:clj Exception :cljs :default) _ nil))
+              (fressian/bytes? payload) (platform/safe-try #(fressian/bytes->utf8 payload))
               :else nil)]
     (if-not (string? txt)
       (diagnose-fail :pupd1-trust-root-mismatch {:phase :pupd1 :cause :unreadable-bundle-payload})

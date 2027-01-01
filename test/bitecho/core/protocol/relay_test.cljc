@@ -345,9 +345,9 @@
       (is (pos? (get-in st3 [:diagnostics :evicted] 0)))
       ;; r3 must have emitted a :queued-bytes-evicted diagnose effect
       (let [evicted-eff (first (filter #(= :queued-bytes-evicted (:reason %)) (:effects r3)))]
-        (is (some? evicted-eff))
-        (is (= :fx/diagnose (:fx/type evicted-eff)))
-        (is (pos? (:evicted-bytes evicted-eff))))
+        (is (and (some? evicted-eff)
+                 (= :fx/diagnose (:fx/type evicted-eff))
+                 (pos? (:evicted-bytes evicted-eff)))))
       ;; First message must be gone from recip1's inbox, leaving only the third message
       (is (= 1 (count (get-in st3 [:inboxes recip1]))))
       (is (= 1 (count (get-in st3 [:inboxes recip2]))))
@@ -623,9 +623,9 @@
               :next-broadcast-seq 5
               :ttl-ms 1000}
           res (relay/select-poll-broadcasts st 0 10000 nil)]
-      (is (= 6 (:min-available-broadcast-seq res)))
-      (is (= 0 (:last-broadcast-seq res)))
-      (is (= [] (:filtered-bcasts res)))))
+      (is (and (= 6 (:min-available-broadcast-seq res))
+               (= 0 (:last-broadcast-seq res))
+               (= [] (:filtered-bcasts res))))))
 
   (testing "Axiom 2920 L1: init-relay-state initializes sorted + monotonic invariants for O(1)/O(log N) path"
     (let [st (relay/init-relay-state)]
@@ -1222,9 +1222,9 @@
 
            ;; 2. :blob-get-chunk via infra/resolve-cid-blob!
            (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024}))]
-             (is (= 200 status))
-             (is (true? (:ok? res)))
-             (is (= "hello-wave-e-jvm-blob" (String. ^bytes (get-in res [:data :bytes]) StandardCharsets/UTF_8))))
+             (is (and (= 200 status)
+                      (true? (:ok? res))
+                      (= "hello-wave-e-jvm-blob" (String. ^bytes (get-in res [:data :bytes]) StandardCharsets/UTF_8)))))
 
            ;; 3. :pointer-get & :pointer-list via [:data :pointers [sid path]]
            (let [{s-get :status r-get :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-3" :pointer-get {:subnet-id sid :path "web/hello.txt"}))
@@ -1236,10 +1236,10 @@
 
            ;; 4. :directory-lookup via dir/<domain>/<nick> + infra/resolve-path-blob!
            (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-5" :directory-lookup {:name "bitecho.org/nexus"}))]
-             (is (= 200 status))
-             (is (true? (:ok? res)))
-             (is (= (:pubkey-hex agent) (or (get-in res [:data :descriptor :pubkey])
-                                            (get-in res [:data :descriptor "pubkey"])))))
+             (is (and (= 200 status)
+                      (true? (:ok? res))
+                      (= (:pubkey-hex agent) (or (get-in res [:data :descriptor :pubkey])
+                                                 (get-in res [:data :descriptor "pubkey"]))))))
            (finally
              (.stop server 0)))))))
 

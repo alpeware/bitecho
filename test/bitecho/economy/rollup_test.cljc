@@ -226,16 +226,16 @@
           [p-frz fx-frz] (receipt/transition-physics-receipt-policy p1 {:type :emergency-freeze :current-epoch 110 :verified-signers #{w4-s1 w4-s3}} w4-ctx)
           [p-early fx-early] (receipt/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 141 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
           [p-rearm _] (receipt/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 142 :verified-signers #{w4-s1 w4-s2}} w4-ctx)]
-      (is (= {:mode :shadow :activation-grace-epochs 64 :min-cooldown-epochs 32}
-             (select-keys p0 [:mode :activation-grace-epochs :min-cooldown-epochs])))
-      (is (= [p0 p1 p1 p1 p-frz] [p-u1 p-delay p-down p-late p-early]))
-      (is (= [:unauthorized-policy-ratchet :unauthorized-policy-ratchet :unauthorized-policy-ratchet
-              :policy-downgrade-rejected :policy-downgrade-rejected :emergency-freeze-window-expired
-              :physics-receipt-emergency-freeze :rearm-cooldown-active]
-             (mapv (comp :reason first) [fx-u1 fx-u2 fx-u3 fx-delay fx-down fx-late fx-frz fx-early])))
-      (is (= [:enforce 100 true 100 :frozen-rollback 142 :enforce 150]
-             [(:mode p1) (:activation-epoch p1) (empty? fx1) (:activation-epoch p-delay)
-              (:mode p-frz) (:rearm-earliest-epoch p-frz) (:mode p-rearm) (:activation-epoch p-rearm)]))
+      (is (and (= {:mode :shadow :activation-grace-epochs 64 :min-cooldown-epochs 32}
+                  (select-keys p0 [:mode :activation-grace-epochs :min-cooldown-epochs]))
+               (= [p0 p1 p1 p1 p-frz] [p-u1 p-delay p-down p-late p-early])
+               (= [:unauthorized-policy-ratchet :unauthorized-policy-ratchet :unauthorized-policy-ratchet
+                   :policy-downgrade-rejected :policy-downgrade-rejected :emergency-freeze-window-expired
+                   :physics-receipt-emergency-freeze :rearm-cooldown-active]
+                  (mapv (comp :reason first) [fx-u1 fx-u2 fx-u3 fx-delay fx-down fx-late fx-frz fx-early]))
+               (= [:enforce 100 true 100 :frozen-rollback 142 :enforce 150]
+                  [(:mode p1) (:activation-epoch p1) (empty? fx1) (:activation-epoch p-delay)
+                   (:mode p-frz) (:rearm-earliest-epoch p-frz) (:mode p-rearm) (:activation-epoch p-rearm)])))
       (doseq [[pol req k exp]
               [[p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 99 :event {:burn 100}} :telemetry :legacy-receipt-shimmed]
                [p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:burn 100}} :error :missing-physics-receipt]

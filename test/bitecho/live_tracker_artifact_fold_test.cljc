@@ -148,13 +148,13 @@
 (deftest mcp-bridge-allows-readonly-tracker-live-fold-test
   (testing "mcp_bridge classifies bitecho_ctl tracker-live-fold as :read-only"
     (let [cls (mcp-bridge/classify-tool-call "bitecho_ctl" {"cmd" "tracker-live-fold"})]
-      (is (true? (:ok? cls)))
-      (is (= :read-only (:safety cls)))
-      (is (= "tracker-live-fold" (:cmd cls)))))
+      (is (and (true? (:ok? cls))
+               (= :read-only (:safety cls))
+               (= "tracker-live-fold" (:cmd cls))))))
   #?(:clj
      (testing "H1 + Axiom M1 structural guard: browser_main.cljs + shell/browser.cljc wire tracker-live-fold and persist high-water prev-seqs"
        (let [src (slurp "src/bitecho/browser_main.cljs")
-             bshell (slurp "src/bitecho/shell/browser.cljc")
+             bshell (slurp "src/bitecho/browser_ui.cljc")
              verb-fn-idx (.indexOf src "(defn exec-light-node-verb")
              verb-section (subs src verb-fn-idx (min (count src) (+ verb-fn-idx 3500)))]
          (is (and (.contains verb-section "(= norm-verb \"tracker-live-fold\")")
@@ -204,47 +204,47 @@
                            [(-> (first entries) :log)]
                            {:axiom (-> (first entries) :cid)}
                            {:steward :lumen :now-ms tracker/optional-actor-expiry-ms :optional-absent-actors #{:prism}})]
-      (is (true? (:ok? res-missing)))
-      (is (= [{:severity :warning :reason :optional-actor-log-absent :actor :prism}]
-             (mapv #(select-keys % [:severity :reason :actor]) (:diagnostics res-missing))))
-      (is (and (true? (get-in res-missing [:actor-freshness :prism :optional?]))
-               (true? (get-in res-missing [:actor-freshness :prism :missing?]))
-               (false? (get-in res-missing [:actor-freshness :prism :verified?]))
-               (true? (:ok? res-pub))
-               (empty? (:diagnostics res-pub))
-               (true? (get-in res-pub [:actor-freshness :prism :verified?]))
-               (= #{"REQ-1" "PRISM-1"} (set (map :item-id (get-in res-pub [:snapshot :items]))))))
-      (is (= :optional-actor-tolerance-expired
-             (get-in res-expired [:actor-freshness :prism :error])))
-      (is (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-expired)))
-      (is (= :tracker-actor-seq-rollback
-             (get-in res-rollback [:actor-freshness :prism :error])))
-      (is (and (some #(= :tracker-actor-seq-rollback (:reason %)) (:diagnostics res-rollback))
-               (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics non-404-prism))
-               (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics bad-required))
-               (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics spoofed-prism))))
-      (is (some #(and (= :warning (:severity %))
-                      (= :optional-actor-log-absent (:reason %))
-                      (= :prism (:actor %)))
-                (:diagnostics steward-warn)))
-      (is (some #(and (= :error (:severity %))
-                      (= :optional-actor-tolerance-expired (:reason %))
-                      (= :prism (:actor %)))
-                (:diagnostics steward-expired)))
+      (is (and (true? (:ok? res-missing))
+               (= [{:severity :warning :reason :optional-actor-log-absent :actor :prism}]
+                  (mapv #(select-keys % [:severity :reason :actor]) (:diagnostics res-missing)))
+               (and (true? (get-in res-missing [:actor-freshness :prism :optional?]))
+                    (true? (get-in res-missing [:actor-freshness :prism :missing?]))
+                    (false? (get-in res-missing [:actor-freshness :prism :verified?]))
+                    (true? (:ok? res-pub))
+                    (empty? (:diagnostics res-pub))
+                    (true? (get-in res-pub [:actor-freshness :prism :verified?]))
+                    (= #{"REQ-1" "PRISM-1"} (set (map :item-id (get-in res-pub [:snapshot :items])))))
+               (= :optional-actor-tolerance-expired
+                  (get-in res-expired [:actor-freshness :prism :error]))
+               (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-expired))
+               (= :tracker-actor-seq-rollback
+                  (get-in res-rollback [:actor-freshness :prism :error]))
+               (and (some #(= :tracker-actor-seq-rollback (:reason %)) (:diagnostics res-rollback))
+                    (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics non-404-prism))
+                    (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics bad-required))
+                    (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics spoofed-prism)))
+               (some #(and (= :warning (:severity %))
+                           (= :optional-actor-log-absent (:reason %))
+                           (= :prism (:actor %)))
+                     (:diagnostics steward-warn))
+               (some #(and (= :error (:severity %))
+                           (= :optional-actor-tolerance-expired (:reason %))
+                           (= :prism (:actor %)))
+                     (:diagnostics steward-expired))))
       (let [res-nil-now (td/live-fold-pinned-actor-logs entries {:pinned-pubkeys pinned-pks})
             steward-nil-now (tracker/build-steward-snapshot
                              [(-> (first entries) :log)]
                              {:axiom (-> (first entries) :cid)}
                              {:steward :lumen :optional-absent-actors #{:prism}})]
-        (is (false? (tracker/optional-actor-tolerated? :prism)))
-        (is (false? (tracker/optional-actor-tolerated? :prism nil false)))
-        (is (= :optional-actor-tolerance-expired
-               (get-in res-nil-now [:actor-freshness :prism :error])))
-        (is (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-nil-now)))
-        (is (some #(and (= :error (:severity %))
-                        (= :optional-actor-tolerance-expired (:reason %))
-                        (= :prism (:actor %)))
-                  (:diagnostics steward-nil-now))))))
+        (is (and (false? (tracker/optional-actor-tolerated? :prism))
+                 (false? (tracker/optional-actor-tolerated? :prism nil false))
+                 (= :optional-actor-tolerance-expired
+                    (get-in res-nil-now [:actor-freshness :prism :error]))
+                 (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-nil-now))
+                 (some #(and (= :error (:severity %))
+                             (= :optional-actor-tolerance-expired (:reason %))
+                             (= :prism (:actor %)))
+                       (:diagnostics steward-nil-now)))))))
 
   #?(:clj
      (testing "tracker-fold/fetch-actor-log! enforces optional expiry & prior-cids ratchet on 404, and browser_main scopes not_found to strict HTTP 404"
@@ -283,7 +283,7 @@
          (is (and (.contains browser-src "\"not_found\" true")
                   (.contains browser-src "saw-404?")
                   (.contains browser-src "(true? (get m \"not_found\"))")))
-         (is (.contains (str browser-src "\n" (slurp "src/bitecho/shell/browser.cljc"))
+         (is (.contains (str browser-src "\n" (slurp "src/bitecho/browser_ui.cljc"))
                         "(:error f) (assoc \"error\" (name (:error f)))"))
          (let [js-script (str "const t = require('./web/app/tracker/tracker.js');"
                               "const okOpt = t.computePartialBannerText({"

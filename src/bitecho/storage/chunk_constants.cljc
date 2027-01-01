@@ -8,7 +8,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
-            #?(:clj [clojure.data.json :as json])
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -100,30 +100,28 @@
 (defn- json-escape-string
   "Escapes a string per RFC 8785 / RFC 8259 JSON string rules."
   [^String s]
-  (let [sb #?(:clj (StringBuilder. "\"") :cljs (js/Array "\""))
-        emit! (fn [v] #?(:clj (.append sb v) :cljs (.push sb v)))
-        n (count s)]
-    (loop [i 0]
+  (let [n (count s)
+        acc (transient ["\""])]
+    (loop [i 0
+           acc acc]
       (if (< i n)
         (let [ch (.charAt s i)
               code #?(:clj (int ch) :cljs (.charCodeAt s i))]
-          (emit! (case code
-                   0x22 "\\\""
-                   0x5c "\\\\"
-                   0x08 "\\b"
-                   0x0c "\\f"
-                   0x0a "\\n"
-                   0x0d "\\r"
-                   0x09 "\\t"
-                   (if (< code 0x20)
-                     #?(:clj (format "\\u%04x" code)
-                        :cljs (let [h (.toString code 16)]
-                                (str "\\u" (subs "0000" (count h)) h)))
-                     ch)))
-          (recur (inc i)))
-        (do
-          (emit! "\"")
-          #?(:clj (.toString sb) :cljs (.join sb "")))))))
+          (recur (inc i)
+                 (conj! acc (case code
+                              0x22 "\\\""
+                              0x5c "\\\\"
+                              0x08 "\\b"
+                              0x0c "\\f"
+                              0x0a "\\n"
+                              0x0d "\\r"
+                              0x09 "\\t"
+                              (if (< code 0x20)
+                                #?(:clj (format "\\u%04x" code)
+                                   :cljs (let [h (.toString code 16)]
+                                           (str "\\u" (subs "0000" (count h)) h)))
+                                ch)))))
+        (apply str (persistent! (conj! acc "\"")))))))
 
 (defn- jcs-key-str
   [k]
@@ -134,8 +132,7 @@
 
 (defn- integer-number?
   [x]
-  #?(:clj (integer? x)
-     :cljs (and (number? x) (js/Number.isInteger x) (js/Number.isFinite x))))
+  (platform/int-num? x))
 
 (defn jcs-canonicalize
   "Serializes `value` into an RFC 8785 JCS canonical JSON string.
@@ -587,18 +584,14 @@
   (when (some? raw-bytes)
     (let [n (fressian/count-bytes raw-bytes)]
       (when (and (pos? n) (<= n max-chunk-bytes))
-        (let [s (try (fressian/bytes->utf8 raw-bytes)
-                     (catch #?(:clj Exception :cljs :default) _ nil))
+        (let [s (platform/safe-try #(fressian/bytes->utf8 raw-bytes))
               trimmed (when (string? s) (str/trim s))]
           (when (and (string? trimmed)
                      (str/starts-with? trimmed "{")
                      (str/ends-with? trimmed "}")
                      (str/includes? trimmed "\"chunks\"")
                      (str/includes? trimmed "\"total_sha256\""))
-            (let [parsed (try
-                           #?(:clj (json/read-str trimmed)
-                              :cljs (js->clj (js/JSON.parse trimmed)))
-                           (catch #?(:clj Exception :cljs :default) _ nil))]
+            (let [parsed (platform/safe-try #(platform/json-parse trimmed))]
               (when (and (map? parsed)
                          (= 1 (get parsed "version"))
                          (contains? parsed "chunks")

@@ -12,6 +12,7 @@
             [bitecho.core.data :as data]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.schema :as schema]
             [bitecho.shell.infra :as blob-fs]
             [bitecho.shell.light-node :as ln-jvm]
@@ -208,7 +209,7 @@
                                                         :blob/bytes bs}))
                         (reduced bs))
 
-                      (and (map? rpc-res) (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res))
+                      (and (map? rpc-res) (conn-core/storage-rpc-payment-or-enforce-error? rpc-res))
                       (do
                         (when state-atom
                           (swap! state-atom fx/record-diag :repo-fetch-storage-rpc-payment-required))

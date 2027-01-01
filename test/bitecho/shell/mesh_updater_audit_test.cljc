@@ -580,9 +580,9 @@
                                                              :pointer ptr
                                                              :mesh-connected? true
                                                              :generation 1})]
-      (is (= :fetching-https (:phase st1)))
-      (is (not-any? #(= :fetch-bundle-mesh-chunks (:call-op %)) effs1))
-      (is (some #(= :fetch-bundle-blob (:action %)) effs1))))
+      (is (and (= :fetching-https (:phase st1))
+               (not-any? #(= :fetch-bundle-mesh-chunks (:call-op %)) effs1)
+               (some #(= :fetch-bundle-blob (:action %)) effs1)))))
 
   (testing "build-blob-fetch-urls deduplicates origins and preserves pointer-url first"
     (let [cid (deploy/sha256-hex (fressian/utf8->bytes "urls-test"))
@@ -1034,23 +1034,23 @@
           c-err (app-rel/classify-updater-crl-response
                  {:res {:ok? false :status 500 :error "crl-timeout"}
                   :crl-url crl-url :from-poll? true :epoch 500 :generation 5})]
-      (is (true? (:ok? p-ok)))
-      (is (true? (:verified-config-pointer? p-ok)))
-      (is (= {:type :pointer-seen :pointer signed-ptr :pointer-url ptr-url
-              :mesh-connected? true :generation 4 :epoch 500}
-             (:event p-ok)))
-      (is (and (false? (:ok? p-mal))
-               (= :malformed-pointer-edn (:reason p-mal))
-               (false? (:ok? p-err))
-               (= :fetch-pointer-failed (:reason p-err))
-               (= "upstream-503" (:error-str p-err))
-               (true? (:ok? c-ok))
-               (= :apply-crl (get-in c-ok [:event :type]))
-               (= 500 (get-in c-ok [:event :epoch]))
-               (false? (:ok? c-mal))
-               (= :malformed-crl-edn (get-in c-mal [:event :reason]))
-               (false? (:ok? c-err))))
-      (is (= "crl-timeout" (get-in c-err [:event :reason])))))
+      (is (and (true? (:ok? p-ok))
+               (true? (:verified-config-pointer? p-ok))
+               (= {:type :pointer-seen :pointer signed-ptr :pointer-url ptr-url
+                   :mesh-connected? true :generation 4 :epoch 500}
+                  (:event p-ok))
+               (and (false? (:ok? p-mal))
+                    (= :malformed-pointer-edn (:reason p-mal))
+                    (false? (:ok? p-err))
+                    (= :fetch-pointer-failed (:reason p-err))
+                    (= "upstream-503" (:error-str p-err))
+                    (true? (:ok? c-ok))
+                    (= :apply-crl (get-in c-ok [:event :type]))
+                    (= 500 (get-in c-ok [:event :epoch]))
+                    (false? (:ok? c-mal))
+                    (= :malformed-crl-edn (get-in c-mal [:event :reason]))
+                    (false? (:ok? c-err)))
+               (= "crl-timeout" (get-in c-err [:event :reason]))))))
 
   (testing "dispatch-updater-effect! routes all shared updater effects through injected io"
     (let [events (atom [])

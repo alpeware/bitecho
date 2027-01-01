@@ -229,9 +229,9 @@
                        (:private author)))
           res (gov/submit-circle-response
                st0 "BIP-0100" :builders-stewards (:hex outsider) {:stance :consent})]
-      (is (false? (:ok? res)))
-      (is (= :unauthorized-circle-member (:error res)))
-      (is (= 1 (get-in (:state res) [:diagnostics :unauthorized-circle-member]))))))
+      (is (and (false? (:ok? res))
+               (= :unauthorized-circle-member (:error res))
+               (= 1 (get-in (:state res) [:diagnostics :unauthorized-circle-member])))))))
 
 ;; =============================================================================
 ;; 5. Milestone D22: Fractal Subnet Governance Isolation & Epoch Activation

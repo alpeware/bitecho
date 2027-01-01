@@ -18,6 +18,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
+            [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
 
 (defn- with-default-now-ms
@@ -272,14 +273,10 @@
   ([st resp] (hub-common/fx-res st {:reply resp}))
   ([st resp fx] (hub-common/fx-res st {:reply resp :extra fx})))
 
-(defn- math-pow-2 [n]
-  #?(:clj (long (Math/pow 2.0 (double n)))
-     :cljs (long (js/Math.pow 2 n))))
-
 (defn calculate-reconnect-backoff-ms
   "Calculates exponential backoff in milliseconds: min(30000, 1000 * 2^attempts)."
   [attempts]
-  (min 30000 (long (* 1000 (math-pow-2 (min (schema/long0 attempts) 15))))))
+  (sync-core/redial-backoff-ms (inc (schema/long0 attempts)) 1000 30000))
 
 (defn should-auto-reoffer?
   "Returns true if session `sess-or-sid` in `state` is eligible for an automatic P2P re-offer.
@@ -329,7 +326,7 @@
                           (update :p2p-meta assoc :reconnect-attempts new-attempts :p2p-reoffer-exhausted exhausted?
                                   :next-reconnect-ms (+ (schema/long0 now-ms) (calculate-reconnect-backoff-ms attempts))))]
      (cond-> (assoc-in state [:sessions sid] updated-sess)
-       exhausted? (update-in [:diagnostics :p2p-reoffer-exhausted] (fnil inc 0))))))
+       exhausted? (update-in [:diagnostics :p2p-reoffer-exhausted] schema/inc0)))))
 
 (defn reset-reoffer-attempts
   "Resets reoffer attempts and exhausted state for session `sid`, updating :last-peer-activity-ms."
@@ -353,7 +350,7 @@
                  (not (true? (:peer-silence-alerted? sess))))
           (-> st
               (assoc-in [:sessions sid :peer-silence-alerted?] true)
-              (update-in [:diagnostics :peer-silence-alert] (fnil inc 0)))
+              (update-in [:diagnostics :peer-silence-alert] schema/inc0))
           st))
       state (:sessions state)))))
 
@@ -384,23 +381,10 @@
      (cond-> (assoc c :count (schema/long0 (get resp "count")))
        (true? (get resp "paused")) (assoc :paused? true)))))
 
-(defn- fx-ok [res]
-  (let [c (hub-common/fx-res res)]
-    (assoc c :ok? (boolean (get (hub-common/fx-reply c) "ok")))))
-
 (defn commit-delivery-outcome
   "Delegated to `bitecho.hub.session/commit-delivery-outcome`."
   [state intent outcome]
-  (fx-ok (hub-session/commit-delivery-outcome state intent outcome)))
-
-(defn- fx-pending [res]
-  (let [c (hub-common/fx-res res)]
-    (assoc c :ok? (or (true? (:ok? c)) (true? (get (hub-common/fx-reply c) "pending"))))))
-
-(defn prepare-send-compat
-  "Compat delegator to `bitecho.hub.session/prepare-send`."
-  [state cmd-map crypto-mode]
-  (fx-pending (hub-session/prepare-send state cmd-map crypto-mode)))
+  (hub-common/fx-ok (hub-session/commit-delivery-outcome state intent outcome)))
 
 (defn- fulfill-if-live
   [crypto-mode val opts]
@@ -412,29 +396,6 @@
   [crypto-mode _opts]
   (when (and (some? crypto-mode) (not= :defer-crypto crypto-mode))
     (env2/derive-domain-key-for-offer crypto-mode)))
-
-(defn prepare-broadcast-compat
-  "Compat delegator to `bitecho.hub.messaging/prepare-broadcast`."
-  ([state cmd-map crypto-mode] (prepare-broadcast-compat state cmd-map crypto-mode nil))
-  ([state cmd-map crypto-mode opts]
-   (fulfill-if-live crypto-mode
-                    (fx-pending (hub-msg/prepare-broadcast state cmd-map (when (some? crypto-mode) :defer-crypto) opts))
-                    opts)))
-
-(defn commit-storage-put-compat
-  "Compat delegator to `bitecho.hub.storage/commit-storage-put-outcome`."
-  [state intent outcome]
-  (fx-ok (hub-storage/commit-storage-put-outcome state intent outcome)))
-
-(defn commit-artifact-put-compat
-  "Compat delegator to `bitecho.hub.storage/commit-artifact-put-outcome`."
-  [state intent outcome]
-  (fx-ok (hub-storage/commit-artifact-put-outcome state intent outcome)))
-
-(defn commit-pointer-replication-compat
-  "Compat delegator to `bitecho.hub.storage/commit-pointer-replication-outcome`."
-  [state res outcome]
-  (hub-common/fx-res (hub-storage/commit-pointer-replication-outcome state res outcome)))
 
 (defn- prep-with-ts
   [f state cmd-map crypto-mode default-subnet]

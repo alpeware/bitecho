@@ -130,11 +130,11 @@
                    "--require-pqc-identity"
                    "--require-pqc"]
                   {:default-state-dir "/tmp/st"})]
-      (is (= "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
-             (:principal-id parsed)))
-      (is (= "mldsa65" (:sig-alg parsed)))
-      (is (true? (:require-pqc-identity? parsed)))
-      (is (true? (:require-pqc? parsed)))))
+      (is (and (= "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
+                  (:principal-id parsed))
+               (= "mldsa65" (:sig-alg parsed))
+               (true? (:require-pqc-identity? parsed))
+               (true? (:require-pqc? parsed))))))
 
   (testing "hub-pers/init-light-state stores Window 1 PQC policy flags"
     (let [kp (crypto/generate-keypair)
@@ -185,9 +185,9 @@
                 :crypto-suites [sealed/suite-v1-chacha20poly1305]}
           res (hub-identity/check-directory-suite-compatibility
                desc sealed/default-crypto-suites {:require-pqc? true})]
-      (is (false? (:ok? res)))
-      (is (false? (:compatible? res)))
-      (is (= "pqc-suite-required" (:error res)))))
+      (is (and (false? (:ok? res))
+               (false? (:compatible? res))
+               (= "pqc-suite-required" (:error res))))))
 
   (testing "hub-dispatch/handle-command :send rejects classical session when :require-pqc? true"
     (let [kp (crypto/generate-keypair)
@@ -208,9 +208,9 @@
                                             "session_id" "sess-classical"
                                             "text" "must-not-seal-classical"}
                                            (:private kp))]
-      (is (false? (hub-common/fx-reply res "ok")))
-      (is (= "pqc-suite-required" (hub-common/fx-reply res "error")))
-      (is (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected])))))
+      (is (and (false? (hub-common/fx-reply res "ok"))
+               (= "pqc-suite-required" (hub-common/fx-reply res "error"))
+               (= 1 (get-in res [:state :diagnostics :pqc-suite-required-rejected]))))))
 
   (testing "Lumen H2: direct offer accept fails closed when :require-pqc? true and offer is classical-only"
     (let [kp (crypto/generate-keypair)
@@ -360,9 +360,9 @@
           gossip-env (second (hub-common/fx-envelopes offer-res))
           inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
           [recv-st recv-fx] (hub-session/handle-wire-offer st-strict inner-msg (:private kp-b))]
-      (is (empty? (:pending-offers recv-st)))
-      (is (= 1 (get-in recv-st [:diagnostics :pqc-suite-required-rejected])))
-      (is (some #(= :pqc-suite-required (:reason %)) recv-fx)))))
+      (is (and (empty? (:pending-offers recv-st))
+               (= 1 (get-in recv-st [:diagnostics :pqc-suite-required-rejected]))
+               (some #(= :pqc-suite-required (:reason %)) recv-fx))))))
 
 #?(:cljs
    (deftest test-full-node-parse-window1-pqc-cli-flags-m1
@@ -440,9 +440,9 @@
                                         :metadata tampered-meta})
           opened (kp/open-keystore-edn sealed "test-pass-123")
           mldsa (kp/open-keystore-mldsa65 opened prov)]
-      (is (true? (:ok? opened)))
-      (is (false? (:ok? mldsa)))
-      (is (= :mldsa65-principal-mismatch (:error mldsa))))))
+      (is (and (true? (:ok? opened))
+               (false? (:ok? mldsa))
+               (= :mldsa65-principal-mismatch (:error mldsa)))))))
 
 (deftest test-mesh-extract-top-level-validator-keys-m2
   (testing "Axiom seq 1990 M2: core-mesh/extract-top-level-overrides passes :validator-keys through from top-level cfg"
@@ -515,9 +515,9 @@
                       (assoc :validators ["v1" "v2" "v3"]
                              :peers-map {"v1" "v1" "v2" "v2" "v3" "v3"}))
           peer-res (sm/handle-receive-receipt st-peer {:sender "v1" :receipt staged-rcpt})]
-      (is (= :principal-rotate (:type staged-rcpt)))
-      (is (pos? (count gossip-cmds)))
-      (is (= 1 (count (get-in peer-res [:state :pending-receipts])))))))
+      (is (and (= :principal-rotate (:type staged-rcpt))
+               (pos? (count gossip-cmds))
+               (= 1 (count (get-in peer-res [:state :pending-receipts]))))))))
 
 (deftest test-idempotent-rotation-resubmit-from-keystore-m1
   (testing "Axiom seq 1997 M1 + L3: rebuild-v0-to-mldsa65-rotation-bundle-from-keystore deterministically rebuilds a valid rotation record from stored seed and fails closed on corrupt seed"
@@ -684,9 +684,9 @@
         v0 (nth vals6 0)
         v1 (nth vals6 1)]
     (testing "normalize-validator-keys converts hex :pk-hex into byte-array :pk-bytes"
-      (is (= 6 (count norm-validator-keys)))
-      (is (fressian/bytes? (get-in norm-validator-keys [(:pubkey-hex v0) :pk-bytes])))
-      (is (= pqc/mldsa65-pk-bytes (fressian/count-bytes (get-in norm-validator-keys [(:pubkey-hex v0) :pk-bytes])))))
+      (is (and (= 6 (count norm-validator-keys))
+               (fressian/bytes? (get-in norm-validator-keys [(:pubkey-hex v0) :pk-bytes]))
+               (= pqc/mldsa65-pk-bytes (fressian/count-bytes (get-in norm-validator-keys [(:pubkey-hex v0) :pk-bytes]))))))
 
     (testing "Rolling-upgrade proposals & votes: upgraded node emits Ed25519 + ML-DSA-65 :principal-proof"
       (let [upgraded-state {:node-pubkey (:pubkey-hex v0)
@@ -721,14 +721,14 @@
         (is (true? (streamlet/verify-block-signature pqc-block (:pubkey-bytes v0) nil)))
         (is (true? (streamlet/verify-vote-signature pqc-vote (:pubkey-bytes v0) nil)))
         ;; Upgraded verifier (with validator-keys, non-strict) accepts BOTH upgraded & legacy
-        (is (true? (streamlet/verify-block-signature pqc-block (:pubkey-bytes v0)
-                                                     {:validator-keys norm-validator-keys})))
-        (is (true? (streamlet/verify-block-signature legacy-block (:pubkey-bytes v1)
-                                                     {:validator-keys norm-validator-keys})))
-        (is (true? (streamlet/verify-vote-signature pqc-vote (:pubkey-bytes v0)
-                                                    {:validator-keys norm-validator-keys})))
-        (is (true? (streamlet/verify-vote-signature legacy-vote (:pubkey-bytes v1)
-                                                    {:validator-keys norm-validator-keys})))
+        (is (and (true? (streamlet/verify-block-signature pqc-block (:pubkey-bytes v0)
+                                                          {:validator-keys norm-validator-keys}))
+                 (true? (streamlet/verify-block-signature legacy-block (:pubkey-bytes v1)
+                                                          {:validator-keys norm-validator-keys}))
+                 (true? (streamlet/verify-vote-signature pqc-vote (:pubkey-bytes v0)
+                                                         {:validator-keys norm-validator-keys}))
+                 (true? (streamlet/verify-vote-signature legacy-vote (:pubkey-bytes v1)
+                                                         {:validator-keys norm-validator-keys}))))
 
         ;; Tampered :principal-proof MUST fail closed even in non-strict rolling mode!
         (let [tampered-vote (assoc-in pqc-vote [:principal-proof :sig] (crypto/random-bytes 3309))
@@ -1304,15 +1304,15 @@
             signed (bootstrap-codec/sign-bootstrap-descriptor
                     {:signer-alg :mldsa65 :signer-pk (:pk s1) :signer-sk (:sk s1)}
                     base)
-            txt (hub-fed/format-bootstrap-txt-pure signed)
+            txt (bootstrap-codec/format-bootstrap-txt-pure signed)
             parsed (hub-fed/parse-bootstrap-descriptor-pure txt)]
-        (is (and (= (:principal-id s1) (:authority-pubkey parsed))
-                 (= (:principal-id cust-s) (:custody-pubkey parsed))
-                 (map? (:principal-proof parsed))))
-        (is (true? (:ok? (hub-fed/verify-federated-domain-bootstrap
-                          "bitecho.org" txt 50 (:principal-id s1) {:require-pqc-identity? true}))))
-        (is (false? (:ok? (hub-fed/verify-bootstrap-descriptor
-                           (:principal-id s1) signed 999999999999999999999999N {:require-pqc-identity? true}))))))
+        (is (and (and (= (:principal-id s1) (:authority-pubkey parsed))
+                      (= (:principal-id cust-s) (:custody-pubkey parsed))
+                      (map? (:principal-proof parsed)))
+                 (true? (:ok? (hub-fed/verify-federated-domain-bootstrap
+                               "bitecho.org" txt 50 (:principal-id s1) {:require-pqc-identity? true})))
+                 (false? (:ok? (hub-fed/verify-bootstrap-descriptor
+                                (:principal-id s1) signed 999999999999999999999999N {:require-pqc-identity? true})))))))
 
     #?(:clj
        (testing "B1d: shell/discovery.clj parses echp1 principals + Authority Principal Proof with 0 diagnostics & verifies PQC"
@@ -1328,17 +1328,17 @@
                signed (bootstrap-codec/sign-bootstrap-descriptor
                        {:signer-alg :mldsa65 :signer-pk (:pk s1) :signer-sk (:sk s1)}
                        base)
-               txt (hub-fed/format-bootstrap-txt-pure signed)
+               txt (bootstrap-codec/format-bootstrap-txt-pure signed)
                diag-res (discovery/parse-bootstrap-descriptor-with-diagnostics txt)
                parsed-edn (bootstrap-codec/parse-bootstrap-edn signed)
                parsed-txt (bootstrap-codec/parse-bootstrap-txt txt)]
-           (is (= 0 (:dropped diag-res)))
-           (is (= (vec (fressian/encode-wire parsed-edn))
-                  (vec (fressian/encode-wire parsed-txt))))
-           (is (and (= (:principal-id s1) (:authority-pubkey parsed-txt))
-                    (= (:principal-id cust-s) (:custody-pubkey parsed-txt))
-                    (= (:principal-id tr-s) (:treasury-pubkey parsed-txt))
-                    (map? (:principal-proof parsed-txt))))
+           (is (and (= 0 (:dropped diag-res))
+                    (= (vec (fressian/encode-wire parsed-edn))
+                       (vec (fressian/encode-wire parsed-txt)))
+                    (and (= (:principal-id s1) (:authority-pubkey parsed-txt))
+                         (= (:principal-id cust-s) (:custody-pubkey parsed-txt))
+                         (= (:principal-id tr-s) (:treasury-pubkey parsed-txt))
+                         (map? (:principal-proof parsed-txt)))))
            (is (thrown-with-msg?
                 Exception #"Invalid descriptor"
                 (bootstrap-codec/parse-bootstrap-edn (assoc signed :authority-pubkey (str/upper-case (:principal-id s1))))))
@@ -1384,9 +1384,9 @@
                                                  :release (:release ed-bundle)
                                                  :envelope (:envelope ed-bundle)
                                                  :blobs (:blobs ed-bundle)})]
-        (is (false? (boolean (:require-pqc-identity? st0))))
-        (is (= :active (:phase st1)))
-        (is (= 1 (:current-seq st1)))))
+        (is (and (false? (boolean (:require-pqc-identity? st0)))
+                 (= :active (:phase st1))
+                 (= 1 (:current-seq st1))))))
 
     (testing "B2b: init-release-state {:require-pqc-identity? true} rejects classical Ed25519 and accepts PQC 2-of-3"
       (let [st-pqc (app-release/init-release-state
@@ -1554,7 +1554,7 @@
                           {:signer-alg :ed25519 :signer-pk ed-pub :signer-sk ed-priv :context :pointer}
                           (crypto/canonical-signing-bytes (bootstrap-codec/canonical-bootstrap-payload base-desc))))
         ed-signed-desc (assoc base-desc :principal-proof ed-proof)
-        pqc-txt (hub-fed/format-bootstrap-txt-pure pqc-signed)
+        pqc-txt (bootstrap-codec/format-bootstrap-txt-pure pqc-signed)
         crlf-txt (str (clojure.string/join "\r\n" (clojure.string/split (str pqc-txt) #"\n")) "\r\n")
         raw-pp-match (second (re-find #"Authority Principal Proof:\s*([^\r\n]+)" pqc-txt))
         oversized-hex (apply str (repeat 262146 "a"))
@@ -1587,7 +1587,7 @@
                                                                         (clojure.string/split (str pqc-txt) #"\n")))
                                     "\r\n"))
            (spit crlf-file (clojure.string/replace crlf-txt (str raw-pp-match "\r\n") (str raw-pp-match "  \r\n")))
-           (spit ed-file (hub-fed/format-bootstrap-txt-pure ed-signed-desc))
+           (spit ed-file (bootstrap-codec/format-bootstrap-txt-pure ed-signed-desc))
            (spit oversized-file oversized-txt)
            (testing "MED-1 JVM discovery parser preserves CRLF/trailing-space :principal-proof and rejects oversized proof with explicit error"
              (let [parsed-crlf (discovery/load-bootstrap-descriptor!
@@ -1636,9 +1636,9 @@
                                              :ephemeral-keystore? true
                                              :require-pqc-identity? true
                                              :verb "get"})]
-                     (is (= {:require-pqc-identity? true} @captured-opts))
-                     (is (false? (get res "ok")))
-                     (is (= :pqc-identity-required (get res "error"))))
+                     (is (and (= {:require-pqc-identity? true} @captured-opts)
+                              (false? (get res "ok"))
+                              (= :pqc-identity-required (get res "error")))))
                    (reset! captured-opts nil)
                    (is (thrown? clojure.lang.ExceptionInfo
                                 (run-mcp! {:state-dir (.getAbsolutePath tmp-dir)
@@ -1686,9 +1686,9 @@
                res-exp (browser-main/connect-mesh #js {:bootstrap exp-desc
                                                        :expectedAuthorityPubkey pqc-pid
                                                        :currentEpoch 200})]
-           (is (false? (aget res-exp "ok")))
-           (is (= "untrusted-bootstrap-descriptor" (aget res-exp "error")))
-           (is (string? (aget res-exp "cause"))))))))
+           (is (and (false? (aget res-exp "ok"))
+                    (= "untrusted-bootstrap-descriptor" (aget res-exp "error"))
+                    (string? (aget res-exp "cause")))))))))
 
 (deftest test-resolve-connect-mesh-bootstrap-stale-persisted-fallback
   (let [gen1 (w2boot-make-mldsa65-signer "stale-gen1")
@@ -1840,9 +1840,9 @@
             classical-2of2 (assoc base-p :principal-proofs {(:v1-ed-pid ed1) (sign-v1-ed ed1 pbytes)
                                                             (:v1-ed-pid ed2) (sign-v1-ed ed2 pbytes)})
             pqc-2of3 (w2crl-sign-ptr-0x04 ms04 [s1 s2] (w2crl-make-base-ptr (:principal-id ms04) 10))]
-        (is (false? (:ok? (app-release/verify-config-pointer st-enforce classical-2of2))))
-        (is (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer st-enforce classical-2of2))))
-        (is (true? (:ok? (app-release/verify-config-pointer st-enforce pqc-2of3))))))
+        (is (and (false? (:ok? (app-release/verify-config-pointer st-enforce classical-2of2)))
+                 (= :insufficient-deploy-quorum (:error (app-release/verify-config-pointer st-enforce classical-2of2)))
+                 (true? (:ok? (app-release/verify-config-pointer st-enforce pqc-2of3)))))))
 
     (testing "G-B3a: retired v0 deploy grace rejects legacy Ed25519 unconditionally while accepting PQC 2-of-3"
       (let [st-grace (app-release/init-light-updater-state
@@ -2013,9 +2013,9 @@
                                                 :effective-epoch 250000})
             res-brick (app-release/apply-deploy-authority-crl st-padded crl-revoke-s2 {:current-epoch 250000})
             res-ok (app-release/apply-deploy-authority-crl st-padded crl-revoke-ed {:current-epoch 250000})]
-        (is (= :crl-would-brick-quorum (:error res-brick)))
-        (is (true? (:ok? res-ok)))
-        (is (contains? (get-in res-ok [:state :deploy-authority-revocations]) (:v1-ed-pid ed-pad)))))
+        (is (and (= :crl-would-brick-quorum (:error res-brick))
+                 (true? (:ok? res-ok))
+                 (contains? (get-in res-ok [:state :deploy-authority-revocations]) (:v1-ed-pid ed-pad))))))
 
     (testing "H2: CRL attempting Long/MAX_VALUE or jump > cap -> :crl-floor-jump-exceeds-cap; valid CRL succeeds"
       (let [huge-floor #?(:clj Long/MAX_VALUE :cljs 9007199254740991)
@@ -2072,12 +2072,12 @@
                            :deploy-authority-revocations #{}
                            :persisted-policy parsed})]
         ;; HIGH-1: when :crl-url is set, :poll-tick emits ONLY :fetch-crl (NOT :fetch-pointer yet!)
-        (is (= 1 (count poll-effs)))
-        (is (not-any? #(= :fetch-pointer (:call-op %)) poll-effs))
-        (is (some #(and (= :fetch-crl (:call-op %))
-                        (true? (:from-poll? %))
-                        (= "https://bitecho.org/config/devnet/deploy-crl.edn" (:crl-url %)))
-                  poll-effs))
+        (is (and (= 1 (count poll-effs))
+                 (not-any? #(= :fetch-pointer (:call-op %)) poll-effs)
+                 (some #(and (= :fetch-crl (:call-op %))
+                             (true? (:from-poll? %))
+                             (= "https://bitecho.org/config/devnet/deploy-crl.edn" (:crl-url %)))
+                       poll-effs)))
         ;; After :apply-crl {:from-poll? true}, emits :persist-updater-policy AND :fetch-pointer at same gen
         (is (some #(= :fetch-pointer (:call-op %)) crl-effs))
         ;; On :crl-fetch-failed {:from-poll? true}, records counted diagnose AND emits :fetch-pointer
@@ -2663,9 +2663,9 @@
                (true? (:ok? (app-release/verify-config-pointer canary-pqc-state ptr-04-rt)))
                (true? (:ok? (app-release/verify-config-pointer active-pqc-state ptr-04-rt)))))
       (let [crl-res (app-release/apply-deploy-authority-crl active-pqc-state crl-04-rt {:current-epoch 250000})]
-        (is (true? (:ok? crl-res)))
-        (is (= 1 (get-in crl-res [:state :crl-seq])))
-        (is (= 15 (get-in crl-res [:state :min-config-seq-floor]))))
+        (is (and (true? (:ok? crl-res))
+                 (= 1 (get-in crl-res [:state :crl-seq]))
+                 (= 15 (get-in crl-res [:state :min-config-seq-floor])))))
       (is (false? (:ok? (app-release/verify-config-pointer active-pqc-state bad-ptr-rt))))
       (is (false? (:ok? (app-release/apply-deploy-authority-crl active-pqc-state bad-crl-rt {:current-epoch 250000})))))))
 
@@ -2851,9 +2851,9 @@
                                        :funding-source :root-unallocated
                                        :principal-proof create-proof-2of3})]
     (testing "0x04 1-of-3 fails closed; 2-of-3 creates ML-DSA-65 custody vault"
-      (is (false? (:ok? bad-create)))
-      (is (true? (:ok? ok-create)))
-      (is (= (:principal-id ms04) (get-in ok-create [:vault :owner-principal-id]))))
+      (is (and (false? (:ok? bad-create))
+               (true? (:ok? ok-create))
+               (= (:principal-id ms04) (get-in ok-create [:vault :owner-principal-id])))))
 
     (testing "0x04 2-of-3 issues Spend-DAC, ML-DSA-65 holder spends, and 0x04 revokes"
       (let [st1 (:state ok-create)
@@ -3030,9 +3030,9 @@
                                              {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey (:principal-id s1)}}]
                                               :trusted-mldsa65-pubkeys {(:principal-id s2) "deadbeef"}
                                               :require-pqc-identity? true})]
-        (is (false? (:ok? res-h1)))
-        (is (= :invalid-pointer-pqc-signature (:error res-h1)))
-        (is (true? (:ok? res-nil-pin)))))
+        (is (and (false? (:ok? res-h1))
+                 (= :invalid-pointer-pqc-signature (:error res-h1))
+                 (true? (:ok? res-nil-pin))))))
 
     (testing "H2: v1 0x01 classical :ed25519 proofs are rejected under :require-pqc-identity? true in faucet & vault"
       (let [nonce "h2-nonce"
@@ -3060,9 +3060,9 @@
                         {:redeemed-vouchers #{} :earmarked-voucher-balance 10000
                          :treasury-pubkey v1-ed-pid :require-pqc-identity? false}
                         voucher nonce (:principal-id s1) 11)]
-        (is (false? (:ok? res-strict)))
-        (is (= :invalid-voucher-signature (:error res-strict)))
-        (is (true? (:ok? res-compat)))))
+        (is (and (false? (:ok? res-strict))
+                 (= :invalid-voucher-signature (:error res-strict))
+                 (true? (:ok? res-compat))))))
 
     (testing "H3: subnet/pointer-verify-ctx propagates :require-pqc-identity?"
       (let [ctx (subnet/pointer-verify-ctx
@@ -3097,9 +3097,9 @@
             i-res (vault/issue-vault-spend-dac st1 {:dac-id "dac-m1" :vault-id "v-m1" :holder-pubkey (:principal-id s2)
                                                     :max-per-epoch-bps 500 :expires-epoch 50 :issued-epoch 10
                                                     :principal-proof (sign-mldsa65 s1 :tx (crypto/canonical-signing-bytes i-tuple))})]
-        (is (true? (:ok? c-res)))
-        (is (= (:principal-id s1) (:owner-principal-id (cell-shadow/get-vault st1 "v-m1"))))
-        (is (true? (:ok? i-res)))))
+        (is (and (true? (:ok? c-res))
+                 (= (:principal-id s1) (:owner-principal-id (cell-shadow/get-vault st1 "v-m1")))
+                 (true? (:ok? i-res))))))
 
     (testing "0x04 boundary: duplicate signer and non-member proofs are rejected at data/verify-pointer"
       (let [base04 {:pointer/subnet "bitecho.org/dev"
@@ -3168,9 +3168,9 @@
                         {:dac-id "dac-root-03" :vault-id "v-root-03" :holder-pubkey (:principal-id s2)
                          :max-per-epoch-bps 500 :issued-epoch 10 :expires-epoch 50
                          :principal-proof (sign-mldsa65 s1 :tx (crypto/canonical-signing-bytes i-tuple-03))})]
-        (is (false? (:ok? res-03-create)))
-        (is (true? (:ok? res-04-create)))
-        (is (false? (:ok? res-03-dac)))))
+        (is (and (false? (:ok? res-03-create))
+                 (true? (:ok? res-04-create))
+                 (false? (:ok? res-03-dac))))))
 
     (testing "LOW-1: spend-via-vault-dac honors [:config :require-pqc-identity?] fallback"
       (let [st-cfg (:state (cell-shadow/direct-lock-cell
@@ -3210,9 +3210,9 @@
                       :lead-link-pubkey (:pub-hex ed1)
                       :quorum-size 1
                       :ballots {(:pub-hex ed1) (circle/sign-consent-ballot (:priv ed1) (:pub-hex ed1) prop-cid :consent)}}]
-        (is (true? (:ok? (circle/verify-consent-round pqc-round {:require-pqc-identity? true}))))
-        (is (false? (:ok? (circle/verify-consent-round ed-round {:require-pqc-identity? true}))))
-        (is (true? (:ok? (circle/verify-consent-round ed-round {:require-pqc-identity? false}))))))
+        (is (and (true? (:ok? (circle/verify-consent-round pqc-round {:require-pqc-identity? true})))
+                 (false? (:ok? (circle/verify-consent-round ed-round {:require-pqc-identity? true})))
+                 (true? (:ok? (circle/verify-consent-round ed-round {:require-pqc-identity? false})))))))
 
     (testing "MED-2: state_machine consensus :dissolve-circle receipt validation forwards [:config :require-pqc-identity?]"
       (let [prop-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-dissolve"))
@@ -3235,9 +3235,9 @@
             pqc-proof (sign-mldsa65 s1 :tx (crypto/canonical-signing-bytes pop-tuple))
             ed-tuple ["bitecho-faucet-pop-v1" "devnet.bitecho.org" "nonce-1" "cred-1" (:pub-hex ed1)]
             ed-sig (basalt/bytes->hex (crypto/sign-canonical (:priv ed1) ed-tuple))]
-        (is (true? (faucet/verify-claimant-pop (:principal-id s1) pop-tuple pqc-proof {:require-pqc-identity? true})))
-        (is (false? (faucet/verify-claimant-pop (:pub-hex ed1) ed-tuple ed-sig {:require-pqc-identity? true})))
-        (is (true? (faucet/verify-claimant-pop (:pub-hex ed1) ed-tuple ed-sig {:require-pqc-identity? false})))))
+        (is (and (true? (faucet/verify-claimant-pop (:principal-id s1) pop-tuple pqc-proof {:require-pqc-identity? true}))
+                 (false? (faucet/verify-claimant-pop (:pub-hex ed1) ed-tuple ed-sig {:require-pqc-identity? true}))
+                 (true? (faucet/verify-claimant-pop (:pub-hex ed1) ed-tuple ed-sig {:require-pqc-identity? false}))))))
 
     (testing "MED-3c: data/verify-pointer :directory-entity and :quorum accept echp1 :principal-proof and reject Ed25519 under :require-pqc-identity?"
       (let [target-cid (basalt/bytes->hex (env2-h/det-bytes-32 "r3-target"))
@@ -3321,18 +3321,18 @@
                              :principal-proof (sign-mldsa65 s2 :pointer payload-bytes)}]}
             ed-env (app-release/sign-release-envelope rcid [{:owner-pubkey (:pub-hex ed1) :privkey (:priv ed1)}
                                                             {:owner-pubkey (:pub-hex ed2) :privkey (:priv ed2)}])]
-        (is (true? (:ok? (app-release/verify-release-quorum-envelope
-                          rel pqc-env {:trusted-signers [(:principal-id s1) (:principal-id s2) (:principal-id s3)]
-                                       :threshold 2
-                                       :require-pqc-identity? true}))))
-        (is (false? (:ok? (app-release/verify-release-quorum-envelope
-                           rel ed-env {:trusted-signers [(:pub-hex ed1) (:pub-hex ed2)]
-                                       :threshold 2
-                                       :require-pqc-identity? true}))))
-        (is (true? (:ok? (app-release/verify-release-quorum-envelope
-                          rel ed-env {:trusted-signers [(:pub-hex ed1) (:pub-hex ed2)]
-                                      :threshold 2
-                                      :require-pqc-identity? false}))))))))
+        (is (and (true? (:ok? (app-release/verify-release-quorum-envelope
+                               rel pqc-env {:trusted-signers [(:principal-id s1) (:principal-id s2) (:principal-id s3)]
+                                            :threshold 2
+                                            :require-pqc-identity? true})))
+                 (false? (:ok? (app-release/verify-release-quorum-envelope
+                                rel ed-env {:trusted-signers [(:pub-hex ed1) (:pub-hex ed2)]
+                                            :threshold 2
+                                            :require-pqc-identity? true})))
+                 (true? (:ok? (app-release/verify-release-quorum-envelope
+                               rel ed-env {:trusted-signers [(:pub-hex ed1) (:pub-hex ed2)]
+                                           :threshold 2
+                                           :require-pqc-identity? false})))))))))
 
 (deftest test-window2-r3-lows-closure
   (let [s1 (w2pp-make-mldsa65-signer "r3low-1")

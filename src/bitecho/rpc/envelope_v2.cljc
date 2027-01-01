@@ -21,6 +21,7 @@
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [fressian.lz4 :as flz4]))
 
@@ -700,9 +701,7 @@
    when probing a keyword or string key on an arbitrary `sorted-map`."
   [m k]
   (when (map? m)
-    (try
-      (contains? m k)
-      (catch #?(:clj Throwable :cljs :default) _ false))))
+    (platform/safe-try #(contains? m k) false)))
 
 (defn envelope-v2-candidate-map?
   "Mixed-key safe predicate returning true iff `m` carries a `:v` or `\"v\"` wire version key."
@@ -1090,8 +1089,7 @@
           (let [clean-ev (cond-> (dissoc event :rng :sender-pubkey-bytes)
                            (and (= :on-deliver ev-type) (sequential? (:payload event)))
                            (assoc :payload
-                                  #?(:clj (byte-array (map unchecked-byte (:payload event)))
-                                     :cljs (js/Uint8Array.from (clj->js (map #(bit-and (int %) 0xff) (:payload event)))))))
+                                  (platform/bytes-from (:payload event))))
                 req-id (or (some #(when (nbs? %) %) [(:id event) (:req-id event) (:nonce event)])
                            (canonical-gossip-content-id clean-ev))]
             (ok :rpc/call req-id {:kind :validator :id (or peer-id "any")} (:subnet-id event)
@@ -1268,8 +1266,7 @@
   [expected actual]
   (boolean
    (when (and expected actual)
-     (try (= (normalize-fingerprint expected) (normalize-fingerprint actual))
-          (catch #?(:clj Exception :cljs :default) _ false)))))
+     (platform/safe-try #(= (normalize-fingerprint expected) (normalize-fingerprint actual)) false))))
 
 (def allowed-agent-events
   "Set of event types permitted from external agent connections on the agent ingress port."
@@ -1367,7 +1364,7 @@
   #?(:clj (byte-array (map unchecked-byte coll))
      :cljs (let [v (vec coll)
                  n (count v)
-                 u8 (js/Uint8Array. n)]
+                 u8 (platform/make-bytes n)]
              (dotimes [i n]
                (aset u8 i (bit-and (int (nth v i)) 0xff)))
              u8)))
@@ -1445,7 +1442,7 @@
                                        (basalt/hex->bytes sig)
                                        (fressian/utf8->bytes sig))
                                      :else nil)
-                      tx-pk-bytes (try (basalt/hex->bytes tx-sender) (catch #?(:clj Exception :cljs :default) _ nil))
+                      tx-pk-bytes (platform/safe-try #(basalt/hex->bytes tx-sender))
                       unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
                   (if (and tx-pk-bytes tx-sig-bytes (:ok? (principal/verify tx-pk-bytes unsigned-tx tx-sig-bytes)))
                     {:ok? true :sender tx-sender}
@@ -1628,8 +1625,7 @@
                      (every? (fn [v]
                                (let [ack (if (record? v)
                                            v
-                                           (try (rendezvous/map->DeliveryAck v)
-                                                (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                           (platform/safe-try #(rendezvous/map->DeliveryAck v)))]
                                  (and ack (rendezvous/verify-delivery-ack ack))))
                              norm-vouchers))
             (finalize (assoc base-event :vouchers norm-vouchers) verified-sender)))

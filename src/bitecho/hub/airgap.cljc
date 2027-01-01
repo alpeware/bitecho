@@ -17,6 +17,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn verify-and-strip-chunk-prefixes
@@ -93,7 +94,7 @@
     (string? raw)
     (let [trimmed (str/trim raw)]
       (if (or (str/starts-with? trimmed "{") (str/starts-with? trimmed "["))
-        (let [parsed (try (common/parse-json-str trimmed) (catch #?(:clj Exception :cljs :default) _ nil))]
+        (let [parsed (platform/safe-try #(common/parse-json-str trimmed))]
           (if (map? parsed)
             (parse-poll-payloads parsed)
             []))
@@ -165,7 +166,7 @@
                        :count 0}
              reduced (reduce (fn [acc item]
                                (let [h (:hex item)
-                                     bs (try (basalt/hex->bytes h) (catch #?(:clj Exception :cljs :default) _ nil))]
+                                     bs (platform/safe-try #(basalt/hex->bytes h))]
                                  (if-not bs
                                    acc
                                    (let [w-raw (if (fn? wire-fn) (wire-fn (:state acc) bs crypto-mode) [(:state acc) []])
@@ -215,7 +216,7 @@
      (if-not (:ok? v-res)
        (chunk-mismatch-res state v-res)
        (let [clean-hex (:hex v-res)
-             bs (try (basalt/hex->bytes clean-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
+             bs (platform/safe-try #(basalt/hex->bytes clean-hex))]
          (if (or (nil? bs) (zero? (fressian/count-bytes bs)))
            (common/hub-ok state {"ok" false "error" "invalid-hex-envelope"})
            (let [w-raw (if (fn? wire-fn) (wire-fn state bs crypto-mode) [state []])

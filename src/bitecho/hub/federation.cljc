@@ -12,6 +12,7 @@
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 ;; -----------------------------------------------------------------------------
@@ -179,14 +180,6 @@
   "Delegates to canonical `bitecho.core.infra/verify-bootstrap-descriptor` (BIP-059-S5 §5.7)."
   boot-codec/verify-bootstrap-descriptor)
 
-(def ^:private bootstrap-txt-headers
-  [[:domain "Domain"] [:authority-pubkey "Authority Pubkey"]
-   [:issued-epoch "Issued Epoch"] [:expires-epoch "Expires Epoch"]
-   [:signature "Authority Signature"] [:treasury-pubkey "Treasury Public Key"]
-   [:custody-pubkey "Custody Public Key"] [:directory-pubkey "Directory Authority Public Key"]
-   [:relay-url "Relay URL"] [:burn-floor "Burn Floor"]
-   [:min-signaling-burn "Min Signaling Burn"]])
-
 (def ^:private bootstrap-parse-rules
   [[#"^Network:\s*(.+)$" :network #(keyword (str/lower-case (str/trim %)))]
    [#"^Domain:\s*(.+)$" :domain str/trim]
@@ -202,28 +195,6 @@
    [#"(?i)^Min Signaling Burn:\s*(\d+)$" :min-signaling-burn #(common/parse-long-safe % 0)]
    [#"(?i)^(?:Relay URL|relay)[=:]\s*(.+)$" :relay-url str/trim]])
 
-(defn format-bootstrap-txt-pure
-  "Renders a bootstrap descriptor map into canonical bootstrap.txt string format in pure .cljc."
-  [desc]
-  (let [header-lines (cond-> (into [(str "Network: " (name (or (:network desc) :devnet)))]
-                                   (keep (fn [[k lbl]] (when-let [v (get desc k)] (str lbl ": " v))))
-                                   bootstrap-txt-headers)
-                       (map? (:principal-proof desc))
-                       (conj (str "Authority Principal Proof: " (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
-                       (contains? desc :economy-enabled?)
-                       (conj (str "Economy Enabled: " (boolean (:economy-enabled? desc)))))
-        node-blocks (map (fn [n]
-                           (str "Node: " (:node-id n) "\n"
-                                "Cluster Address: " (:ip n) ":" (:port n) "\n"
-                                "Agent Ingress: " (:ip n) ":" (:agent-port n) "\n"
-                                (when-let [atp (:agent-tcp-port n)] (str "Agent TCP Ingress: " (:ip n) ":" atp "\n"))
-                                (when-let [ih (:ingress-host n)] (str "Agent HTTPS/Proxy Ingress: " ih ":" (or (:ingress-port n) 443) "\n"))
-                                "Ed25519 Pubkey: " (:pubkey n) "\n"
-                                "DTLS Fingerprint: " (:fingerprint n) "\n"
-                                "ICE Credentials: ufrag=" (:ice-ufrag n) " pwd=" (:ice-pwd n) "\n"))
-                         (boot-codec/normalize-nodes-for-bootstrap (:nodes desc)))]
-    (str (str/join "\n" header-lines) "\n\n" (str/join "\n" node-blocks))))
-
 (defn parse-bootstrap-descriptor-pure
   "Parses an EDN or text format bootstrap descriptor into a map (including Node: blocks).
    Pure Sans-IO cross-platform helper for JVM and JS runtimes."
@@ -234,15 +205,14 @@
           (string? str-or-map)
           (let [trimmed (str/trim str-or-map)]
             (if (or (str/starts-with? trimmed "{") (str/starts-with? trimmed ";;"))
-              (try (fressian/read-edn-bounded trimmed) (catch #?(:clj Exception :cljs :default) _ nil))
+              (platform/safe-try #(fressian/read-edn-bounded trimmed))
               (let [nodes-map (into {} (keep boot-codec/parse-single-node-txt-block (rest (str/split trimmed #"(?im)(?=^Node:\s*)"))))]
                 (reduce (fn [acc line]
                           (let [t (str/trim line)]
                             (if-let [[_ raw-pp] (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)]
                               (let [s (str/trim raw-pp)
                                     pp (when (and (<= (count s) 262144) (even? (count s)))
-                                         (try (:value (fressian/decode-wire-bounded (fressian/hex->bytes s) :local-persistence))
-                                              (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                         (platform/safe-try #(:value (fressian/decode-wire-bounded (fressian/hex->bytes s) :local-persistence))))]
                                 (if (map? pp) (assoc acc :principal-proof pp) (assoc acc :principal-proof-error :invalid-principal-proof)))
                               (or (some (fn [[re k xf]] (when-let [[_ v] (re-find re t)] (assoc acc k (xf v)))) bootstrap-parse-rules)
                                   acc))))

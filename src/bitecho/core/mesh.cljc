@@ -22,11 +22,8 @@
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
-
-(defn- derefable? [x]
-  #?(:clj (instance? clojure.lang.IDeref x)
-     :cljs (satisfies? IDeref x)))
 
 ;; =============================================================================
 ;; 1. DTLS Fingerprints & ICE Credentials
@@ -511,7 +508,7 @@
   [pk]
   (cond
     (fressian/bytes? pk) pk
-    (string? pk) (try (basalt/hex->bytes pk) (catch #?(:clj Exception :cljs :default) _ nil))
+    (string? pk) (platform/safe-try #(basalt/hex->bytes pk))
     :else nil))
 
 (defn extract-top-level-overrides
@@ -889,10 +886,9 @@
 ;; 5. Single-Authority Mesh Connection State Machine (Rules 4 & 5)
 ;; =============================================================================
 
-(defn- unwrap-conn-field [conn k] (let [v (get conn k)] (if (derefable? v) @v v)))
-(defn conn-channel-id "Extracts channel-id from a connection map, unwrapping IDeref atoms if present for backward compatibility." [conn] (unwrap-conn-field conn :channel-id))
-(defn conn-last-rx-at "Extracts last-rx-at from a connection map, unwrapping IDeref atoms if present for backward compatibility." [conn] (unwrap-conn-field conn :last-rx-at))
-(defn conn-sent-msg-ids "Extracts sent-msg-ids set from a connection map, unwrapping IDeref atoms if present for backward compatibility." [conn] (or (unwrap-conn-field conn :sent-msg-ids) #{}))
+(defn conn-channel-id "Extracts channel-id from a connection map." [conn] (platform/unwrap-deref (get conn :channel-id)))
+(defn conn-last-rx-at "Extracts last-rx-at from a connection map." [conn] (platform/unwrap-deref (get conn :last-rx-at)))
+(defn conn-sent-msg-ids "Extracts sent-msg-ids set from a connection map." [conn] (or (platform/unwrap-deref (get conn :sent-msg-ids)) #{}))
 
 (defn init-mesh-conn-state
   "Initializes a pure single-authority connection lifecycle state map for a mesh peer or agent."
@@ -950,7 +946,7 @@
       (let [eff (cond-> {:fx/type :fx/diagnose :code :ignore-stale :severity :info :generation (or (:generation event) (:generation conn 0))}
                   (:peer event) (assoc :peer (:peer event)))]
         [(-> conn
-             (update :ignored-stale (fnil inc 0))
+             (update :ignored-stale schema/inc0)
              (push-mesh-diagnostic eff))
          [eff]])
       (case (:type event)
@@ -1194,7 +1190,7 @@
                                                        :ignored-stale (+ (l0 existing :ignored-stale) (l0 anon-conn :ignored-stale) 1))
                                                 (push-mesh-diagnostic eff))))
                       anon-conn
-                      (assoc conns-map anon-key (-> anon-conn (update :ignored-stale (fnil inc 0)) (push-mesh-diagnostic eff)))
+                      (assoc conns-map anon-key (-> anon-conn (update :ignored-stale schema/inc0) (push-mesh-diagnostic eff)))
                       :else conns-map)]
         [new-map [eff]])
       (let [superseded? (and existing (or (nil? (:node existing)) (not= (:node existing) (:node anon-conn))))
@@ -1297,10 +1293,7 @@
      (str (str/join " " (map (fn [[k v]] (str k "=" v)) pairs)) "\n"))))
 
 (defn- parse-long-or-zero [s]
-  (try
-    #?(:clj (Long/parseLong s)
-       :cljs (let [n (js/parseInt s 10)] (if (js/isNaN n) 0 (long n))))
-    (catch #?(:clj Exception :cljs :default) _ 0)))
+  (or (platform/parse-long s 10) 0))
 
 (defn parse-statusz-line
   "Parses a statusz line string into a keyword map with numeric fields parsed as longs."
@@ -1403,7 +1396,7 @@
         ev-gen (long (or (:generation event) -1))
         stale? (or (not= phase :syncing) (not= ev-gen cur-gen))
         drop-diag (fn [reason extra]
-                    [(update sync-st :dropped (fnil inc 0))
+                    [(update sync-st :dropped schema/inc0)
                      [(merge {:fx/type :fx/diagnose :reason reason :event-generation ev-gen :current-generation cur-gen} extra)]])]
     (case etype
       :start-sync
@@ -1422,7 +1415,7 @@
       :complete-sync
       (if stale?
         (drop-diag :stale-ledger-sync-complete {:phase phase})
-        [(-> sync-st (assoc :phase :idle) (update :reconciled-count (fnil inc 0)))
+        [(-> sync-st (assoc :phase :idle) (update :reconciled-count schema/inc0))
          [{:fx/type :fx/emit :op :event :topic :stdout :kind :reconcile-ledger :generation cur-gen :nonce (:nonce sync-st) :responses (vec (vals (:responses sync-st)))}]])
 
       :sync-error
@@ -1432,7 +1425,7 @@
           [(assoc sync-st :phase :idle :last-error err)
            [{:fx/type :fx/diagnose :reason :ledger-sync-failed :generation cur-gen :error err}]]))
 
-      [(update sync-st :dropped (fnil inc 0))
+      [(update sync-st :dropped schema/inc0)
        [{:fx/type :fx/diagnose :reason :unknown-ledger-sync-event :event-type etype}]])))
 
 (defn- decode-wire-safe
@@ -1461,7 +1454,7 @@
     (or (:message-id msg) (:message_id msg)
         (when-let [p (:payload msg)]
           (when-let [b (cond (fressian/bytes? p) p (string? p) (fressian/utf8->bytes p)
-                             :else (try (fressian/encode-wire p) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                             :else (platform/safe-try #(fressian/encode-wire p)))]
             (basalt/bytes->hex (crypto/sha256 b))))
         (when (fressian/bytes? evt-or-bytes) (basalt/bytes->hex (crypto/sha256 evt-or-bytes))))))
 
@@ -1686,8 +1679,7 @@
         into-sm #(into (sorted-map) (map (fn [[k v]] [k (into (sorted-map) v)])) (or % {}))]
     (if pubkey
       (let [snap (when (and nonce identity (map? st))
-                   (try (build-validator-chain-state-snapshot st identity pubkey nonce)
-                        (catch #?(:clj Exception :cljs :default) _ nil)))]
+                   (platform/safe-try #(build-validator-chain-state-snapshot st identity pubkey nonce)))]
         (cond-> {:pubkey pubkey
                  :account (when-let [a (get (:ledger st) pubkey)] (into (sorted-map) a))
                  :spendable (sm/spendable-balance st pubkey)

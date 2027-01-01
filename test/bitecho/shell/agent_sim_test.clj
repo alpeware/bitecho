@@ -97,9 +97,9 @@
                                (:state (sm/handle-event st evt)))
                              init-st
                              unwrapped-events)]
-        (is (= (* 5 burn) (get-in final-st [:epoch-burns 1])))
-        (is (= (- initial-bal (* 5 burn)) (get-in final-st [:ledger sender-pub-hex :balance])))
-        (is (every? #(contains? (:contagion-known-ids final-st) %) msg-ids))))))
+        (is (and (= (* 5 burn) (get-in final-st [:epoch-burns 1]))
+                 (= (- initial-bal (* 5 burn)) (get-in final-st [:ledger sender-pub-hex :balance]))
+                 (every? #(contains? (:contagion-known-ids final-st) %) msg-ids)))))))
 
 (deftest test-transfer-gossip-envelope-e2e
   (testing "build-transfer-gossip-envelope produces valid transfer delivered via on-deliver"
@@ -145,9 +145,9 @@
                                            :payload (get-in unwrapped [:message :payload])
                                            :message-id msg-id})
                 st2 (:state res2)]
-            (is (= (get-in st2 [:ledger receiver-pub-hex :balance]) transfer-amt))
-            (is (= (get-in st2 [:ledger sender-pub-hex :balance]) (- initial-bal burn-amt transfer-amt)))
-            (is (= (get-in st2 [:ledger sender-pub-hex :seq]) 1))
+            (is (and (= (get-in st2 [:ledger receiver-pub-hex :balance]) transfer-amt)
+                     (= (get-in st2 [:ledger sender-pub-hex :balance]) (- initial-bal burn-amt transfer-amt))
+                     (= (get-in st2 [:ledger sender-pub-hex :seq]) 1)))
             (is (= (get-in st2 [:ledger sender-pub-hex :deps]) [thash]))))))))
 
 (deftest test-home-set-envelope-roundtrip
@@ -168,11 +168,11 @@
                      :rotation-registry (env2-h/rot-reg-for {:pubkey-hex agent-pub-hex :privkey-bytes agent-priv-bytes}))
           res (sm/handle-event st0 unwrapped)
           st1 (:state res)]
-      (is (some? unwrapped))
-      (is (= :register-home-set (:type unwrapped)))
-      (is (= agent-pub-hex (:callee unwrapped)))
-      (is (= candidates (:candidates unwrapped)))
-      (is (= price (:price unwrapped)))
+      (is (and (some? unwrapped)
+               (= :register-home-set (:type unwrapped))
+               (= agent-pub-hex (:callee unwrapped))
+               (= candidates (:candidates unwrapped))
+               (= price (:price unwrapped))))
       (is (contains? (:home-sets st1) [agent-pub-hex epoch])))))
 
 (deftest test-home-set-envelope-carries-ice-credentials-and-populates-handler
@@ -188,10 +188,10 @@
           envelope (sim/build-home-set-envelope agent-pub-hex agent-priv-bytes candidates price epoch ufrag pwd)
           frozen (fressian/encode-wire envelope)
           unwrapped (:event (env2/unwrap-authenticated-agent-event-detailed frozen))]
-      (is (some? unwrapped))
-      (is (= :register-home-set (:type unwrapped)))
-      (is (= ufrag (:ice-ufrag unwrapped)))
-      (is (= pwd (:ice-pwd unwrapped)))
+      (is (and (some? unwrapped)
+               (= :register-home-set (:type unwrapped))
+               (= ufrag (:ice-ufrag unwrapped))
+               (= pwd (:ice-pwd unwrapped))))
       ;; Test agent connection handler updates peer-ice-pwds atom and sets credentials on child node
       (let [shell-in (async/chan 10)
             shell-node {:network-in shell-in
@@ -238,19 +238,19 @@
   (testing "parse-sim-args applies defaults when flags omitted"
     (let [args ["devnet/bootstrap.edn" ".ssh/keypair.edn"]
           parsed (sim/parse-sim-args args)]
-      (is (= "devnet/bootstrap.edn" (:bootstrap-file parsed)))
-      (is (= ".ssh/keypair.edn" (:keypair-file parsed)))
-      (is (= 10 (get-in parsed [:opts :agents])))
-      (is (= 30 (get-in parsed [:opts :messages])))
+      (is (and (= "devnet/bootstrap.edn" (:bootstrap-file parsed))
+               (= ".ssh/keypair.edn" (:keypair-file parsed))
+               (= 10 (get-in parsed [:opts :agents]))
+               (= 30 (get-in parsed [:opts :messages]))))
       (is (= 500 (get-in parsed [:opts :burn])))))
 
   (testing "parse-sim-args parses explicit flags"
     (let [args ["bootstrap.edn" "keypair.edn" "--agents" "5" "--messages" "50" "--burn" "750"]
           parsed (sim/parse-sim-args args)]
-      (is (= "bootstrap.edn" (:bootstrap-file parsed)))
-      (is (= "keypair.edn" (:keypair-file parsed)))
-      (is (= 5 (get-in parsed [:opts :agents])))
-      (is (= 50 (get-in parsed [:opts :messages])))
+      (is (and (= "bootstrap.edn" (:bootstrap-file parsed))
+               (= "keypair.edn" (:keypair-file parsed))
+               (= 5 (get-in parsed [:opts :agents]))
+               (= 50 (get-in parsed [:opts :messages]))))
       (is (= 750 (get-in parsed [:opts :burn])))))
 
   (testing "parse-sim-args throws ex-info on missing positional arguments"
@@ -261,33 +261,33 @@
   (testing "parse-fund-args applies defaults when optional flags are omitted"
     (let [args ["devnet/bootstrap.edn" ".ssh/custody.edn" "target-pubkey-hex" "1000000"]
           parsed (sim/parse-fund-args args)]
-      (is (= "devnet/bootstrap.edn" (:bootstrap-file parsed)))
-      (is (= ".ssh/custody.edn" (:keypair-file parsed)))
-      (is (= "target-pubkey-hex" (:recipient parsed)))
-      (is (= 1000000 (:amount parsed)))
-      (is (= 1 (get-in parsed [:opts :seq])))
-      (is (= [] (get-in parsed [:opts :deps])))
-      (is (= 100 (get-in parsed [:opts :burn])))))
+      (is (and (and (= "devnet/bootstrap.edn" (:bootstrap-file parsed))
+                    (= ".ssh/custody.edn" (:keypair-file parsed))
+                    (= "target-pubkey-hex" (:recipient parsed)))
+               (and (= 1000000 (:amount parsed))
+                    (= 1 (get-in parsed [:opts :seq]))
+                    (= [] (get-in parsed [:opts :deps])))
+               (= 100 (get-in parsed [:opts :burn]))))))
 
   (testing "parse-fund-args parses explicit flags"
     (let [args ["bootstrap.edn" "keypair.edn" "target-hex" "50000"
                 "--seq" "3" "--deps" "[\"hash-1\" \"hash-2\"]" "--burn" "250"]
           parsed (sim/parse-fund-args args)]
-      (is (= "bootstrap.edn" (:bootstrap-file parsed)))
-      (is (= "keypair.edn" (:keypair-file parsed)))
-      (is (= "target-hex" (:recipient parsed)))
-      (is (= 50000 (:amount parsed)))
-      (is (= 3 (get-in parsed [:opts :seq])))
-      (is (= ["hash-1" "hash-2"] (get-in parsed [:opts :deps])))
+      (is (and (= "bootstrap.edn" (:bootstrap-file parsed))
+               (= "keypair.edn" (:keypair-file parsed))
+               (= "target-hex" (:recipient parsed))
+               (= 50000 (:amount parsed))
+               (= 3 (get-in parsed [:opts :seq]))
+               (= ["hash-1" "hash-2"] (get-in parsed [:opts :deps]))))
       (is (= 250 (get-in parsed [:opts :burn])))))
 
   (testing "parse-fund-args parses short flags"
     (let [args ["bootstrap.edn" "keypair.edn" "target-hex" "20000"
                 "-s" "7" "-d" "[\"hash-prev\"]" "-b" "150"]
           parsed (sim/parse-fund-args args)]
-      (is (= 7 (get-in parsed [:opts :seq])))
-      (is (= ["hash-prev"] (get-in parsed [:opts :deps])))
-      (is (= 150 (get-in parsed [:opts :burn])))))
+      (is (and (= 7 (get-in parsed [:opts :seq]))
+               (= ["hash-prev"] (get-in parsed [:opts :deps]))
+               (= 150 (get-in parsed [:opts :burn]))))))
 
   (testing "parse-fund-args throws ex-info on missing positional arguments"
     (is (thrown? Exception (sim/parse-fund-args [])))

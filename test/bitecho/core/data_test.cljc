@@ -168,9 +168,9 @@
       (let [r-bad (data/verify-pointer bad-dns ctx)]
         (is (false? (:ok? r-bad)))
         (is (= :unauthorized-pointer-authority (:error r-bad))))
-      (is (:ok? (data/verify-pointer valid-head ctx)))
-      (is (false? (:ok? (data/verify-pointer spoof-head ctx))))
-      (is (:ok? (data/verify-pointer valid-boot ctx))))))
+      (is (and (:ok? (data/verify-pointer valid-head ctx))
+               (false? (:ok? (data/verify-pointer spoof-head ctx)))
+               (:ok? (data/verify-pointer valid-boot ctx)))))))
 
 (defspec ^{:doc "Property: Leader-term lexicographic fencing blocks stale split-brain leaders and tombstones unpin & allow higher-seq recreation"}
   prop-pointer-leader-term-fencing-and-tombstones 40
@@ -811,13 +811,13 @@
   (testing "extract-manifest-cids preserves legacy deploy/core normalization semantics"
     (let [c1 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           c2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
-      (is (= {} (chunk-const/extract-manifest-cids nil)))
-      (is (= {} (chunk-const/extract-manifest-cids "not-a-map")))
-      (is (= {:light-node-manifest-cid (str/lower-case c1)
-              :manifest-cid c2}
-             (chunk-const/extract-manifest-cids {:light-node-manifest-cid (str " " c1 " ")
-                                                 :manifest-cid c2
-                                                 :unrelated-key "ignored"})))))
+      (is (and (= {} (chunk-const/extract-manifest-cids nil))
+               (= {} (chunk-const/extract-manifest-cids "not-a-map"))
+               (= {:light-node-manifest-cid (str/lower-case c1)
+                   :manifest-cid c2}
+                  (chunk-const/extract-manifest-cids {:light-node-manifest-cid (str " " c1 " ")
+                                                      :manifest-cid c2
+                                                      :unrelated-key "ignored"}))))))
 
   (testing "core/infra extract-config-pointer-public-cids uses canonical keys & normalization"
     (let [c1 "1111111111111111111111111111111111111111111111111111111111111111"
@@ -886,9 +886,9 @@
         valid-tree (chunk-const/chunk-manifest-v1->tree-v1 valid-manifest)]
     (testing "Valid tree-v1 passes and preserves exact BIP-017a CID"
       (let [res (chunk-const/validate-tree-v1 valid-tree)]
-        (is (true? (:ok? res)))
-        (is (= (chunk-const/manifest-cid valid-manifest) (:manifest-cid res)))
-        (is (= (chunk-const/manifest-cid valid-manifest) (chunk-const/tree-v1-cid valid-tree)))))
+        (is (and (true? (:ok? res))
+                 (= (chunk-const/manifest-cid valid-manifest) (:manifest-cid res))
+                 (= (chunk-const/manifest-cid valid-manifest) (chunk-const/tree-v1-cid valid-tree))))))
 
     (testing "Rejects non-map or invalid :schema fail-closed with :diagnose effect"
       (doseq [bad [nil "not-a-map" [] (dissoc valid-tree :schema) (assoc valid-tree :schema :bitecho/tree-v2)]]
@@ -908,9 +908,9 @@
 
     (testing "Rejects mismatched total bytes fail-closed"
       (let [res (chunk-const/validate-tree-v1 (assoc valid-tree :total-bytes 2048))]
-        (is (false? (:ok? res)))
-        (is (= :storage-accounting-mismatch (:error res)))
-        (is (= :fx/diagnose (:fx/type (first (:effects res)))))))
+        (is (and (false? (:ok? res))
+                 (= :storage-accounting-mismatch (:error res))
+                 (= :fx/diagnose (:fx/type (first (:effects res))))))))
 
     (testing "Rejects negative or non-contiguous leaf indices fail-closed"
       (let [res-neg (chunk-const/validate-tree-v1 (assoc-in valid-tree [:leaves 0 :index] -1))

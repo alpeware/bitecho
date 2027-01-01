@@ -50,15 +50,15 @@
 
   (testing "Rejects burn below min-signaling-burn"
     (let [acct (account/map->AccountState {:balance 500 :seq 1 :deps []})]
-      (is (nil? (burn/deduct-signaling-burn acct 99)))
-      (is (nil? (burn/deduct-signaling-burn acct 0)))
-      (is (nil? (burn/deduct-signaling-burn acct -10)))))
+      (is (and (nil? (burn/deduct-signaling-burn acct 99))
+               (nil? (burn/deduct-signaling-burn acct 0))
+               (nil? (burn/deduct-signaling-burn acct -10))))))
 
   (testing "Rejects burn exceeding account balance"
     (let [acct (account/map->AccountState {:balance 90 :seq 1 :deps []})]
-      (is (nil? (burn/deduct-signaling-burn acct)))
-      (is (nil? (burn/deduct-signaling-burn acct 100)))
-      (is (nil? (burn/deduct-signaling-burn acct 150))))))
+      (is (and (nil? (burn/deduct-signaling-burn acct))
+               (nil? (burn/deduct-signaling-burn acct 100))
+               (nil? (burn/deduct-signaling-burn acct 150)))))))
 
 (deftest deduct-signaling-burn-ledger-test
   (testing "Deducts default burn from ledger sender"
@@ -99,9 +99,9 @@
     (is (= 0 (burn/calculate-settlement-take -1000))))
 
   (testing "Calculates settlement take with custom bps within [0, 200]"
-    (is (= 0 (burn/calculate-settlement-take 10000 0)))
-    (is (= 100 (burn/calculate-settlement-take 10000 100)))
-    (is (= 200 (burn/calculate-settlement-take 10000 200))))
+    (is (and (= 0 (burn/calculate-settlement-take 10000 0))
+             (= 100 (burn/calculate-settlement-take 10000 100))
+             (= 200 (burn/calculate-settlement-take 10000 200)))))
 
   (testing "Clamps bps below 0 to 0 and above 200 to 200"
     (is (= 0 (burn/calculate-settlement-take 10000 -50)))
@@ -197,9 +197,9 @@
                 {}
                 {:effect :forward-to-validators :wire-bytes (fressian/utf8->bytes "wire") :envelope-id "env-2"}
                 {:local-validator? false})]
-      (is (= :unconfigured (:mode plan)))
-      (is (= :fx/diagnose (get-in plan [:diagnose :fx/type])))
-      (is (= :relay-validator-forward-unconfigured (get-in plan [:diagnose :reason])))))
+      (is (and (= :unconfigured (:mode plan))
+               (= :fx/diagnose (get-in plan [:diagnose :fx/type]))
+               (= :relay-validator-forward-unconfigured (get-in plan [:diagnose :reason]))))))
 
   (testing "resolves validator URLs from [:validator :cluster :validators] maps and :validator-bootstrap-urls (M1)"
     (let [plan (relay/plan-upstream-validator-forwards
@@ -230,9 +230,9 @@
           st0 (relay/init-relay-state {:min-signaling-burn 100})
           r1 (relay/reduce-relay st0 {:type :relay-submit :envelope wire-bytes :now-ms 1000})
           r2 (relay/reduce-relay (:state r1) {:type :relay-submit :envelope wire-bytes :now-ms 1001})]
-      (is (some #(= :validators (:to %)) (:effects r1)))
-      (is (true? (:duplicate? r2)))
-      (is (empty? (filter #(= :validators (:to %)) (:effects r2)))))))
+      (is (and (some #(= :validators (:to %)) (:effects r1))
+               (true? (:duplicate? r2))
+               (empty? (filter #(= :validators (:to %)) (:effects r2))))))))
 
 (deftest offer-burn-via-relay-debits-validator-consensus-balance-test
   (testing "session offer burn (>=100 ECH) routed through infra-node relay forwards to validator and debits consensus spendable balance"

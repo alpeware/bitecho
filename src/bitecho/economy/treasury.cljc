@@ -8,6 +8,7 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
             [clojure.string :as string]))
 
 (def default-k-bps
@@ -161,14 +162,7 @@
    Bit-identical across JVM (bigint) and CLJS (js/BigInt), avoiding IEEE-754
    floating-point drift and JS Number.MAX_SAFE_INTEGER intermediate overflow."
   [a b d]
-  (let [na (max 0 (long a))
-        nb (max 0 (long b))
-        nd (max 1 (long d))]
-    #?(:clj (long (quot (* (bigint na) (bigint nb)) (bigint nd)))
-       :cljs (let [ba (js/BigInt (js/Math.trunc na))
-                   bb (js/BigInt (js/Math.trunc nb))
-                   bd (js/BigInt (js/Math.trunc nd))]
-               (js/Number (js* "(~{} * ~{}) / ~{}" ba bb bd))))))
+  (platform/mul-div (max 0 (long a)) (max 0 (long b)) (max 1 (long d))))
 
 (defn- norm-acct-key
   "Normalizes an account or custody key to a lowercase hex string for deterministic matching."
@@ -177,9 +171,7 @@
     (string? k) (string/lower-case k)
     (fressian/bytes? k) (string/lower-case (basalt/bytes->hex k))
     (and (seqable? k) (seq k))
-    (string/lower-case
-     (basalt/bytes->hex #?(:clj (byte-array (map byte k))
-                           :cljs (js/Uint8Array. (clj->js k)))))
+    (string/lower-case (basalt/bytes->hex (platform/bytes-from k)))
     :else nil))
 
 (defn- sum-kv
@@ -314,15 +306,7 @@
        (<= s fl) max-k
        :else
        (let [t (mul-div-floor (- hi s) 10000 band)
-             smooth-bps #?(:clj (let [t-bi (bigint t)
-                                      num (* t-bi t-bi (- 30000N (* 2N t-bi)))]
-                                  (long (quot num 100000000N)))
-                           :cljs (let [t-bi (js/BigInt (js/Math.trunc t))
-                                       three (js/BigInt 30000)
-                                       two (js/BigInt 2)
-                                       denom (js/BigInt 100000000)
-                                       num (js* "(~{} * ~{}) * (~{} - (~{} * ~{}))" t-bi t-bi three two t-bi)]
-                                   (js/Number (js* "~{} / ~{}" num denom))))
+             smooth-bps (platform/cubic-curve-bps t)
              delta (mul-div-floor (- max-k base-k) smooth-bps 10000)]
          (min max-k (+ base-k delta)))))))
 
@@ -371,37 +355,12 @@
    Returns `0` for nil or `n <= 0`. Zero floating-point operations; bit-identical across
    JVM and CLJS up to and beyond `42B @ 10^5` (`4.2e15 -> 64807406`)."
   [n]
-  (let [safe-n (if (number? n) (max 0 (long n)) 0)]
-    (cond
-      (<= safe-n 0) 0
-      (= safe-n 1) 1
-      :else
-      #?(:clj (let [bn (bigint safe-n)
-                    shift (quot (inc (.bitLength (biginteger bn))) 2)
-                    x0 (bigint (.shiftLeft java.math.BigInteger/ONE (int shift)))]
-                (loop [x x0]
-                  (let [y (quot (+ x (quot bn x)) 2N)]
-                    (if (>= y x)
-                      (long x)
-                      (recur y)))))
-         :cljs (let [bn (js/BigInt (js/Math.trunc safe-n))
-                     x0 (js* "1n << BigInt(Math.ceil((~{}).toString(2).length / 2))" bn)
-                     two (js/BigInt 2)]
-                 (loop [x x0]
-                   (let [y (js* "(~{} + (~{} / ~{})) / ~{}" x bn x two)]
-                     (if (js* "~{} >= ~{}" y x)
-                       (js/Number x)
-                       (recur y)))))))))
+  (if (number? n) (platform/isqrt-bigint n) 0))
 
 (defn- bigint-gte-prod?
   "True iff integer `a * b >= c * d` using exact BigInt / js/BigInt arithmetic."
   [a b c d]
-  #?(:clj (>= (* (bigint a) (bigint b)) (* (bigint c) (bigint d)))
-     :cljs (let [ba (js/BigInt (js/Math.trunc a))
-                 bb (js/BigInt (js/Math.trunc b))
-                 bc (js/BigInt (js/Math.trunc c))
-                 bd (js/BigInt (js/Math.trunc d))]
-             (boolean (js* "(~{} * ~{}) >= (~{} * ~{})" ba bb bc bd)))))
+  (platform/mul-ge? a b c d))
 
 (defn- extract-work-score
   [v]
@@ -536,13 +495,7 @@
                                   (:treasury-trailing-epochs o)
                                   default-trailing-burn-epochs)))
          ep-yr (max 1 (schema/long0 (:epochs-per-year o) default-epochs-per-year))]
-     #?(:clj (long (quot (* (bigint s-circ) (bigint annual-bps) (bigint win-eps))
-                         (* 10000N (bigint ep-yr))))
-        :cljs (let [bs (js/BigInt (js/Math.trunc s-circ))
-                    ba (js/BigInt (js/Math.trunc annual-bps))
-                    bw (js/BigInt (js/Math.trunc win-eps))
-                    bd (js/BigInt (* 10000 ep-yr))]
-                (js/Number (js* "(~{} * ~{} * ~{}) / ~{}" bs ba bw bd)))))))
+     (platform/mul3-div s-circ annual-bps win-eps (* 10000 ep-yr)))))
 
 (defn step-fee-scale-controller
   "BIP-058 §3 / §8 pure integer EIP-1559 supply-target fee-scale controller with
@@ -644,8 +597,7 @@
     :else (let [dw (max 0.0 (double w))]
             (if (<= dw 0.0)
               0
-              #?(:clj (long (Math/round (* dw 1000000.0)))
-                 :cljs (js/Math.round (* dw 1000000.0)))))))
+              (platform/round (* dw 1000000.0))))))
 
 (defn calculate-demand-gated-mint
   "Calculates the demand-gated mint M_t = floor(R_trailing * k-bps / 10000) using overflow-safe integer math.
@@ -1024,8 +976,7 @@
   (cond
     (string? k) k
     (fressian/bytes? k) (basalt/bytes->hex k)
-    (and (seqable? k) (seq k)) (basalt/bytes->hex #?(:clj (byte-array (map byte k))
-                                                     :cljs (js/Uint8Array. (clj->js k))))
+    (and (seqable? k) (seq k)) (basalt/bytes->hex (platform/bytes-from k))
     :else nil))
 
 (defn- blank-key-or-sig?
@@ -1042,8 +993,7 @@
   [expected-pub sig payload]
   (let [sig-val (if (or (string? sig) (fressian/bytes? sig))
                   sig
-                  #?(:clj (byte-array (map byte sig))
-                     :cljs (js/Uint8Array. (clj->js sig))))]
+                  (platform/bytes-from sig))]
     (boolean (:ok? (principal/verify expected-pub payload sig-val)))))
 
 (defn verify-mint-signature
@@ -1177,14 +1127,12 @@
                            (:statusz item)
                            item)
                       st-map (if (string? st)
-                               (try
-                                 (let [pairs (string/split (string/trim st) #"\s+")]
-                                   (into {} (keep (fn [p]
-                                                    (let [[k v] (string/split p #"=" 2)]
-                                                      (when (and k v)
-                                                        [(keyword k) (or (schema/parse-long-safe v) v)])))
-                                                  pairs)))
-                                 (catch #?(:clj Exception :cljs :default) _ {}))
+                               (platform/safe-try #(let [pairs (string/split (string/trim st) #"\s+")]
+                                                     (into {} (keep (fn [p]
+                                                                      (let [[k v] (string/split p #"=" 2)]
+                                                                        (when (and k v)
+                                                                          [(keyword k) (or (schema/parse-long-safe v) v)])))
+                                                                    pairs))) {})
                                (or st {}))
                       fin-epoch (long (or (:fin-epoch item)
                                           (:finalized_epoch st-map)

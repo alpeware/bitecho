@@ -268,14 +268,14 @@
           r1 (dns/check-and-consume rl0 (dns/ip->subnet-key "198.51.100.42") 1.0 1000)
           r2 (dns/check-and-consume (:state r1) (dns/ip->subnet-key "198.51.100.99") 1.0 1000)
           r3 (dns/check-and-consume (:state r2) (dns/ip->subnet-key "198.51.100.7") 1.0 1000)]
-      (is (true? (dns/ingress-stream? dtls-frame (fressian/count-bytes dtls-frame) "bitecho.org")))
-      (is (true? (dns/ingress-stream? stun-frame (fressian/count-bytes stun-frame) "bitecho.org")))
-      (is (= {:host "nexus.ingress.bitecho.org" :port 443}
-             (dns/parse-http-connect-request connect-bytes (fressian/count-bytes connect-bytes))))
-      (is (and (= "198.51.100.0/24" (dns/ip->subnet-key "198.51.100.42:54321"))
-               (= "2001:db8:85a3:0::/64" (dns/ip->subnet-key "[2001:db8:85a3:0:1:2:3:4]:443"))
-               (:allowed? r1)
-               (:allowed? r2)))
+      (is (and (true? (dns/ingress-stream? dtls-frame (fressian/count-bytes dtls-frame) "bitecho.org"))
+               (true? (dns/ingress-stream? stun-frame (fressian/count-bytes stun-frame) "bitecho.org"))
+               (= {:host "nexus.ingress.bitecho.org" :port 443}
+                  (dns/parse-http-connect-request connect-bytes (fressian/count-bytes connect-bytes)))
+               (and (= "198.51.100.0/24" (dns/ip->subnet-key "198.51.100.42:54321"))
+                    (= "2001:db8:85a3:0::/64" (dns/ip->subnet-key "[2001:db8:85a3:0:1:2:3:4]:443"))
+                    (:allowed? r1)
+                    (:allowed? r2))))
       (is (false? (:allowed? r3)) "Same /24 shares bucket and exhausts capacity 2.0"))))
 
 ;; =============================================================================
@@ -342,12 +342,12 @@
       (is (= 43 (count dns01)) "SHA-256 Base64URL without padding is 43 chars")
       (is (str/includes? jws-flat "\"protected\""))
       (is (= "30" (subs (fressian/bytes->hex csr-der) 0 2)) "DER CSR outer SEQUENCE tag is 0x30")
-      (is (pos? (fressian/count-bytes csr-der)))
-      (is (true? (acme/needs-renewal? {:acme {:enabled? true :renew-before-days 30}}
-                                      {:self-signed? true :expires-at 9999999999999}
-                                      1000)))
-      (is (false? (acme/needs-renewal? {:acme {:enabled? true :renew-before-days 30}}
-                                       {:self-signed? false :expires-at (+ 1000 (* 60 86400000))}
-                                       1000)))
-      (is (= 120000 (acme/compute-backoff-ms 60000 1)))
-      (is (= 240000 (acme/compute-backoff-ms 60000 2))))))
+      (is (and (pos? (fressian/count-bytes csr-der))
+               (true? (acme/needs-renewal? {:acme {:enabled? true :renew-before-days 30}}
+                                           {:self-signed? true :expires-at 9999999999999}
+                                           1000))
+               (false? (acme/needs-renewal? {:acme {:enabled? true :renew-before-days 30}}
+                                            {:self-signed? false :expires-at (+ 1000 (* 60 86400000))}
+                                            1000))
+               (= 120000 (acme/compute-backoff-ms 60000 1))
+               (= 240000 (acme/compute-backoff-ms 60000 2)))))))

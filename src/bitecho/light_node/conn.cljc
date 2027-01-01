@@ -4,12 +4,10 @@
    and browser/sim shells so zero connection state-machine logic is duplicated across shells."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
-            [bitecho.cap.datalog :as cap-dl]
-            [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -17,12 +15,14 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
-            [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.rpc :as rpc]
+            [bitecho.util.platform :as platform]
             [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
@@ -66,7 +66,7 @@
              (< (:generation event) (:generation conn 0)))
       (let [eff {:fx/type :fx/diagnose :code :ignore-stale :severity :info :generation (:generation event)}]
         [(-> conn
-             (update :ignored-stale (fnil inc 0))
+             (update :ignored-stale schema/inc0)
              (push-diagnostic eff))
          [eff]])
       (case (:type event)
@@ -472,10 +472,7 @@
         raw-ms (or (schema/kget-some cmd-map "timeout_ms" "timeout-ms" :timeout-ms) (:timeout-ms opts) max-ms)
         parsed (cond
                  (number? raw-ms) (long raw-ms)
-                 (string? raw-ms) (try #?(:clj (Long/parseLong (str/trim raw-ms))
-                                          :cljs (let [n (js/parseInt (str/trim raw-ms) 10)]
-                                                  (if (js/isNaN n) max-ms n)))
-                                       (catch #?(:clj Throwable :cljs :default) _ max-ms))
+                 (string? raw-ms) (or (platform/parse-long raw-ms 10) max-ms)
                  :else max-ms)]
     (long (max 0 (min max-ms parsed)))))
 
@@ -952,18 +949,7 @@
 ;; =============================================================================
 
 (defn- rt-try-nil [f]
-  (try (f) (catch #?(:clj Exception :cljs :default) _ nil)))
-
-(defn identity->pqc-cmd-opts
-  "Extracts transient ML-DSA-65 signing credentials from `identity` (including live
-   in-memory updates from `:live-mldsa65-atom` after `ctl rotate-principal`) without
-   persisting secrets into light-node state."
-  [identity]
-  (let [live (when-let [la (:live-mldsa65-atom identity)]
-               @la)]
-    (merge (select-keys identity [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])
-           (when (map? live)
-             (select-keys live [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])))))
+  (platform/safe-try #(f)))
 
 (defn remote-mode-b-datalog-query?
   "Returns true iff the command invokes `datalog-query` (or `query` with `--datalog`/`--query`),
@@ -984,485 +970,6 @@
                               (some? (get m "query"))
                               (some? (:query m)))))]
     (boolean (and datalog? sync? (not local-only?)))))
-
-(defn execute-remote-mode-b-datalog-query!
-  "Shared cross-platform Mode B remote `:datalog-query` Storage-RPC pre-execution &
-   fail-closed client verification via `apply-mode-b-query-result`."
-  [state-atom cmd-map identity default-relay-url opts io on-done]
-  (let [raw-q (schema/kget-some cmd-map "datalog" "query" :datalog :query)
-        parsed (cap-dl/parse-datalog-rpc-query raw-q)
-        pqc-opts (identity->pqc-cmd-opts identity)
-        fail-mode-b! (fn [diag-k err-str & [extra-resp extra-diag]]
-                       (let [st' (swap! state-atom fx/record-diag diag-k)]
-                         (on-done (hub-common/fx-res
-                                   st'
-                                   {:reply (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
-                                    :extra [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]}))))]
-    (if-not (:ok? parsed)
-      (on-done (hub-dispatch/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
-      (let [parsed-q (:q parsed)
-            sub-raw (schema/kget-some cmd-map "subnet_id" "subnet-id" :subnet-id)
-            sub-clean (when (schema/non-blank-str? sub-raw) (str/trim sub-raw))
-            eff-q (if (and (map? parsed-q) (nil? (:subnet-id parsed-q)) sub-clean)
-                    (assoc parsed-q :subnet-id sub-clean)
-                    parsed-q)
-            req-sub (or sub-clean (when (map? eff-q) (:subnet-id eff-q)) (:subnet-id @state-atom))
-            explicit-cmd-relay (schema/kget-some cmd-map "relay_url" "relay-url" :relay-url)
-            pool-relay (first (remove str/blank? (schema/kget-some cmd-map "relay_urls" :relay-urls)))
-            raw-relay (or (when (schema/non-blank-str? explicit-cmd-relay) explicit-cmd-relay)
-                          default-relay-url pool-relay
-                          (first (extract-cmd-relay-urls cmd-map default-relay-url)))
-            eff-relay (when (schema/non-blank-str? raw-relay)
-                        (or (relay/normalize-relay-base-url raw-relay)
-                            (str/replace (str/trim raw-relay) #"/+$" "")))
-            explicit-relay? (boolean (schema/non-blank-str? explicit-cmd-relay))
-            cmd-relay-only? (boolean (or (schema/kget-some cmd-map "relay_only" "relay-only" :relay-only?) (:relay-only? opts)))
-            has-wire-rpc? (fn? (:send-wire-rpc! io))
-            has-http-rpc? (fn? (:send-http-rpc! io))
-            wire-avail? (boolean (and has-wire-rpc? (not cmd-relay-only?) (not explicit-relay?)))
-            relay-only? (boolean (or cmd-relay-only? explicit-relay? (not has-wire-rpc?)))]
-        (cond
-          (and (not has-wire-rpc?) (not has-http-rpc?))
-          (fail-mode-b! :no-transport-available "no-transport-available")
-
-          (and (not wire-avail?) (str/blank? (str eff-relay)))
-          (fail-mode-b! :missing-relay-url "missing-relay-url")
-
-          :else
-          (let [st0 @state-atom
-                pk-hex (or (schema/kget-some identity :pubkey-hex :pubkey) (schema/kget-some st0 :pubkey-hex :pubkey))
-                sk (or (:privkey-bytes identity) (:privkey-bytes st0))
-                voucher (schema/kget-some cmd-map "voucher" :voucher)
-                dac-id (schema/kget-some cmd-map "spend_dac_id" :spend-dac-id)
-                tms (or (schema/kget-some cmd-map "timeout_ms" :timeout-ms) (:timeout-ms opts))
-                snap-keys (or (:env2-snapshot-keys io) (:env2-snapshot-keys opts))
-                req-map (cond-> {:query eff-q :datalog eff-q}
-                          req-sub (assoc :subnet req-sub)
-                          (map? voucher) (assoc :voucher voucher)
-                          (schema/non-blank-str? dac-id) (assoc :spend-dac-id dac-id))
-                rpc-opts (cond-> {:pubkey-hex pk-hex :privkey-bytes sk :identity identity
-                                  :relay-only? relay-only? :wire-available? wire-avail?
-                                  :state-snapshot (if (seq snap-keys) (select-keys st0 snap-keys) st0)}
-                           eff-relay (assoc :relay-url eff-relay)
-                           tms (assoc :timeout-ms tms)
-                           (:transport opts) (assoc :transport (:transport opts)))]
-            ((:storage-rpc-datalog-query! io)
-             state-atom req-map rpc-opts (select-keys io [:send-http-rpc! :send-wire-rpc!])
-             (fn [rpc-res]
-               (if-not (:ok? rpc-res)
-                 (let [err-val (or (schema/kget-some rpc-res :rpc-error :error) :datalog-query-failed)]
-                   (fail-mode-b! :datalog-query-rpc-failed
-                                 (if (keyword? err-val) (name err-val) (str err-val))
-                                 (cond-> {}
-                                   (:status rpc-res) (assoc "status" (:status rpc-res))
-                                   eff-relay (assoc "relay_url" eff-relay))
-                                 {:rpc-error err-val}))
-                 (let [st @state-atom
-                       opt-anchors (:trusted-root-anchors opts)
-                       st-anchors (:trusted-root-anchors st)
-                       eff-anchors (or opt-anchors st-anchors witness/bundled-trusted-root-manifest)
-                       eff-dig (or (:expected-trust-root-digest opts)
-                                   (:expected-trust-root-digest st)
-                                   (when (and (nil? opt-anchors) (nil? st-anchors))
-                                     witness/bundled-trusted-root-digest)
-                                   (:manifest/sha256 eff-anchors))
-                       eff-qc (or (:chain-state-qc opts) (schema/kget-some st :chain-state-qc :last-verified-chain-state-qc))
-                       eff-gen (long (or (:release-generation opts)
-                                         (get-in st [:mode-b-floors :release-generation])
-                                         (:release-generation eff-anchors)
-                                         1))
-                       v-opts (cond-> {:local-clock-ms (long (or (:local-clock-ms opts) #?(:clj (System/currentTimeMillis) :cljs (.now js/Date))))
-                                       :release-generation eff-gen}
-                                (map? eff-anchors) (assoc :trusted-root-anchors eff-anchors)
-                                (schema/non-blank-str? eff-dig) (assoc :expected-trust-root-digest eff-dig)
-                                (map? eff-qc) (assoc :chain-state-qc eff-qc))
-                       mode-b-cmd (assoc cmd-map "cmd" "datalog-query" "datalog" eff-q
-                                         "mode_b_response" (:data rpc-res) "mode_b_verify_opts" v-opts)]
-                   (on-done (hub-dispatch/handle-command st mode-b-cmd (:privkey-bytes identity) pqc-opts))))))))))))
-
-(defn execute-vcs-async!
-  "BIP-052 Phase A (Shared .cljc Shell Orchestrator): Executes `vcs` (`fetch`, `import`,
-   `apply`, `checkout`, `export-git`) with recursive missing-blob remote fetch (`SHA-256 == CID`),
-   canonical Fressian `:vcs/tree` encoding, atomic blob-before-tree upload over Storage RPC / HTTP,
-   optional monotonic signed `--path` pointer publishing, thin `state.fressian` disk cache
-   persistence, and fail-closed counted Rule 5 diagnostics."
-  [cmd-map state-atom identity state-file relay-url vcs-io on-done]
-  (let [tokens (hub-ops/vcs-cmd-tokens cmd-map)
-        parsed (vcs-checkout/parse-vcs-ctl-command tokens)
-        finish-fail! (fn [err-k detail & [op-name extra-resp]]
-                       (let [res (hub-ops/vcs-fail-response @state-atom err-k detail op-name)]
-                         (reset! state-atom (:state res))
-                         (on-done (cond-> (dissoc res :ok?)
-                                    (seq extra-resp)
-                                    (hub-common/update-fx-res (:state res) {:reply (merge (hub-common/fx-reply res) extra-resp)})))))
-        prune-if-disk (fn [st]
-                        (if state-file
-                          (cache/prune-inline-hot-blobs st 0)
-                          st))]
-    (if-not (:ok? parsed)
-      (finish-fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
-      (let [op (:op parsed)
-            op-name (case op
-                      :vcs/fetch "fetch"
-                      :vcs/import "import"
-                      :vcs/apply "apply"
-                      :vcs/checkout "checkout"
-                      :vcs/export-git "export-git"
-                      (name op))
-            local-only? (boolean (:local-only? parsed))
-            sub-id (str (or (:subnet-id parsed)
-                            (get cmd-map "subnet_id")
-                            (:subnet-id @state-atom)
-                            config/default-network-uri))
-            art-relay (extract-cmd-relay-url cmd-map relay-url)
-            art-relay-urls (vec (remove str/blank? (concat (extract-cmd-relay-urls cmd-map relay-url)
-                                                           (when art-relay [art-relay]))))
-            read-local-blob!
-            (fn [blobs-map norm-cid]
-              (let [hot (or (get blobs-map norm-cid)
-                            (hub-ops/vcs-blob-bytes @state-atom norm-cid))]
-                (cond
-                  (and hot (= norm-cid (vcs-patch/blob-cid hot)))
-                  {:ok? true :bytes hot :source :cached}
-
-                  (and state-file (fn? (:read-cache-blob! vcs-io)))
-                  (let [dres ((:read-cache-blob! vcs-io) norm-cid)
-                        bs (or (:bytes dres) (get-in dres [:blob :blob/bytes]))]
-                    (if (and (:ok? dres) bs (= norm-cid (vcs-patch/blob-cid bs)))
-                      {:ok? true :bytes bs :source :cached}
-                      {:ok? false}))
-
-                  :else {:ok? false})))
-            ensure-blob!
-            (fn [blobs-map cid allow-remote? max-bytes cb]
-              (let [norm-cid (when (string? cid) (schema/lower-trim cid))]
-                (if-not (and norm-cid (= 64 (count norm-cid)))
-                  (cb {:ok? false :error-kw :vcs-invalid-cid :detail {:cid cid}})
-                  (let [loc (read-local-blob! blobs-map norm-cid)]
-                    (if (:ok? loc)
-                      (let [bs (:bytes loc)
-                            sz (fressian/count-bytes bs)]
-                        (if (and max-bytes (> sz (long max-bytes)))
-                          (cb {:ok? false
-                               :error-kw :vcs-checkout-too-large
-                               :detail {:cid norm-cid :bytes sz :max-bytes (long max-bytes)}})
-                          (cb {:ok? true
-                               :bytes bs
-                               :source :cached
-                               :blobs (assoc blobs-map norm-cid bs)})))
-                      (if-not (and allow-remote?
-                                   (not local-only?)
-                                   (seq art-relay-urls)
-                                   (or (fn? (:fetch-remote-blob-bounded! vcs-io))
-                                       (fn? (:fetch-remote-blob! vcs-io))))
-                        (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
-                        (let [fetch-cb
-                              (fn [fres]
-                                (let [bs (:bytes fres)]
-                                  (cond
-                                    (not (:ok? fres))
-                                    (cb {:ok? false
-                                         :error-kw (or (:error-kw fres) :vcs-missing-blob)
-                                         :detail (merge {:cid norm-cid} (:detail fres))})
-
-                                    (not= norm-cid (vcs-patch/blob-cid bs))
-                                    (cb {:ok? false
-                                         :error-kw :vcs-blob-hash-mismatch
-                                         :detail {:cid norm-cid :actual (vcs-patch/blob-cid bs)}})
-
-                                    (and max-bytes (> (fressian/count-bytes bs) (long max-bytes)))
-                                    (cb {:ok? false
-                                         :error-kw :vcs-checkout-too-large
-                                         :detail {:cid norm-cid
-                                                  :bytes (fressian/count-bytes bs)
-                                                  :max-bytes (long max-bytes)}})
-
-                                    :else
-                                    (do
-                                      (when (and state-file (fn? (:write-cache-blob! vcs-io)))
-                                        (rt-try-nil #((:write-cache-blob! vcs-io) norm-cid bs)))
-                                      (cb {:ok? true
-                                           :bytes bs
-                                           :source :fetched
-                                           :blobs (assoc blobs-map norm-cid bs)})))))]
-                          (if (fn? (:fetch-remote-blob-bounded! vcs-io))
-                            ((:fetch-remote-blob-bounded! vcs-io) art-relay-urls norm-cid sub-id max-bytes fetch-cb)
-                            ((:fetch-remote-blob! vcs-io) art-relay-urls norm-cid sub-id fetch-cb)))))))))
-            ensure-cids!
-            (fn [init-blobs cid-items allow-remote? max-total-bytes init-bytes cb]
-              (let [cap (long (or max-total-bytes vcs-checkout/default-max-checkout-bytes))
-                    start-bytes (schema/long0 init-bytes)
-                    norm-items (->> cid-items
-                                    (map (fn [item]
-                                           (if (map? item)
-                                             {:cid (:cid item) :mult (long (max 1 (or (:mult item) 1)))}
-                                             {:cid item :mult 1})))
-                                    (reduce (fn [{:keys [seen items]} {:keys [cid mult]}]
-                                              (let [nc (when (string? cid) (schema/lower-trim cid))]
-                                                (if (and nc (contains? seen nc))
-                                                  {:seen seen :items items}
-                                                  {:seen (cond-> seen nc (conj nc))
-                                                   :items (conj items {:cid cid :mult mult})})))
-                                            {:seen #{} :items []})
-                                    :items)]
-                (letfn [(step [rem blobs-map fetched-n cached-n acc-bytes]
-                          (if (empty? rem)
-                            (cb {:ok? true
-                                 :blobs blobs-map
-                                 :fetched-blobs fetched-n
-                                 :cached-blobs cached-n
-                                 :total-bytes acc-bytes})
-                            (let [{:keys [cid mult]} (first rem)
-                                  rem-budget (max 0 (- cap acc-bytes))
-                                  per-blob-max (long (quot rem-budget mult))]
-                              (ensure-blob!
-                               blobs-map cid allow-remote? per-blob-max
-                               (fn [r]
-                                 (if-not (:ok? r)
-                                   (cb (assoc r :failed-cid cid))
-                                   (let [bsz (fressian/count-bytes (:bytes r))
-                                         next-bytes (+ acc-bytes (* mult bsz))]
-                                     (if (> next-bytes cap)
-                                       (cb {:ok? false
-                                            :error-kw :vcs-checkout-too-large
-                                            :failed-cid cid
-                                            :detail {:bytes next-bytes :max-checkout-bytes cap}})
-                                       (step (rest rem)
-                                             (:blobs r)
-                                             (if (= :fetched (:source r)) (inc fetched-n) fetched-n)
-                                             (if (= :cached (:source r)) (inc cached-n) cached-n)
-                                             next-bytes)))))))))]
-                  (step norm-items init-blobs 0 0 start-bytes))))
-            persist-blobs-to-disk!
-            (fn [blobs]
-              (when (and state-file (fn? (:write-cache-blob! vcs-io)))
-                (doseq [b blobs]
-                  (when (and (:blob/cid b) (:blob/bytes b))
-                    (rt-try-nil #((:write-cache-blob! vcs-io) (:blob/cid b) (:blob/bytes b)))))))
-            run-write-flow!
-            (fn [write-spec]
-              (let [st0 @state-atom
-                    ptr-path (:path parsed)
-                    proceed-prep!
-                    (fn [min-remote-seq]
-                      (let [prep (hub-dispatch/prepare-vcs-write
-                                  st0
-                                  (assoc write-spec
-                                         :parsed parsed
-                                         :min-remote-seq min-remote-seq
-                                         :now-ms (long (or (:now-ms write-spec) (:now-ms cmd-map) (get cmd-map "now_ms") #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))))
-                                  (:privkey-bytes identity)
-                                  sub-id)]
-                        (if-not (:ok? prep)
-                          (do
-                            (reset! state-atom (:state prep))
-                            (on-done (dissoc prep :ok?)))
-                          (let [wi (:write-intent prep)
-                                ordered (:upload-blobs wi)
-                                finish-commit!
-                                (fn [outcome]
-                                  (let [committed (hub-ops/commit-vcs-write-outcome @state-atom wi outcome)]
-                                    (if-not (:ok? committed)
-                                      (do
-                                        (reset! state-atom (:state committed))
-                                        (on-done (dissoc committed :ok?)))
-                                      (do
-                                        (persist-blobs-to-disk! ordered)
-                                        (let [st-final (prune-if-disk (:state committed))]
-                                          (reset! state-atom st-final)
-                                          (on-done (assoc (dissoc committed :ok?)
-                                                          :state st-final)))))))]
-                            (if local-only?
-                              (finish-commit! {:ok? true :local-only? true :uploaded-count 0})
-                              (if (str/blank? (str art-relay))
-                                (finish-commit! {:ok? false
-                                                 :error-kw :vcs-no-relay-configured
-                                                 :error "no-relay-configured"})
-                                (if-not (fn? (:put-remote-artifact! vcs-io))
-                                  (finish-commit! {:ok? false
-                                                   :error-kw :vcs-shell-io-required
-                                                   :error "vcs-put-unsupported"})
-                                  (let [ptr (:pointer wi)
-                                        eff-sub (:subnet wi)
-                                        tot (count ordered)]
-                                    (letfn [(upload-step [idx rem]
-                                              (if (empty? rem)
-                                                (finish-commit! {:ok? true :uploaded-count tot})
-                                                (let [blob (first rem)
-                                                      last? (empty? (rest rem))
-                                                      step-ptr (when last? ptr)]
-                                                  ((:put-remote-artifact! vcs-io)
-                                                   art-relay blob step-ptr eff-sub identity @state-atom
-                                                   (fn [up-res]
-                                                     (if (:ok? up-res)
-                                                       (upload-step (inc idx) (rest rem))
-                                                       (finish-commit!
-                                                        {:ok? false
-                                                         :error-kw (if step-ptr :vcs-pointer-upload-failed :vcs-upload-failed)
-                                                         :error (or (:error up-res) "vcs-upload-failed")
-                                                         :status (:status up-res)
-                                                         :detail (merge {:cid (:blob/cid blob) :index idx}
-                                                                        (when (map? (:detail up-res)) (:detail up-res)))
-                                                         :stage (if step-ptr :tree-or-pointer :file-blob)})))))))]
-                                      (upload-step 0 ordered))))))))))]
-                (if (and ptr-path (nil? (:seq parsed)) (not local-only?))
-                  (cond
-                    (str/blank? (str art-relay))
-                    (finish-fail! :vcs-no-relay-configured {:op op-name :path ptr-path} op-name)
-
-                    (not (fn? (:fetch-remote-pointer-seq! vcs-io)))
-                    (finish-fail! :vcs-pointer-seq-lookup-failed
-                                  {:op op-name :path ptr-path :reason "pointer-seq-lookup-unsupported"}
-                                  op-name)
-
-                    :else
-                    ((:fetch-remote-pointer-seq! vcs-io)
-                     art-relay sub-id ptr-path
-                     (fn [rseq]
-                       (let [lookup-res (cond
-                                          (and (integer? rseq) (>= (long rseq) 0))
-                                          {:ok? true :seq (long rseq)}
-
-                                          (and (map? rseq) (true? (:ok? rseq)) (integer? (:seq rseq)) (>= (long (:seq rseq)) 0))
-                                          {:ok? true :seq (long (:seq rseq))}
-
-                                          (map? rseq) rseq
-                                          :else {:ok? false :error-kw :vcs-pointer-seq-lookup-failed})]
-                         (if (:ok? lookup-res)
-                           (proceed-prep! (:seq lookup-res))
-                           (finish-fail! (or (:error-kw lookup-res) :vcs-pointer-seq-lookup-failed)
-                                         (merge {:op op-name :path ptr-path}
-                                                (when (:status lookup-res) {:status (:status lookup-res)})
-                                                (when (map? (:detail lookup-res)) (:detail lookup-res)))
-                                         op-name))))))
-                  (proceed-prep! (get cmd-map "min_remote_seq")))))
-            fetch-and-decode-tree!
-            (fn [cid cid-key decode-opts op-lbl on-tree]
-              (let [eff-cap (long (or (:max-checkout-bytes parsed) vcs-checkout/default-max-checkout-bytes))
-                    tree-cap (long (min vcs-patch/default-max-file-bytes eff-cap))]
-                (ensure-blob!
-                 {} cid true tree-cap
-                 (fn [t-res]
-                   (if-not (:ok? t-res)
-                     (finish-fail! (if (contains? #{:vcs-blob-hash-mismatch :vcs-checkout-too-large} (:error-kw t-res))
-                                     (:error-kw t-res)
-                                     :vcs-missing-tree-blob)
-                                   (merge {cid-key cid} (:detail t-res))
-                                   op-lbl)
-                     (let [tree-res (if decode-opts
-                                      (vcs-checkout/decode-and-validate-vcs-tree (:bytes t-res) decode-opts)
-                                      (vcs-checkout/decode-and-validate-vcs-tree (:bytes t-res)))]
-                       (if-not (:ok? tree-res)
-                         (finish-fail! (or (:error tree-res) :vcs-invalid-tree-blob)
-                                       (merge {cid-key cid} (:detail tree-res))
-                                       op-lbl)
-                         (on-tree {:tree (:tree tree-res)
-                                   :tree-bytes (fressian/count-bytes (:bytes t-res))
-                                   :blobs (:blobs t-res)
-                                   :source (:source t-res)
-                                   :eff-cap eff-cap}))))))))]
-        (case op
-          (:vcs/fetch :vcs/checkout :vcs/export-git)
-          (let [tcid (:tree-cid parsed)]
-            (fetch-and-decode-tree!
-             tcid :tree-cid {:max-checkout-bytes (:max-checkout-bytes parsed)} op-name
-             (fn [{:keys [tree tree-bytes blobs source eff-cap]}]
-               (let [cid-mults (frequencies (map (comp :cid val) (sort-by key (:entries tree))))
-                     entry-items (mapv (fn [c] {:cid c :mult (get cid-mults c 1)})
-                                       (distinct (map (comp :cid val) (sort-by key (:entries tree)))))]
-                 (ensure-cids!
-                  blobs entry-items true eff-cap tree-bytes
-                  (fn [e-res]
-                    (if-not (:ok? e-res)
-                      (finish-fail! (or (:error-kw e-res) :vcs-missing-blob)
-                                    (merge {:tree-cid tcid} (:detail e-res))
-                                    op-name)
-                      (let [st0 @state-atom
-                            hyd-st (reduce-kv cache/inject-hydrated-blob st0 (:blobs e-res))
-                            cmd-res (hub-dispatch/handle-command
-                                     hyd-st cmd-map (:privkey-bytes identity)
-                                     (identity->pqc-cmd-opts identity))
-                            resp0 (hub-common/fx-reply cmd-res)
-                            resp1 (if (= op :vcs/fetch)
-                                    (assoc resp0
-                                           "fetched_blobs" (+ (if (= :fetched source) 1 0) (long (:fetched-blobs e-res)))
-                                           "cached_blobs" (+ (if (= :cached source) 1 0) (long (:cached-blobs e-res)))
-                                           "unique_blobs" (+ 1 (count entry-items)))
-                                    resp0)
-                            next-diags (get-in cmd-res [:state :diagnostics])
-                            clean-st (prune-if-disk (cond-> st0 next-diags (assoc :diagnostics next-diags)))]
-                        (reset! state-atom clean-st)
-                        (on-done (hub-common/update-fx-res cmd-res clean-st {:reply resp1}))))))))))
-
-          :vcs/import
-          (if-not (fn? (:walk-import-dir! vcs-io))
-            (finish-fail! :vcs-shell-io-required {:op "import"} "import")
-            (let [walk-res ((:walk-import-dir! vcs-io)
-                            (:in-dir parsed)
-                            {:max-checkout-bytes (:max-checkout-bytes parsed)
-                             :max-file-bytes vcs-patch/default-max-file-bytes
-                             :max-tree-entries vcs-patch/default-max-tree-entries})]
-              (if-not (:ok? walk-res)
-                (finish-fail! (or (:error walk-res) :vcs-invalid-source-dir) (:detail walk-res) "import")
-                (let [built (vcs-checkout/build-vcs-tree-from-files
-                             (:entries walk-res)
-                             {:max-checkout-bytes (:max-checkout-bytes parsed)})]
-                  (if-not (:ok? built)
-                    (finish-fail! (or (:error built) :vcs-import-failed) (:detail built) "import")
-                    (run-write-flow!
-                     (assoc (select-keys built [:tree :tree-cid :tree-blob :file-blobs :files-count :total-bytes])
-                            :op :vcs/import)))))))
-
-          :vcs/apply
-          (let [btcid (:base-tree-cid parsed)
-                patch-res (cond
-                            (some? (:patch parsed))
-                            {:ok? true :diff (:patch parsed)}
-
-                            (and (:patch-file parsed) (fn? (:read-patch-file! vcs-io)))
-                            ((:read-patch-file! vcs-io) (:patch-file parsed) vcs-patch/default-max-patch-bytes)
-
-                            :else
-                            {:ok? false :error :vcs-shell-io-required :detail {:op "apply"}})]
-            (if-not (:ok? patch-res)
-              (finish-fail! (or (:error patch-res) :vcs-patch-read-failed) (:detail patch-res) "apply")
-              (let [diff-str (:diff patch-res)]
-                (fetch-and-decode-tree!
-                 btcid :base-tree-cid nil "apply"
-                 (fn [{base-tree :tree :keys [tree-bytes blobs eff-cap]}]
-                   (let [plan (vcs-patch/collect-patch-target-paths base-tree diff-str)]
-                     (if-not (:ok? plan)
-                       (finish-fail! (or (:error plan) :vcs-invalid-diff) (:detail plan) "apply")
-                       (ensure-cids!
-                        blobs (:required-cids plan) true eff-cap tree-bytes
-                        (fn [b-res]
-                          (if-not (:ok? b-res)
-                            (finish-fail! (or (:error-kw b-res) :vcs-missing-base-blob)
-                                          (merge {:base-tree-cid btcid} (:detail b-res))
-                                          "apply")
-                            (let [blobs-map (:blobs b-res)
-                                  applied (vcs-patch/apply-patch
-                                           base-tree
-                                           #(get blobs-map %)
-                                           {:format :unified-diff
-                                            :diff diff-str
-                                            :expected-result-tree-cid (:expected-result-tree-cid parsed)})]
-                              (if-not (:ok? applied)
-                                (finish-fail! (or (:error applied) :vcs-patch-failed) (:detail applied) "apply")
-                                (let [enc (vcs-patch/encode-tree-blob (:tree applied))]
-                                  (if-not (:ok? enc)
-                                    (finish-fail! (or (:error enc) :vcs-invalid-tree-schema) (:detail enc) "apply")
-                                    (run-write-flow!
-                                     {:op :vcs/apply
-                                      :tree (:tree enc)
-                                      :tree-cid (:tree-cid enc)
-                                      :tree-blob (:blob enc)
-                                      :file-blobs (:blobs applied)
-                                      :base-tree-cid btcid
-                                      :files-count (count (get-in enc [:tree :entries]))
-                                      :total-bytes (reduce + 0 (map fressian/count-bytes (vals (:blobs applied))))})))))))))))))))
-
-          (finish-fail! :vcs-unknown-subcommand {:op op}))))))
 
 ;; =============================================================================
 ;; 9. Gate G-D3: Stage-C Backup & Startup Diagnostics Pure Helpers
@@ -1543,7 +1050,7 @@
         corrupt-fallback? (boolean (some #(= :local-state-corrupt-fallback (:reason %)) load-diags))
         st-with-diags (reduce (fn [acc d]
                                 (if-let [r (:reason d)]
-                                  (update-in acc [:diagnostics r] (fnil inc 0))
+                                  (update-in acc [:diagnostics r] schema/inc0)
                                   acc))
                               initial-state
                               all-diags)]
@@ -1622,22 +1129,431 @@
                                (:total-bytes step-res)))))))))))
       (catch #?(:clj Exception :cljs :default) e
         {:ok? false :error :vcs-invalid-source-dir
-         :detail {:message #?(:clj (.getMessage e) :cljs (or (.-message e) (str e)))}}))))
+         :detail {:message (schema/err-msg e)}}))))
 
-(defn make-serve-rpc-reply-fn
-  "Shared `serve` peer-RPC command reply dispatcher for JVM `shell/light_node.clj` and Node.js `node_main.cljs`."
-  [{:keys [state-atom conn-atom identity state-file opts handle-cmd-fn build-cmd-opts-fn
-           step-atom-pair! send-routed! p2p-peers-atom ingress-peers-atom save-state-async!]}]
-  (fn [cmd-map]
-    (let [skey (schema/kget identity :privkey-bytes :key-provider)
-          r (step-atom-pair!
-             state-atom
-             (fn [st]
-               (let [res (handle-cmd-fn st cmd-map skey (build-cmd-opts-fn st identity opts))]
-                 [(:state res) (assoc res :effects (vec (:effects res)))])))]
-      (when r
-        (when-let [envs (seq (hub-common/fx-envelopes r))]
-          (send-routed! envs (:send-fn @conn-atom) p2p-peers-atom ingress-peers-atom state-atom skey))
-        (when state-file
-          (try (save-state-async! state-file @state-atom)
-               (catch #?(:clj Exception :cljs :default) _ nil)))))))
+(defn sanitize-http-rpc-error
+  "Pure helper normalizing an untrusted HTTP/RPC error token to a bounded lowercase
+   keyword (`<= 64` chars, `[a-z0-9_/-]`, stripping any leading `:`). Returns `nil`
+   for oversized, malformed, or non-nameable values to prevent unbounded keyword
+   interning and downstream `(name ...)` throws (Axiom/Lumen/Prism L1/L2)."
+  [raw-err]
+  (cond
+    (keyword? raw-err)
+    (let [s (str/lower-case (name raw-err))]
+      (when (and (<= 1 (count s) 64)
+                 (re-matches #"^[a-z0-9][a-z0-9_/-]{0,63}$" s))
+        raw-err))
+
+    (string? raw-err)
+    (let [trimmed (str/trim raw-err)
+          stripped (if (str/starts-with? trimmed ":")
+                     (subs trimmed 1)
+                     trimmed)
+          s (str/lower-case stripped)]
+      (when (and (<= 1 (count s) 64)
+                 (re-matches #"^[a-z0-9][a-z0-9_/-]{0,63}$" s))
+        (keyword s)))
+
+    :else nil))
+
+(defn sanitize-http-rpc-detail
+  "Pure helper bounding untrusted HTTP/RPC `:detail` payloads to scalar strings
+   `<= 256` chars (Axiom/Lumen L2)."
+  [detail]
+  (cond
+    (string? detail)
+    (let [s (str/trim detail)]
+      (when (pos? (count s))
+        (if (> (count s) 256)
+          (subs s 0 256)
+          s)))
+
+    (keyword? detail)
+    (sanitize-http-rpc-detail (name detail))
+
+    (number? detail)
+    (str detail)
+
+    :else nil))
+
+(defn- extract-http-rpc-error
+  "Pure helper extracting structured `:rpc-error`, `:rpc-res`, and `:detail` from a
+   non-2xx `/relay/v1/send` response `body-map` so callers surface semantic refusals
+   (e.g. HTTP 400 `:unauthorized-pointer-path`) instead of opaque `:http-rpc-non-2xx`."
+  [body-map]
+  (when (map? body-map)
+    (let [res-hex (schema/kget body-map "rpc_res_hex" :rpc_res_hex)
+          decoded (when (schema/non-blank-str? res-hex)
+                    (platform/safe-try #(when-let [raw-bytes (fressian/hex->bytes res-hex)]
+                                          (rpc/decode-rpc-res-wire raw-bytes))))
+          valid-res (when (and (map? decoded) (:ok? (rpc/validate-rpc-res decoded)))
+                      decoded)
+          raw-err (or (:error valid-res) (schema/kget body-map "error" :error "rpc_error" :rpc_error))
+          norm-err (sanitize-http-rpc-error raw-err)
+          detail (sanitize-http-rpc-detail (schema/kget body-map "detail" :detail))]
+      (cond-> {}
+        (some? norm-err) (assoc :rpc-error norm-err)
+        (some? detail) (assoc :detail detail)
+        (some? valid-res) (assoc :rpc-res valid-res)))))
+
+(defn decode-http-rpc-response
+  "Pure cross-platform decoder for `POST /relay/v1/send` JSON responses carrying
+   binary Fressian `rpc_res_hex` or JSON `:rpc-res` fields. Fails closed on
+   transport errors, non-2xx HTTP status, corrupt hex/Fressian, or invalid `:rpc-res`,
+   preserving structured `:rpc-error`/`:detail`/`:rpc-res` on non-2xx responses."
+  [{:keys [status body-map error]}]
+  (cond
+    error
+    {:ok? false :error :http-rpc-transport-error :detail error}
+
+    (and (number? status) (not (<= 200 status 299)))
+    (let [{:keys [rpc-error rpc-res detail]} (extract-http-rpc-error body-map)]
+      (cond-> {:ok? false :error :http-rpc-non-2xx :status status}
+        (some? rpc-error) (assoc :rpc-error rpc-error)
+        (some? detail) (assoc :detail detail)
+        (some? rpc-res) (assoc :rpc-res rpc-res)))
+
+    (not (map? body-map))
+    {:ok? false :error :invalid-http-rpc-json}
+
+    :else
+    (let [res-hex (schema/kget body-map "rpc_res_hex" :rpc_res_hex)
+          decoded (when (schema/non-blank-str? res-hex)
+                    (platform/safe-try #(when-let [raw-bytes (fressian/hex->bytes res-hex)]
+                                          (rpc/decode-rpc-res-wire raw-bytes))))]
+      (cond
+        (and (map? decoded) (:ok? (rpc/validate-rpc-res decoded)))
+        {:ok? true :rpc-res decoded}
+
+        (some? res-hex)
+        {:ok? false :error :invalid-http-rpc-fressian}
+
+        :else
+        (let [norm (rpc/json-map->rpc-res body-map)]
+          (if (:ok? norm)
+            {:ok? true :rpc-res (:res norm)}
+            {:ok? false :error :invalid-http-rpc-res}))))))
+
+(defn split-bytes-into-rpc-chunks
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Purely slices `raw-bytes` into stateless
+   content-addressed chunks each `<= rpc/max-blob-chunk-bytes` (192 KiB / 196,608 B).
+   Returns a vector of `{:index i :cid <64-hex-sha256> :bytes <slice> :size-bytes n}`."
+  ([raw-bytes]
+   (split-bytes-into-rpc-chunks raw-bytes rpc/max-blob-chunk-bytes))
+  ([raw-bytes max-chunk-bytes]
+   (let [total (fressian/count-bytes raw-bytes)
+         step (long (min rpc/max-blob-chunk-bytes (max 1 (schema/long0 max-chunk-bytes rpc/max-blob-chunk-bytes))))]
+     (if (zero? total)
+       []
+       (loop [off 0 idx 0 acc []]
+         (if (< off total)
+           (let [end (min total (+ off step))
+                 chunk (fressian/slice-bytes raw-bytes off end)
+                 cid (crypto/sha256-hex chunk)]
+             (recur end (inc idx) (conj acc {:index idx
+                                             :cid cid
+                                             :bytes chunk
+                                             :size-bytes (fressian/count-bytes chunk)})))
+           acc))))))
+
+(defn conn-event->shell-lifecycle-event
+  "Maps a shell connection transition event onto a canonical `runtime-adapter`
+   lifecycle event (or `nil` if non-lifecycle). Never backfills `:generation`."
+  [_ ev]
+  (let [wg #(if (contains? ev :generation) (assoc % :generation (:generation ev)) %)]
+    (case (schema/kget ev :type :op)
+      (:dial-start :dial-started :connect-start :connect) {:op :dial-start}
+      (:reconnect :reconnect-start) {:op :reconnect}
+      (:dial-open :dial-ok :connected :open :dc-open) (wg {:op :dial-open})
+      (:dial-fail :connect-failed :dial-failed) (wg {:op :dial-fail :error (or (:error ev) :dial-failed)})
+      (:close :closed :on-close :shutdown :disconnect :dc-close) (wg {:op :close :reason (schema/kget ev :reason :error)})
+      :persist-start {:op :persist-start :req-id (:req-id ev)}
+      :persist-ack (wg {:op :persist-ack :req-id (:req-id ev)})
+      (:persist-fail :persist-failed) (wg {:op :persist-fail :req-id (:req-id ev) :error (or (:error ev) :persist-failed)})
+      nil)))
+
+(defn merge-state-delta
+  "Pure 3-way state-delta merge applying `base -> target` changes onto `live-st`
+   without clobbering concurrent updates to unrelated keys or `:diagnostics`."
+  [live-st base target]
+  (if (and (map? live-st) (map? target))
+    (let [b (if (map? base) base {})]
+      (reduce #(if (contains? target %2) %1 (dissoc %1 %2))
+              (reduce-kv
+               (fn [acc k v]
+                 (let [bv (get b k)]
+                   (cond
+                     (= v bv) acc
+                     (and (= k :diagnostics) (map? v))
+                     (assoc acc :diagnostics
+                            (reduce-kv (fn [d dk dv]
+                                         (let [bdv (get bv dk)]
+                                           (cond
+                                             (= dv bdv) d
+                                             (and (number? dv) (number? (or bdv 0)))
+                                             (assoc d dk (+ (schema/long0 (get d dk)) (- (long dv) (schema/long0 bdv))))
+                                             :else (assoc d dk dv))))
+                                       (or (:diagnostics acc) {}) v))
+                     :else (assoc acc k v))))
+               live-st target)
+              (keys b)))
+    (or target live-st)))
+
+(defn parse-cmd-file-chunk
+  "Pure cross-platform parser for newly read `--cmd-file` bytes."
+  [safe-off read-n last-nl slice-utf8 utf8-byte-len]
+  (let [nl-n (if (neg? last-nl) 0 (inc last-nl))
+        nl-lines (when (pos? nl-n) (mapcat cli/split-jsonl-commands (str/split-lines (slice-utf8 0 nl-n))))
+        tr-text (when (> read-n nl-n) (slice-utf8 nl-n read-n))
+        tr-cmds (when (seq tr-text) (cli/split-jsonl-commands tr-text))
+        tr-n (if-let [lc (last tr-cmds)]
+               (if-let [idx (str/last-index-of tr-text lc)]
+                 (utf8-byte-len (subs tr-text 0 (+ idx (count lc))))
+                 0)
+               0)
+        tot (+ nl-n tr-n)]
+    (if (zero? tot)
+      {:lines [] :next-offset safe-off}
+      {:lines (into [] (comp (map str/trim) (remove str/blank?)) (concat nl-lines (when (pos? tr-n) tr-cmds)))
+       :next-offset (+ safe-off tot)})))
+
+(declare compute-ctl-wait-server-timeout-ms)
+
+(defn parse-ctl-wait-request
+  "Parses `/ctl` `wait`/`wait-event` command filters and timeout into a normalized map."
+  [cmd-map]
+  (let [gl #(when-let [v (apply schema/kget cmd-map %)] (long v))
+        min-seq (gl ["min_seq" "min-seq" :min-seq])
+        cursor (gl ["cursor" :cursor])
+        sub-filter (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id :subnet)
+        sid-filter (schema/kget cmd-map "session_id" "session-id" :session-id)
+        min-bseq (gl ["min_broadcast_seq" "min-broadcast-seq" :min-broadcast-seq])
+        after-ts (gl ["after_ts" "after-ts" :after-ts])
+        until-ev (when-let [ue (schema/kget cmd-map "until_event" "until-event" :until-event)]
+                   (when (schema/non-blank-str? ue) (str/trim ue)))]
+    {:peek? (boolean (or (true? (get cmd-map "peek")) (true? (:peek cmd-map)) (= (get cmd-map "peek") "true")))
+     :timeout-ms (compute-ctl-wait-server-timeout-ms cmd-map)
+     :cursor cursor
+     :has-filter? (boolean (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev))
+     :filter-opts {:enforce-waitable-type? false :cursor cursor :session-id sid-filter :subnet-id sub-filter
+                   :min-seq min-seq :min-broadcast-seq min-bseq :after-ts after-ts :until-event until-ev
+                   :allow-eid-fallback-for-min-seq? (nil? cursor)}}))
+
+(defn storage-rpc-payment-or-enforce-error?
+  "Returns true when a Storage-RPC failure map represents HTTP 402/429, a decoded
+   Storage-RPC `:rpc-res` 4xx refusal (400/402/403/409/413/422/429), a cancelled/failed
+   async signer (`:storage-rpc-async-sign-failed`), or a canonical payment / Spend-DAC /
+   rate-limit / enforcement / storage-pointer semantic refusal (e.g.
+   `:unauthorized-pointer-path`, `:pointer-seq-stale`, `:rate-limited`) that callers must
+   fail closed on rather than masking behind a legacy HTTP 402 upload fallback."
+  [rpc-res]
+  (let [status (:status rpc-res)
+        err (:error rpc-res)
+        rpc-err (:rpc-error rpc-res)
+        has-decoded-rpc-res? (map? (:rpc-res rpc-res))
+        storage-semantic-errors #{:payment-required
+                                  :storage-rpc-enforcement-required
+                                  :spend-dac-denied
+                                  :voucher-required
+                                  :voucher-missing
+                                  :voucher-expired
+                                  :voucher-exhausted
+                                  :voucher-replay
+                                  :voucher-invalid
+                                  :unauthorized-pointer-path
+                                  :unauthorized-namespace
+                                  :pointer-seq-stale
+                                  :pointer-authority-mismatch
+                                  :invalid-pointer-signature
+                                  :invalid-pointer-put
+                                  :pointer-put-rejected
+                                  :invalid-cid
+                                  :cid-mismatch
+                                  :blob-too-large
+                                  :payload-too-large
+                                  :rate-limited
+                                  :forbidden}
+        direct-refusal-errors (into storage-semantic-errors
+                                    [:insufficient-burn :storage-rpc-async-sign-failed])]
+    (and (map? rpc-res)
+         (false? (:ok? rpc-res))
+         (or (contains? #{402 429} status)
+             (and has-decoded-rpc-res?
+                  (contains? #{400 402 403 409 413 422 429} status))
+             (contains? direct-refusal-errors err)
+             (contains? storage-semantic-errors rpc-err)))))
+
+(defn pointer-not-found-rpc-res?
+  "Returns true when a Storage RPC `:pointer-get` response indicates a clean missing pointer."
+  [rpc-res]
+  (let [e (:error rpc-res)
+        re (:rpc-error rpc-res)]
+    (or (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} e)
+        (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} re))))
+
+(defn pointer-seq-rpc-semantic-rejection?
+  "Returns true when a Storage RPC `:pointer-get` response is an auth/payment/policy rejection."
+  [rpc-res]
+  (let [e (:error rpc-res)
+        re (:rpc-error rpc-res)
+        st (:status rpc-res)]
+    (or (storage-rpc-payment-or-enforce-error? rpc-res)
+        (contains? #{401 402 403} st)
+        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} e)
+        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} re))))
+
+(defn classify-pointer-get-rpc-res
+  "Pure classifier for Storage RPC `:pointer-get` responses shared by Node & JVM light nodes."
+  [rpc-res eff-sub clean-path]
+  (cond
+    (:ok? rpc-res)
+    (let [v (hub-storage/extract-verified-remote-pointer-seq
+             (or (get-in rpc-res [:data :pointer]) (:data rpc-res)) eff-sub clean-path)]
+      (if (:ok? v)
+        (assoc v :transport (:transport rpc-res))
+        {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :error (:error v)
+         :detail {:reason "invalid-pointer-signature" :verify-error (:error v) :path clean-path}}))
+    (pointer-not-found-rpc-res? rpc-res)
+    {:ok? true :seq 0 :found? false :transport (:transport rpc-res)}
+    (pointer-seq-rpc-semantic-rejection? rpc-res)
+    (let [re (schema/kget rpc-res :rpc-error :error)]
+      (cond-> {:ok? false :error-kw :vcs-pointer-seq-lookup-failed :error (or re :rpc-rejected)
+               :detail {:reason "rpc-rejected" :error re :path clean-path}}
+        (some? (:status rpc-res)) (assoc :status (:status rpc-res))))))
+
+(defn decide-p2p-peer-close
+  "Pure Rule 4/5 decision helper (`Wave 12A` / Axiom M1 + Lumen L-note):
+   Determines whether a delayed `:p2p-close-peer` effect (`{:peer :session-id :generation}`)
+   matches the currently active peer handle `entry` or is stale and must be ignored.
+   Returns `{:action (:close | :ignore-stale | :missing) :reason <kw-or-nil>}`."
+  [entry close-info]
+  (if-not (map? entry)
+    {:action :missing}
+    (let [entry-sid (:session-id entry)
+          close-sid (:session-id close-info)
+          entry-gen (schema/long0 (:generation entry))
+          raw-close-gen (:generation close-info)
+          close-gen (when (some? raw-close-gen) (long raw-close-gen))]
+      (cond
+        (and (schema/non-blank-str? entry-sid)
+             (schema/non-blank-str? close-sid)
+             (not= entry-sid close-sid))
+        {:action :ignore-stale :reason :session-id-mismatch}
+
+        (and (pos? entry-gen) (some? close-gen) (< close-gen entry-gen))
+        {:action :ignore-stale :reason :stale-generation}
+
+        :else
+        {:action :close}))))
+
+(defn- parse-optional-timeout-ms
+  [raw]
+  (cond
+    (and (number? raw) (platform/finite? raw)) (max 0 (long raw))
+    (schema/non-blank-str? raw) (when-let [n (platform/parse-long (str/trim raw))] (max 0 (long n)))
+    :else nil))
+
+(defn compute-ctl-wait-server-timeout-ms
+  "Pure server-side timeout calculator for `/ctl` `wait` / `wait-event` handlers
+   (BUG-CTL-WAIT-BLOCK-DEFAULT-TIMEOUT).
+   - Explicit `timeout_ms` / `timeout-ms` (numeric or numeric string) is always honored (clamped >= 0).
+   - When omitted, `--block` (true / \"true\") or non-blank `--until-event` defaults to 365 days
+     (matching `compute-ctl-timeout-ms`).
+   - Otherwise defaults to 30000ms."
+  [cmd-map]
+  (let [m (when (map? cmd-map) cmd-map)
+        raw-timeout (schema/kget m "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
+        explicit-ms (parse-optional-timeout-ms raw-timeout)]
+    (if (some? explicit-ms)
+      explicit-ms
+      (let [raw-block (schema/kget m "block" :block)
+            block-flag? (or (true? raw-block)
+                            (= "true" raw-block))
+            raw-until (schema/kget m "until_event" "until-event" :until_event :until-event)
+            until-flag? (if (string? raw-until)
+                          (not (str/blank? raw-until))
+                          (boolean raw-until))]
+        (if (or block-flag? until-flag?)
+          (* 365 24 3600 1000)
+          30000)))))
+
+(defn compute-ctl-timeout-ms
+  "Pure timeout calculator for `run-ctl!` requests."
+  [subverb cmd-map]
+  (let [cmd-v (schema/kget cmd-map "cmd" :cmd)
+        wait-set #{"wait" "wait-event"}
+        eff-verb (if (contains? wait-set cmd-v) cmd-v subverb)
+        raw-timeout (schema/kget cmd-map "timeout_ms" "timeout-ms" :timeout_ms :timeout-ms)
+        wait? (or (contains? wait-set subverb) (contains? wait-set eff-verb))
+        explicit-ms (when-not wait? (parse-optional-timeout-ms raw-timeout))
+        with-exp (fn [base] (if explicit-ms (max base (+ 1000 explicit-ms)) base))]
+    (cond
+      wait? (if (schema/kget cmd-map "block" :block "until_event" "until-event" :until-event)
+              (* 365 24 3600 1000)
+              (+ 5000 (max 0 (schema/long0 raw-timeout 30000))))
+      (contains? #{"put" "artifact-put" "get" "artifact-get" "artifact-put-chunked" "artifact-get-chunked"} eff-verb)
+      (with-exp (cli/compute-ctl-request-timeout-ms eff-verb cmd-map))
+      (contains? #{"export-state" "import-state"} subverb) (with-exp 30000)
+      :else (if explicit-ms (+ 1000 explicit-ms) 10000))))
+
+(defn should-probe-peer-env2-cap?
+  "Wave 34A (Lumen L1): Pure cooldown guard (`0` new atoms) returning `true` iff `peer-id`
+   is non-blank, not yet recorded in `[:env2-state :peer-caps]`, and outside the 60s
+   negative-probe cooldown window in `[:env2-state :peer-probe-ms]`."
+  [state peer-id now-ms]
+  (if-let [norm-key (when (schema/non-blank-str? peer-id) (str/replace (schema/lower-trim peer-id) #"/+$" ""))]
+    (and (nil? (get-in state [:env2-state :peer-caps norm-key]))
+         (let [last-ms (get-in state [:env2-state :peer-probe-ms norm-key])]
+           (or (not (number? last-ms))
+               (>= (- (long now-ms) (long last-ms)) 60000))))
+    false))
+
+(defn ordered-validator-candidates
+  "Builds a deterministic, failover-prioritized list of validator candidate nodes."
+  [bootstrap-descriptor home-set validator-cursor]
+  (let [nodes-map (:nodes bootstrap-descriptor {})
+        norm-id (fn nid [x] (cond (keyword? x) x (string? x) (keyword x) (map? x) (nid (schema/kget x :node-id :id :node))))
+        home-in-desc (filterv #(contains? nodes-map %) (distinct (keep norm-id home-set)))
+        ordered-keys (into home-in-desc (remove (set home-in-desc) (sort-by name (keys nodes-map))))
+        cands (mapv #(assoc (get nodes-map %) :node-id %) ordered-keys)]
+    (if (empty? cands)
+      []
+      (let [rot (mod (long (max 0 (or validator-cursor 0))) (count cands))]
+        (into (subvec cands rot) (subvec cands 0 rot))))))
+
+(defn build-base-storage-telemetry
+  "Shared builder for canonical `:storage`, `:latency`, `:os`, and `:binary-sha256` runtime-ctx fields."
+  [tm {:keys [cache-summary disk-idx-bytes host-free-bytes os-fd binary-sha256 extra-storage]}]
+  (let [cs (or cache-summary (cache/cache-storage-summary (:cache-index tm)))
+        storage (cond-> (merge cs
+                               {:state-bytes (schema/long0 (:state-bytes tm))
+                                :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
+                                :cache-budget-bytes (schema/long0 (:cache-budget-bytes tm) cache/default-max-cache-bytes)
+                                :events-log-bytes (schema/long0 (:events-log-bytes tm))
+                                :events-log-max-bytes (schema/long0 (:events-log-max-bytes tm) cli/default-max-events-log-bytes)}
+                               extra-storage)
+                  (number? host-free-bytes) (assoc :host-free-disk-bytes (long host-free-bytes)))
+        act-thr (get-in tm [:os-threshold-state :active])]
+    (cond-> {:storage storage
+             :latency {:state-save-ms (vec (:state-save-ms tm)) :ctl-ms (vec (:ctl-ms tm)) :event-loop-lag-ms (vec (:event-loop-lag-ms tm))}}
+      os-fd (assoc :os (cond-> os-fd (map? act-thr) (assoc :thresholds act-thr)))
+      binary-sha256 (assoc :binary-sha256 binary-sha256))))
+
+(defn finalize-devops-plan-result
+  "Redacts and normalizes a raw platform subprocess result map against `plan`."
+  [plan res]
+  (let [op (:op plan)]
+    (cond
+      (:ok? res) {:ok? true :op op :idempotency-key (:idempotency-key plan) :output (peer-rpc/redact-string-secrets (str (:output res)))}
+      (schema/kget res :timeout? :timed-out?) {:ok? false :op op :error :devops-admin-exec-timeout}
+      :else (cond-> {:ok? false :op op :error (or (:error res) :devops-admin-exec-failed)
+                     :detail (peer-rpc/sanitize-error-detail (peer-rpc/redact-string-secrets (str (schema/kget res :detail :output))))}
+              (some? (:exit-code res)) (assoc :exit-code (:exit-code res))))))
+
+(defn dial-single-node-outcome
+  "Normalizes the dial settlement value into the canonical `{:ok? ...}` result map."
+  [res client-node channel-id send-fn close-node!]
+  (if (or (= res :bad-fingerprint) (= res :timeout) (= res :connect-failed) (not res))
+    (do (rt-try-nil #(close-node! client-node))
+        {:ok? false :error (if (= res :bad-fingerprint) "bad-fingerprint" "listener-disabled")})
+    {:ok? true :node client-node :channel-id channel-id :send-fn send-fn}))

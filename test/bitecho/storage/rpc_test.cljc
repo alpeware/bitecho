@@ -12,6 +12,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as shared]
             [bitecho.status.core :as status-core]
@@ -94,7 +95,7 @@
   (prop/for-all [sz (gen/elements [1 128 4096 196608 196609 400000])
                  fill (gen/choose 0 255)]
                 (let [orig (make-patterned-bytes sz fill)
-                      chunks (shared/split-bytes-into-rpc-chunks orig)
+                      chunks (conn-core/split-bytes-into-rpc-chunks orig)
                       reassembled (concat-byte-arrays (mapv :bytes chunks))]
                   (and (pos? (count chunks))
                        (every? #(and (<= (:size-bytes %) rpc/max-blob-chunk-bytes)
@@ -120,7 +121,7 @@
                                 (rpc/make-rpc-res "req-rt" true {:cid cid :bytes raw :total-bytes (bytes-len raw)} nil)
                                 (rpc/make-rpc-res "req-rt" false {} :blob-not-found))
                       hex-str (basalt/bytes->hex (rpc/encode-rpc-res-v2-bytes rpc-res))
-                      decoded (shared/decode-http-rpc-response {:status 200 :body-map {"ok" ok? "rpc_res_hex" hex-str}})]
+                      decoded (conn-core/decode-http-rpc-response {:status 200 :body-map {"ok" ok? "rpc_res_hex" hex-str}})]
                   (and (:ok? decoded)
                        (= (:ok? rpc-res) (get-in decoded [:rpc-res :ok?]))
                        (= (:req-id rpc-res) (get-in decoded [:rpc-res :req-id]))
@@ -380,22 +381,22 @@
                                      {:pattern "head/<pubkey>/*" :principal {:type :self-path-owner}}
                                      {:pattern "foo*" :principal {:type :allowlist :signers #{"bad"}}}]}
           opts {:signers-by-path {"circles/inc/signers" {:signers #{"inc-1" "inc-2"} :threshold 2}}}]
-      (is (and (= :rpc-unverified-sender (:error r-unv-put) (:error r-unv-ptr))
-               (= :fx/diagnose (get-in r-unv-put [:diagnose :fx/type]) (get-in r-unv-ptr [:diagnose :fx/type]))))
-      (is (and (true? (:ok? r-ok)) (= ["v-pk" "echp1v" :wire 1700000000000]
-                                      (mapv #(get-in @captured [:auth %]) [:sender :principal-id :transport :now-ms]))))
-      (is (and (= 1 (get-in r-1arity [:data :epoch]))
-               (true? (rpc/pointer-sender-authorized? {:pointer/authority (str/upper-case auth-pk) :pointer/proof {:proof/type :self}} auth-pk {}))
-               (every? false? (map #(rpc/pointer-sender-authorized? {:pointer/authority auth-pk :pointer/proof {:proof/type :self}} % {}) [other-pk "aabbcc" nil "   "]))
-               (true? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
-               (true? (rpc/pointer-sender-authorized? ms-ptr (str/upper-case vector-pk) {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
-               (false? (rpc/pointer-sender-authorized? ms-ptr attacker-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
-               (false? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {}))
-               (= #{"pk-a" "pk-b" "pk-c"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "config/devnet/active.edn"} opts))
-               (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} opts))
-               (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} {:signers-by-path {"circles/inc/signers" #{"inc-1" "inc-2"}}}))
-               (= #{owner-pk} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path (str "head/" owner-pk "/latest")} opts))))
-      (is (empty? (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "foobar"} opts)))))
+      (is (and (and (= :rpc-unverified-sender (:error r-unv-put) (:error r-unv-ptr))
+                    (= :fx/diagnose (get-in r-unv-put [:diagnose :fx/type]) (get-in r-unv-ptr [:diagnose :fx/type])))
+               (and (true? (:ok? r-ok)) (= ["v-pk" "echp1v" :wire 1700000000000]
+                                           (mapv #(get-in @captured [:auth %]) [:sender :principal-id :transport :now-ms])))
+               (and (= 1 (get-in r-1arity [:data :epoch]))
+                    (true? (rpc/pointer-sender-authorized? {:pointer/authority (str/upper-case auth-pk) :pointer/proof {:proof/type :self}} auth-pk {}))
+                    (every? false? (map #(rpc/pointer-sender-authorized? {:pointer/authority auth-pk :pointer/proof {:proof/type :self}} % {}) [other-pk "aabbcc" nil "   "]))
+                    (true? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
+                    (true? (rpc/pointer-sender-authorized? ms-ptr (str/upper-case vector-pk) {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
+                    (false? (rpc/pointer-sender-authorized? ms-ptr attacker-pk {:quorum-signers #{nexus-pk vector-pk axiom-pk}}))
+                    (false? (rpc/pointer-sender-authorized? ms-ptr nexus-pk {}))
+                    (= #{"pk-a" "pk-b" "pk-c"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "config/devnet/active.edn"} opts))
+                    (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} opts))
+                    (= #{"inc-1" "inc-2"} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "dns/NS/inc.ingress"} {:signers-by-path {"circles/inc/signers" #{"inc-1" "inc-2"}}}))
+                    (= #{owner-pk} (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path (str "head/" owner-pk "/latest")} opts)))
+               (empty? (rpc/extract-quorum-signers-for-pointer acl-pol {:pointer/path "foobar"} opts))))))
 
   (testing "Shadow metering secret redaction, enforce check-vs-commit, remaining-voucher-balance, CLI flags & sorted-map safety"
     (let [sh-pol {:metering-mode :shadow :write-ech-per-kib 3 :max-dedupe-entries 100}
@@ -418,32 +419,32 @@
                    {:metering-mode :shadow})
           kw-stz (status-core/merge-full-node-statusz-contract {:node_id "ns3" :role "validator"} {:storage-rpc-metering summary})
           str-stz (status-core/merge-full-node-statusz-contract {"node_id" "ns3" "role" "validator"} {:storage-rpc-metering summary})]
-      (is (and (true? (:ok? r-sh1)) (= 0 (:charged-ech r-sh1)) (= 6 (:would-charge-ech r-sh1))
-               (= :storage-rpc-meter-shadow (get-in r-sh1 [:diagnose :reason]))
-               (every? nil? [(get-in r-sh1 [:diagnose :voucher]) (get-in r-sh1 [:diagnose :signature]) (get-in r-sh1 [:diagnose :dac-id])])))
-      (is (and (true? (:idempotent-hit? r-sh2)) (= 0 (:would-charge-ech r-sh2)) (= 1 (get-in sh2 [:diagnostics :idempotent-hits]))))
-      (is (= [10 0 0 0 0 0] [(rpc/remaining-voucher-balance {:cap 15 :spent 5}) (rpc/remaining-voucher-balance {:cap 10 :spent 15})
-                             (rpc/remaining-voucher-balance {:cap "100" :spent 0}) (rpc/remaining-voucher-balance {:cap 100 :spent "5"})
-                             (rpc/remaining-voucher-balance {:cap 100 :spent 5} "2") (rpc/remaining-voucher-balance nil)]))
-      (is (and (true? (:ok? r-chk)) (empty? (:seen-keys st-chk)) (true? (:ok? r-com)) (= 10 (:charged-ech r-com))
-               (true? (:idempotent-hit? r-ret)) (= 0 (:charged-ech r-ret))
-               (false? (:ok? r-ins)) (= :storage-voucher-insufficient (:error r-ins))))
-      (is (and (and (= "shadow" (:mode s-sm) (get w-sm "mode")) (false? (:enforce_enabled s-sm)) (= 0 (:total_requests s-sm) (get w-sm "total_requests")))
-               (= ["shadow" 7 42] [(get-in kw-stz [:storage_rpc_metering "mode"]) (get-in kw-stz [:storage_rpc_metering "would_charge_count"]) (get-in kw-stz [:storage_rpc_metering "total_ech_metered"])])
-               (= ["shadow" 7 42] [(get-in str-stz ["storage_rpc_metering" "mode"]) (get-in str-stz ["storage_rpc_metering" "would_charge_count"]) (get-in str-stz ["storage_rpc_metering" "total_ech_metered"])])))
+      (is (and (and (true? (:ok? r-sh1)) (= 0 (:charged-ech r-sh1)) (= 6 (:would-charge-ech r-sh1))
+                    (= :storage-rpc-meter-shadow (get-in r-sh1 [:diagnose :reason]))
+                    (every? nil? [(get-in r-sh1 [:diagnose :voucher]) (get-in r-sh1 [:diagnose :signature]) (get-in r-sh1 [:diagnose :dac-id])]))
+               (and (true? (:idempotent-hit? r-sh2)) (= 0 (:would-charge-ech r-sh2)) (= 1 (get-in sh2 [:diagnostics :idempotent-hits])))
+               (= [10 0 0 0 0 0] [(rpc/remaining-voucher-balance {:cap 15 :spent 5}) (rpc/remaining-voucher-balance {:cap 10 :spent 15})
+                                  (rpc/remaining-voucher-balance {:cap "100" :spent 0}) (rpc/remaining-voucher-balance {:cap 100 :spent "5"})
+                                  (rpc/remaining-voucher-balance {:cap 100 :spent 5} "2") (rpc/remaining-voucher-balance nil)])
+               (and (true? (:ok? r-chk)) (empty? (:seen-keys st-chk)) (true? (:ok? r-com)) (= 10 (:charged-ech r-com))
+                    (true? (:idempotent-hit? r-ret)) (= 0 (:charged-ech r-ret))
+                    (false? (:ok? r-ins)) (= :storage-voucher-insufficient (:error r-ins)))
+               (and (and (= "shadow" (:mode s-sm) (get w-sm "mode")) (false? (:enforce_enabled s-sm)) (= 0 (:total_requests s-sm) (get w-sm "total_requests")))
+                    (= ["shadow" 7 42] [(get-in kw-stz [:storage_rpc_metering "mode"]) (get-in kw-stz [:storage_rpc_metering "would_charge_count"]) (get-in kw-stz [:storage_rpc_metering "total_ech_metered"])])
+                    (= ["shadow" 7 42] [(get-in str-stz ["storage_rpc_metering" "mode"]) (get-in str-stz ["storage_rpc_metering" "would_charge_count"]) (get-in str-stz ["storage_rpc_metering" "total_ech_metered"])]))))
       ;; CLI flags + fail-closed invalid modes
-      (is (= {} (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn"])))
-      (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
-             (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn" "--storage-rpc-enforce"])
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "enforce"])
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode=enforce"])
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "shadow" "--storage-rpc-enforce"])
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode=shadow" "--storage-rpc-enforce"])))
-      (is (= {:storage-rpc-enforce? false :storage-rpc-metering-mode :shadow}
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "shadow"])
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-enforce" "--storage-rpc-metering-mode" "shadow"])
-             (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-enforce" "--storage-rpc-metering-mode=shadow"])))
-      (is (and (contains? rpc/storage-rpc-cli-flags "--storage-rpc-enforce") (contains? rpc/storage-rpc-cli-flags "--storage-rpc-metering-mode")))
+      (is (and (= {} (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn"]))
+               (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
+                  (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn" "--storage-rpc-enforce"])
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "enforce"])
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode=enforce"])
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "shadow" "--storage-rpc-enforce"])
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode=shadow" "--storage-rpc-enforce"]))
+               (= {:storage-rpc-enforce? false :storage-rpc-metering-mode :shadow}
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "shadow"])
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-enforce" "--storage-rpc-metering-mode" "shadow"])
+                  (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-enforce" "--storage-rpc-metering-mode=shadow"]))
+               (and (contains? rpc/storage-rpc-cli-flags "--storage-rpc-enforce") (contains? rpc/storage-rpc-cli-flags "--storage-rpc-metering-mode"))))
       (doseq [bad-cfg [{:storage-rpc-metering-mode :enforse} {:storage-rpc-metering-mode "enforse"}
                        {:storage-rpc-metering-mode :bogus} {:storage-metering-policy {:metering-mode "enforse"}}]]
         (is (= :invalid-storage-rpc-metering-mode
@@ -494,7 +495,7 @@
       ;; Relay endpoint nil/blank & decode-http-rpc-response fail-closed
       (is (and (nil? (shared/storage-rpc-relay-endpoint nil)) (nil? (shared/storage-rpc-relay-endpoint "   "))))
       (doseq [bad [{:error "ECONNREFUSED"} {:status 503 :body-map {}} {:status 200 :body-map {"rpc_res_hex" "zz-not-hex"}} {:status 200 :body-map {"unexpected" true}}]]
-        (is (false? (:ok? (shared/decode-http-rpc-response bad)))))
+        (is (false? (:ok? (conn-core/decode-http-rpc-response bad)))))
       ;; Media-type bad inputs & propagation across slices
       (doseq [bad [nil "" "   " 123 "text/html\r\nX: 1" "text/plain\nfoo" "text/plain\u0000bar" (apply str (repeat 129 "a"))]]
         (is (= "application/octet-stream" (rpc/normalize-blob-media-type bad))))
@@ -560,9 +561,9 @@
          sa-o {:blob {:blob/cid (crypto/sha256-hex over) :blob/bytes over :blob/media-type "application/octet-stream"}}
          (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true :single-chunk-only? true)
          {:send-wire-rpc! (fn [_ _ cb] (cb {:ok? true}))} #(reset! ob-o %))
-        (is (and (true? (:ok? @ob-w)) (= [:blob-put-chunk :pointer-put] @ops)))
-        (is (and (true? (:ok? @ob-f)) (= ["https://bitecho.org/relay/v1/send"] @eps) (= 1 (get-in @sa-f [:diagnostics :rpc-http-fallback]))))
-        (is (and (false? (:ok? @ob-o)) (= :chunk-length-exceeds-mtu (:error @ob-o)) (true? (:fallback-required? @ob-o)))))
+        (is (and (and (true? (:ok? @ob-w)) (= [:blob-put-chunk :pointer-put] @ops))
+                 (and (true? (:ok? @ob-f)) (= ["https://bitecho.org/relay/v1/send"] @eps) (= 1 (get-in @sa-f [:diagnostics :rpc-http-fallback])))
+                 (and (false? (:ok? @ob-o)) (= :chunk-length-exceeds-mtu (:error @ob-o)) (true? (:fallback-required? @ob-o))))))
       ;; Auto-voucher missing keys / epoch <= 0 fail closed
       (let [r-no-sk (rpc/ensure-self-signed-storage-voucher {:epoch 300000} {:op :blob-get-chunk :pubkey-hex (:pubkey-hex id) :privkey-bytes nil})
             r-no-ep (rpc/ensure-self-signed-storage-voucher {:epoch 0 :finalized-epoch 0} {:op :blob-get-chunk :pubkey-hex (:pubkey-hex id) :privkey-bytes (:privkey-bytes id)})]
@@ -583,27 +584,27 @@
                (true? (:allowed? (infra/public-web-http-read-allowed? (str "/artifact/v1/blob/" priv-cid) (assoc opts :allow-unauthenticated-blob-get? true))))
                (= :not-in-public-web-allowlist (:reason (infra/public-web-http-read-allowed? "/internal/admin" opts)))))
       ;; Enforcement gate
-      (is (and (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :shadow})))
-               (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :GET :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :shadow})))
-               (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? true})))))
-      (is (= [false 402 :storage-rpc-enforcement-required]
-             (mapv #(% (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? false}))
-                   [:admitted? :status :error])))
-      (is (= [false 402 :storage-rpc-enforcement-required]
-             (mapv #(% (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? false}))
-                   [:admitted? :status :error])))
+      (is (and (and (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :shadow})))
+                    (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :GET :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :shadow})))
+                    (true? (:admitted? (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? true}))))
+               (= [false 402 :storage-rpc-enforcement-required]
+                  (mapv #(% (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? true :peer-auth-verified? false}))
+                        [:admitted? :status :error]))
+               (= [false 402 :storage-rpc-enforcement-required]
+                  (mapv #(% (infra/evaluate-http-artifact-enforcement {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? false}))
+                        [:admitted? :status :error]))))
       (doseq [m [:GET :HEAD]]
-        (is (= [false 402 :blob-not-in-public-allowlist]
-               (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :enforce :replicated? true :peer-auth-verified? false :public-blob-cids #{pub-cid}}))
-                     [:admitted? :status :error])))
-        (is (= [true :public-web-pointer-target]
-               (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :enforce :public-web-pointer-target? true})) [:admitted? :kind])))
-        (is (= [false 402 :invalid-public-web-path]
-               (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path "/artifact/v1/blob/not-a-valid-cid" :metering-mode :enforce :public-web-pointer-target? true})) [:admitted? :status :error])))
-        (is (= [true :authenticated-keybox-target]
-               (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :enforce :authenticated-keybox-target? true})) [:admitted? :kind])))
-        (is (= [false 402 :invalid-public-web-path]
-               (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path "/artifact/v1/blob/not-a-valid-cid" :metering-mode :enforce :authenticated-keybox-target? true})) [:admitted? :status :error]))))
+        (is (and (= [false 402 :blob-not-in-public-allowlist]
+                    (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :enforce :replicated? true :peer-auth-verified? false :public-blob-cids #{pub-cid}}))
+                          [:admitted? :status :error]))
+                 (= [true :public-web-pointer-target]
+                    (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :enforce :public-web-pointer-target? true})) [:admitted? :kind]))
+                 (= [false 402 :invalid-public-web-path]
+                    (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path "/artifact/v1/blob/not-a-valid-cid" :metering-mode :enforce :public-web-pointer-target? true})) [:admitted? :status :error]))
+                 (= [true :authenticated-keybox-target]
+                    (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :enforce :authenticated-keybox-target? true})) [:admitted? :kind]))
+                 (= [false 402 :invalid-public-web-path]
+                    (mapv #(% (infra/evaluate-http-artifact-enforcement {:method m :path "/artifact/v1/blob/not-a-valid-cid" :metering-mode :enforce :authenticated-keybox-target? true})) [:admitted? :status :error])))))
       (let [res (infra/hydrate-infra-subnet-instance
                  {:cluster {:nodes {:ns1 {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
                   :publish-policy {:hosted-subnets #{"chat/custom-room"}}}

@@ -4,27 +4,26 @@
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
    - Mounts into `bitecho.kernel` via `bitecho.fx/mount` (`step-sync-hub`, `mount-sync-hub`) matching
      the locked S6-1 r2 template (ingress guard + subtracted `diag-delta-effects` conservation)."
-  (:require
-   [bitecho.core.data :as data]
-   [bitecho.core.grant :as grant]
-   [bitecho.core.protocol.relay :as relay]
-   [bitecho.core.record :as record]
-   [bitecho.core.storage :as storage]
-   [bitecho.crypto :as crypto]
-   [bitecho.crypto.principal :as principal]
-   [bitecho.economy.burn :as burn]
-   [bitecho.economy.escrow :as escrow]
-   [bitecho.fressian :as fressian]
-   [bitecho.fx :as fx]
-   [bitecho.governance.core :as gov]
-   [bitecho.hub.common :as common]
-   [bitecho.hub.storage :as hub-storage]
-   [bitecho.schema :as schema]
-   [clojure.string :as str]))
+  (:require [bitecho.core.data :as data]
+            [bitecho.core.grant :as grant]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as record]
+            [bitecho.core.storage :as storage]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.economy.burn :as burn]
+            [bitecho.economy.escrow :as escrow]
+            [bitecho.fressian :as fressian]
+            [bitecho.fx :as fx]
+            [bitecho.governance.core :as gov]
+            [bitecho.hub.common :as common]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]
+            [clojure.string :as str]))
 
 (defn- sync-ceil [n]
-  #?(:clj (long (Math/ceil (double n)))
-     :cljs (long (js/Math.ceil (double n)))))
+  (long (platform/ceil (double n))))
 
 (defn- sync-read-index-bounty
   ([state prev-state subnet bounty-id entry]
@@ -692,7 +691,7 @@
   (cond
     (map? v) v
     (schema/non-blank-str? v)
-    (try (fressian/read-edn-bounded v) (catch #?(:clj Exception :cljs :default) _ nil))
+    (platform/safe-try #(fressian/read-edn-bounded v))
     :else nil))
 
 (defn exec-bip-submit

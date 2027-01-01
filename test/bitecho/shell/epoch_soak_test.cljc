@@ -198,9 +198,9 @@
                (not (streamlet/longest-notarized-parent? hardened-state late-hash 101))))
       ;; Repair heals mutant and emits counted Rule 5 diagnostic
       (let [healed (streamlet/repair-corrupt-block-depths mutant-state)]
-        (is (= 11 (get-in healed [:block-depths late-hash])))
-        (is (pos? (get-in healed [:diagnostics :corrupt-block-depth-repaired] 0)))
-        (is (streamlet/longest-notarized-parent? healed tip-hash 101))))))
+        (is (and (= 11 (get-in healed [:block-depths late-hash]))
+                 (pos? (get-in healed [:diagnostics :corrupt-block-depth-repaired] 0))
+                 (streamlet/longest-notarized-parent? healed tip-hash 101)))))))
 
 (defspec ^{:doc "S2.4: Seeded stateful command-sequence lifecycle generator interleaving skipped epochs, forks, finalization, pruning (>256 epochs), and late-fork arrivals maintains depth <= epoch and 0 unexpected repairs."}
   prop-stateful-streamlet-lifecycle-depth-invariant 50
@@ -402,10 +402,10 @@
                idx (edn/read-string (slurp idx-file))
                entry (first (filter #(= "INC-2026-11-22-fepoch1" (:incident-id %)) (:incidents idx)))]
            (is (:ok? val-res) (str "Postmortem validation failed: " (pr-str (:errors val-res))))
-           (is (= "INC-2026-11-22-fepoch1" (:incident-id pm)))
-           (is (true? (:generator-case-added? pm)))
-           (is (= "bitecho.d45-bip018-hardening-and-failover-test/prop-streamlet-block-depth-never-exceeds-epoch-and-self-heals"
-                  (:generator-case-var pm)))
+           (is (and (= "INC-2026-11-22-fepoch1" (:incident-id pm))
+                    (true? (:generator-case-added? pm))
+                    (= "bitecho.d45-bip018-hardening-and-failover-test/prop-streamlet-block-depth-never-exceeds-epoch-and-self-heals"
+                       (:generator-case-var pm))))
            (is (some? entry) "INC-2026-11-22-fepoch1 must be indexed in docs/postmortems/index.edn")
            (is (= "docs/postmortems/INC-2026-11-22-fepoch1.edn" (:edn-path entry)))
            (is (= "docs/postmortems/INC-2026-11-22-fepoch1.md" (:md-path entry))))))
@@ -764,6 +764,6 @@
           s3 (:state (streamlet/handle-streamlet-event s2 {:type :receive-propose :block b2 :ancestors [] :sender (:node-pubkey v1) :now-ms 1900}))
           ;; Next tick at t=2000 (elapsed 800 >= 750) MUST advance to epoch 2
           s4 (:state (streamlet/handle-streamlet-event s3 {:type :tick :now-ms 2000}))]
-      (is (= 1200 (:epoch-started-at-ms s2)))
-      (is (= 1200 (:epoch-started-at-ms s3)))
-      (is (= 2 (:epoch s4))))))
+      (is (and (= 1200 (:epoch-started-at-ms s2))
+               (= 1200 (:epoch-started-at-ms s3))
+               (= 2 (:epoch s4)))))))

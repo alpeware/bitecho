@@ -67,9 +67,9 @@
     (let [st (make-test-state)]
       (doseq [bad ["not-a-num" -5 ""]]
         (let [out (hub-dispatch/handle-command st {"cmd" "inbox" "since_seq" bad} nil)]
-          (is (false? (hub-common/fx-reply out "ok")))
-          (is (= "invalid-since-seq" (hub-common/fx-reply out "error")))
-          (is (= 1 (get-in out [:state :diagnostics :inbox-invalid-since-seq]))))))))
+          (is (and (false? (hub-common/fx-reply out "ok"))
+                   (= "invalid-since-seq" (hub-common/fx-reply out "error"))
+                   (= 1 (get-in out [:state :diagnostics :inbox-invalid-since-seq])))))))))
 
 (deftest faucet-spend-dac-surfacing-in-status-test
   (testing "BUG-FAUCET-SPEND-DAC-SURFACING-AND-FUNDING: exec-status surfaces claimed :faucet-spend-dacs alongside dac and account.balance"
@@ -116,20 +116,20 @@
           res (mcp/format-mcp-tool-result raw-status pr-str)
           sc (get res "structuredContent")
           txt (get-in res ["content" 0 "text"])]
-      (is (and (false? (get res "isError"))
-               (true? (get sc "ok"))
-               (= 277500 (get sc "finalized_epoch"))
-               (not (contains? sc "lan_ip"))
-               (not (contains? sc "mdns_hostname"))
-               (not (contains? sc "events_out"))
-               (not (contains? sc "state_dir"))
-               (not (contains? sc "default_p2p_candidates"))))
-      (is (= {"role" "single" "generation" 1 "reclaimed_stale_lock" false}
-             (get sc "instance_lock")))
-      (is (and (not (str/includes? txt "192.168.1.42"))
-               (not (str/includes? txt "/home/nexus"))
-               (not (str/includes? txt "serve.lock"))))
-      (is (not (str/includes? txt "12345"))))))
+      (is (and (and (false? (get res "isError"))
+                    (true? (get sc "ok"))
+                    (= 277500 (get sc "finalized_epoch"))
+                    (not (contains? sc "lan_ip"))
+                    (not (contains? sc "mdns_hostname"))
+                    (not (contains? sc "events_out"))
+                    (not (contains? sc "state_dir"))
+                    (not (contains? sc "default_p2p_candidates")))
+               (= {"role" "single" "generation" 1 "reclaimed_stale_lock" false}
+                  (get sc "instance_lock"))
+               (and (not (str/includes? txt "192.168.1.42"))
+                    (not (str/includes? txt "/home/nexus"))
+                    (not (str/includes? txt "serve.lock")))
+               (not (str/includes? txt "12345")))))))
 
 (deftest prop-mcp-escrow-lock-timeout-epoch-forwarding-test
   (testing "BUG-MCP-ESCROW-LOCK-TIMEOUT-EPOCH: bitecho_escrow(op=lock) schema advertises timeout_epoch and forwards timeout_epoch / expires_epoch / expiry_epoch"

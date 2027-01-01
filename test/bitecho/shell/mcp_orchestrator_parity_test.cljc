@@ -74,16 +74,16 @@
                                            (when (= v "directory-lookup")
                                              (swap! calls conj [:dir-enriched (some? (get m "descriptor"))]))
                                            m)}]
-        (is (= {"ok" true "verb" "faucet-claim"}
-               (call-mcp-sync state-atom id {"cmd" "faucet-claim"} io)))
-        (is (= {"ok" true "verb" "statusz"}
-               (call-mcp-sync state-atom id {"cmd" "statusz"} io)))
-        (is (= {"ok" true "verb" "rotate-principal"}
-               (call-mcp-sync state-atom id {"cmd" "rotate-principal"} io)))
-        (is (= {"ok" true "verb" "artifact-put-chunked"}
-               (call-mcp-sync state-atom id {"cmd" "artifact-put-chunked" "path" "p/a.bin"} io)))
-        (is (= {"ok" true "verb" "artifact-get-chunked"}
-               (call-mcp-sync state-atom id {"cmd" "artifact-get-chunked" "path" "p/a.bin"} io)))
+        (is (and (= {"ok" true "verb" "faucet-claim"}
+                    (call-mcp-sync state-atom id {"cmd" "faucet-claim"} io))
+                 (= {"ok" true "verb" "statusz"}
+                    (call-mcp-sync state-atom id {"cmd" "statusz"} io))
+                 (= {"ok" true "verb" "rotate-principal"}
+                    (call-mcp-sync state-atom id {"cmd" "rotate-principal"} io))
+                 (= {"ok" true "verb" "artifact-put-chunked"}
+                    (call-mcp-sync state-atom id {"cmd" "artifact-put-chunked" "path" "p/a.bin"} io))
+                 (= {"ok" true "verb" "artifact-get-chunked"}
+                    (call-mcp-sync state-atom id {"cmd" "artifact-get-chunked" "path" "p/a.bin"} io))))
         (let [st-resp (call-mcp-sync state-atom id {"cmd" "storage-put" "text" "hello"} io)
               art-resp (call-mcp-sync state-atom id {"cmd" "artifact-put" "path" "docs/a.txt" "text" "hi"} io)
               _dir-resp (call-mcp-sync state-atom id {"cmd" "directory-lookup" "nickname" "lumen" "domain" "bitecho.org"} io)]
@@ -232,9 +232,9 @@
              (is (pos? port))
              (let [hz (http-req client "GET" (str base "/healthz") nil nil)
                    hz-map (json/read-str (.body hz))]
-               (is (= 200 (.statusCode hz)))
-               (is (= "mcp-http" (get hz-map "mode")))
-               (is (= port (get hz-map "port"))))
+               (is (and (= 200 (.statusCode hz))
+                        (= "mcp-http" (get hz-map "mode"))
+                        (= port (get hz-map "port")))))
              (let [pref (http-req client "OPTIONS" (str base "/mcp") nil {"Origin" "http://127.0.0.1:5173"})]
                (is (= 204 (.statusCode pref))))
              (let [evil (http-req client "POST" (str base "/mcp") "{}" {"Origin" "https://evil.example"})]
@@ -260,9 +260,9 @@
                                 {"Content-Type" "application/json"})
                    tc-map (json/read-str (.body tc))
                    text-json (get-in tc-map ["result" "content" 0 "text"])]
-               (is (= 200 (.statusCode tc)))
-               (is (= false (get-in tc-map ["result" "isError"])))
-               (is (true? (get (json/read-str text-json) "ok"))))
+               (is (and (= 200 (.statusCode tc))
+                        (= false (get-in tc-map ["result" "isError"]))
+                        (true? (get (json/read-str text-json) "ok")))))
              (testing "Axiom seq 2345 L2: Content-Length Long/MAX_VALUE returns HTTP 413 and >Long fails closed (400/413, never 500)"
                (let [resp-max (raw-http-post
                                port
@@ -276,11 +276,11 @@
                                      "Host: 127.0.0.1:" port "\r\n"
                                      "Content-Length: 999999999999999999999999999\r\n"
                                      "Connection: close\r\n\r\n"))]
-                 (is (str/includes? resp-max "413"))
-                 (is (str/includes? resp-max "mcp-http-body-too-large"))
-                 (is (or (str/includes? resp-over "400")
-                         (str/includes? resp-over "413")))
-                 (is (not (str/includes? resp-over "500")))))
+                 (is (and (str/includes? resp-max "413")
+                          (str/includes? resp-max "mcp-http-body-too-large")
+                          (or (str/includes? resp-over "400")
+                              (str/includes? resp-over "413"))
+                          (not (str/includes? resp-over "500"))))))
              (testing "Axiom seq 2345 L1: single-thread executor serializes concurrent HTTP tools/call requests"
                (let [in-flight (atom 0)
                      max-in-flight (atom 0)
@@ -339,22 +339,22 @@
 
 (deftest test-parse-mcp-content-length
   (testing "parse-mcp-content-length handles missing/invalid/valid and clamps >Long/unsafe integers cleanly to 413"
-    (is (and (= 0 (mcp/parse-mcp-content-length nil))
-             (= 0 (mcp/parse-mcp-content-length ""))
-             (= 0 (mcp/parse-mcp-content-length "abc"))
-             (= 0 (mcp/parse-mcp-content-length "-10"))
-             (= 256 (mcp/parse-mcp-content-length " 256 "))))
-    (is (= mcp/max-mcp-http-body-bytes
-           (mcp/parse-mcp-content-length (str mcp/max-mcp-http-body-bytes))))
-    (is (> (mcp/parse-mcp-content-length "999999999999999999999999999")
-           mcp/max-mcp-http-body-bytes))
+    (is (and (and (= 0 (mcp/parse-mcp-content-length nil))
+                  (= 0 (mcp/parse-mcp-content-length ""))
+                  (= 0 (mcp/parse-mcp-content-length "abc"))
+                  (= 0 (mcp/parse-mcp-content-length "-10"))
+                  (= 256 (mcp/parse-mcp-content-length " 256 ")))
+             (= mcp/max-mcp-http-body-bytes
+                (mcp/parse-mcp-content-length (str mcp/max-mcp-http-body-bytes)))
+             (> (mcp/parse-mcp-content-length "999999999999999999999999999")
+                mcp/max-mcp-http-body-bytes)))
     (let [pre (mcp/validate-mcp-http-request
                {:method "POST"
                 :path "/mcp"
                 :body-bytes (mcp/parse-mcp-content-length "999999999999999999999999999")})]
-      (is (false? (:ok? pre)))
-      (is (= 413 (:status pre)))
-      (is (= :mcp-http-body-too-large (:error pre))))))
+      (is (and (false? (:ok? pre))
+               (= 413 (:status pre))
+               (= :mcp-http-body-too-large (:error pre)))))))
 
 ;; Static source-slurp audit retired in Wave 9B.
 
@@ -385,9 +385,9 @@
                                                                   "arguments" #js {"action" "status"}}})))
                     (.then (fn [resp-js]
                              (let [resp (js->clj resp-js :keywordize-keys false)]
-                               (is (= 42 (get resp "id")))
-                               (is (= false (get-in resp ["result" "isError"])))
-                               (is (= "status" (get-in resp ["result" "structuredContent" "verb"]))))
+                               (is (and (= 42 (get resp "id"))
+                                        (= false (get-in resp ["result" "isError"]))
+                                        (= "status" (get-in resp ["result" "structuredContent" "verb"])))))
                              (.requestJson adapter "{bad")))
                     (.then (fn [bad-json-str]
                              (let [bad-map (js->clj (.parse js/JSON bad-json-str) :keywordize-keys false)]

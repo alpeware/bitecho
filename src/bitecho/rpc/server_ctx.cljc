@@ -27,6 +27,7 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.transport.rpc :as transport-rpc]
+            #?(:cljs [bitecho.util.platform :as platform])
             [clojure.string :as str]
             [datalog.query :as dq]))
 
@@ -274,7 +275,7 @@
 (defn- default-slice-bytes
   [bs start end]
   #?(:clj (java.util.Arrays/copyOfRange ^bytes bs (int start) (int end))
-     :cljs (if (< start end) (.subarray bs start end) (js/Uint8Array. 0))))
+     :cljs (if (< start end) (.subarray bs start end) (platform/make-bytes 0))))
 
 (defn- resolve-channel-pre-spent
   [subnet-st dac-id]

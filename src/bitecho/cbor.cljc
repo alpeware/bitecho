@@ -10,15 +10,15 @@
      6: tagged data item
      7: simple values (true, false, nil)
    Provides `encode`, `decode`, `decode-first`, and `decode-sequence`."
-  (:require [bitecho.fressian :as fressian]))
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]))
 
 (defn- u64 [b1 b2 b3 b4 b5 b6 b7 b8]
   (+ (* (fressian/u32 b1 b2 b3 b4) 4294967296)
      (fressian/u32 b5 b6 b7 b8)))
 
 (defn- utf8-str [seq-of-ints]
-  #?(:clj  (String. ^bytes (fressian/to-byte-array seq-of-ints) "UTF-8")
-     :cljs (.decode (js/TextDecoder. "UTF-8") (fressian/to-byte-array seq-of-ints))))
+  (platform/decode-utf8 (fressian/to-byte-array seq-of-ints)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; CBOR Encoding
@@ -96,7 +96,7 @@
     (let [bs (fressian/to-byte-seq (fressian/utf8->bytes (name val)))]
       (into (encode-header-arg 3 (count bs)) bs))
 
-    #?(:clj (bytes? val) :cljs (instance? js/Uint8Array val))
+    (platform/bytes-buf? val)
     (let [bs (fressian/to-byte-seq val)]
       (into (encode-header-arg 2 (count bs)) bs))
 
@@ -190,20 +190,14 @@
    Returns `[item next-offset]`."
   ([bytes-or-seq] (decode-first bytes-or-seq 0))
   ([bytes-or-seq offset]
-   (try
-     (when-let [b-seq (fressian/to-byte-seq bytes-or-seq)]
-       (when (< offset (count b-seq))
-         (decode-item b-seq offset)))
-     (catch #?(:clj Exception :cljs :default) _
-       nil))))
+   (platform/safe-try #(when-let [b-seq (fressian/to-byte-seq bytes-or-seq)]
+                         (when (< offset (count b-seq))
+                           (decode-item b-seq offset))))))
 
 (defn decode
   "Decodes the first CBOR item from `bytes-or-seq`. Returns the decoded value."
   [bytes-or-seq]
-  (try
-    (first (decode-first bytes-or-seq 0))
-    (catch #?(:clj Exception :cljs :default) _
-      nil)))
+  (platform/safe-try #(first (decode-first bytes-or-seq 0))))
 
 (defn decode-sequence
   "Decodes a sequence of concatenated CBOR data items from `bytes-or-seq` starting at `offset` (default 0)

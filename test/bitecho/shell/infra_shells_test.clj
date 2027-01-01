@@ -168,9 +168,9 @@
           ;; Corrupt f1 on disk -> read-blob! MUST fail closed with counted :diagnose!
           (spit f1 "corrupted-bytes-on-disk")
           (let [corrupt-res (infra/read-blob! tmp-dir (:blob/cid b1))]
-            (is (false? (:ok? corrupt-res)))
-            (is (= :blob-cid-mismatch (:error corrupt-res)))
-            (is (= :fx/diagnose (:fx/type (first (:effects corrupt-res)))))))
+            (is (and (false? (:ok? corrupt-res))
+                     (= :blob-cid-mismatch (:error corrupt-res))
+                     (= :fx/diagnose (:fx/type (first (:effects corrupt-res))))))))
         (finally
           (delete-dir-recursive! tmp-dir))))))
 
@@ -1434,9 +1434,9 @@
                               [(mk-snap v1-pub (:private v1-kp) pk nonce 100)
                                (mk-snap v2-pub (:private v2-kp) pk nonce 105)
                                (mk-snap v3-pub (:private v3-kp) pk nonce 110)]))]
-              (is (false? (:ok? skew-res)))
-              (is (= "validator-epoch-skew-exceeded" (:detail skew-res)))
-              (is (nil? (infra/current-runtime-epoch rt))))
+              (is (and (false? (:ok? skew-res))
+                       (= "validator-epoch-skew-exceeded" (:detail skew-res))
+                       (nil? (infra/current-runtime-epoch rt)))))
 
             ;; B2 (c): Valid 2-of-3 / 3-of-3 Ed25519-signed :chain-state-snapshot quorum updates runtime finalized-epoch
             (let [agree-res (infra/sync-runtime-epoch-from-validators!
@@ -1445,9 +1445,9 @@
                                [(mk-snap v1-pub (:private v1-kp) pk nonce 36600)
                                 (mk-snap v2-pub (:private v2-kp) pk nonce 36600)
                                 (mk-snap v3-pub (:private v3-kp) pk nonce 36599)]))]
-              (is (:ok? agree-res))
-              (is (= 36600 (:epoch agree-res)))
-              (is (= 36600 (infra/current-runtime-epoch rt))))
+              (is (and (:ok? agree-res)
+                       (= 36600 (:epoch agree-res))
+                       (= 36600 (infra/current-runtime-epoch rt)))))
 
             ;; B2 (d): Subsequent :5010 mesh outage fails closed on tick while keeping runtime epoch monotonic at 36600
             (let [outage-res (infra/sync-runtime-epoch-from-validators! rt bootstrap (fn [_ _] []))]

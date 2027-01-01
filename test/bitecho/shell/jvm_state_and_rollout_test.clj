@@ -160,9 +160,9 @@
   (testing "Explicit blank/malformed --subscribe-subnets emits counted startup diagnostic (no silent no-op)"
     (let [node (make-test-node {:subscribe-subnets " , , "})
           rec (hub-dispatch/reconcile-startup-subnet-id (:state node) nil " , , ")]
-      (is (pos? (long (get-in node [:state :diagnostics :subscribe-subnets-invalid] 0))))
-      (is (pos? (long (get-in rec [:state :diagnostics :subscribe-subnets-invalid] 0))))
-      (is (some #(= :subscribe-subnets-invalid (:reason %)) (:effects rec)))))
+      (is (and (pos? (long (get-in node [:state :diagnostics :subscribe-subnets-invalid] 0)))
+               (pos? (long (get-in rec [:state :diagnostics :subscribe-subnets-invalid] 0)))
+               (some #(= :subscribe-subnets-invalid (:reason %)) (:effects rec))))))
 
   (testing "JVM light-node parse-light-node-args extracts --subscribe-subnets"
     (let [opts (light-shell/parse-light-node-args ["serve" "--subscribe-subnets" "hive/poc,bitecho.org/dev"])]
@@ -224,9 +224,9 @@
   (testing "select-browser-relay-urls defaults to devnet relay pool when no explicit relay-url is provided"
     (let [defaults (browser/select-browser-relay-urls nil)
           explicit (browser/select-browser-relay-urls "https://custom.example/relay/v1")]
-      (is (= 3 (count defaults)))
-      (is (some #(str/includes? % "ns1.bitecho.org") defaults))
-      (is (= ["https://custom.example/relay/v1"] explicit))))
+      (is (and (= 3 (count defaults))
+               (some #(str/includes? % "ns1.bitecho.org") defaults)
+               (= ["https://custom.example/relay/v1"] explicit)))))
 
   (testing "Subscribed broadcast envelope is delivered into :broadcast-inbox with zero drops"
     (let [sender (make-test-node {:subscribe-subnets "chat/simon-nexus-axiom"})
@@ -240,9 +240,9 @@
           recv-res (hub-dispatch/handle-wire-payload (:state receiver)
                                                      (fressian/encode-wire env)
                                                      (:privkey receiver))]
-      (is (= 1 (count (get-in recv-res [:state :broadcast-inbox]))))
-      (is (= "hello browser circle" (:text (first (get-in recv-res [:state :broadcast-inbox])))))
-      (is (= "chat/simon-nexus-axiom" (:subnet-id (first (get-in recv-res [:state :broadcast-inbox]))))))))
+      (is (and (= 1 (count (get-in recv-res [:state :broadcast-inbox])))
+               (= "hello browser circle" (:text (first (get-in recv-res [:state :broadcast-inbox]))))
+               (= "chat/simon-nexus-axiom" (:subnet-id (first (get-in recv-res [:state :broadcast-inbox])))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; S6.8 — Web app reuses existing open session (zero extra channel-opened)
@@ -667,22 +667,22 @@
                                            runtimes
                                            apps)
           non-repro-res (host/verify-reproducible-builds build-1 non-repro-build)]
-      (is (and (true? (:ok? (host/validate-profile-spec profile-amd64)))
-               (true? (:ok? (host/validate-profile-spec profile-arm64)))
-               (= "default/linux/amd64/23.0/no-multilib/hardened" (:profile profile-amd64))
-               (= "default/linux/arm64/23.0/no-multilib/hardened" (:profile profile-arm64))
-               (= :openrc (:init profile-amd64))
-               (= :supervise-daemon (:supervisor profile-amd64))
-               (= "@bitecho-state" (get-in profile-amd64 [:subvolumes :state]))
-               (true? (:reproducible? repro))))
-      (is (= (get-in build-1 [:subtree-roots :os-subtree])
-             (get-in build-2 [:subtree-roots :os-subtree])))
-      (is (= (get-in build-1 [:subtree-roots :runtime-subtree])
-             (get-in build-2 [:subtree-roots :runtime-subtree])))
-      (is (and (= (:system-merkle-root build-1) (:system-merkle-root build-2))
-               (false? (:reproducible? non-repro-res))
-               (= [:os-subtree] (:divergent-subtrees non-repro-res))))
-      (is (some #(= :non-reproducible-image-build (:reason %)) (:effects non-repro-res))))))
+      (is (and (and (true? (:ok? (host/validate-profile-spec profile-amd64)))
+                    (true? (:ok? (host/validate-profile-spec profile-arm64)))
+                    (= "default/linux/amd64/23.0/no-multilib/hardened" (:profile profile-amd64))
+                    (= "default/linux/arm64/23.0/no-multilib/hardened" (:profile profile-arm64))
+                    (= :openrc (:init profile-amd64))
+                    (= :supervise-daemon (:supervisor profile-amd64))
+                    (= "@bitecho-state" (get-in profile-amd64 [:subvolumes :state]))
+                    (true? (:reproducible? repro)))
+               (= (get-in build-1 [:subtree-roots :os-subtree])
+                  (get-in build-2 [:subtree-roots :os-subtree]))
+               (= (get-in build-1 [:subtree-roots :runtime-subtree])
+                  (get-in build-2 [:subtree-roots :runtime-subtree]))
+               (and (= (:system-merkle-root build-1) (:system-merkle-root build-2))
+                    (false? (:reproducible? non-repro-res))
+                    (= [:os-subtree] (:divergent-subtrees non-repro-res)))
+               (some #(= :non-reproducible-image-build (:reason %)) (:effects non-repro-res)))))))
 
 (deftest s-d37-2-pointer-driven-host-update-test
   (testing "S-D37-2: :host-target pointer move applies signed binpkg update on canary at epoch gate, refuses tampered/unsigned, emits P-DEPLOY-5 audit records"
@@ -767,16 +767,16 @@
                (= :rolled-back (:phase h3))
                (= "rootfs-snap-ep-34329" (:active-rootfs-snapshot h3))))
       ;; @bitecho-state and node identity are NEVER rolled back
-      (is (and (= "@bitecho-state" (:state-subvolume h3))
-               (= node-pk (:pubkey h3))
-               (= 500000 (:balance h3))
-               (= 34329 (:state-epoch h3))
-               (= #{:home-a :home-b} (:home-sets h3))))
-      (is (some #(and (= :restore-rootfs-snapshot (:action %))
-                      (= "rootfs-snap-ep-34329" (:snapshot-id %))
-                      (false? (:rollback-state-subvolume? %)))
-                effs3))
-      (is (some #(= :host-update-rolled-back (:reason %)) effs3)))))
+      (is (and (and (= "@bitecho-state" (:state-subvolume h3))
+                    (= node-pk (:pubkey h3))
+                    (= 500000 (:balance h3))
+                    (= 34329 (:state-epoch h3))
+                    (= #{:home-a :home-b} (:home-sets h3)))
+               (some #(and (= :restore-rootfs-snapshot (:action %))
+                           (= "rootfs-snap-ep-34329" (:snapshot-id %))
+                           (false? (:rollback-state-subvolume? %)))
+                     effs3)
+               (some #(= :host-update-rolled-back (:reason %)) effs3))))))
 
 (deftest s-d37-4-transition-continuity-and-pivot-abort-rollback-test
   (testing "S-D37-4: P-HOST-3 live migration preserves pubkey, balance, epoch, IPs, bootstrap descriptors, and home sets; pivot abort rolls back cleanly to Debian"
@@ -817,17 +817,17 @@
                (= 1250000 (:balance aborted))
                (some #(= :stage3-pivot-aborted-rollback (:reason %)) abort-effs)))
       ;; Successful migration continuity verification
-      (is (and (= "gentoo-2.18-hardened-openrc" (:os-id migrated))
-               (= :steady (:phase migrated))
-               (= node-pk (:pubkey migrated))
-               (= 1250000 (:balance migrated))
-               (= 34329 (:state-epoch migrated))
-               (= {:internal "10.128.0.5" :external "34.59.10.2"} (:ips migrated))))
-      (is (= ["ns1.bitecho.org:443" "ns2.bitecho.org:443" "ns3.bitecho.org:443"]
-             (:bootstrap-descriptors migrated)))
-      (is (= #{:subnet-alpha :subnet-beta} (:home-sets migrated)))
-      (is (= "@bitecho-state" (:state-subvolume migrated)))
-      (is (some #(= :audit-record (:kind %)) mig-effs)))))
+      (is (and (and (= "gentoo-2.18-hardened-openrc" (:os-id migrated))
+                    (= :steady (:phase migrated))
+                    (= node-pk (:pubkey migrated))
+                    (= 1250000 (:balance migrated))
+                    (= 34329 (:state-epoch migrated))
+                    (= {:internal "10.128.0.5" :external "34.59.10.2"} (:ips migrated)))
+               (= ["ns1.bitecho.org:443" "ns2.bitecho.org:443" "ns3.bitecho.org:443"]
+                  (:bootstrap-descriptors migrated))
+               (= #{:subnet-alpha :subnet-beta} (:home-sets migrated))
+               (= "@bitecho-state" (:state-subvolume migrated))
+               (some #(= :audit-record (:kind %)) mig-effs))))))
 
 (deftest s-d37-5-root-hash-attestation-and-divergence-localization-test
   (testing "S-D37-5: External verifier recomputes Merkle root from published manifest alone, verifies per-layer proof, localizes single-package divergence to :os-subtree"
@@ -852,16 +852,16 @@
                             runtimes
                             apps)
           div (host/localize-merkle-divergence expected-manifest drifted-manifest)]
-      (is (and (= claimed-root (:system-merkle-root recomputed))
-               (true? (:valid? (host/verify-layer-proof os-proof claimed-root)))
-               (true? (:valid? (host/verify-layer-proof rt-proof claimed-root)))
-               (true? (:valid? (host/verify-layer-proof app-proof claimed-root)))
-               (false? (:match? div))
-               (= [:os-subtree] (:divergent-subtrees div))))
-      (is (= (get-in expected-manifest [:subtree-roots :runtime-subtree])
-             (get-in drifted-manifest [:subtree-roots :runtime-subtree])))
-      (is (= (get-in expected-manifest [:subtree-roots :app-subtree])
-             (get-in drifted-manifest [:subtree-roots :app-subtree]))))))
+      (is (and (and (= claimed-root (:system-merkle-root recomputed))
+                    (true? (:valid? (host/verify-layer-proof os-proof claimed-root)))
+                    (true? (:valid? (host/verify-layer-proof rt-proof claimed-root)))
+                    (true? (:valid? (host/verify-layer-proof app-proof claimed-root)))
+                    (false? (:match? div))
+                    (= [:os-subtree] (:divergent-subtrees div)))
+               (= (get-in expected-manifest [:subtree-roots :runtime-subtree])
+                  (get-in drifted-manifest [:subtree-roots :runtime-subtree]))
+               (= (get-in expected-manifest [:subtree-roots :app-subtree])
+                  (get-in drifted-manifest [:subtree-roots :app-subtree])))))))
 
 (deftest s-d37-6-kexec-kernel-update-and-fallback-gate-test
   (testing "S-D37-6: Kernel bump with :reboot-required? true completes via kexec inside downtime budget; failure falls back to cold reboot and two consecutive failures trip stage gate"
@@ -1040,9 +1040,9 @@
                (some #(= :unified-rollout-combined-rollback (:reason %)) effs-rb)
                (true? (:chain-valid? (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail w-rb-final) 58)))))
       ;; Tampered artifact rejection assertions
-      (is (= :watching (:phase w-tamp)))
-      (is (= v14-cid (:current-code-cid w-tamp)))
-      (is (some #(= :unified-pointer-verification-failed (:reason %)) effs-tamp)))))
+      (is (and (= :watching (:phase w-tamp))
+               (= v14-cid (:current-code-cid w-tamp))
+               (some #(= :unified-pointer-verification-failed (:reason %)) effs-tamp))))))
 
 (deftest s-d37-8-ops-scripts-runbook-and-bip011-receipt-test
   (testing "Rule 6: Co-committed ops scripts, OpenRC init scripts, provider-agnostic runbook, version bump, and BIP-011 8-gate receipt"

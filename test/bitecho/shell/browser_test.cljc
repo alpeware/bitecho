@@ -6,50 +6,52 @@
    - Browser IndexedDB persistence sanitization & roundtrip.
    - Deterministic multi-peer browser subnet demo verification."
   (:refer-clojure :exclude [bytes?])
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.browser-cli :as browser-cli]
-               #?(:cljs [bitecho.browser-main :as browser-main])
-               [bitecho.config :as config]
-               [bitecho.core.bootstrap-codec :as bc]
-               [bitecho.core.data :as data]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.crypto.sealed :as sealed]
-               [bitecho.economy.cell-shadow :as cell-shadow]
-               [bitecho.economy.spend-dac :as spend-dac]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.federation :as hub-fed]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.index.artifact-browser :as ab]
-               [bitecho.light-node.mcp-bridge :as mcp-bridge]
-               [bitecho.rpc.envelope-v2 :as env2]
-               [bitecho.schema :as schema]
-               [bitecho.shell.browser :as browser]
-               #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
-               #?(:cljs [bitecho.shell.driver :as driver])
-               [bitecho.shell.light-node-shared :as ln-shared]
-               [bitecho.shell.server-shared :as server-shared]
-               [bitecho.state-machine :as state-machine]
-               [bitecho.status.core :as status-core]
-               [bitecho.storage.app-release :as app-release]
-               #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
-               [bitecho.transport.rpc :as transport-rpc]
-               #?(:clj [clojure.java.io :as io])
-               #?(:clj [clojure.java.shell :as sh])
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check :as tc]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.browser-cli :as browser-cli]
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.browser-ui :as browser-ui]
+            [bitecho.config :as config]
+            [bitecho.core.bootstrap-codec :as bc]
+            [bitecho.core.data :as data]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.crypto.sealed :as sealed]
+            [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.index.artifact-browser :as ab]
+            [bitecho.light-node.conn :as conn-core]
+            [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
+            [bitecho.shell.browser :as browser]
+            #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
+            #?(:cljs [bitecho.shell.driver :as driver])
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.state-machine :as state-machine]
+            [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-release]
+            #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
+            [bitecho.transport.rpc :as transport-rpc]
+            #?(:clj [clojure.java.io :as io])
+            #?(:clj [clojure.java.shell :as sh])
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Generative Command Generator for Lifecycle State Machine (Rule 1)
@@ -229,14 +231,14 @@
                                 "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
           empty-msg (fressian/hex->bytes "")
           sig (crypto/pure-ed25519-sign (:private kp) empty-msg)]
-      (is (= (str "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
-                  "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
-             (fressian/bytes->hex abc-sha512)))
-      (is (and (= expected-pub-der (fressian/bytes->hex (:public kp)))
-               (= expected-sig-hex (fressian/bytes->hex sig))
-               (true? (crypto/pure-ed25519-verify (:public kp) empty-msg sig))
-               (true? (crypto/verify (:public kp) empty-msg sig))))
-      (is (false? (crypto/pure-ed25519-verify (:public kp) (fressian/utf8->bytes "tampered") sig)))))
+      (is (and (= (str "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                       "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+                  (fressian/bytes->hex abc-sha512))
+               (and (= expected-pub-der (fressian/bytes->hex (:public kp)))
+                    (= expected-sig-hex (fressian/bytes->hex sig))
+                    (true? (crypto/pure-ed25519-verify (:public kp) empty-msg sig))
+                    (true? (crypto/verify (:public kp) empty-msg sig)))
+               (false? (crypto/pure-ed25519-verify (:public kp) (fressian/utf8->bytes "tampered") sig))))))
 
   (testing "Pure X25519 Montgomery ladder fallback matches expected shared secret"
     (let [alice-priv (fressian/hex->bytes "77076d0a7318a57d3c16c17251525302a50f354c0307c2cb071e649b5c328559")
@@ -594,14 +596,14 @@
           sanitized (browser/sanitize-state-for-persistence test-map)
           survivors (remove independent-allowed-schema (keys sanitized))
           false-positives (remove #(contains? sanitized %) independent-allowed-schema)]
-      (is (= independent-allowed-schema browser/allowed-persistence-keys))
-      (is (every? #(and (browser/allowed-persistence-key? %)
-                        (not (browser/forbidden-persistence-key? %)))
-                  browser/allowed-persistence-keys))
-      (is (and (every? #(false? (browser/allowed-persistence-key? %)) all-forbidden-keys)
-               (every? #(false? (browser/allowed-persistence-key? %)) unlisted-keys)
-               (empty? survivors)
-               (empty? false-positives)))
+      (is (and (= independent-allowed-schema browser/allowed-persistence-keys)
+               (every? #(and (browser/allowed-persistence-key? %)
+                             (not (browser/forbidden-persistence-key? %)))
+                       browser/allowed-persistence-keys)
+               (and (every? #(false? (browser/allowed-persistence-key? %)) all-forbidden-keys)
+                    (every? #(false? (browser/allowed-persistence-key? %)) unlisted-keys)
+                    (empty? survivors)
+                    (empty? false-positives))))
       ;; R9-L1: 2-tuple [string int] branch requires first element to satisfy allowed-persistence-key?
       (is (and (false? (browser/allowed-persistence-key? ["kennwort" 5]))
                (false? (browser/allowed-persistence-key? ["passw0rd" 5]))
@@ -773,28 +775,28 @@
                  (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected]))
                  (not (contains? pqc-sanitized :privkey-bytes))))
         ;; All 60 top-level init-light-state keys (59 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
-        (is (and (= 58 (count base-light))
-                 (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light)))
-                 (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light)))))
-        (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)
-               (set (keys sanitized-anchor))))
-        (is (= (disj (set (keys base-conn)) :channel :transport)
-               (set (keys sanitized-conn))))
+        (is (and (and (= 58 (count base-light))
+                      (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light)))
+                      (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
+                 (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)
+                    (set (keys sanitized-anchor)))
+                 (= (disj (set (keys base-conn)) :channel :transport)
+                    (set (keys sanitized-conn)))))
         ;; Non-secret nested structures survive intact
-        (is (= {["dac-001" 42] 500
-                sid {:epoch 42 :spent 500}}
-               (:dac-spend @loaded-light)))
-        (is (and (= {:nodes ["node1" "node2" "node3"] :price 10 :signature "sig-hex"} (:home-set @loaded-light))
-                 (= {"node1" {:ice-ufrag "1ec0ae74"}} (:ice-creds @loaded-light))
-                 (= 7 (:transfer-seq @loaded-light))
-                 (= 3 (:intent-seq @loaded-light))))
-        (is (= {["node1" 42] 2
-                [sid 42] 1}
-               (:voucher-seqs @loaded-light)))
-        (is (= deliv-hash (:last-transfer-hash @loaded-light)))
-        (is (= [sid] (:pending-rendezvous-accepts @loaded-light)))
-        (is (= {:peer pub2 :price 10 :burn 100 :epoch 42}
-               (get-in @loaded-light [:outbound-rendezvous sid])))
+        (is (and (= {["dac-001" 42] 500
+                     sid {:epoch 42 :spent 500}}
+                    (:dac-spend @loaded-light))
+                 (and (= {:nodes ["node1" "node2" "node3"] :price 10 :signature "sig-hex"} (:home-set @loaded-light))
+                      (= {"node1" {:ice-ufrag "1ec0ae74"}} (:ice-creds @loaded-light))
+                      (= 7 (:transfer-seq @loaded-light))
+                      (= 3 (:intent-seq @loaded-light)))
+                 (= {["node1" 42] 2
+                     [sid 42] 1}
+                    (:voucher-seqs @loaded-light))
+                 (= deliv-hash (:last-transfer-hash @loaded-light))
+                 (= [sid] (:pending-rendezvous-accepts @loaded-light))
+                 (= {:peer pub2 :price 10 :burn 100 :epoch 42}
+                    (get-in @loaded-light [:outbound-rendezvous sid]))))
         ;; R9-M1: Locked, settled (:released), and refunded (:refunded) escrows survive with all fields intact
         (is (and (= :locked (:status locked-escrow))
                  (= :released (:status released-escrow))
@@ -1084,9 +1086,9 @@
                  (browser-main/handle-inbound-wire-envelope! node msg2-env)
                  (is (= (inc count-before) (count (:chat-history @node))))
                  (let [last-chat (last (:chat-history @node))]
-                   (is (= "deduped-msg" (:text last-chat)))
-                   (is (= sid-open (:sessionId last-chat)))
-                   (is (= 2 (:seq last-chat))))))
+                   (is (and (= "deduped-msg" (:text last-chat))
+                            (= sid-open (:sessionId last-chat))
+                            (= 2 (:seq last-chat)))))))
              ;; 6. Browser refresh (apply-restored-state!) prunes ghost sessions whose keys were stripped during persistence
              (let [sanitized (browser/sanitize-state-for-persistence @node)
                    node-reloaded (browser-main/init-node {:peer-id "browser-test"})]
@@ -1126,10 +1128,10 @@
     (let [input {:chat-history (list {:text "m1" :secret-key "drop"} {:text "m2"})
                  :light-state {:inbox (map identity [{:text "i1"} {:text "i2"}])}}
           sanitized (browser/sanitize-state-for-persistence input)]
-      (is (vector? (:chat-history sanitized)))
-      (is (vector? (get-in sanitized [:light-state :inbox])))
-      (is (= ["m1" "m2" "m3"]
-             (mapv :text (conj (:chat-history sanitized) {:text "m3"})))))))
+      (is (and (vector? (:chat-history sanitized))
+               (vector? (get-in sanitized [:light-state :inbox]))
+               (= ["m1" "m2" "m3"]
+                  (mapv :text (conj (:chat-history sanitized) {:text "m3"}))))))))
 
 (deftest prune-ghost-sessions-test
   (testing "prune-ghost-sessions strips ghost sessions and removes transient :p2p liveness per Rule 4"
@@ -1170,9 +1172,9 @@
           initial-st (hub-pers/init-light-state identity {})]
       (testing "exec-browser-cli status"
         (let [res (browser/exec-browser-cli initial-st "status" priv)]
-          (is (true? (:ok? res)))
-          (is (= "status" (:verb res)))
-          (is (= pub (hub-common/fx-reply res "pubkey")))))
+          (is (and (true? (:ok? res))
+                   (= "status" (:verb res))
+                   (= pub (hub-common/fx-reply res "pubkey"))))))
 
       (testing "exec-browser-cli storage-put and storage-get"
         (let [put-res (browser/exec-browser-cli initial-st "storage-put --subnet nexus --slot note --data 'secret-data' --seq 1 --local-only" priv)]
@@ -1181,9 +1183,9 @@
                    (true? (hub-common/fx-reply put-res "ok"))))
           (let [st1 (:state put-res)
                 get-res (browser/exec-browser-cli st1 "storage-get --subnet nexus --slot note --min-seq 1" priv)]
-            (is (true? (:ok? get-res)))
-            (is (= "storage-get" (:verb get-res)))
-            (is (= "secret-data" (hub-common/fx-reply get-res "data"))))))
+            (is (and (true? (:ok? get-res))
+                     (= "storage-get" (:verb get-res))
+                     (= "secret-data" (hub-common/fx-reply get-res "data")))))))
 
       (testing "exec-browser-cli invalid verb fails closed with error (Rule 5)"
         (let [res (browser/exec-browser-cli initial-st "not-a-real-verb" priv)]
@@ -1333,39 +1335,39 @@
         sig (fressian/utf8->bytes "sig")
         node {:relay-url "https://bitecho.org" :keypair {:private-key (fressian/utf8->bytes "sk")}}
         plan {:cid cid64 :urls ["https://bitecho.org/artifact/v1/blob/a"]}
-        fmt (browser/format-remote-artifact-fallback-response {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
-    (is (= ["https://bitecho.org" false "broadcast-received" "s1" true 1 2 1 2 1]
-           [(browser/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil #(str/replace (str %) #"/relay/v1$" ""))
-            (:ok? (browser/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))
-            (:type bcast) (:subnet-id bcast) (:encrypted bcast)
-            (get-in (browser/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid}) [:light-state :diagnostics :env2-rejected-count])
-            (count (:new-msgs ev)) (count (:new-offers ev)) (count (:pre-routing-events ev)) (count (:sci-eval-requests ev))]))
-    (is (= [false "no-verified-relay-snapshots" "https://ns2.bitecho.org" false true false]
-           [(:updated? cs) (get-in cs [:result :error]) (browser/resolve-statusz-base-url nil "ns2")
-            (:ok? (browser/validate-chunked-artifact-manifest {:raw-cid cid64 :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))
-            (get (browser/format-chunked-artifact-emit-result {:event :chunked-artifact-complete} {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []} {:diagnostics {}} nil) "ok")
-            (get (browser/format-chunked-artifact-emit-result {:event :chunked-artifact-failed :reason :timeout} {:manifest-cid "m1" :diagnostics []} {:diagnostics {}} nil) "ok")]))
-    (is (= [false true "cid1" "insufficient-balance" :inline :hardware-unlock-required :remote]
-           [(:ok? (browser/validate-backup-blob-sig {:ok? false :error :user-cancelled}))
-            (:ok? (browser/validate-backup-blob-sig sig))
-            (get (browser/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil sig) "X-Bitecho-Blob-Cid")
-            (get-in (browser/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402) [:wire "rpc_error"])
-            (:mode (browser/plan-backup-restore-request {} {:blob {} :pointer {}} nil))
-            (:mode (browser/plan-backup-restore-request {} {} nil))
-            (:mode (browser/plan-backup-restore-request {} {} "pk1"))]))
-    (is (= [true false false :conflict :untrusted-base :by-cid :by-pointer true false false true :invalid-query true]
-           [(:prefer-rpc? (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan))
-            (:prefer-rpc? (browser/resolve-artifact-rpc-context node {"preferStorageRpc" false :storage-rpc-identity {:pubkey "pk1"}} plan))
-            (:prefer-rpc? (browser/resolve-artifact-rpc-context (assoc node :identity {:pubkey "pk1" :privkey-bytes (fressian/utf8->bytes "sk")}) (sorted-map "preferStorageRpc" false) plan))
-            (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64 "path" "x"} "https://bitecho.org"))
-            (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))
-            (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64} "https://bitecho.org"))
-            (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))
-            (hub-common/fx-reply fmt "ok") (:sig-verified? fmt)
-            (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))
-            (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))
-            (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)
-            (map? (hub-common/fx-reply (browser/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})))]))))
+        fmt (browser-ui/format-remote-artifact-fallback-response {:target-cid "abc" :resolved-sub "bitecho.org/dev" :resolved-path "a.txt" :blen 2 :txt "hi"})]
+    (is (and (= ["https://bitecho.org" false "broadcast-received" "s1" true 1 2 1 2 1]
+                [(browser/resolve-keybox-artifact-base-url {:relay-url "https://bitecho.org/relay/v1"} nil #(str/replace (str %) #"/relay/v1$" ""))
+                 (:ok? (browser/verify-keybox-pointer-payload {} "bitecho.org/dev" "keybox/x"))
+                 (:type bcast) (:subnet-id bcast) (:encrypted bcast)
+                 (get-in (browser/record-inbound-wire-decode-failure {} {:error :envelope-v2-signature-invalid}) [:light-state :diagnostics :env2-rejected-count])
+                 (count (:new-msgs ev)) (count (:new-offers ev)) (count (:pre-routing-events ev)) (count (:sci-eval-requests ev))])
+             (= [false "no-verified-relay-snapshots" "https://ns2.bitecho.org" false true false]
+                [(:updated? cs) (get-in cs [:result :error]) (browser/resolve-statusz-base-url nil "ns2")
+                 (:ok? (browser/validate-chunked-artifact-manifest {:raw-cid cid64 :manifest {} :mirrors [] :concurrency 2 :has-fetch? true}))
+                 (get (browser-ui/format-chunked-artifact-emit-result {:event :chunked-artifact-complete} {:manifest-cid "m1" :total-sha256 "h1" :total-bytes 3 :diagnostics []} {:diagnostics {}} nil) "ok")
+                 (get (browser-ui/format-chunked-artifact-emit-result {:event :chunked-artifact-failed :reason :timeout} {:manifest-cid "m1" :diagnostics []} {:diagnostics {}} nil) "ok")])
+             (= [false true "cid1" "insufficient-balance" :inline :hardware-unlock-required :remote]
+                [(:ok? (browser/validate-backup-blob-sig {:ok? false :error :user-cancelled}))
+                 (:ok? (browser/validate-backup-blob-sig sig))
+                 (get (browser/build-backup-blob-upload-headers {:blob/cid "cid1"} "pk1" 5 nil sig) "X-Bitecho-Blob-Cid")
+                 (get-in (browser-ui/format-backup-put-payment-error {:stage :blob-put :rpc-error :insufficient-balance} 402) [:wire "rpc_error"])
+                 (:mode (browser/plan-backup-restore-request {} {:blob {} :pointer {}} nil))
+                 (:mode (browser/plan-backup-restore-request {} {} nil))
+                 (:mode (browser/plan-backup-restore-request {} {} "pk1"))])
+             (= [true false false :conflict :untrusted-base :by-cid :by-pointer true false false true :invalid-query true]
+                [(:prefer-rpc? (browser/resolve-artifact-rpc-context node {:storage-rpc-identity {:pubkey "pk1"}} plan))
+                 (:prefer-rpc? (browser/resolve-artifact-rpc-context node {"preferStorageRpc" false :storage-rpc-identity {:pubkey "pk1"}} plan))
+                 (:prefer-rpc? (browser/resolve-artifact-rpc-context (assoc node :identity {:pubkey "pk1" :privkey-bytes (fressian/utf8->bytes "sk")}) (sorted-map "preferStorageRpc" false) plan))
+                 (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64 "path" "x"} "https://bitecho.org"))
+                 (:action (browser/plan-remote-artifact-fallback {} {"path" "x" "base_url" "https://evil.example"} "https://bitecho.org"))
+                 (:action (browser/plan-remote-artifact-fallback {} {"cid" cid64} "https://bitecho.org"))
+                 (:action (browser/plan-remote-artifact-fallback {} {"path" "plans/a.edn"} "https://bitecho.org"))
+                 (hub-common/fx-reply fmt "ok") (:sig-verified? fmt)
+                 (:ok? (browser/plan-hardware-faucet-claim {} {} nil {}))
+                 (:ok? (browser/plan-hardware-faucet-claim {} {:pubkey "pk1"} nil {}))
+                 (browser/parse-tracker-live-fold-query {"query" (apply str (repeat 5000 "a"))} identity)
+                 (map? (hub-common/fx-reply (browser-ui/format-tracker-live-fold-response [] {:now-ms 1000 :prev-seqs {}})))])))))
 
 (deftest default-bootstrap-descriptor-verifies-under-pqc-gen2-test
   (testing "Browser fallback default-bootstrap-descriptor and repo devnet/bootstrap.{edn,txt} verify under 2-of-3 W4_MS PQC at Gen-2 epochs"
@@ -1600,19 +1602,19 @@
         rv (dec wl {:strict-v2? true :allow-backrefs? true :max-collection-len 65536 :max-nodes 131072})
         rs (dec (fressian/encode-wire {:v 2 :type :env2-frame :sym 'bitecho/alpha}) {:strict-v2? true :forbidden-tags #{}})
         rsm (dec (fressian/encode-canonical {:v 2 :t :ping :id "small-1"}))]
-    (is (= [true 2 :v2 :rpc-res true :v2 true :v2]
-           [(:ok? r1) (get-in r1 [:value :v]) (:env2-kind r1) (get-in r1 [:value :type])
-            (:ok? r2) (:env2-kind r2) (:ok? rsm) (:env2-kind rsm)]))
-    (is (= [false :rejected :wire-size-exceeded :wire-bounds-exceeded true
-            false :wire-empty true false true true]
-           [(:ok? ro) (:env2-kind ro) (:error ro) (browser/env2-rejection-detail-counter (:error ro)) (map? (:diagnose ro))
-            (:ok? re) (:error re) (map? (:diagnose re)) (:ok? rc) (some? (:error rc)) (map? (:diagnose rc))]))
-    (is (= [false :rejected false :rejected false :rejected
-            :env2-forbidden-wire-backref :wire-bounds-exceeded nil]
-           [(:ok? rl) (:env2-kind rl) (:ok? rv) (:env2-kind rv) (:ok? rs) (:env2-kind rs)
-            (browser/env2-rejection-detail-counter :env2-forbidden-wire-backref)
-            (browser/env2-rejection-detail-counter :wire-depth-exceeded)
-            (browser/env2-rejection-detail-counter :wire-empty)]))))
+    (is (and (= [true 2 :v2 :rpc-res true :v2 true :v2]
+                [(:ok? r1) (get-in r1 [:value :v]) (:env2-kind r1) (get-in r1 [:value :type])
+                 (:ok? r2) (:env2-kind r2) (:ok? rsm) (:env2-kind rsm)])
+             (= [false :rejected :wire-size-exceeded :wire-bounds-exceeded true
+                 false :wire-empty true false true true]
+                [(:ok? ro) (:env2-kind ro) (:error ro) (browser/env2-rejection-detail-counter (:error ro)) (map? (:diagnose ro))
+                 (:ok? re) (:error re) (map? (:diagnose re)) (:ok? rc) (some? (:error rc)) (map? (:diagnose rc))])
+             (= [false :rejected false :rejected false :rejected
+                 :env2-forbidden-wire-backref :wire-bounds-exceeded nil]
+                [(:ok? rl) (:env2-kind rl) (:ok? rv) (:env2-kind rv) (:ok? rs) (:env2-kind rs)
+                 (browser/env2-rejection-detail-counter :env2-forbidden-wire-backref)
+                 (browser/env2-rejection-detail-counter :wire-depth-exceeded)
+                 (browser/env2-rejection-detail-counter :wire-empty)])))))
 
 (defspec ^{:doc "apply-browser-env2-opts handles camelCase/kebab-case and defaults unconditionally to enforcing at t=0."}
   prop-browser-env2-boot-opts-roundtrip 50
@@ -1918,7 +1920,7 @@
                                 (= :wire (:transport res))
                                 (= 1 @wire-calls)
                                 (= 0 @http-calls)
-                                (ln-shared/storage-rpc-payment-or-enforce-error? res))
+                                (conn-core/storage-rpc-payment-or-enforce-error? res))
 
                            :else
                            (and (:ok? res) (= :http (:transport res)) (= 0 @wire-calls) (= 1 @http-calls))))))))
@@ -2078,9 +2080,9 @@
                 (str "wire-bytes must exceed 64 KiB for sz=" sz)))
           (is (true? (:authenticated? auth))
               (str "expected authenticated=true for sz=" sz ", got: " (pr-str auth)))
-          (is (= :zero-burn-relay-authenticated (:traffic-class auth)))
-          (is (= (str "principal:" (:principal-id signer)) (:source-id auth)))
-          (is (= 2 (:wire-version auth))))))))
+          (is (and (= :zero-burn-relay-authenticated (:traffic-class auth))
+                   (= (str "principal:" (:principal-id signer)) (:source-id auth))
+                   (= 2 (:wire-version auth)))))))))
 
 (deftest d1a-oversized-above-256k-fails-closed-without-decode-test
   (testing "Payload > 262,144 B fails closed as :payload-too-large / :unauthenticated-ingress"
@@ -2146,12 +2148,11 @@
       (is (= 2 (:wire-version call-dec)))
       (is (true? (:ok? call-map-dec)) (str "v2 180K :blob-put-chunk map decode failed: " (pr-str call-map-dec)))
       (is (true? (:authenticated? relay-auth)) (str "v2 180K relay auth failed: " (pr-str relay-auth)))
-      (is (and (= 2 (:wire-version relay-auth))
-               (= :zero-burn-relay-authenticated (:traffic-class relay-auth))
-               (= (str "principal:" (:principal-id signer)) (:source-id relay-auth))))
-
-      (is (:ok? reply-signed))
-      (is (> (fressian/count-bytes reply-wire) 180000))
+      (is (and (and (= 2 (:wire-version relay-auth))
+                    (= :zero-burn-relay-authenticated (:traffic-class relay-auth))
+                    (= (str "principal:" (:principal-id signer)) (:source-id relay-auth)))
+               (:ok? reply-signed)
+               (> (fressian/count-bytes reply-wire) 180000)))
       (is (true? (:ok? reply-dec)) (str "v2 180K :blob-get-chunk reply decode failed: " (pr-str reply-dec)))
 
       (is (:ok? non-cas-signed))
@@ -2161,16 +2162,16 @@
 
 (deftest d1c-429-and-async-sign-failed-never-fallback-to-legacy-http-test
   (testing "storage-rpc-payment-or-enforce-error? returns true for 429, :rate-limited, and :storage-rpc-async-sign-failed"
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
-                {:ok? false :status 429 :error :rate-limited})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
-                {:ok? false :status 429 :error :http-error})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
-                {:ok? false :error :rate-limited})))
-    (is (true? (ln-shared/storage-rpc-payment-or-enforce-error?
-                {:ok? false :error :storage-rpc-async-sign-failed})))
-    (is (false? (ln-shared/storage-rpc-payment-or-enforce-error?
-                 {:ok? false :status 503 :error :service-unavailable}))))
+    (is (and (true? (conn-core/storage-rpc-payment-or-enforce-error?
+                     {:ok? false :status 429 :error :rate-limited}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error?
+                     {:ok? false :status 429 :error :http-error}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error?
+                     {:ok? false :error :rate-limited}))
+             (true? (conn-core/storage-rpc-payment-or-enforce-error?
+                     {:ok? false :error :storage-rpc-async-sign-failed}))
+             (false? (conn-core/storage-rpc-payment-or-enforce-error?
+                      {:ok? false :status 503 :error :service-unavailable})))))
 
   (testing "post-artifact-to-relay! fails closed on 429 rate-limited without invoking :legacy-upload!"
     (let [{:keys [pubkey-hex privkey-bytes]} (make-ed-creds "w41-429-test")
@@ -2190,7 +2191,7 @@
        {:require-resp-ok? true
         :require-blob-on-put? true
         :send-http-rpc! (fn [_url _wb _req cb]
-                          (cb (ln-shared/decode-http-rpc-response
+                          (cb (conn-core/decode-http-rpc-response
                                {:status 429
                                 :body-map {"ok" false "error" "rate-limited" "action" "ban"}})))
         :format-rpc-error (fn [base-url rpc-res _r]
@@ -2230,7 +2231,7 @@
       (is (= "enforcing" (get counters "env2_pin_status")))))
 
   (testing "Lumen 711 L3: format-backup-restore-payment-error surfaces 401 + storage-rpc-async-sign-failed cleanly"
-    (let [pe (browser/format-backup-restore-payment-error {:ok? false :error :storage-rpc-async-sign-failed})]
+    (let [pe (browser-ui/format-backup-restore-payment-error {:ok? false :error :storage-rpc-async-sign-failed})]
       (is (and (= 401 (:status pe))
                (= "storage-rpc-async-sign-failed" (:error-name pe))
                (= "storage-rpc-async-sign-failed" (get (:wire pe) "rpc_error"))))
@@ -2279,8 +2280,8 @@
                                                {:ok? false :status 502 :error :bad-gateway}
                                                {:ok? false :status 503 :error :service-unavailable}
                                                {:ok? false :error :wire-rpc-timeout}])]
-                (and (true? (ln-shared/storage-rpc-payment-or-enforce-error? err-case))
-                     (false? (ln-shared/storage-rpc-payment-or-enforce-error? transient-case)))))
+                (and (true? (conn-core/storage-rpc-payment-or-enforce-error? err-case))
+                     (false? (conn-core/storage-rpc-payment-or-enforce-error? transient-case)))))
 
 ;; Graduated from test/bitecho/wave42_hardening_and_ci_hygiene_test.cljc (Wave 9B)
 
@@ -2291,8 +2292,8 @@
                 (let [rpc-res (cond-> {:ok? false}
                                 explicit-status (assoc :status explicit-status)
                                 err-kw (assoc :error err-kw))
-                      got (browser/storage-rpc-error->http-status rpc-res)
-                      pe (browser/format-backup-restore-payment-error rpc-res)
+                      got (browser-ui/storage-rpc-error->http-status rpc-res)
+                      pe (browser-ui/format-backup-restore-payment-error rpc-res)
                       expected (cond
                                  explicit-status explicit-status
                                  (= :rate-limited err-kw) 429
@@ -2639,9 +2640,9 @@
           [_ effs-mid] (browser/transition-redial st3 {:type :tick :timer-gen (:timer-generation st3) :now-ms 25000})
           ;; Tick at t=75s (past cooldown) MAY dial ns3
           [_ effs-post] (browser/transition-redial st3 {:type :tick :timer-gen (:timer-generation st3) :now-ms 75000})]
-      (is (= 70000 (get-in st3 [:peers "ns3" :cooldown-until-ms])))
-      (is (empty? (filter #(and (= :start-dial (:type %)) (= "ns3" (:peer-id %))) effs-mid)))
-      (is (= 1 (count (filter #(and (= :start-dial (:type %)) (= "ns3" (:peer-id %))) effs-post)))))))
+      (is (and (= 70000 (get-in st3 [:peers "ns3" :cooldown-until-ms]))
+               (empty? (filter #(and (= :start-dial (:type %)) (= "ns3" (:peer-id %))) effs-mid))
+               (= 1 (count (filter #(and (= :start-dial (:type %)) (= "ns3" (:peer-id %))) effs-post))))))))
 
 ;; Graduated from test/bitecho/wave16c_light_node_hub_migration_and_l1_test.cljc (Wave 9B)
 
@@ -3045,9 +3046,9 @@
           [s2 _] (browser/transition-p2p-liveness s1 {:type :p2p-tx :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 11000})
           [s3 _] (browser/transition-p2p-liveness s2 {:type :p2p-rx :peer-pk "peer-v" :session-id "sess-2" :generation 1 :now-ms 12000})
           [s4 effs4] (browser/transition-p2p-liveness s3 {:type :tick :now-ms 600000})]
-      (is (= :open (get-in s4 [:peers "peer-v" :phase])))
-      (is (zero? (get-in s4 [:peers "peer-v" :unacked-count])))
-      (is (empty? effs4)))))
+      (is (and (= :open (get-in s4 [:peers "peer-v" :phase]))
+               (zero? (get-in s4 [:peers "peer-v" :unacked-count]))
+               (empty? effs4))))))
 
 (deftest test-ice-disconnect-grace-and-immediate-failed-failover
   (testing "ICE 'failed' immediately fails over; ICE 'disconnected' fails over after grace timeout"
@@ -3127,12 +3128,12 @@
                      :display-media-type "text/html" :size-bytes "100"})))))
 
   (testing "Axiom H1 / Lumen seq 277 #1/#2: signed path extension wins over unsigned blob media_type"
-    (is (= "text/markdown"
-           (hub-storage/infer-artifact-media-type "plans/notes.md" "text/html")))
-    (is (= "text/markdown"
-           (hub-storage/infer-artifact-media-type "plans/notes.md" "application/octet-stream")))
-    (is (= "text/html"
-           (hub-storage/infer-artifact-media-type "plans/mealy-studio.html" "text/html")))
+    (is (and (= "text/markdown"
+                (hub-storage/infer-artifact-media-type "plans/notes.md" "text/html"))
+             (= "text/markdown"
+                (hub-storage/infer-artifact-media-type "plans/notes.md" "application/octet-stream"))
+             (= "text/html"
+                (hub-storage/infer-artifact-media-type "plans/mealy-studio.html" "text/html"))))
     (let [pol (ab/evaluate-artifact-render-policy
                {:kind :pointer
                 :cid sample-cid
@@ -3150,9 +3151,9 @@
 
   (testing "Lumen L1: Markdown inline formatting runs before link substitution (* in URL stays intact)"
     (let [rendered (ab/render-markdown-safe-html "See [docs](https://example.com/a*b*c) and *italic*.")]
-      (is (str/includes? rendered "title=\"https://example.com/a*b*c\""))
-      (is (str/includes? rendered "<em>italic</em>"))
-      (is (not (str/includes? rendered "title=\"https://example.com/a<em>b</em>c\"")))))
+      (is (and (str/includes? rendered "title=\"https://example.com/a*b*c\"")
+               (str/includes? rendered "<em>italic</em>")
+               (not (str/includes? rendered "title=\"https://example.com/a<em>b</em>c\""))))))
 
   (testing "Axiom/Prism L2: validate-artifact-browser-assets rejects unsafe sandbox flags and commented-out guards"
     (let [bad-html (ab/validate-artifact-browser-assets
@@ -3197,9 +3198,9 @@
                                     (= auth (:authority parsed))
                                     (= path (:path parsed))))))]
       (is (true? (:result res)) (pr-str res)))
-    (is (false? (:ok? (ab/parse-app-origin "https://evil.example/app.html"))))
-    (is (false? (:ok? (ab/parse-app-origin "bitecho-app://bad..auth/../secret.html"))))
-    (is (false? (:ok? (ab/parse-app-origin "bitecho-app://onlyauth"))))))
+    (is (and (false? (:ok? (ab/parse-app-origin "https://evil.example/app.html")))
+             (false? (:ok? (ab/parse-app-origin "bitecho-app://bad..auth/../secret.html")))
+             (false? (:ok? (ab/parse-app-origin "bitecho-app://onlyauth")))))))
 
 (defspec ^{:doc "Generative: grant is pinned to [app-origin cid scope], expires at TTL, and never escalates across scopes or CIDs"}
   prop-app-grant-lifecycle-cid-rotation-scope-isolation-and-ttl
@@ -3277,21 +3278,21 @@
                   {"name" "bitecho_ctl"
                    "arguments" {"cmd" "rpc" "capability_scope" "elevated" "app_origin" "bitecho-app://evil/x.html"
                                 "args" {"peer" "pk" "op" "mealy/launch" "appCid" "deadbeef"}}})]
-    (is (= [true true true false]
-           (mapv ab/contains-smuggled-session-key?
-                 [{"cmd" "rpc" "sessionId" "victim-session-123"} {"cmd" "rpc" "args" {"session_id" "victim-1"}}
-                  {"cmd" "rpc" "args" {"to" "victim-peer"}} {"cmd" "rpc" "args" {"peer" "pk" "op" "mealy/list"}}])))
-    (is (= [true nil nil nil "mealy/launch" {:ok? false :error :relay-params-depth-exceeded}]
-           [(:ok? stripped) (get-in stripped [:value "arguments" "capability_scope"])
-            (get-in stripped [:value "arguments" "app_origin"]) (get-in stripped [:value "arguments" "args" "appCid"])
-            (get-in stripped [:value "arguments" "args" "op"])
-            (ab/strip-caller-app-fields (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18)))]))
-    (is (= [false true :ignore :reject -32602]
-           [(mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")
-            (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")
-            (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))
-            (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))
-            (:code (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))]))))
+    (is (and (= [true true true false]
+                (mapv ab/contains-smuggled-session-key?
+                      [{"cmd" "rpc" "sessionId" "victim-session-123"} {"cmd" "rpc" "args" {"session_id" "victim-1"}}
+                       {"cmd" "rpc" "args" {"to" "victim-peer"}} {"cmd" "rpc" "args" {"peer" "pk" "op" "mealy/list"}}]))
+             (= [true nil nil nil "mealy/launch" {:ok? false :error :relay-params-depth-exceeded}]
+                [(:ok? stripped) (get-in stripped [:value "arguments" "capability_scope"])
+                 (get-in stripped [:value "arguments" "app_origin"]) (get-in stripped [:value "arguments" "args" "appCid"])
+                 (get-in stripped [:value "arguments" "args" "op"])
+                 (ab/strip-caller-app-fields (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18)))])
+             (= [false true :ignore :reject -32602]
+                [(mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")
+                 (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")
+                 (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))
+                 (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))
+                 (:code (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))])))))
 
 (deftest test-datalog-query-browser-rpc-scope-classification
   (let [peer "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -3462,4 +3463,30 @@
                           (pos? (long (or (get-in drv-st [:diagnostics :causes :persist-barrier-failed])
                                           (get-in drv-st [:diagnostics :persist-barrier-failed]) 0)))
                           (= :idle (get-in drv-st [:ephemeral :persist :phase])))))))
+
+(defspec ^{:fast true :doc "BIP-081 W7: Pure bitecho.browser-ui projections redact secrets, normalize SPKI/KEM/script-src, and format status/peer views identically on JVM & CLJS."}
+  prop-bip081-w7-browser-ui-pure-projections 40
+  (prop/for-all [hex64 (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 64 64))
+                 kseq (gen/choose 1 1000)
+                 st-code (gen/elements [402 429 503])]
+                (let [spki (browser-ui/normalize-ed25519-spki-hex hex64)
+                      red (browser-ui/redact-for-ui #{:private-key} {:ok true :private-key "secret" :nested [{:private-key "s2" :pub hex64}]})
+                      pv (browser-ui/project-peers-status-view
+                          {:total-peers 1 :open-peers ["n1"] :dialing-peers [] :closed-peers [] :degraded? false
+                           :peers {"n1" {:phase :open :generation 2 :recent-events [{:seq 1 :peer-id "n1" :kind :open :generation 2 :phase :open}]}}
+                           :recent-events []}
+                          {})]
+                  (and (= 88 (count spki))
+                       (= spki (browser-ui/normalize-ed25519-spki-hex spki))
+                       (nil? (browser-ui/normalize-ed25519-spki-hex "bad"))
+                       (= kseq (browser-ui/parse-browser-kem-seq (str kseq)))
+                       (= :invalid (browser-ui/parse-browser-kem-seq "0"))
+                       (= "/app/bitecho-sci.js" (browser-ui/safe-same-origin-script-src "//evil.com/x.js"))
+                       (= "/app/ok.js" (browser-ui/safe-same-origin-script-src "/app/ok.js"))
+                       (not (contains? red :private-key))
+                       (not (contains? (first (:nested red)) :private-key))
+                       (true? (:ok pv))
+                       (= "open" (get-in pv [:peers "n1" :phase]))
+                       (= (str "http-" st-code ":pay")
+                          (browser-ui/format-http-fallback-error st-code "{\"error\":\"pay\"}"))))))
 

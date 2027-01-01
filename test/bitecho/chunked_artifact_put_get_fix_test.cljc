@@ -1,7 +1,7 @@
 (ns bitecho.chunked-artifact-put-get-fix-test
   "Strict-TDD verification suite (Rules 1, 2, 5, 6) for:
    - BUG-ARTIFACT-PUT-CHUNKED-TIMEOUT-STALL:
-     1. Pure bounded/monotonic `cli/compute-ctl-request-timeout-ms` & `ln-shared/compute-ctl-timeout-ms`
+     1. Pure bounded/monotonic `cli/compute-ctl-request-timeout-ms` & `conn-core/compute-ctl-timeout-ms`
         scaling for chunked `artifact-put` / `artifact-get` / `artifact-put-chunked` / `artifact-get-chunked`.
      2. Off-lock chunked artifact execution (`ln-shared/off-lock-ctl-cmd?` + JVM `start-control-server!`
         concurrency proof that `ctl status` does not stall while `artifact-put-chunked` is uploading).
@@ -14,6 +14,7 @@
   (:require [bitecho.crypto :as crypto]
             #?(:clj [bitecho.fressian :as fressian])
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -96,7 +97,7 @@
                       t1 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
                       t2 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b2 "chunk_size" chunk-sz})
                       t1-again (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
-                      sh1 (ln-shared/compute-ctl-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})]
+                      sh1 (conn-core/compute-ctl-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})]
                   (and (= t1 t1-again)
                        (>= t1 60000)
                        (<= t1 1800000)
@@ -125,8 +126,8 @@
              (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-get" {"cmd" "artifact-get"}))
              (>= (cli/compute-ctl-request-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)
              (>= (cli/compute-ctl-request-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)
-             (>= (ln-shared/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)))
-    (is (>= (ln-shared/compute-ctl-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)))
+             (>= (conn-core/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)))
+    (is (>= (conn-core/compute-ctl-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)))
 
   (testing "Multi-MiB payloads scale above 60s and cap at 30 minutes"
     (let [t-20m (cli/compute-ctl-request-timeout-ms
@@ -135,9 +136,9 @@
           t-huge (cli/compute-ctl-request-timeout-ms
                   "artifact-put-chunked"
                   {"cmd" "artifact-put-chunked" "total_bytes" (* 500 1024 1024) "chunk_size" 196608})]
-      (is (> t-20m 300000))
-      (is (<= t-20m 1800000))
-      (is (= 1800000 t-huge)))))
+      (is (and (> t-20m 300000)
+               (<= t-20m 1800000)
+               (= 1800000 t-huge))))))
 
 ;; =============================================================================
 ;; 2. BUG-ARTIFACT-PUT-CHUNKED-TIMEOUT-STALL — Off-Lock Execution
@@ -247,9 +248,9 @@
         (is (= true (get-in @out [:response "ok"])))
         (is (= 1 (get-in @sa [:diagnostics :chunked-put-chunk-retry])))
         (is (= 2 (get-in @sa [:diagnostics :chunked-put-chunk-ok])) "1 data chunk + 1 manifest blob")
-        (is (= 1 (get-in @sa [:diagnostics :chunked-put-ok])))
-        (is (some #(= :chunked-put-chunk-retry (:reason %)) @diags))
-        (is (some #(= :chunked-put-ok (:reason %)) @diags)))))
+        (is (and (= 1 (get-in @sa [:diagnostics :chunked-put-ok]))
+                 (some #(= :chunked-put-chunk-retry (:reason %)) @diags)
+                 (some #(= :chunked-put-ok (:reason %)) @diags))))))
 
   (testing "Permanent 402 failure emits counted :chunked-put-chunk-failed and :chunked-put-failed without retry"
     (let [sa (atom {:subnet-id "devnet.bitecho.org"})
@@ -411,9 +412,9 @@
                   joined (utf8->bytes (apply str (map bytes->utf8 parts)))]
               (on-assembled! {:ok? true :got-sha (crypto/sha256-hex joined)})))}
          #(vreset! out %))
-        (is (= 0 @legacy-http-calls))
-        (is (= 1 @rpc-ptr-calls))
-        (is (= true (get-in @out [:response "ok"]))))))
+        (is (and (= 0 @legacy-http-calls)
+                 (= 1 @rpc-ptr-calls)
+                 (= true (get-in @out [:response "ok"])))))))
 
   (testing "Storage-RPC 402 failure fails closed with counted :diagnose and ZERO legacy HTTP fallback"
     (let [sa (atom {:subnet-id "devnet.bitecho.org"})

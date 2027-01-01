@@ -23,6 +23,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- sync-read-index-subnets
@@ -153,65 +154,63 @@
    the rotation signature verifies under prev-pubkey.
    Strictly fails closed returning false on any malformed, mistyped, or invalid input."
   [pop-map]
-  (try
-    (let [pop-m (normalize-wire-map pop-map)]
-      (boolean
-       (when (and (map? pop-m)
-                  (string? (:nickname pop-m))
-                  (valid-directory-path? (:nickname pop-m))
-                  (string? (:pubkey pop-m))
-                  (common/valid-pubkey-hex? (:pubkey pop-m))
-                  (string? (:domain pop-m))
-                  (not (str/blank? (:domain pop-m)))
-                  (string? (:pop-signature pop-m))
-                  (not (str/blank? (:pop-signature pop-m)))
-                  (or (nil? (:epoch pop-m)) (integer? (:epoch pop-m)))
-                  (or (nil? (:home-set pop-m))
-                      (and (coll? (:home-set pop-m))
-                           (every? (fn [x] (or (string? x) (keyword? x) (symbol? x))) (:home-set pop-m)))))
-         (let [norm-domain (str/lower-case (str/trim (:domain pop-m)))
-               norm-nick (normalize-directory-path (:nickname pop-m))
-               norm-pub (common/normalize-pubkey-hex (:pubkey pop-m))
-               hs (or (:home-set pop-m) [])
-               sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                      (let [n (rendezvous/normalize-home-node hn)]
-                                                        (when (and (string? n) (not (str/blank? n))) n)))
-                                                    hs))))
-               ep (long (or (:epoch pop-m) 0))
-               prev-pk (:prev-pubkey pop-m)
-               rot-sig (:rotation-signature pop-m)
-               has-rot? (or (some? prev-pk) (some? rot-sig))
-               norm-prev (when (and (string? prev-pk) (common/valid-pubkey-hex? prev-pk))
-                           (common/normalize-pubkey-hex prev-pk))
-               suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
-               suites-str (when (seq suites)
-                            (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
-               raw-kem (:kem-keys pop-m)
-               kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
-               kem-ok? (or (nil? raw-kem) (:ok? kem-res))
-               kem-str (when (and kem-ok? (some? raw-kem))
-                         (sb/canonical-kem-keys-str (:kem-keys kem-res)))
-               canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
-               canon-payload (directory-pop-payload norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
-               pop-valid? (boolean (and kem-ok?
-                                        (:ok? (principal/verify-dual-wire
-                                               norm-pub canonical-str "bitecho-directory-pop-v1"
-                                               canon-payload (:pop-signature pop-m)))))]
-           (if-not pop-valid?
-             false
-             (if has-rot?
-               (let [rot-keys-valid? (and (string? prev-pk)
-                                          (common/valid-pubkey-hex? prev-pk)
-                                          (string? rot-sig)
-                                          (not (str/blank? rot-sig))
-                                          norm-prev
-                                          (not= norm-prev norm-pub))]
-                 (boolean (and rot-keys-valid?
-                               (:ok? (principal/verify-dual-wire
-                                      norm-prev canonical-str "bitecho-directory-pop-v1"
-                                      canon-payload rot-sig)))))
-               true))))))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  (platform/safe-try (fn [] (let [pop-m (normalize-wire-map pop-map)]
+                              (boolean
+                               (when (and (map? pop-m)
+                                          (string? (:nickname pop-m))
+                                          (valid-directory-path? (:nickname pop-m))
+                                          (string? (:pubkey pop-m))
+                                          (common/valid-pubkey-hex? (:pubkey pop-m))
+                                          (string? (:domain pop-m))
+                                          (not (str/blank? (:domain pop-m)))
+                                          (string? (:pop-signature pop-m))
+                                          (not (str/blank? (:pop-signature pop-m)))
+                                          (or (nil? (:epoch pop-m)) (integer? (:epoch pop-m)))
+                                          (or (nil? (:home-set pop-m))
+                                              (and (coll? (:home-set pop-m))
+                                                   (every? (fn [x] (or (string? x) (keyword? x) (symbol? x))) (:home-set pop-m)))))
+                                 (let [norm-domain (str/lower-case (str/trim (:domain pop-m)))
+                                       norm-nick (normalize-directory-path (:nickname pop-m))
+                                       norm-pub (common/normalize-pubkey-hex (:pubkey pop-m))
+                                       hs (or (:home-set pop-m) [])
+                                       sorted-hs (vec (sort (distinct (keep (fn [hn]
+                                                                              (let [n (rendezvous/normalize-home-node hn)]
+                                                                                (when (and (string? n) (not (str/blank? n))) n)))
+                                                                            hs))))
+                                       ep (long (or (:epoch pop-m) 0))
+                                       prev-pk (:prev-pubkey pop-m)
+                                       rot-sig (:rotation-signature pop-m)
+                                       has-rot? (or (some? prev-pk) (some? rot-sig))
+                                       norm-prev (when (and (string? prev-pk) (common/valid-pubkey-hex? prev-pk))
+                                                   (common/normalize-pubkey-hex prev-pk))
+                                       suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
+                                       suites-str (when (seq suites)
+                                                    (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
+                                       raw-kem (:kem-keys pop-m)
+                                       kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
+                                       kem-ok? (or (nil? raw-kem) (:ok? kem-res))
+                                       kem-str (when (and kem-ok? (some? raw-kem))
+                                                 (sb/canonical-kem-keys-str (:kem-keys kem-res)))
+                                       canonical-str (subnet/canonical-directory-pop-string norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
+                                       canon-payload (directory-pop-payload norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)
+                                       pop-valid? (boolean (and kem-ok?
+                                                                (:ok? (principal/verify-dual-wire
+                                                                       norm-pub canonical-str "bitecho-directory-pop-v1"
+                                                                       canon-payload (:pop-signature pop-m)))))]
+                                   (if-not pop-valid?
+                                     false
+                                     (if has-rot?
+                                       (let [rot-keys-valid? (and (string? prev-pk)
+                                                                  (common/valid-pubkey-hex? prev-pk)
+                                                                  (string? rot-sig)
+                                                                  (not (str/blank? rot-sig))
+                                                                  norm-prev
+                                                                  (not= norm-prev norm-pub))]
+                                         (boolean (and rot-keys-valid?
+                                                       (:ok? (principal/verify-dual-wire
+                                                              norm-prev canonical-str "bitecho-directory-pop-v1"
+                                                              canon-payload rot-sig)))))
+                                       true))))))) false))
 
 (defn- principal-matches-pubkey?
   "Returns true if `principal-id` (v0 hex or v1 `echp1...`) matches Ed25519 `pubkey-hex`."
@@ -637,18 +636,14 @@
   (when (and (string? text) (not (str/blank? text)))
     (let [fenced-match (re-find #"(?s)```(?:json)?\s*([\s\S]*?)\s*```" text)
           candidate (if fenced-match (str/trim (second fenced-match)) (str/trim text))]
-      (or (try
-            (let [parsed (common/parse-json-str candidate true)]
-              (when (and (map? parsed)
-                         (or (:nickname parsed) (:pubkey parsed) (= (:bitecho/type parsed) "directory-descriptor")))
-                parsed))
-            (catch #?(:clj Exception :cljs :default) _ nil))
-          (try
-            (let [parsed (fressian/read-edn-bounded candidate)]
-              (when (and (map? parsed)
-                         (or (:nickname parsed) (:pubkey parsed) (= (:bitecho/type parsed) :directory-descriptor)))
-                parsed))
-            (catch #?(:clj Exception :cljs :default) _ nil))))))
+      (or (platform/safe-try #(let [parsed (common/parse-json-str candidate true)]
+                                (when (and (map? parsed)
+                                           (or (:nickname parsed) (:pubkey parsed) (= (:bitecho/type parsed) "directory-descriptor")))
+                                  parsed)))
+          (platform/safe-try #(let [parsed (fressian/read-edn-bounded candidate)]
+                                (when (and (map? parsed)
+                                           (or (:nickname parsed) (:pubkey parsed) (= (:bitecho/type parsed) :directory-descriptor)))
+                                  parsed)))))))
 
 ;; =============================================================================
 ;; 2. Petnames Address-Book Reducers
@@ -1224,8 +1219,7 @@
                                   (:sha256 effective-map))
                               str str/trim str/lower-case not-empty)
          bs (when (and (string? raw-hex) (not (str/blank? raw-hex)))
-              (try (basalt/hex->bytes (str/trim raw-hex))
-                   (catch #?(:clj Exception :cljs :default) _ nil)))]
+              (platform/safe-try #(basalt/hex->bytes (str/trim raw-hex))))]
      (cond
        (nil? bs)
        (common/hub-ok (common/bump-diag state :state-import-rejected)
@@ -1240,8 +1234,7 @@
                       {"ok" false "error" "invalid-state-checksum"})
 
        :else
-       (let [decoded (try (dec-fn bs)
-                          (catch #?(:clj Exception :cljs :default) _ nil))]
+       (let [decoded (platform/safe-try #(dec-fn bs))]
          (if-not (map? decoded)
            (common/hub-ok (common/bump-diag state :state-import-rejected)
                           {"ok" false "error" "malformed-state-export"})

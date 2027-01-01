@@ -205,9 +205,9 @@
         ;; Query via exec-bounties
         (let [q-res (:payload (first (second (hub-sync/exec-bounties {:bounty-escrows (:bounty-escrows st2)}
                                                                      {"subnet_id" "devnet.bitecho.org"}))))]
-          (is (true? (get q-res "ok")))
-          (is (= 1 (get q-res "count")))
-          (is (= "bounty-1" (get-in (first (get q-res "bounties")) ["bounty-id"]))))))))
+          (is (and (true? (get q-res "ok"))
+                   (= 1 (get q-res "count"))
+                   (= "bounty-1" (get-in (first (get q-res "bounties")) ["bounty-id"])))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Scenario 3: Validator Anon Query Reap & Quorum Sync Under Flood
@@ -265,9 +265,9 @@
           s1 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 1) :spendable 4800) (env2-h/kp->sk (nth kps 1)))
           s2 (hub-sync/sign-chain-state-snapshot (assoc base-snap :validator-pubkey (nth pks 2) :spendable 4900) (env2-h/kp->sk (nth kps 2)))
           res (hub-sync/verify-chain-state-quorum [s0 s1 s2] opts)]
-      (is (true? (:ok? res)))
-      (is (= 5000 (get-in res [:snapshot :balance])))
-      (is (<= (get-in res [:snapshot :spendable]) 5000)))))
+      (is (and (true? (:ok? res))
+               (= 5000 (get-in res [:snapshot :balance]))
+               (<= (get-in res [:snapshot :spendable]) 5000))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Scenario 4: Bounded P2P Reoffer Backoff & Peer Silence Watch
@@ -302,9 +302,9 @@
         ;; Inbound peer activity resets attempts and exhausted state
         (let [reset-state (hub-dispatch/reset-reoffer-attempts s3 "sess-1" 5000)
               reset-sess (get-in reset-state [:sessions "sess-1"])]
-          (is (= 0 (:reoffer-attempts reset-sess)))
-          (is (false? (:p2p-reoffer-exhausted reset-sess)))
-          (is (= 5000 (:last-peer-activity-ms reset-sess)))))))
+          (is (and (= 0 (:reoffer-attempts reset-sess))
+                   (false? (:p2p-reoffer-exhausted reset-sess))
+                   (= 5000 (:last-peer-activity-ms reset-sess))))))))
 
   (testing "Peer silence alert emitted after 60 minutes of inactivity"
     (let [now-ms (System/currentTimeMillis)
@@ -510,9 +510,9 @@
   (testing "exec-wait on empty queue returns timeout true within deadline"
     (let [st {:event-queue []}
           res (:payload (first (second (hub-ops/exec-wait st {"block" true "timeout_ms" 100}))))]
-      (is (true? (get res "ok")))
-      (is (empty? (get res "events")))
-      (is (true? (get res "timeout"))))))
+      (is (and (true? (get res "ok"))
+               (empty? (get res "events"))
+               (true? (get res "timeout")))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Scenario 9: CLI Flag Parity (bip-submit, transfer --to, bounty --bip-cid)
@@ -527,9 +527,9 @@
                                   "--invariant-diff-edn" "{:diff true}"
                                   "--jurisdiction-map" "{:jurisdiction :universal}"
                                   "--human-anchor-sunset" "12000"])]
-      (is (= "{:diff true}" (or (get cmd "invariant_diff_edn") (get cmd "invariant-diff-edn"))))
-      (is (= "{:jurisdiction :universal}" (or (get cmd "jurisdiction_map") (get cmd "jurisdiction-map"))))
-      (is (= "12000" (str (or (get cmd "human_anchor_sunset") (get cmd "human-anchor-sunset")))))))
+      (is (and (= "{:diff true}" (or (get cmd "invariant_diff_edn") (get cmd "invariant-diff-edn")))
+               (= "{:jurisdiction :universal}" (or (get cmd "jurisdiction_map") (get cmd "jurisdiction-map")))
+               (= "12000" (str (or (get cmd "human_anchor_sunset") (get cmd "human-anchor-sunset"))))))))
 
   (testing "cli/build-cmd-map extracts --to for transfer and --bip-cid for bounty-create"
     (let [cmd-xfer (cli/build-cmd-map "transfer" ["--to" "target-pk" "--amount" "100"])
@@ -545,9 +545,9 @@
 (deftest scenario-10-ops-build-and-release-hygiene-invariants
   (testing "F-D29-1 & F-D29-18: scripts/cluster.sh cmd_fund uses 4-of-6 quorum and cmd_logs/cmd_sample are non-blocking"
     (let [cluster-sh (slurp "scripts/cluster.sh")]
-      (is (str/includes? cluster-sh "Querying current Custody state quorum (4-of-6) from /accountz"))
-      (is (str/includes? cluster-sh "cmd_sample()"))
-      (is (str/includes? cluster-sh "sample)"))))
+      (is (and (str/includes? cluster-sh "Querying current Custody state quorum (4-of-6) from /accountz")
+               (str/includes? cluster-sh "cmd_sample()")
+               (str/includes? cluster-sh "sample)")))))
 
   (testing "F-D29-2: scripts/infra_cluster.sh publish-git includes mealy in bare-repo loop"
     (let [infra-sh (slurp "scripts/infra_cluster.sh")]

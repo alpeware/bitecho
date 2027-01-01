@@ -59,7 +59,7 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 78
+   :max-mutable-cells 77
    :max-effect-executors-broad 6
    :max-legacy-effect-shapes 15
    :max-fx-op-pairs 23
@@ -93,7 +93,7 @@
    :max-core-shell-requires 0
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
-   :max-core-io-calls 728
+   :max-core-io-calls 0
    :min-type-table-field-readers 6
    :max-admission-stacks 0
    :max-quorum-counters-outside-verify-threshold 0
@@ -101,13 +101,13 @@
    :max-unverified-order-calls 1
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 260698
+   ;; BIP-081 W1/W5/W6/W7 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 201494
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
    :max-host-control-non-host-ops 0
-   :max-shim-registry-count 23
+   :max-shim-registry-count 18
    :max-unregistered-shims 0
    :max-overdue-shims 0
    :max-bespoke-admission-impls 0
@@ -116,9 +116,12 @@
    :min-reachable-callers-verify-threshold 23
    :min-reachable-callers-prove 71
    :min-reachable-callers-correlate 3
-   :min-reachable-callers-registry 25
+   :min-reachable-callers-registry 28
    ;; BIP-081 W3 (CC-7): Hub custody & deferred :fx/crypto only
-   :max-hub-privkey-refs 0})
+   :max-hub-privkey-refs 0
+   ;; BIP-081 W7 (CC-6a): Ratchet v3.2 split core scanners
+   :max-core-host-interop 0
+   :max-core-mutation 0})
 
 (def ^:private v3-metric-specs
   "Flat 4-tuples `[metric-key ceil-key op target-val]` driving targets, CI assertions & distance-to-target."
@@ -178,7 +181,9 @@
    :reachable-callers-prove :min-reachable-callers-prove :>= 1
    :reachable-callers-correlate :min-reachable-callers-correlate :>= 1
    :reachable-callers-registry :min-reachable-callers-registry :>= 1
-   :hub-privkey-refs :max-hub-privkey-refs :<= 0])
+   :hub-privkey-refs :max-hub-privkey-refs :<= 0
+   :core-host-interop-count :max-core-host-interop :<= 0
+   :core-mutation-count :max-core-mutation :<= 0])
 
 (def ratchets-v3-targets
   "BIP-073 explicit target trajectory for every Ratchet v3 / v3.1 metric."
@@ -804,9 +809,38 @@
        (not= path "src/bitecho/main.clj")
        (not (re-matches #"src/bitecho/[^/]+_main\.cljs" path))))
 
-(defn scan-core-io-calls
-  "BIP-073 anti-relocation scanner: flags `swap!`, `reset!`, `@`/(`deref`), `js/*`,
-   and `setTimeout`/`setInterval` inside non-shell `src/bitecho/` files."
+(def ^:private core-host-interop-allowlist
+  #{"src/bitecho/util/platform.cljc"
+    "src/bitecho/fressian.cljc"
+    "src/bitecho/crypto.cljc"})
+
+(defn- core-host-interop-allowlisted? [path]
+  (or (contains? core-host-interop-allowlist path)
+      (str/starts-with? path "src/bitecho/crypto/")))
+
+(defn scan-core-host-interop
+  "BIP-081 W7 (CC-6a) Ratchet v3.2 split scanner: flags `js/*` and `setTimeout`/`setInterval`
+   inside non-shell `src/bitecho/` files outside the platform/codec/crypto boundary."
+  [path forms]
+  (if (or (not (core-non-shell-file? path))
+          (core-host-interop-allowlisted? path))
+    []
+    (let [hits (volatile! [])]
+      (doseq [form forms]
+        (walk-code
+         form
+         (fn [x]
+           (cond
+             (and (symbol? x) (= "js" (namespace x)))
+             (vswap! hits conj [path x])
+
+             (and (symbol? x) (#{"setTimeout" "setInterval"} (name x)) (not= "js" (namespace x)))
+             (vswap! hits conj [path x])))))
+      @hits)))
+
+(defn scan-core-mutation
+  "BIP-081 W7 (CC-6a) Ratchet v3.2 split scanner: flags `swap!`, `reset!`, and `@`/`deref`
+   calls inside non-shell `src/bitecho/` files (ignoring protocol/deftype method definitions)."
   [path forms]
   (if-not (core-non-shell-file? path)
     []
@@ -815,16 +849,19 @@
         (walk-code
          form
          (fn [x]
-           (cond
-             (and (seq? x) (symbol? (first x)) (#{"swap!" "reset!" "deref"} (name (first x))))
-             (vswap! hits conj [path (first x)])
-
-             (and (symbol? x) (= "js" (namespace x)))
-             (vswap! hits conj [path x])
-
-             (and (symbol? x) (#{"setTimeout" "setInterval"} (name x)) (not= "js" (namespace x)))
-             (vswap! hits conj [path x])))))
+           (when (and (seq? x)
+                      (symbol? (first x))
+                      (#{"swap!" "reset!" "deref"} (name (first x)))
+                      (not (and (= "deref" (name (first x)))
+                                (vector? (second x)))))
+             (vswap! hits conj [path (first x)])))))
       @hits)))
+
+(defn scan-core-io-calls
+  "BIP-073 / BIP-081 W7 composite scanner: union of `scan-core-host-interop` and `scan-core-mutation`."
+  [path forms]
+  (into (scan-core-host-interop path forms)
+        (scan-core-mutation path forms)))
 
 (defn scan-type-table-field-readers
   "BIP-073 Report #3 invariant: returns the set of `type-table-policy-fields` that have
@@ -1074,7 +1111,9 @@
                          [])
         wire-bypasses (scan-wire-ingress-decoder-bypasses path forms)
         payment-hwm-bypasses (scan-payment-hwm-writer-bypasses path forms)
-        core-io (scan-core-io-calls path forms)
+        core-host-interop (scan-core-host-interop path forms)
+        core-mutation (scan-core-mutation path forms)
+        core-io (into core-host-interop core-mutation)
         unreg-verbs (if src-bitecho? (scan-unregistered-verb-calls path forms) [])
         quorum-ctrs (scan-quorum-counters path forms)
         dup-root? (and (pos? (get prim-callers :create-runtime 0))
@@ -1230,6 +1269,8 @@
      :wire-ingress-decoder-bypasses wire-bypasses
      :payment-hwm-writer-bypasses payment-hwm-bypasses
      :duplicate-shell-state-root? dup-root?
+     :core-host-interop core-host-interop
+     :core-mutation core-mutation
      :core-io-calls core-io
      :admission-stacks admission-defs
      :quorum-counters quorum-ctrs
@@ -1763,6 +1804,8 @@
                                          (keep (fn [[k t]] (when (= :any t) [op :opt k])) (:opt spec)))))
                               vec)
          dup-roots (->> file-metrics (filter :duplicate-shell-state-root?) (map :path) sort vec)
+         core-host-interop (vec (sort-by first (mapcat :core-host-interop file-metrics)))
+         core-mutation (vec (sort-by first (mapcat :core-mutation file-metrics)))
          core-io (vec (sort-by first (mapcat :core-io-calls file-metrics)))
          env2-forms (some (fn [[p fs]] (when (= p "src/bitecho/rpc/envelope_v2.cljc") fs)) parsed-files)
          tt-readers (if env2-forms (scan-type-table-field-readers env2-forms) #{})
@@ -1863,6 +1906,8 @@
                :raw-peer-mesh-sends raw-peer-sends
                :core-shell-requires core-shell-reqs
                :duplicate-shell-state-roots dup-roots
+               :core-host-interop core-host-interop
+               :core-mutation core-mutation
                :core-io-calls core-io
                :type-table-field-readers (vec (sort tt-readers))
                :admission-stacks adm-stacks
@@ -1902,7 +1947,7 @@
             :revocation-stores :domain-fns-in-config :verb-registry-any-fields
             :wal-replay-implementations :gateway-reducers :unhandled-emitted-fx-ops
             :light-node-unhandled-lifecycle-ops :raw-peer-mesh-sends :core-shell-requires
-            :duplicate-shell-state-roots :core-io-calls :type-table-field-readers
+            :duplicate-shell-state-roots :core-host-interop :core-mutation :core-io-calls :type-table-field-readers
             :admission-stacks :quorum-counters-outside-verify-threshold :record-table-instances
             :unverified-order-calls :distinct-domain-tags :unregistered-verb-calls]))))
 
@@ -2354,3 +2399,25 @@
                 (let [a #(-> (analyze-v3-file "src/bitecho/core/demo.cljc" (parse-src %)) :revocation-stores)]
                   (and (= #{bad-k} (a (str "(defn f [s] (assoc s " bad-k " #{}))")))
                        (empty? (a (str "(defn f [s] (assoc s " ok-k " 1))")))))))
+
+(defspec ^{:fast true :doc "BIP-081 W7 (CC-6a): Split Ratchet v3.2 scanners separate core-host-interop (allowlisting util/platform, fressian, crypto) from core-mutation (ignoring protocol deref defs)."}
+  prop-w7-split-core-host-interop-and-mutation-scanners 30
+  (prop/for-all [js-sym (gen/elements ["js/Date.now" "js/Uint8Array" "js/Math.floor"])
+                 mut-op (gen/elements ["(swap! a inc)" "(reset! a 1)" "@a"])]
+                (let [js-fs (parse-src (str "(defn f [] " js-sym ")"))
+                      mut-fs (parse-src (str "(defn f [a] " mut-op ")"))
+                      proto-fs (parse-src "(deftype P [] IDeref (deref [_] 1))")]
+                  (and (= 1 (count (scan-core-host-interop "src/bitecho/core/demo.cljc" js-fs)))
+                       (zero? (count (scan-core-host-interop "src/bitecho/util/platform.cljc" js-fs)))
+                       (zero? (count (scan-core-mutation "src/bitecho/core/demo.cljc" js-fs)))
+                       (= 1 (count (scan-core-mutation "src/bitecho/core/demo.cljc" mut-fs)))
+                       (zero? (count (scan-core-mutation "src/bitecho/crypto.cljc" proto-fs)))))))
+
+(deftest ^:fast w6-1-node-main-sync-io-map-key-regression-test
+  (testing "W6.1 hotfix guard: node_main.cljs maybe-sync-account-state! passes :fetch-relay-chain-state! (never :node-fetch-chain-state!)"
+    (let [forms (ratchet/read-parsed-forms "src/bitecho/node_main.cljs")
+          sync-def (some #(when (and (seq? %) (= 'def (first %)) (= 'maybe-sync-account-state! (second %))) %) forms)
+          kws (set (ratchet/collect-keywords sync-def))]
+      (is (and (some? sync-def)
+               (contains? kws :fetch-relay-chain-state!)
+               (not (contains? kws :node-fetch-chain-state!)))))))

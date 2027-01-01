@@ -332,25 +332,25 @@
           tiny-cfg (assoc tiny-base :config-cid (circle/vcs-gate-config-cid tiny-base))
           [s-tiny fx-tiny] (circle/gate-step s-rot {:type :gate/apply-config-update :generation 1 :repo repo :pointer-path "vcs/gate/config" :config tiny-cfg :receipt (sign-advance (subvec seats 1 4) {:repo repo :pointer-path "vcs/gate/config" :seq 3 :target-cid (:config-cid tiny-cfg) :config-cid (:config-cid rotated-cfg) :receipt-id "cfg-tiny" :simulation? false})})
           [s-rev-sig fx-rev-sig] (circle/gate-step s-rot {:type :gate/rollback-pointer :generation 1 :repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :receipt (sign-rollback [revoked-seat (nth seats 1)] {:repo repo :pointer-path main-path :seq 2 :rollback-target-cid lkg-anchor :config-cid (:config-cid rotated-cfg) :receipt-id "rb-rev" :simulation? false})})]
-      (is (and (= [:unsynced :gate-config-unsynced :gate-config-unsynced 2] [(:phase su2) (:code (first fxu1)) (:code (first fxu2)) (:dropped su2)])
-               (diagnose-conserved? su2)
-               (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 kernel/sanitize-state-root-for-persistence))
-               (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 browser-shell/sanitize-state-for-persistence))
-               (= :gate-receipt-fields-stripped (:error (circle/verify-gate-receipt-persistence-contract rcpt1 #(dissoc % :simulation? :config-cid))))
-               (= :invalid-generation (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation "bad" :pointer-path "a" :seq 1})))))
-               (= :invalid-pointer-seq (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation 1 :pointer-path "a" :seq "bad" :target-cid c1})))))
-               (= :invalid-gate-config (:code (first (second (circle/gate-step s1 {:type :gate/apply-config-update :generation 1 :config (assoc genesis-cfg :config-seq "bad")})))))
-               (= :accept-pointer-move (:kind (first fx2)))
-               (= c1 (:target (record/resolve-record (:record-table s2) "vcs/gate" main-path)))))
-      (is (= [:accept-rollback-move lkg-anchor 1 :rollback-cap-exceeded :stale-pointer-seq]
-             [(:kind (first fx3)) (:target (record/resolve-record (:record-table s3) "vcs/gate" main-path)) (:consecutive-unratified-rollbacks s3) (:code (first fx4)) (:code (first fx5))]))
-      (is (= [:accept-pointer-move 1 (:ratified-targets s3) :rollback-cap-exceeded :unratified-rollback-target]
-             [(:kind (first fx-ung)) (:consecutive-unratified-rollbacks s-ung) (:ratified-targets s-ung) (:code (first fx-cap)) (:code (first fx-ung-rb))]))
-      (is (= :accept-config-update (:kind (first fx-rot))))
-      (is (contains? (:signer-revocations s-rot) (:pk revoked-seat)))
-      (is (= [:stage2-target-cid-mismatch :revoked-signer-reactivation-rejected :invalid-gate-config :insufficient-w4ms-quorum]
-             (mapv #(:code (first %)) [fx-forged fx-react fx-tiny fx-rev-sig])))
-      (is (every? diagnose-conserved? [s4 s5 s-forged s-react s-tiny s-rev-sig])))))
+      (is (and (and (= [:unsynced :gate-config-unsynced :gate-config-unsynced 2] [(:phase su2) (:code (first fxu1)) (:code (first fxu2)) (:dropped su2)])
+                    (diagnose-conserved? su2)
+                    (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 kernel/sanitize-state-root-for-persistence))
+                    (:ok? (circle/verify-gate-receipt-persistence-contract rcpt1 browser-shell/sanitize-state-for-persistence))
+                    (= :gate-receipt-fields-stripped (:error (circle/verify-gate-receipt-persistence-contract rcpt1 #(dissoc % :simulation? :config-cid))))
+                    (= :invalid-generation (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation "bad" :pointer-path "a" :seq 1})))))
+                    (= :invalid-pointer-seq (:code (first (second (circle/gate-step s1 {:type :gate/advance-pointer :generation 1 :pointer-path "a" :seq "bad" :target-cid c1})))))
+                    (= :invalid-gate-config (:code (first (second (circle/gate-step s1 {:type :gate/apply-config-update :generation 1 :config (assoc genesis-cfg :config-seq "bad")})))))
+                    (= :accept-pointer-move (:kind (first fx2)))
+                    (= c1 (:target (record/resolve-record (:record-table s2) "vcs/gate" main-path))))
+               (= [:accept-rollback-move lkg-anchor 1 :rollback-cap-exceeded :stale-pointer-seq]
+                  [(:kind (first fx3)) (:target (record/resolve-record (:record-table s3) "vcs/gate" main-path)) (:consecutive-unratified-rollbacks s3) (:code (first fx4)) (:code (first fx5))])
+               (= [:accept-pointer-move 1 (:ratified-targets s3) :rollback-cap-exceeded :unratified-rollback-target]
+                  [(:kind (first fx-ung)) (:consecutive-unratified-rollbacks s-ung) (:ratified-targets s-ung) (:code (first fx-cap)) (:code (first fx-ung-rb))])
+               (= :accept-config-update (:kind (first fx-rot)))
+               (contains? (:signer-revocations s-rot) (:pk revoked-seat))
+               (= [:stage2-target-cid-mismatch :revoked-signer-reactivation-rejected :invalid-gate-config :insufficient-w4ms-quorum]
+                  (mapv #(:code (first %)) [fx-forged fx-react fx-tiny fx-rev-sig]))
+               (every? diagnose-conserved? [s4 s5 s-forged s-react s-tiny s-rev-sig]))))))
 
 ;; =============================================================================
 ;; 3. Checkout Safety, CLI Flags, Parser, Datalog Projection & Hub Wiring
@@ -432,8 +432,8 @@
           r-chk (hub-dispatch/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
           cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid-hub "--out" "/tmp/vcs.fi"])
           r-git (hub-dispatch/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
-          out-git (cli/maybe-write-artifact-out-file! "vcs" cm-git (hub-common/fx-reply r-git) sa {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
-          out-chk (cli/maybe-write-artifact-out-file! "vcs" cm-chk (hub-common/fx-reply r-chk) sa {:materialize-vcs-checkout! (fn [pl dest] (swap! written assoc dest (count (:files pl))) {:ok? true :files-written (count (:files pl))})})]
+          out-git (ln-shared/maybe-write-artifact-out-file! "vcs" cm-git (hub-common/fx-reply r-git) sa {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
+          out-chk (ln-shared/maybe-write-artifact-out-file! "vcs" cm-chk (hub-common/fx-reply r-chk) sa {:materialize-vcs-checkout! (fn [pl dest] (swap! written assoc dest (count (:files pl))) {:ok? true :files-written (count (:files pl))})})]
       (is (and (= :vcs-checkout-too-large (:error (vcs-checkout/plan-checkout tree lookup {:max-checkout-bytes 4})))
                (= :vcs-blob-cid-mismatch (:error (vcs-checkout/plan-checkout tree (fn [_] (fressian/utf8->bytes "evil\n")))))
                (= :vcs-invalid-path (:error (vcs-checkout/plan-checkout {:schema vcs-patch/tree-schema :entries {"../escape.sh" {:cid cid :mode "100644"}}} lookup)))
@@ -502,14 +502,14 @@
       (reset! fail-on-cid (vcs-patch/blob-cid file-b))
       (let [sa (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             out (atom nil)]
-        (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa ident "/tmp/fake/state.fressian" "https://relay.example/relay/v1" (make-vcs-io scanned) #(reset! out %))
-        (is (false? (get (hub-common/fx-reply @out) "ok")))
-        (is (empty? @remote-ptrs))
-        (is (pos? (get-in @sa [:diagnostics :vcs-upload-failed] 0))))
+        (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa ident "/tmp/fake/state.fressian" "https://relay.example/relay/v1" (make-vcs-io scanned) #(reset! out %))
+        (is (and (false? (get (hub-common/fx-reply @out) "ok"))
+                 (empty? @remote-ptrs)
+                 (pos? (get-in @sa [:diagnostics :vcs-upload-failed] 0)))))
       (reset! fail-on-cid nil) (reset! remote-blobs {}) (reset! remote-ptrs {}) (reset! upload-log []) (reset! disk-cache {})
       (let [sa-pub (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
             imp-res (atom nil)]
-        (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa-pub ident "/tmp/pub/state.fressian" "https://relay.example/relay/v1" (make-vcs-io scanned) #(reset! imp-res %))
+        (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa-pub ident "/tmp/pub/state.fressian" "https://relay.example/relay/v1" (make-vcs-io scanned) #(reset! imp-res %))
         (let [t0-cid (get (hub-common/fx-reply @imp-res) "tree_cid")
               sa-dev (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
               app-res (atom nil)]
@@ -517,21 +517,21 @@
                    (every? false? (map :has-pointer? (butlast @upload-log)))
                    (empty? (get-in @imp-res [:state :artifact-blobs]))))
           (reset! disk-cache {}) (reset! fetch-log []) (reset! upload-log [])
-          (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "apply" "base_tree_cid" t0-cid "patch" "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-hello\n+hi\n world\n" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa-dev ident "/tmp/dev/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! app-res %))
+          (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "apply" "base_tree_cid" t0-cid "patch" "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-hello\n+hi\n world\n" "subnet_id" "bitecho.org/dev" "path" "vcs/demo/main"} sa-dev ident "/tmp/dev/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! app-res %))
           (let [t1-cid (get (hub-common/fx-reply @app-res) "candidate_tree_cid")
                 sa-fresh (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"}))
                 bad-fetch (atom nil) good-fetch (atom nil) chk-res (atom nil) cold-fetch (atom nil)]
             (is (= [true 1 2 2 #{t0-cid (vcs-patch/blob-cid file-a)}] [(get (hub-common/fx-reply @app-res) "ok") (get (hub-common/fx-reply @app-res) "new_blobs_count") (get (hub-common/fx-reply @app-res) "uploaded_blobs") (get-in @remote-ptrs [["bitecho.org/dev" "vcs/demo/main"] :pointer/seq]) (set @fetch-log)]))
             (reset! disk-cache {}) (reset! fetch-log []) (reset! tamper-cid (vcs-patch/blob-cid file-b))
-            (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! bad-fetch %))
+            (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! bad-fetch %))
             (is (= [false "vcs-blob-hash-mismatch"] [(get (hub-common/fx-reply @bad-fetch) "ok") (get (hub-common/fx-reply @bad-fetch) "error")]))
             (reset! tamper-cid nil) (reset! fetch-log [])
-            (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! good-fetch %))
+            (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} sa-fresh ident "/tmp/fresh/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! good-fetch %))
             (is (= [true 2 2 3] [(get (hub-common/fx-reply @good-fetch) "ok") (get (hub-common/fx-reply @good-fetch) "fetched_blobs") (get (hub-common/fx-reply @good-fetch) "cached_blobs") (get (hub-common/fx-reply @good-fetch) "files_count")]))
-            (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "checkout" "tree_cid" t1-cid "out_dir" "/tmp/out-repo" "local_only" true} sa-fresh ident "/tmp/fresh/state.fressian" nil (make-vcs-io nil) #(reset! chk-res %))
+            (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "checkout" "tree_cid" t1-cid "out_dir" "/tmp/out-repo" "local_only" true} sa-fresh ident "/tmp/fresh/state.fressian" nil (make-vcs-io nil) #(reset! chk-res %))
             (is (= "hi\nworld\n" (some-> (some #(when (= "README.md" (:path %)) (:bytes %)) (get-in (hub-common/fx-reply @chk-res) ["_vcs_plan" :files])) fressian/bytes->utf8)))
             (reset! disk-cache {})
-            (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})) ident "/tmp/fresh2/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! cold-fetch %))
+            (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t1-cid "subnet_id" "bitecho.org/dev"} (atom (hub-pers/init-light-state {:pubkey-hex (:pubkey-hex ident)} {:subnet-id "bitecho.org/dev"})) ident "/tmp/fresh2/state.fressian" "https://relay.example/relay/v1" (make-vcs-io nil) #(reset! cold-fetch %))
             (is (= [true 4 0 3] [(get (hub-common/fx-reply @cold-fetch) "ok") (get (hub-common/fx-reply @cold-fetch) "fetched_blobs") (get (hub-common/fx-reply @cold-fetch) "cached_blobs") (get (hub-common/fx-reply @cold-fetch) "files_count")]))))))
 
     (testing "Hardening: pointer seq lookup fail-closed, bounded fetch cap, storage-rpc abort/negative cap & missing signing key"
@@ -562,13 +562,13 @@
             out-tc (atom nil) out-c (atom nil)
             slices (atom 0) rpc-res (atom nil) neg-res (atom nil) neg-rpcs (atom 0) neg-diags (atom [])
             st-neg (atom {:diagnostics {}})]
-        (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main"} sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1" io-bad-seq #(reset! out-fail %))
+        (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main"} sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1" io-bad-seq #(reset! out-fail %))
         (is (= ["vcs-pointer-seq-lookup-failed" 0] [(get (hub-common/fx-reply @out-fail) "error") @uploads]))
-        (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main" "seq" 5} sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1" io-bad-seq #(reset! out-ok %))
+        (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "import" "in_dir" "/tmp/src" "subnet_id" "bitecho.org/dev" "path" "vcs/h/main" "seq" 5} sa ident "/tmp/h/state.fressian" "https://relay.example/relay/v1" io-bad-seq #(reset! out-ok %))
         (is (= [true 5] [(get (hub-common/fx-reply @out-ok) "ok") (get (hub-common/fx-reply @out-ok) "seq")]))
-        (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" 20} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-tc %))
+        (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" 20} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-tc %))
         (is (= ["vcs-checkout-too-large" false] [(get (hub-common/fx-reply @out-tc) "error") (contains? @dc t-cid)]))
-        (light-rt/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" cap-with-a} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-c %))
+        (ln-shared/execute-vcs-async! {"cmd" "vcs" "subcommand" "fetch" "tree_cid" t-cid "subnet_id" "bitecho.org/dev" "max_checkout_bytes" cap-with-a} sa ident "/tmp/cap/state.fressian" "https://relay.example/relay/v1" io-cap #(reset! out-c %))
         (is (= ["vcs-checkout-too-large" true false [(vcs-patch/blob-cid fb) (- cap-with-a tree-sz (fressian/count-bytes fa))]]
                [(get (hub-common/fx-reply @out-c) "error") (contains? @dc (vcs-patch/blob-cid fa)) (contains? @dc (vcs-patch/blob-cid fb)) (last @bounds)]))
         (ln-shared/storage-rpc-get-blob! sa {:cid (vcs-patch/blob-cid (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")) :subnet "bitecho.org/dev" :max-bytes 64}
@@ -607,7 +607,7 @@
            (let [app (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath patch-file) "--local-only"]) sa ident state-file nil)
                  t1-cid (hub-common/fx-reply app "candidate_tree_cid")
                  chk (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" (.getAbsolutePath checkout-dir) "--local-only"]) sa ident state-file nil)
-                 mat (cli/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" (.getAbsolutePath checkout-dir)} (hub-common/fx-reply chk) sa @#'jvm-shell/jvm-artifact-io)
+                 mat (ln-shared/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" (.getAbsolutePath checkout-dir)} (hub-common/fx-reply chk) sa @#'jvm-shell/jvm-artifact-io)
                  sym-dir (io/file tmp-root "sym-src")
                  sym-patch (io/file tmp-root "sym.patch")]
              (is (and (= [true true true false] [(hub-common/fx-reply app "ok") (hub-common/fx-reply chk "ok") (:ok? mat) (.exists (io/file checkout-dir ".git"))])

@@ -1,5 +1,6 @@
 (ns bitecho.economy.burn
-  "Fee constants and pure burn accounting for Bitecho 42B-scale economy.")
+  "Fee constants and pure burn accounting for Bitecho 42B-scale economy."
+  (:require [bitecho.util.platform :as platform]))
 
 (def min-signaling-burn
   "The minimum base fee burned per signaling/broadcast event (in base ECHO units)."
@@ -40,13 +41,7 @@
 
 (defn- scale-mul-div-floor
   [base-amt scale-bps]
-  (let [na (max 0 (long base-amt))
-        nb (max 0 (long scale-bps))]
-    #?(:clj (long (quot (* (bigint na) (bigint nb)) 10000N))
-       :cljs (let [ba (js/BigInt (js/Math.trunc na))
-                   bb (js/BigInt (js/Math.trunc nb))
-                   bd (js/BigInt 10000)]
-               (js/Number (js* "(~{} * ~{}) / ~{}" ba bb bd))))))
+  (platform/mul-div (max 0 (long base-amt)) (max 0 (long scale-bps)) 10000))
 
 (defn scale-burn-amount
   "BIP-058 §3 pure integer EIP-1559 burn scaler:
