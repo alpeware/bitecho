@@ -12,5 +12,5 @@
 ;;      any expired or malformed entry fails CI unconditionally.
 {:v2 {}
  :v3 {:min-reachable-callers-prove
-      {:from 96 :to 94 :bip "BIP-081-W2" :expires-bip "BIP-081-W7"
-       :reason "BIP-081 W2 deleted dead sign-config-pointer from state/root and deduplicated hub/sync+hub/economy attach-event-principal-proof into hub/common (0 raw-signing-calls)."}}}
+      {:from 94 :to 71 :bip "BIP-081-W3" :expires-bip "BIP-081-W7"
+       :reason "BIP-081 W3 (CC-7): removed all 23 reachable in-hub synchronous principal/prove calls; all hub signing now emits deferred :fx/crypto executed by IShell IKeyProvider."}}}

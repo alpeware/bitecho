@@ -263,10 +263,26 @@
   #{"privkey" "privkey-bytes" "private-key" "private" "priv"
     "seed" "seed-bytes" "backup-seed" "cold-privkey" "passphrase"
     "keypair" "x25519-priv" "x25519-seed-hex" "mlkem768-dk" "mlkem768-seed-hex"
-    "mldsa65-sk" "mldsa65-priv" "mldsa65-privkey-bytes" "mldsa65-seed-hex"
+    "mldsa-privkey" "mldsa65-privkey" "mldsa65-signer" "signer-sk" "mldsa65-sk" "mldsa65-priv" "mldsa65-privkey-bytes" "mldsa65-seed-hex"
     "kem-member-keys" "keybox-keyring" "epoch-master-key"
     "session-keys" "tx-key" "rx-key" "shared-secret" "ephemeral-priv"
     "ephemeral-kem-dk" "pq-secret-key" "ratchet" "handshake-state" "bridge-preimages"})
+
+(def forbidden-secret-key-names
+  "BIP-081 W3 (CC-7.1): Single-source closed set of keyword/string secret key names
+   forbidden anywhere inside `kernel/step-one` events and scrubbed by `hub.common/strip-secret-keys`."
+  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
+    :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
+    :mldsa-privkey :mldsa_privkey "mldsa-privkey" "mldsa_privkey"
+    :mldsa65-privkey :mldsa65_privkey "mldsa65-privkey" "mldsa65_privkey"
+    :private-key :private_key "private-key" "private_key"
+    :privkey "privkey"
+    :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"
+    :seed-bytes :seed_bytes "seed-bytes" "seed_bytes"
+    :mldsa65-signer :mldsa65_signer "mldsa65-signer" "mldsa65_signer"
+    :signer-sk :signer_sk "signer-sk" "signer_sk"
+    :mldsa65-sk :mldsa65_sk "mldsa65-sk" "mldsa65_sk"
+    :cold-privkey :cold_privkey "cold-privkey" "cold_privkey"})
 
 (defn- canonical-key-str
   [k]

@@ -4,7 +4,6 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
-            [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -33,12 +32,12 @@
 ;; -----------------------------------------------------------------------------
 
 (defn wrap-agent-event-with-opts
-  "Threads Envelope v2 opts into `wrap-fn` (`env2/wrap-agent-event` or `hub-common/wrap-agent-event`).
+  "Threads Envelope v2 opts into `wrap-fn` (`hub-common/wrap-agent-event`).
    Safety Gate 0B (N4): unconditionally enforces `:envelope-v2-emit? true`."
-  ([wrap-fn event pubkey privkey]
-   (wrap-agent-event-with-opts wrap-fn event pubkey privkey nil nil))
-  ([wrap-fn event pubkey privkey dac opts]
-   (wrap-fn event pubkey privkey dac (assoc (when (map? opts) opts) :envelope-v2-emit? true))))
+  ([wrap-fn event pubkey crypto-mode]
+   (wrap-agent-event-with-opts wrap-fn event pubkey crypto-mode nil nil))
+  ([wrap-fn event pubkey crypto-mode dac opts]
+   (wrap-fn event pubkey crypto-mode dac (assoc (when (map? opts) opts) :envelope-v2-emit? true))))
 
 (def ^:private routing-hint-keys
   [:p2p-direct? :p2p-peer :p2p-session-id :p2p-broadcast? :mesh-broadcast?])
@@ -74,11 +73,11 @@
           {:v2? false :valid-v2? false :error :env2-v1-wire-retired :event ev})))))
 
 (defn maybe-upgrade-command-envelopes
-  "Safety Gate 0B (N4) + N8 (P1-2B): Counts already-signed `:v 2` envelopes in `:env2-tx-count`
-   exact once without re-signing, drops fail-closed `:v2-failed?` envelopes with `:env2-sign-failed`
-   diagnostics, and upgrades any remaining non-deferred outbound `:net-envelopes` via
-   `:envelope-v2-encoder` while preserving routing hints on Clojure metadata. NEVER emits `:v 1`."
-  [state envs privkey-bytes opts]
+  "BIP-081 W3 (CC-7.1): Deferred-only Envelope v2 upgrade helper. Counts already-signed `:v 2`
+   envelopes in `:env2-tx-count` exact once, drops fail-closed `:v2-failed?` envelopes with
+   `:env2-sign-failed` diagnostics, and attaches deferred `:fx/crypto` `:sign-envelope-v2`
+   to any remaining unsigned envelopes while preserving routing hints on Clojure metadata."
+  [state envs crypto-mode opts]
   (let [proj (fn [[st out-envs]]
                (hub-common/fx-res st {:envelopes out-envs}))]
     (if-not (and (map? opts)
@@ -86,9 +85,7 @@
                      (true? (:envelope-v2-emit? opts)))
                  (seq envs))
       (proj [state envs])
-      (let [enc-fn (or (when (fn? (:envelope-v2-encoder opts)) (:envelope-v2-encoder opts))
-                       (when (true? (:envelope-v2-emit? opts)) env2/wrap-agent-event-detailed))
-            fail-env (fn [st net-envs m]
+      (let [fail-env (fn [st net-envs m]
                        (let [reason (or (get-in m [:diagnose :reason]) (:error m) (:reason m))]
                          [(cond-> (hub-common/bump-diag st :env2-sign-failed)
                             (keyword? reason) (hub-common/bump-diag reason))
@@ -108,17 +105,47 @@
                        (and (map? env) (:v2-failed? env))
                        (fail-env st net-envs env)
 
-                       (and (map? env) (fn? enc-fn) (not= 2 (:v env)) (not (:crypto-effect env))
+                       (and (map? env) (not= 2 (:v env))
                             (or (map? (:event env)) raw-bind?))
-                       (let [w (enc-fn (if raw-bind? env (:event env))
-                                       (if raw-bind? (:sender env) (:agent-pubkey env))
-                                       privkey-bytes (:dac env) opts)]
-                         (if (and (map? w) (= :v2 (:wire-version w)) (map? (:envelope w)))
-                           (let [rm (merge (select-keys (meta env) routing-hint-keys)
-                                           (select-keys env routing-hint-keys))]
-                             [(hub-common/bump-diag st :env2-tx-count)
-                              (conj net-envs (vary-meta (:envelope w) merge rm {:bitecho.env2/tx-counted? true}))])
-                           (fail-env st net-envs w)))
+                       (let [already-counted? (true? (:bitecho.env2/tx-counted? (meta env)))
+                             rm (merge (select-keys (meta env) routing-hint-keys)
+                                       (select-keys env routing-hint-keys))
+                             dip (get-in env [:crypto-effect :deferred-inner-payload])
+                             dot (get-in env [:crypto-effect :deferred-on-deliver-transfer])
+                             deferred (vary-meta
+                                       (assoc env
+                                              :crypto-effect
+                                              (cond-> {:fx/type :fx/crypto
+                                                       :op :sign-envelope-v2
+                                                       :sender (if raw-bind? (:sender env) (:agent-pubkey env))
+                                                       :event (if raw-bind? env (:event env))
+                                                       :opts (select-keys opts [:net :net-uri :network-uri :subnet-id :epoch :to :allow-v0?])}
+                                                dip (assoc :deferred-inner-payload dip)
+                                                dot (assoc :deferred-on-deliver-transfer dot)))
+                                       merge rm {:bitecho.env2/tx-counted? true})
+                             enc-fn (:envelope-v2-encoder opts)
+                             signer-opt (or (:mldsa65-signer opts) (:env2-signer opts) (:pqc-signer opts))
+                             count-tx #(if already-counted? % (hub-common/bump-diag % :env2-tx-count))]
+                         (cond
+                           (and (fn? enc-fn) (not= :defer-crypto crypto-mode) (not (true? (:defer-crypto? opts))))
+                           (let [enc-res (enc-fn (if raw-bind? env (:event env))
+                                                 (if raw-bind? (:sender env) (:agent-pubkey env))
+                                                 crypto-mode (:dac env) opts)]
+                             (if (and (map? enc-res) (= :v2 (:wire-version enc-res)) (map? (:envelope enc-res)))
+                               [(count-tx st) (conj net-envs (vary-meta (:envelope enc-res) merge rm {:bitecho.env2/tx-counted? true}))]
+                               (fail-env st net-envs (assoc env :v2-failed? true :v2-error (or (:error enc-res) :env2-sign-failed)))))
+
+                           (and (nil? crypto-mode) (nil? signer-opt) (not (fn? enc-fn)) (not (true? (:defer-crypto? opts))))
+                           (fail-env st net-envs (assoc env :v2-failed? true :v2-error :env2-signer-missing))
+
+                           :else
+                           [(count-tx st)
+                            (conj net-envs
+                                  (if (and (or (some? crypto-mode) (some? signer-opt))
+                                           (not= :defer-crypto crypto-mode)
+                                           (not (true? (:defer-crypto? opts))))
+                                    (env2/fulfill-deferred-value (or crypto-mode signer-opt) deferred opts)
+                                    deferred))]))
 
                        :else
                        [st (conj net-envs env)])))
@@ -126,19 +153,21 @@
                  envs))))))
 
 (defn build-principal-rotate-envelope
-  "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record.
-   Slice P6-A (`N9`): unconditionally delegates to `env2/wrap-agent-event-detailed` with
-   `:envelope-v2-emit? true` (no retired v1 fallback), returning `{:ok? true :envelope ...}` or
-   fail-closed `{:ok? false :envelope nil :error ... :diagnose ...}`."
-  ([sender-pub-hex sender-priv-bytes subnet-id record]
-   (build-principal-rotate-envelope sender-pub-hex sender-priv-bytes subnet-id record nil))
-  ([sender-pub-hex sender-priv-bytes subnet-id record opts]
+  "BIP-081 W3 (CC-7.1): Builds a deferred-crypto `:principal-rotate` agent envelope carrying
+   a §2.4 dual-PoP rotation record (fulfilled via `env2` when an outer signer is passed)."
+  ([sender-pub-hex crypto-mode subnet-id record]
+   (build-principal-rotate-envelope sender-pub-hex crypto-mode subnet-id record nil))
+  ([sender-pub-hex crypto-mode subnet-id record opts]
    (let [ev {:type :principal-rotate
              :subnet-id (str (or subnet-id "devnet.bitecho.org"))
-             :record record}]
-     (env2/wrap-agent-event-detailed
-      ev sender-pub-hex sender-priv-bytes nil
-      (assoc (when (map? opts) opts) :envelope-v2-emit? true)))))
+             :record record}
+         env (hub-common/wrap-agent-event ev sender-pub-hex crypto-mode nil
+                                          (assoc (when (map? opts) opts) :envelope-v2-emit? true))]
+     (if (:v2-failed? env)
+       {:ok? false :error (or (:v2-error env) :env2-pqc-signer-required)
+        :diagnose {:fx/type :fx/diagnose :code (or (:v2-error env) :env2-pqc-signer-required)
+                   :reason (or (:v2-error env) :env2-pqc-signer-required)}}
+       {:ok? true :wire-version :v2 :envelope env}))))
 
 (def ^:private canonical-network-uri-set
   (set (vals config/network-uris)))
@@ -264,116 +293,69 @@
   ([state sess-or-sid now-ms]
    (should-auto-reoffer? state sess-or-sid now-ms (:autonomous? state false)))
   ([state sess-or-sid now-ms daemon-autonomous?]
-   (let [sess (if (map? sess-or-sid) sess-or-sid (get-in state [:sessions sess-or-sid]))]
-     (boolean
-      (when sess
-        (let [role (or (:role (get sess :p2p-meta {})) (:role (get sess :p2p {})) (:role sess))
-              initiator? (= role :initiator)
-              my-pk (str/lower-case (str (or (:pubkey state) "")))
-              peer-pk (str/lower-case (str (or (:peer sess) "")))
-              responder? (= role :responder)
-              tie-breaker? (and (seq my-pk) (seq peer-pk) (neg? (compare my-pk peer-pk)))
-              single-owner? (cond
-                              initiator? true
-                              responder? false
-                              :else tie-breaker?)
-              attempts (long (or (:reoffer-attempts sess) (get-in sess [:p2p-meta :reconnect-attempts]) 0))
-              exhausted? (boolean (or (:p2p-reoffer-exhausted sess) (get-in sess [:p2p-meta :p2p-reoffer-exhausted])))
-              cap-ok? (and (not exhausted?) (< attempts 3))]
-          (when (and single-owner? cap-ok?)
-            (let [p2p (get sess :p2p {})
-                  p2p-meta (get sess :p2p-meta {})
-                  sess-st (or (:state sess) (:phase sess))
-                  has-p2p? (or (contains? sess :p2p) (contains? sess :p2p-meta))]
-              (if-not has-p2p?
-                true
-                (let [reconnect-needed? (true? (:reconnect-needed? p2p-meta))
-                      mode (or (:mode p2p-meta) (:mode p2p))
-                      shuttle? (or (= mode :shuttle) (= mode "shuttle"))
-                      autonomous-allowed? (and (not shuttle?)
-                                               (or (= mode :autonomous)
-                                                   (= mode "autonomous")
-                                                   (true? daemon-autonomous?)
-                                                   (true? (:autonomous? state))))
-                      connected? (true? (:connected? p2p))
-                      has-cands? (boolean (or (seq (:local-candidates p2p-meta))
-                                              (seq (:preferred-candidates p2p-meta))
-                                              (seq (:local-candidates p2p))
-                                              (seq (:default-p2p-candidates state))))
-                      now (long (or now-ms 0))
-                      next-reconn (long (or (:next-reconnect-ms p2p-meta) 0))
-                      backoff-ok? (>= now next-reconn)]
-                  (and (or (= sess-st "open") (= sess-st :open))
-                       reconnect-needed?
-                       autonomous-allowed?
-                       (not connected?)
-                       has-cands?
-                       backoff-ok?)))))))))))
+   (boolean
+    (when-let [sess (if (map? sess-or-sid) sess-or-sid (get-in state [:sessions sess-or-sid]))]
+      (let [{:keys [p2p p2p-meta]} sess
+            role (or (:role p2p-meta) (:role p2p) (:role sess))
+            my-pk (str/lower-case (str (or (:pubkey state) "")))
+            peer-pk (str/lower-case (str (or (:peer sess) "")))
+            single-owner? (case role :initiator true :responder false (and (seq my-pk) (seq peer-pk) (neg? (compare my-pk peer-pk))))
+            attempts (long (or (:reoffer-attempts sess) (:reconnect-attempts p2p-meta) 0))]
+        (when (and single-owner? (not (or (:p2p-reoffer-exhausted sess) (:p2p-reoffer-exhausted p2p-meta))) (< attempts 3))
+          (if-not (or (contains? sess :p2p) (contains? sess :p2p-meta))
+            true
+            (let [mode (or (:mode p2p-meta) (:mode p2p))]
+              (and (contains? #{"open" :open} (or (:state sess) (:phase sess)))
+                   (true? (:reconnect-needed? p2p-meta))
+                   (not (contains? #{:shuttle "shuttle"} mode))
+                   (or (contains? #{:autonomous "autonomous"} mode) (true? daemon-autonomous?) (true? (:autonomous? state)))
+                   (not (true? (:connected? p2p)))
+                   (boolean (some seq [(:local-candidates p2p-meta) (:preferred-candidates p2p-meta) (:local-candidates p2p) (:default-p2p-candidates state)]))
+                   (>= (long (or now-ms 0)) (long (or (:next-reconnect-ms p2p-meta) 0))))))))))))
 
 (defn record-reoffer-attempt
   "Updates session `sid` in `state` after an autonomous re-offer attempt,
    incrementing :reconnect-attempts (and :reoffer-attempts), scheduling :next-reconnect-ms
    with exponential backoff, and latching :p2p-reoffer-exhausted after 3 attempts."
-  ([state sess-or-sid]
-   (record-reoffer-attempt state sess-or-sid (:epoch state 0)))
+  ([state sess-or-sid] (record-reoffer-attempt state sess-or-sid (:epoch state 0)))
   ([state sess-or-sid now-ms]
    (let [sid (if (map? sess-or-sid) (or (:session-id sess-or-sid) (:session_id sess-or-sid)) sess-or-sid)
-         sess (if (map? sess-or-sid)
-                (merge (get-in state [:sessions sid]) sess-or-sid)
-                (get-in state [:sessions sid]))
-         now (long (or now-ms 0))
+         sess (if (map? sess-or-sid) (merge (get-in state [:sessions sid]) sess-or-sid) (get-in state [:sessions sid]))
          attempts (long (or (:reoffer-attempts sess) (get-in sess [:p2p-meta :reconnect-attempts]) 0))
          new-attempts (inc attempts)
          exhausted? (>= new-attempts 3)
-         backoff (calculate-reconnect-backoff-ms attempts)
-         next-reconn (+ now backoff)
          updated-sess (-> sess
-                          (assoc :session-id sid
-                                 :reoffer-attempts new-attempts
-                                 :p2p-reoffer-exhausted exhausted?)
-                          (assoc-in [:p2p-meta :reconnect-attempts] new-attempts)
-                          (assoc-in [:p2p-meta :p2p-reoffer-exhausted] exhausted?)
-                          (assoc-in [:p2p-meta :next-reconnect-ms] next-reconn))]
+                          (assoc :session-id sid :reoffer-attempts new-attempts :p2p-reoffer-exhausted exhausted?)
+                          (update :p2p-meta assoc :reconnect-attempts new-attempts :p2p-reoffer-exhausted exhausted?
+                                  :next-reconnect-ms (+ (long (or now-ms 0)) (calculate-reconnect-backoff-ms attempts))))]
      (cond-> (assoc-in state [:sessions sid] updated-sess)
        exhausted? (update-in [:diagnostics :p2p-reoffer-exhausted] (fnil inc 0))))))
 
 (defn reset-reoffer-attempts
   "Resets reoffer attempts and exhausted state for session `sid`, updating :last-peer-activity-ms."
-  ([state sid]
-   (reset-reoffer-attempts state sid (:epoch state 0)))
+  ([state sid] (reset-reoffer-attempts state sid (:epoch state 0)))
   ([state sid now-ms]
-   (let [now (long (or now-ms 0))]
-     (update-in state [:sessions sid]
-                (fn [sess]
-                  (when sess
-                    (-> sess
-                        (assoc :reoffer-attempts 0
-                               :p2p-reoffer-exhausted false
-                               :last-peer-activity-ms now)
-                        (assoc-in [:p2p-meta :reconnect-attempts] 0)
-                        (assoc-in [:p2p-meta :p2p-reoffer-exhausted] false))))))))
+   (update-in state [:sessions sid]
+              #(when %
+                 (-> %
+                     (assoc :reoffer-attempts 0 :p2p-reoffer-exhausted false :last-peer-activity-ms (long (or now-ms 0)))
+                     (update :p2p-meta assoc :reconnect-attempts 0 :p2p-reoffer-exhausted false))))))
 
 (defn check-peer-silence-alerts
   "Emits a counted :peer-silence-alert diagnostic event when an open session has > 60 min of inactivity."
-  ([state]
-   (check-peer-silence-alerts state (:epoch state 0)))
+  ([state] (check-peer-silence-alerts state (:epoch state 0)))
   ([state now-ms]
-   (let [now (long (or now-ms 0))
-         silence-thresh (* 60 60 1000)]
-     (reduce
-      (fn [st [sid sess]]
-        (let [phase (or (:state sess) (:phase sess))
-              open? (or (= phase "open") (= phase :open))
-              last-act (long (or (:last-peer-activity-ms sess) now))
-              silent? (> (- now last-act) silence-thresh)
-              alerted? (true? (:peer-silence-alerted? sess))]
-          (if (and open? silent? (not alerted?))
-            (-> st
-                (assoc-in [:sessions sid :peer-silence-alerted?] true)
-                (update-in [:diagnostics :peer-silence-alert] (fnil inc 0)))
-            st)))
-      state
-      (:sessions state)))))
+   (let [now (long (or now-ms 0))]
+     (reduce-kv
+      (fn [st sid sess]
+        (if (and (contains? #{"open" :open} (or (:state sess) (:phase sess)))
+                 (> (- now (long (or (:last-peer-activity-ms sess) now))) 3600000)
+                 (not (true? (:peer-silence-alerted? sess))))
+          (-> st
+              (assoc-in [:sessions sid :peer-silence-alerted?] true)
+              (update-in [:diagnostics :peer-silence-alert] (fnil inc 0)))
+          st))
+      state (:sessions state)))))
 
 ;; -----------------------------------------------------------------------------
 ;; Peer-RPC Correlation & Hub Delegators
@@ -395,9 +377,9 @@
   "Delegated to `bitecho.hub.session/retransmit-unacked-outbox`."
   ([state sid] (retransmit-unacked-outbox state sid 0 0 nil))
   ([state sid now-ms rto-ms] (retransmit-unacked-outbox state sid now-ms rto-ms nil))
-  ([state sid now-ms rto-ms privkey-bytes]
+  ([state sid now-ms rto-ms crypto-mode]
    (let [c (hub-common/fx-res
-            (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms privkey-bytes))
+            (hub-session/retransmit-unacked-outbox state sid now-ms rto-ms crypto-mode))
          resp (hub-common/fx-reply c)]
      (cond-> (assoc c :count (long (or (get resp "count") 0)))
        (true? (get resp "paused")) (assoc :paused? true)))))
@@ -417,14 +399,27 @@
 
 (defn prepare-send-compat
   "Compat delegator to `bitecho.hub.session/prepare-send`."
-  [state cmd-map privkey-bytes]
-  (fx-pending (hub-session/prepare-send state cmd-map privkey-bytes)))
+  [state cmd-map crypto-mode]
+  (fx-pending (hub-session/prepare-send state cmd-map crypto-mode)))
+
+(defn- fulfill-if-live
+  [crypto-mode val opts]
+  (if (and (some? crypto-mode) (not= :defer-crypto crypto-mode) (not (true? (:defer-crypto? opts))))
+    (env2/fulfill-deferred-value crypto-mode val opts)
+    val))
+
+(defn- offer-prf-root
+  [crypto-mode _opts]
+  (when (and (some? crypto-mode) (not= :defer-crypto crypto-mode))
+    (env2/derive-domain-key-for-offer crypto-mode)))
 
 (defn prepare-broadcast-compat
   "Compat delegator to `bitecho.hub.messaging/prepare-broadcast`."
-  ([state cmd-map privkey-bytes] (prepare-broadcast-compat state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (fx-pending (hub-msg/prepare-broadcast state cmd-map privkey-bytes opts))))
+  ([state cmd-map crypto-mode] (prepare-broadcast-compat state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (fulfill-if-live crypto-mode
+                    (fx-pending (hub-msg/prepare-broadcast state cmd-map (when (some? crypto-mode) :defer-crypto) opts))
+                    opts)))
 
 (defn commit-storage-put-compat
   "Compat delegator to `bitecho.hub.storage/commit-storage-put-outcome`."
@@ -441,35 +436,40 @@
   [state res outcome]
   (hub-common/fx-res (hub-storage/commit-pointer-replication-outcome state res outcome)))
 
+(defn- prep-with-ts
+  [f state cmd-map crypto-mode default-subnet]
+  (let [c (fulfill-if-live crypto-mode
+                           (hub-common/fx-res
+                            (f state (with-default-now-ms state cmd-map)
+                               (when (some? crypto-mode) :defer-crypto) default-subnet))
+                           nil)]
+    (if (contains? c :ok?) c (assoc c :ok? (boolean (get (hub-common/fx-reply c) "ok"))))))
+
 (defn prepare-storage-put
   "Delegates to `bitecho.hub.storage/prepare-storage-put` (injecting logical `:now-ms` when omitted)."
-  [state cmd-map privkey-bytes default-subnet]
-  (let [c (hub-common/fx-res
-           (hub-storage/prepare-storage-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))]
-    (if (contains? c :ok?) c (assoc c :ok? (boolean (get (hub-common/fx-reply c) "ok"))))))
+  [state cmd-map crypto-mode default-subnet]
+  (prep-with-ts hub-storage/prepare-storage-put state cmd-map crypto-mode default-subnet))
 
 (defn prepare-artifact-put
   "Delegates to `bitecho.hub.storage/prepare-artifact-put` (injecting logical `:now-ms` when omitted)."
-  [state cmd-map privkey-bytes default-subnet]
-  (let [c (hub-common/fx-res
-           (hub-storage/prepare-artifact-put state (with-default-now-ms state cmd-map) privkey-bytes default-subnet))]
-    (if (contains? c :ok?) c (assoc c :ok? (boolean (get (hub-common/fx-reply c) "ok"))))))
+  [state cmd-map crypto-mode default-subnet]
+  (prep-with-ts hub-storage/prepare-artifact-put state cmd-map crypto-mode default-subnet))
 
 (defn exec-artifact-revoke
   "Delegates to `bitecho.hub.storage/exec-artifact-revoke` (injecting logical `:now-ms` when omitted)."
-  [state effective-map privkey-bytes sub-id]
-  (let [c (hub-common/fx-res
-           (hub-storage/exec-artifact-revoke state (with-default-now-ms state effective-map) privkey-bytes sub-id))]
-    (if (contains? c :ok?) c (assoc c :ok? (boolean (get (hub-common/fx-reply c) "ok"))))))
+  [state effective-map crypto-mode sub-id]
+  (prep-with-ts hub-storage/exec-artifact-revoke state effective-map crypto-mode sub-id))
 
 (defn prepare-vcs-write
   "Delegates to `bitecho.hub.ops/prepare-vcs-write`, using `(hub-common/state-default-now-ms state)` when `:now-ms` is omitted."
-  [state req privkey-bytes default-sub]
-  (hub-ops/prepare-vcs-write
-   state
-   (if (contains? req :now-ms) req (assoc req :now-ms (hub-common/state-default-now-ms state)))
-   privkey-bytes
-   default-sub))
+  [state req crypto-mode default-sub]
+  (fulfill-if-live crypto-mode
+                   (hub-ops/prepare-vcs-write
+                    state
+                    (if (contains? req :now-ms) req (assoc req :now-ms (hub-common/state-default-now-ms state)))
+                    (when (some? crypto-mode) :defer-crypto)
+                    default-sub)
+                   nil))
 
 (defn sweep-expired-peer-rpc-pending
   "Delegates to `bitecho.hub.ops/sweep-expired-peer-rpc-pending`."
@@ -487,22 +487,24 @@
   (into #{} (keep (fn [[v e]] (when (:signing? e) v)) schema/cli-verb-catalog)))
 
 (defn handle-command
-  "Dispatches a parsed JSON command map to its corresponding protocol verb reducer.
-   Supports both flat command maps and nested {\"cmd\": ..., \"args\": {...}} maps,
-   plus automatic 13-canonical-verb desugaring (`BIP-005` / `BIP-039 Wave B`).
-   Tags outgoing envelopes with :subnet-id from state or command."
-  ([state cmd-map privkey-bytes]
-   (handle-command state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  "BIP-081 W3 (CC-7.1 / CC-7.2): Dispatches a parsed JSON command map strictly via
+   `kernel/dispatch-light-command-deferred` (zero private key bytes in `hub/*` or `kernel`,
+   zero `:kernel` read/write in light state). Driver root owns `[:durable :light]` cleanly."
+  ([state cmd-map]
+   (handle-command state cmd-map :defer-crypto nil))
+  ([state cmd-map crypto-mode]
+   (if (map? crypto-mode)
+     (handle-command state cmd-map :defer-crypto crypto-mode)
+     (handle-command state cmd-map crypto-mode nil)))
+  ([state cmd-map crypto-mode opts]
    (let [root-in? (kernel/kernel-root? state)
          orig-root (when root-in? state)
-         state (if root-in? (kernel/light-state state) state)
+         state (dissoc (if root-in? (kernel/light-state state) state) :kernel)
          wrap-out (fn [r]
-                    (if root-in?
-                      (let [k-final (or (:kernel r) orig-root)
-                            l-final (kernel/light-state (:state r))]
-                        (assoc r :state (kernel/with-light-state k-final l-final)))
-                      r))
+                    (let [clean-st (dissoc (:state r) :kernel)]
+                      (if root-in?
+                        (assoc r :state (kernel/with-light-state orig-root clean-st))
+                        (assoc r :state clean-st))))
          nested-args (cmd-get cmd-map "args" :args)
          raw-effective (if (map? nested-args) (merge nested-args (dissoc cmd-map "args" :args)) cmd-map)
          raw-cmd (cmd-get raw-effective "cmd" :cmd)]
@@ -556,48 +558,52 @@
                (hub-common/enqueue-actionable-events (hub-common/bump-diag state :below-min-balance-rejected) [ev] eff-now)
                {:reply (assoc (dissoc ev "event") "ok" false "error" "below-min-balance")
                 :stdout [ev]}))
-            (let [defer? (or (= :defer-crypto privkey-bytes) (true? (:defer-crypto? opts)))
-                  res (if (and (nil? privkey-bytes) (not defer?) (contains? signing-command-verbs cmd-name))
+            (let [locked? (and (or (nil? crypto-mode) (true? (:keystore-locked? opts)))
+                               (not (true? (:defer-crypto? opts))))
+                  res (if (and locked? (contains? signing-command-verbs cmd-name))
                         (hub-common/fx-res (hub-econ/keystore-locked-result state cmd-name))
                         (let [[k0 gcid eff-scope eff-gen] (kernel/resolve-kernel-root
-                                                           (or orig-root (:kernel opts) (:kernel state))
+                                                           (or orig-root (:kernel opts))
                                                            (:genesis-anchor-cid state)
                                                            (:scope opts)
                                                            (:generation opts))
-                              light-st-in (dissoc state :kernel)
-                              k0-mounted (kernel/with-light-state k0 light-st-in)
-                              cmd-opts (assoc (if (map? opts) opts {}) :now-ms eff-now)
-                              [k1 kfx] (if defer?
-                                         (kernel/dispatch-light-command-deferred
-                                          k0-mounted effective-map
-                                          (cond-> (assoc cmd-opts :genesis-cid gcid :scope eff-scope :generation eff-gen)
-                                            (schema/non-blank-str? sub-id-str) (assoc :subnet-id sub-id-str)))
-                                         (kernel/step-one
-                                          k0-mounted
-                                          (cond-> {:op :light/command :ingress (or (:ingress opts) :cli)
-                                                   :scope eff-scope :generation eff-gen :genesis-cid gcid
-                                                   :cmd-map effective-map :opts cmd-opts :now-ms eff-now}
-                                            (fressian/bytes? privkey-bytes) (assoc :privkey-bytes privkey-bytes)
-                                            (schema/non-blank-str? sub-id-str) (assoc :subnet-id sub-id-str)
-                                            (integer? (:schema-version opts)) (assoc :schema-version (long (:schema-version opts))))))
-                              new-light (kernel/light-state k1)
-                              k1-meta (update k1 :durable dissoc :light)
+                              k0-mounted (kernel/with-light-state k0 state)
+                              mldsa-ks #{"mldsa65-signer" "mldsa65-privkey" "mldsa65-privkey-bytes"
+                                         "mldsa65-sk" "mldsa65-sig-priv" "signer-sk"
+                                         "pqc-signer" "principal-signer" "env2-signer" "has-mldsa65-signer?"}
+                              has-mldsa? (boolean (and (map? opts) (some (fn [[k v]] (and v (mldsa-ks (name k)))) opts)))
+                              clean-opts (cond-> (if (map? opts)
+                                                   (into {} (remove (fn [[k _]]
+                                                                      (let [kn (str/lower-case (name k))]
+                                                                        (or (schema/forbidden-secret-key-names kn)
+                                                                            (#{"key-provider" "env2-signer" "pqc-signer"} kn)))))
+                                                         opts)
+                                                   {})
+                                           has-mldsa? (assoc :has-mldsa65-signer? true))
+                              cmd-opts (cond-> (assoc clean-opts :now-ms eff-now :defer-crypto? true)
+                                         locked? (assoc :keystore-locked? true)
+                                         (= "offer" (get effective-map "cmd")) (assoc :offer-prf-root (offer-prf-root crypto-mode opts)))
+                              [k1 kfx] (kernel/dispatch-light-command-deferred
+                                        k0-mounted effective-map
+                                        (cond-> (assoc cmd-opts :genesis-cid gcid :scope eff-scope :generation eff-gen)
+                                          (schema/non-blank-str? sub-id-str) (assoc :subnet-id sub-id-str)))
+                              new-light (dissoc (kernel/light-state k1) :kernel)
                               reply (some #(when (and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) (:payload %)) kfx)
                               crypto-fx (filter #(= :fx/crypto (:fx/type %)) kfx)]
                           (if (some? reply)
-                            (hub-common/project-canonical-fx-extras
-                             (assoc (hub-common/fx-res
-                                     new-light
-                                     {:reply (:response reply)
-                                      :envelopes (vec (or (:net-envelopes reply) []))
-                                      :stdout (vec (or (:stdout-events reply) []))
-                                      :extra (into (vec (or (:effects reply) [])) crypto-fx)})
-                                    :kernel (if root-in? k1 k1-meta))
-                             kfx)
+                            (assoc
+                             (hub-common/project-canonical-fx-extras
+                              (hub-common/fx-res
+                               new-light
+                               {:reply (:response reply)
+                                :envelopes (vec (or (:net-envelopes reply) []))
+                                :stdout (vec (or (:stdout-events reply) []))
+                                :extra (into (vec (or (:effects reply) [])) crypto-fx)})
+                              kfx)
+                             :kernel k1)
                             (let [diags (filterv #(= :fx/diagnose (:fx/type %)) kfx)
                                   c (name (or (:code (first diags)) :kernel-rejected))]
-                              (assoc (plain-res light-st-in {"ok" false "error" c "code" c} diags)
-                                     :kernel (if root-in? k1 k1-meta))))))
+                              (assoc (plain-res state {"ok" false "error" c "code" c} diags) :kernel k1)))))
                   res-envs (hub-common/fx-envelopes res)
                   res' (cond-> (if (seq res-envs)
                                  (let [tagged (mapv (fn [e]
@@ -608,14 +614,31 @@
                                                         (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
                                                         e))
                                                     res-envs)
-                                       upgraded (maybe-upgrade-command-envelopes (:state res) tagged privkey-bytes opts)]
+                                       v2-missing-pqc? (and (true? (:envelope-v2-emit? opts))
+                                                            (not= :defer-crypto crypto-mode)
+                                                            (not (true? (:defer-crypto? opts)))
+                                                            (nil? (or (:mldsa65-signer opts) (:env2-signer opts) (:pqc-signer opts))))
+                                       upgraded (maybe-upgrade-command-envelopes
+                                                 (:state res) tagged
+                                                 (if v2-missing-pqc? nil :defer-crypto)
+                                                 opts)]
                                    (hub-common/update-fx-res res (:state upgraded) {:envelopes (hub-common/fx-envelopes upgraded)}))
                                  res)
                          legacy-diag (update :effects (fnil conj []) legacy-diag))
-                  out-evts (hub-common/fx-stdout-events res')]
+                  res'' (let [r0 (fulfill-if-live crypto-mode res' opts)
+                              r (if (and (= "transfer" (get effective-map "cmd"))
+                                         (true? (hub-common/fx-reply r0 "ok"))
+                                         (not= (:effects res') (:effects r0)))
+                                  (hub-econ/patch-signed-transfer-hash r0)
+                                  r0)]
+                          (if (and (not= (:state res') (:state r))
+                                   (some? (hub-common/resolve-read-index-ops (:state r))))
+                            (update r :state hub-common/hydrate-read-index-into-state)
+                            r))
+                  out-evts (hub-common/fx-stdout-events res'')]
               (if (seq out-evts)
-                (update res' :state hub-common/enqueue-actionable-events out-evts eff-now)
-                res')))))))))
+                (update res'' :state hub-common/enqueue-actionable-events out-evts eff-now)
+                res'')))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Wire Ingress, JSONL, Federation & Anchor Wrappers
@@ -623,18 +646,18 @@
 
 (defn handle-wire-p2p-hub-relay-guarded
   "Delegated to `bitecho.hub.messaging/handle-wire-p2p-hub-relay-guarded`."
-  ([state msg privkey-bytes] (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes nil))
-  ([state msg privkey-bytes opts]
+  ([state msg crypto-mode] (handle-wire-p2p-hub-relay-guarded state msg crypto-mode nil))
+  ([state msg crypto-mode opts]
    (hub-common/fx-res
-    (hub-msg/handle-wire-p2p-hub-relay-guarded state msg privkey-bytes (assoc (or opts {}) :dispatch-wire-payload-fn handle-wire-payload)))))
+    (hub-msg/handle-wire-p2p-hub-relay-guarded state msg crypto-mode (assoc (or opts {}) :dispatch-wire-payload-fn handle-wire-payload)))))
 
 (defn handle-wire-p2p-link-bind
   "Delegated to `bitecho.hub.messaging/handle-wire-p2p-link-bind`."
   ([state msg] (handle-wire-p2p-link-bind state msg nil nil))
-  ([state msg privkey-bytes] (handle-wire-p2p-link-bind state msg privkey-bytes nil))
-  ([state msg privkey-bytes opts]
+  ([state msg crypto-mode] (handle-wire-p2p-link-bind state msg crypto-mode nil))
+  ([state msg crypto-mode opts]
    (hub-common/fx-res
-    (hub-msg/handle-wire-p2p-link-bind state msg privkey-bytes (assoc (or opts {}) :retransmit-fn retransmit-unacked-outbox)))))
+    (hub-msg/handle-wire-p2p-link-bind state msg crypto-mode (assoc (or opts {}) :retransmit-fn retransmit-unacked-outbox)))))
 
 (defn commit-keybox-bundle-fetch-outcome
   "Delegated to `bitecho.hub.messaging/commit-keybox-bundle-fetch-outcome`."
@@ -653,32 +676,37 @@
 
 (defn handle-wire-payload
   "Delegated to `bitecho.hub.wire-ingress/handle-wire-payload`."
-  ([state raw-payload-or-event privkey-bytes]
-   (handle-wire-payload state raw-payload-or-event privkey-bytes nil))
-  ([state raw-payload-or-event privkey-bytes transport-opts]
-   (hub-common/fx-res
-    (hub-wire/handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts))))
+  ([state raw-payload-or-event crypto-mode]
+   (handle-wire-payload state raw-payload-or-event crypto-mode nil))
+  ([state raw-payload-or-event crypto-mode transport-opts]
+   (let [prf (offer-prf-root crypto-mode transport-opts)
+         eff-opts (cond-> (or transport-opts {}) prf (assoc :offer-prf-root prf))
+         res (hub-common/fx-res
+              (hub-wire/handle-wire-payload state raw-payload-or-event
+                                            (when (some? crypto-mode) :defer-crypto)
+                                            eff-opts))]
+     (fulfill-if-live crypto-mode res transport-opts))))
 
 (defn process-jsonl-line
   "Delegated to `bitecho.hub.wire-ingress/process-jsonl-line`."
-  [state line-str privkey-bytes]
+  [state line-str crypto-mode]
   (hub-common/fx-res
-   (hub-wire/process-jsonl-line state line-str privkey-bytes {:handle-command-fn handle-command})))
+   (hub-wire/process-jsonl-line state line-str crypto-mode {:handle-command-fn handle-command})))
 
 (defn route-multiplexed-envelope
   "Delegates to `hub-fed/route-multiplexed-envelope` with non-circular wire callback."
-  ([mux envelope privkey-bytes] (route-multiplexed-envelope mux envelope privkey-bytes nil))
-  ([mux envelope privkey-bytes opts]
+  ([mux envelope crypto-mode] (route-multiplexed-envelope mux envelope crypto-mode nil))
+  ([mux envelope crypto-mode opts]
    (let [c (hub-common/fx-res
-            (hub-fed/route-multiplexed-envelope mux envelope privkey-bytes (merge {:handle-wire-payload handle-wire-payload} opts)))]
+            (hub-fed/route-multiplexed-envelope mux envelope crypto-mode (merge {:handle-wire-payload handle-wire-payload} opts)))]
      (-> c (assoc :mux (:state c)) (dissoc :state)))))
 
 (defn dispatch-multiplexed-command
   "Delegates to `hub-fed/dispatch-multiplexed-command` with non-circular command callback."
-  ([mux subnet-id cmd-map privkey-bytes] (dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes nil))
-  ([mux subnet-id cmd-map privkey-bytes opts]
+  ([mux subnet-id cmd-map crypto-mode] (dispatch-multiplexed-command mux subnet-id cmd-map crypto-mode nil))
+  ([mux subnet-id cmd-map crypto-mode opts]
    (let [c (hub-common/fx-res
-            (hub-fed/dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes (merge {:handle-command handle-command} opts)))]
+            (hub-fed/dispatch-multiplexed-command mux subnet-id cmd-map crypto-mode (merge {:handle-command handle-command} opts)))]
      (-> c (assoc :mux (:state c)) (dissoc :state)))))
 
 (defn init-anchor-state

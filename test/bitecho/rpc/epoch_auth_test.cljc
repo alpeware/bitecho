@@ -11,6 +11,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
@@ -1134,17 +1135,18 @@
                :capability-blobs {}
                :diagnostics {}
                :read-index (datalog/init-read-index)}
-          [pub-st pub-fx] (hub-storage/exec-capability-publish
-                           st0
-                           {"capability_type" "compute/uop-kernel"
-                            "subnet_id" "bitecho.org/dev"
-                            "scope" "public"
-                            "expires_epoch" 4500
-                            "expires_at_ms" 1
-                            "seq" 1}
-                           shared-priv
-                           "bitecho.org/dev")
-          pub-resp (hub-common/fx-reply pub-fx)
+          pub-res (hub-dispatch/handle-command
+                   st0
+                   {"cmd" "capability-publish"
+                    "capability_type" "compute/uop-kernel"
+                    "subnet_id" "bitecho.org/dev"
+                    "scope" "public"
+                    "expires_epoch" 4500
+                    "expires_at_ms" 1
+                    "seq" 1}
+                   shared-priv)
+          pub-st (:state pub-res)
+          pub-resp (hub-common/fx-reply pub-res)
           q-ok-resp (hub-common/fx-reply
                      (hub-storage/exec-capability-list
                       pub-st

@@ -108,13 +108,20 @@
                            :seq seq-num
                            :cumulative-debit debit
                            :signature nil})
-            privkey (fressian/to-bytes (or (:callee-privkey offer-ctx) (:home-node-privkey offer-ctx)))
-            sig (:sig (principal/prove-wire privkey "bitecho-rendezvous-ack-v1" (dissoc (into {} unsigned-ack) :signature)))
-            signed-ack (assoc unsigned-ack :signature sig)]
+            raw-sk (or (:callee-privkey offer-ctx) (:home-node-privkey offer-ctx))
+            signing-payload (dissoc (into {} unsigned-ack) :signature)
+            signed-ack (if (or (nil? raw-sk) (= :defer-crypto raw-sk))
+                         (assoc unsigned-ack
+                                :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                                :sender (:callee offer-ctx) :domain "bitecho-rendezvous-ack-v1"
+                                                :signature-field :signature
+                                                :envelope unsigned-ack :signing-payload signing-payload})
+                         (assoc unsigned-ack
+                                :signature (:sig (principal/prove-wire (fressian/to-bytes raw-sk) "bitecho-rendezvous-ack-v1" signing-payload))))]
         {:status :ok :delivery-ack signed-ack}))))
 
 (defn create-delivery-ack
-  "Creates and signs a DeliveryAck record."
+  "Creates and signs a DeliveryAck record (or attaches deferred `:fx/crypto` when `privkey` is `:defer-crypto` or `nil`)."
   [privkey callee home-node epoch offer-hash seq-num cumulative-debit]
   (let [unsigned-ack (map->DeliveryAck
                       {:callee callee
@@ -124,9 +131,16 @@
                        :seq seq-num
                        :cumulative-debit cumulative-debit
                        :signature nil})
-        sig (:sig (principal/prove-wire (fressian/to-bytes privkey) "bitecho-rendezvous-ack-v1"
-                                        (dissoc (into {} unsigned-ack) :signature)))]
-    (assoc unsigned-ack :signature sig)))
+        signing-payload (dissoc (into {} unsigned-ack) :signature)]
+    (if (or (nil? privkey) (= :defer-crypto privkey))
+      (assoc unsigned-ack
+             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                             :sender callee :domain "bitecho-rendezvous-ack-v1"
+                             :signature-field :signature
+                             :envelope unsigned-ack :signing-payload signing-payload})
+      (assoc unsigned-ack
+             :signature (:sig (principal/prove-wire (fressian/to-bytes privkey) "bitecho-rendezvous-ack-v1"
+                                                    signing-payload))))))
 
 (defn verify-delivery-ack
   "Verifies the cryptographic signature of a DeliveryAck.

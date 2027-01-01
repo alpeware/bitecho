@@ -14,10 +14,17 @@
 (defrecord ^{:doc "Transfer transaction record with signature and dependencies."} Transfer [sender receiver amount seq deps signature])
 
 (defn create-transfer
-  "Creates and signs a transfer using canonical Fressian signing bytes."
+  "Creates and signs a transfer using canonical Fressian signing bytes
+   (or attaches deferred `:fx/crypto` when `privkey` is `:defer-crypto` or `nil`)."
   [privkey unsigned-transfer]
   (let [m (reduce-kv assoc {} unsigned-transfer)]
-    (map->Transfer (assoc m :signature (vec (basalt/hex->bytes (:sig (principal/prove privkey m))))))))
+    (if (or (nil? privkey) (= :defer-crypto privkey))
+      (map->Transfer
+       (assoc m :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                :sender (:sender m) :signature-field :signature
+                                :signature-format :bytes-vec
+                                :envelope m :signing-payload m}))
+      (map->Transfer (assoc m :signature (vec (basalt/hex->bytes (:sig (principal/prove privkey m)))))))))
 
 (defn create-pqc-transfer
   "Creates and signs a transfer with an ML-DSA-65 `:principal-proof` (BIP-032 §2.3)
@@ -31,20 +38,32 @@
                        (fressian/strip-untrusted-crypto-tags
                         (assoc (dissoc unsigned-transfer :signature :principal-proof)
                                :sender principal-id)))
-         tx-bytes (fressian/encode-canonical base-tx)
-         proof-res (principal/sign-principal-proof
-                    {:signer-alg :mldsa65
-                     :signer-pk pk-bytes
-                     :signer-sk mldsa65-privkey-bytes
-                     :context :tx}
-                    tx-bytes
-                    dsa-provider)]
-     (when-not (:ok? proof-res)
-       (throw (ex-info (str "Failed to sign PQC transfer: " (or (:error proof-res) :sign-failed))
-                       {:error (:error proof-res)})))
-     (map->Transfer (merge (reduce-kv assoc {} base-tx)
-                           {:signature []
-                            :principal-proof (:proof proof-res)})))))
+         tx-bytes (fressian/encode-canonical base-tx)]
+     (if (or (nil? mldsa65-privkey-bytes) (= :defer-crypto mldsa65-privkey-bytes))
+       (map->Transfer
+        (merge (reduce-kv assoc {} base-tx)
+               {:signature []
+                :crypto-effect {:fx/type :fx/crypto
+                                :op :sign-mldsa65
+                                :context :tx
+                                :principal-id principal-id
+                                :principal-proof-bytes? true
+                                :mldsa65-pk-hex (if (string? mldsa65-pk) mldsa65-pk (basalt/bytes->hex pk-bytes))
+                                :signature-field :principal-proof
+                                :payload tx-bytes}}))
+       (let [proof-res (principal/sign-principal-proof
+                        {:signer-alg :mldsa65
+                         :signer-pk pk-bytes
+                         :signer-sk mldsa65-privkey-bytes
+                         :context :tx}
+                        tx-bytes
+                        dsa-provider)]
+         (when-not (:ok? proof-res)
+           (throw (ex-info (str "Failed to sign PQC transfer: " (or (:error proof-res) :sign-failed))
+                           {:error (:error proof-res)})))
+         (map->Transfer (merge (reduce-kv assoc {} base-tx)
+                               {:signature []
+                                :principal-proof (:proof proof-res)})))))))
 
 (defn transfer-hash
   "Calculates the SHA-256 hash of a transfer using canonical Fressian encoding."

@@ -491,30 +491,32 @@
                                pin-err? (or subnet-mismatch? (contains? pqc-pin-pointer-errors ptr-err))
                                cause (cond subnet-mismatch? "pointer-subnet-mismatch" ptr-err (name ptr-err) :else "invalid-pointer")]
                            (diag (cond-> state pin-err? (hub-common/bump-diag :replication-pin-rejected))
-                                 :governance-replication-rejected {"cause" cause "op" op-str})))]
+                                 :governance-replication-rejected {"cause" cause "op" op-str})))
+            apply-gov-ptr (fn [op-str ptr blob cid gov-k item-id item cap?]
+                            (let [sm? (replication-pointer-subnet-mismatch? subnet ptr)
+                                  pv (when (and ptr (not sm?))
+                                       (data/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))]
+                              (if (and ptr (or sm? (not (:ok? pv))))
+                                (reject-ptr op-str sm? pv)
+                                (let [gov-st' (-> gov-st0
+                                                  (cond-> (and cid blob) (assoc-in [:blobs cid] blob))
+                                                  (assoc-in [gov-k [subnet item-id]] item)
+                                                  (assoc-in [gov-k item-id] item))
+                                      {st1 :state rec-fx :effects}
+                                      (if ptr
+                                        (record/apply-pointer-record state ptr
+                                                                     (cond-> {:principal-type (:principal-type pv) :strict-delta? false}
+                                                                       cap? (assoc :capability? true)))
+                                        {:state state :effects []})]
+                                  [(cond-> (assoc st1 :governance gov-st')
+                                     (and cap? cid blob) (assoc-in [:capability-blobs cid] blob))
+                                   (into [(hub-common/stdout-fx evt)] rec-fx)]))))]
         (case op
           :bip-submit
           (let [bip (:bip body)
-                bip-id (str (or (:bip-id body) (:bip-id bip) ""))
-                blob (normalize-wire-blob (:blob body))
-                ptr (normalize-wire-pointer (:pointer body))
-                subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
-                ptr-ver (when (and ptr (not subnet-mismatch?))
-                          (data/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))]
-            (if (and ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
-              (reject-ptr "bip-submit" subnet-mismatch? ptr-ver)
-              (let [cid (or (:cid body) (:blob/cid blob))
-                    gov-st' (-> gov-st0
-                                (cond-> (and cid blob) (assoc-in [:blobs cid] blob))
-                                (assoc-in [:bips [subnet bip-id]] bip)
-                                (assoc-in [:bips bip-id] bip))
-                    {st1 :state rec-fx :effects}
-                    (if ptr
-                      (record/apply-pointer-record state ptr
-                                                   {:principal-type (:principal-type ptr-ver)
-                                                    :strict-delta? false})
-                      {:state state :effects []})]
-                [(assoc st1 :governance gov-st') (into [(hub-common/stdout-fx evt)] rec-fx)])))
+                blob (normalize-wire-blob (:blob body))]
+            (apply-gov-ptr "bip-submit" (normalize-wire-pointer (:pointer body)) blob
+                           (or (:cid body) (:blob/cid blob)) :bips (str (or (:bip-id body) (:bip-id bip) "")) bip false))
 
           :bip-response
           (let [bip-id (str (or (:bip-id body) ""))
@@ -531,31 +533,10 @@
                     [(assoc state :governance (:state eval-res)) [(hub-common/stdout-fx evt)]])))))
 
           :bounty-create
-          (let [bounty (:bounty body)
-                bounty-id (str (or (:bounty-id body) (:bounty-id bounty) ""))
-                cap-cid (:capability-cid body)
-                cap-blob (normalize-wire-blob (:capability-blob body))
-                cap-ptr (normalize-wire-pointer (:capability-pointer body))
-                subnet-mismatch? (replication-pointer-subnet-mismatch? subnet cap-ptr)
-                ptr-ver (when (and cap-ptr (not subnet-mismatch?))
-                          (data/verify-pointer cap-ptr (replication-pointer-verify-ctx state subnet cap-ptr)))]
-            (if (and cap-ptr (or subnet-mismatch? (not (:ok? ptr-ver))))
-              (reject-ptr "bounty-create" subnet-mismatch? ptr-ver)
-              (let [gov-st' (-> gov-st0
-                                (cond-> (and cap-cid cap-blob) (assoc-in [:blobs cap-cid] cap-blob))
-                                (assoc-in [:bounties [subnet bounty-id]] bounty)
-                                (assoc-in [:bounties bounty-id] bounty))
-                    {st1 :state rec-fx :effects}
-                    (if cap-ptr
-                      (record/apply-pointer-record state cap-ptr
-                                                   {:principal-type (:principal-type ptr-ver)
-                                                    :capability? true
-                                                    :strict-delta? false})
-                      {:state state :effects []})]
-                [(-> st1
-                     (assoc :governance gov-st')
-                     (cond-> (and cap-cid cap-blob) (assoc-in [:capability-blobs cap-cid] cap-blob)))
-                 (into [(hub-common/stdout-fx evt)] rec-fx)])))
+          (let [bounty (:bounty body)]
+            (apply-gov-ptr "bounty-create" (normalize-wire-pointer (:capability-pointer body))
+                           (normalize-wire-blob (:capability-blob body)) (:capability-cid body)
+                           :bounties (str (or (:bounty-id body) (:bounty-id bounty) "")) bounty true))
 
           :bounty-settle
           (let [bounty-id (str (or (:bounty-id body) ""))
@@ -606,11 +587,11 @@
    `:bump-peer-rpc-generation-fn`, `:retransmit-fn`, `:enqueue-events-fn`, `:dispatch-wire-payload-fn`,
    `:check-wire-version-fn`, `:check-wire-format-fn`, `:effective-subscribed-subnets-fn`,
    `:effective-skew-limit-fn`)."
-  ([state raw-payload-or-event privkey-bytes]
-   (handle-wire-payload state raw-payload-or-event privkey-bytes nil nil))
-  ([state raw-payload-or-event privkey-bytes transport-opts]
-   (handle-wire-payload state raw-payload-or-event privkey-bytes transport-opts nil))
-  ([state raw-payload-or-event privkey-bytes transport-opts opts]
+  ([state raw-payload-or-event crypto-mode]
+   (handle-wire-payload state raw-payload-or-event crypto-mode nil nil))
+  ([state raw-payload-or-event crypto-mode transport-opts]
+   (handle-wire-payload state raw-payload-or-event crypto-mode transport-opts nil))
+  ([state raw-payload-or-event crypto-mode transport-opts opts]
    (let [check-ver-fn (or (:check-wire-version-fn opts) hub-pers/check-wire-version-compatibility)
          check-fmt-fn (or (:check-wire-format-fn opts) hub-pers/check-wire-format-compatibility)
          eff-subs-fn (or (:effective-subscribed-subnets-fn opts) hub-common/effective-subscribed-subnets)
@@ -855,36 +836,36 @@
                                st-enq (enq-fn new-state evts)]
                            [st-enq (mapv hub-common/stdout-fx evts)])
                          (let [[st0 fx0] (case msg-type
-                                           :channel-offer (hub-session/handle-wire-offer state msg privkey-bytes)
-                                           :channel-accept (hub-session/handle-wire-accept state msg privkey-bytes)
+                                           :channel-offer (hub-session/handle-wire-offer state msg crypto-mode)
+                                           :channel-accept (hub-session/handle-wire-accept state msg crypto-mode transport-opts)
                                            :sealed-message (hub-session/handle-wire-sealed-msg
-                                                            state msg privkey-bytes
+                                                            state msg crypto-mode
                                                             (cond-> (or eff-transport-opts {})
                                                               peer-rpc-fn (assoc :handle-peer-rpc-frame-fn peer-rpc-fn)))
-                                           :session-ack (hub-session/handle-wire-session-ack state msg privkey-bytes)
+                                           :session-ack (hub-session/handle-wire-session-ack state msg crypto-mode)
                                            :channel-close (hub-session/handle-wire-close
                                                            state msg
                                                            (cond-> {}
                                                              bump-gen-fn (assoc :bump-peer-rpc-generation-fn bump-gen-fn)))
-                                           :rendezvous-offer-header (hub-session/handle-wire-rendezvous-header state msg privkey-bytes)
-                                           :rendezvous-ack-voucher (hub-session/handle-wire-rendezvous-ack state msg privkey-bytes)
+                                           :rendezvous-offer-header (hub-session/handle-wire-rendezvous-header state msg crypto-mode)
+                                           :rendezvous-ack-voucher (hub-session/handle-wire-rendezvous-ack state msg crypto-mode)
                                            :rendezvous-reveal (hub-session/handle-wire-rendezvous-reveal
-                                                               state msg privkey-bytes
+                                                               state msg crypto-mode
                                                                (cond-> {}
                                                                  peer-rpc-fn (assoc :handle-peer-rpc-frame-fn peer-rpc-fn)))
                                            :chain-state-snapshot (handle-wire-chain-state-snapshot state msg)
-                                           :p2p-offer (hub-msg/handle-wire-p2p-offer state msg privkey-bytes)
+                                           :p2p-offer (hub-msg/handle-wire-p2p-offer state msg crypto-mode)
                                            :p2p-answer (hub-msg/handle-wire-p2p-answer state msg)
                                            :p2p-link-bind (hub-msg/handle-wire-p2p-link-bind
-                                                           state msg privkey-bytes
+                                                           state msg crypto-mode
                                                            (cond-> (or eff-transport-opts {})
                                                              retransmit-fn (assoc :retransmit-fn retransmit-fn)))
                                            :p2p-hub-relay (hub-msg/handle-wire-p2p-hub-relay-guarded
-                                                           state msg privkey-bytes
+                                                           state msg crypto-mode
                                                            (assoc (or eff-transport-opts {})
                                                                   :dispatch-wire-payload-fn dispatch-fn))
-                                           :p2p-broadcast (hub-msg/handle-wire-broadcast state msg privkey-bytes)
-                                           :p2p-encrypted-broadcast (hub-msg/handle-wire-encrypted-broadcast state msg privkey-bytes eff-transport-opts)
+                                           :p2p-broadcast (hub-msg/handle-wire-broadcast state msg crypto-mode)
+                                           :p2p-encrypted-broadcast (hub-msg/handle-wire-encrypted-broadcast state msg crypto-mode eff-transport-opts)
                                            :sync-pointer (handle-wire-sync-pointer state msg)
                                            :storage-replicate (handle-wire-storage-replicate state msg)
                                            :artifact-replicate (handle-wire-artifact-replicate state msg)
@@ -915,9 +896,9 @@
 (defn process-jsonl-line
   "Parses a single JSONL line, executes the command via `(:handle-command-fn opts)`,
    and returns native `[state fx]`."
-  ([state line-str privkey-bytes]
-   (process-jsonl-line state line-str privkey-bytes nil))
-  ([state line-str privkey-bytes opts]
+  ([state line-str crypto-mode]
+   (process-jsonl-line state line-str crypto-mode nil))
+  ([state line-str crypto-mode opts]
    (let [trimmed (when (string? line-str) (str/trim line-str))
          cmd-fn (:handle-command-fn opts)]
      (if (or (nil? trimmed) (str/blank? trimmed))
@@ -925,7 +906,7 @@
        (try
          (let [cmd-map (hub-common/parse-json-str trimmed)]
            (if (and (map? cmd-map) (contains? cmd-map "cmd") (fn? cmd-fn))
-             (let [r (cmd-fn state cmd-map privkey-bytes)]
+             (let [r (cmd-fn state cmd-map crypto-mode)]
                (if (and (vector? r) (= 2 (count r)))
                  r
                  [(:state r) (vec (or (:effects r) []))]))

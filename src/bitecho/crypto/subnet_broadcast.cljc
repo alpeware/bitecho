@@ -849,11 +849,26 @@
                                                          (basalt/bytes->hex mldsa65-pk)
                                                          mldsa65-pk)))
                         dsa-strip (when raw-dsa-pk (principal/strip-mldsa65-spki raw-dsa-pk))
-                        dsa-sig-res (when (and norm64 privkey mldsa65-sk (:ok? dsa-strip))
+                        defer? (= :defer-crypto privkey)
+                        dsa-sig-res (when (and (not defer?) norm64 privkey mldsa65-sk (:ok? dsa-strip))
                                       (pqc/mldsa65-sign dsa-prov mldsa65-sk canon-bytes))]
                     (cond
                       (not (and norm64 privkey (:ok? dsa-strip) mldsa65-sk))
                       (fx/fail-diag :pqc-dsa-invalid-key {:sig-alg :hybrid-ed25519-mldsa65})
+
+                      defer?
+                      (let [bind-hex (when mldsa65-pk-sig (normalize-hex-id mldsa65-pk-sig))
+                            env0 (cond-> (assoc base-env :mldsa65-pk raw-dsa-pk)
+                                   bind-hex (assoc :mldsa65-pk-sig bind-hex))
+                            extras (cond-> [{:op :sign-mldsa65 :signature-field :mldsa65-sig :payload canon-bytes}]
+                                     (nil? bind-hex) (conj {:op :sign :signature-field :mldsa65-pk-sig
+                                                            :signing-payload (pqc/mldsa65-pk-binding-bytes norm64 raw-dsa-pk)}))]
+                        {:ok? true
+                         :envelope (assoc env0
+                                          :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                                          :sender norm-sender :signature-field :signature
+                                                          :envelope env0 :signing-payload (canonical-sig-tuple base-env)
+                                                          :extra-signs extras})})
 
                       (not (:ok? dsa-sig-res))
                       dsa-sig-res
@@ -884,8 +899,18 @@
                                         :signature (str/lower-case (basalt/bytes->hex (:sig (:proof pr)))))}))
 
                   (= :ed25519 eff-alg)
-                  (if-not privkey
+                  (cond
+                    (not privkey)
                     (fx/fail-diag :invalid-signing-key)
+
+                    (= :defer-crypto privkey)
+                    {:ok? true
+                     :envelope (assoc base-env
+                                      :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                                      :sender norm-sender :signature-field :signature
+                                                      :envelope base-env :signing-payload (canonical-sig-tuple base-env)})}
+
+                    :else
                     {:ok? true
                      :envelope (assoc base-env :signature (sign-encrypted-broadcast-envelope privkey base-env))})
 

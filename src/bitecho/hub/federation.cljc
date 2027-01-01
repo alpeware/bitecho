@@ -12,7 +12,6 @@
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
-            [bitecho.hub.economy :as hub-econ]
             [clojure.string :as str]))
 
 ;; -----------------------------------------------------------------------------
@@ -83,9 +82,9 @@
   "Routes an incoming wire envelope to the matching registered subnet state machine by :subnet-id.
    Returns native `[new-mux fx]`. If envelope targets an unregistered subnet, drops fail-closed,
    increments :unroutable-dropped, and surfaces a counted :fx/diagnose effect (Rule 5)."
-  ([mux envelope privkey-bytes]
-   (route-multiplexed-envelope mux envelope privkey-bytes nil))
-  ([mux envelope privkey-bytes opts]
+  ([mux envelope crypto-mode]
+   (route-multiplexed-envelope mux envelope crypto-mode nil))
+  ([mux envelope crypto-mode opts]
    (let [sub-id (str (or (when (map? envelope)
                            (or (:subnet-id envelope)
                                (get envelope "subnet-id")
@@ -110,7 +109,7 @@
            [(:mux handled) (vec (or (:effs handled) []))])
          (let [wire-fn (:handle-wire-payload opts)
                [inst' fx'] (if (fn? wire-fn)
-                             (coerce-step-res (wire-fn instance envelope privkey-bytes))
+                             (coerce-step-res (wire-fn instance envelope crypto-mode))
                              [instance [(common/stdout-fx {"event" "missing-handle-wire-payload-fn"
                                                            "effect" :diagnose
                                                            "reason" :missing-handle-wire-payload-fn
@@ -132,9 +131,9 @@
 (defn dispatch-multiplexed-command
   "Dispatches a command map to a specific subnet instance in the multiplexer.
    Returns native `[new-mux fx]` and tags outgoing network envelopes with the instance's :subnet-id."
-  ([mux subnet-id cmd-map privkey-bytes]
-   (dispatch-multiplexed-command mux subnet-id cmd-map privkey-bytes nil))
-  ([mux subnet-id cmd-map privkey-bytes opts]
+  ([mux subnet-id cmd-map crypto-mode]
+   (dispatch-multiplexed-command mux subnet-id cmd-map crypto-mode nil))
+  ([mux subnet-id cmd-map crypto-mode opts]
    (let [sub-id (str (or subnet-id
                          (get cmd-map "subnet_id")
                          (get cmd-map "subnet-id")
@@ -158,7 +157,7 @@
            (common/hub-ok (:mux handled) resp (:effs handled)))
          (let [cmd-fn (:handle-command opts)
                [inst' fx'] (if (fn? cmd-fn)
-                             (coerce-step-res (cmd-fn instance cmd-map privkey-bytes))
+                             (coerce-step-res (cmd-fn instance cmd-map crypto-mode))
                              (common/hub-ok instance {"ok" false "error" "missing-handle-command-fn" "subnet" sub-id}))
                tagged-fx (mapv (fn [f]
                                  (if (and (= :fx/send (:fx/type f))
@@ -180,38 +179,49 @@
   "Delegates to canonical `bitecho.core.infra/verify-bootstrap-descriptor` (BIP-059-S5 §5.7)."
   boot-codec/verify-bootstrap-descriptor)
 
+(def ^:private bootstrap-txt-headers
+  [[:domain "Domain"] [:authority-pubkey "Authority Pubkey"]
+   [:issued-epoch "Issued Epoch"] [:expires-epoch "Expires Epoch"]
+   [:signature "Authority Signature"] [:treasury-pubkey "Treasury Public Key"]
+   [:custody-pubkey "Custody Public Key"] [:directory-pubkey "Directory Authority Public Key"]
+   [:relay-url "Relay URL"] [:burn-floor "Burn Floor"]
+   [:min-signaling-burn "Min Signaling Burn"]])
+
+(def ^:private bootstrap-parse-rules
+  [[#"^Network:\s*(.+)$" :network #(keyword (str/lower-case (str/trim %)))]
+   [#"^Domain:\s*(.+)$" :domain str/trim]
+   [#"^Authority Pubkey:\s*(.+)$" :authority-pubkey str/trim]
+   [#"^Issued Epoch:\s*(\d+)$" :issued-epoch #(common/parse-long-safe % 0)]
+   [#"^Expires Epoch:\s*(\d+)$" :expires-epoch #(common/parse-long-safe % 0)]
+   [#"^Authority Signature:\s*(.+)$" :signature str/trim]
+   [#"^Treasury Public Key:\s*(.+)$" :treasury-pubkey str/trim]
+   [#"^Custody Public Key:\s*(.+)$" :custody-pubkey str/trim]
+   [#"^Directory Authority Public Key:\s*(.+)$" :directory-pubkey str/trim]
+   [#"(?i)^Economy Enabled:\s*(.+)$" :economy-enabled? #(= "true" (str/lower-case (str/trim %)))]
+   [#"(?i)^Burn Floor:\s*(\d+)$" :burn-floor #(common/parse-long-safe % 0)]
+   [#"(?i)^Min Signaling Burn:\s*(\d+)$" :min-signaling-burn #(common/parse-long-safe % 0)]
+   [#"(?i)^(?:Relay URL|relay)[=:]\s*(.+)$" :relay-url str/trim]])
+
 (defn format-bootstrap-txt-pure
   "Renders a bootstrap descriptor map into canonical bootstrap.txt string format in pure .cljc."
   [desc]
-  (let [header-lines (cond-> [(str "Network: " (name (or (:network desc) :devnet)))]
-                       (:domain desc) (conj (str "Domain: " (:domain desc)))
-                       (:authority-pubkey desc) (conj (str "Authority Pubkey: " (:authority-pubkey desc)))
-                       (:issued-epoch desc) (conj (str "Issued Epoch: " (:issued-epoch desc)))
-                       (:expires-epoch desc) (conj (str "Expires Epoch: " (:expires-epoch desc)))
-                       (:signature desc) (conj (str "Authority Signature: " (:signature desc)))
+  (let [header-lines (cond-> (into [(str "Network: " (name (or (:network desc) :devnet)))]
+                                   (keep (fn [[k lbl]] (when-let [v (get desc k)] (str lbl ": " v))))
+                                   bootstrap-txt-headers)
                        (map? (:principal-proof desc))
-                       (conj (str "Authority Principal Proof: "
-                                  (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
-                       (:treasury-pubkey desc) (conj (str "Treasury Public Key: " (:treasury-pubkey desc)))
-                       (:custody-pubkey desc) (conj (str "Custody Public Key: " (:custody-pubkey desc)))
-                       (:directory-pubkey desc) (conj (str "Directory Authority Public Key: " (:directory-pubkey desc)))
-                       (:relay-url desc) (conj (str "Relay URL: " (:relay-url desc)))
-                       (contains? desc :economy-enabled?) (conj (str "Economy Enabled: " (boolean (:economy-enabled? desc))))
-                       (:burn-floor desc) (conj (str "Burn Floor: " (:burn-floor desc)))
-                       (:min-signaling-burn desc) (conj (str "Min Signaling Burn: " (:min-signaling-burn desc))))
-        norm-nodes (boot-codec/normalize-nodes-for-bootstrap (:nodes desc))
+                       (conj (str "Authority Principal Proof: " (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
+                       (contains? desc :economy-enabled?)
+                       (conj (str "Economy Enabled: " (boolean (:economy-enabled? desc)))))
         node-blocks (map (fn [n]
                            (str "Node: " (:node-id n) "\n"
                                 "Cluster Address: " (:ip n) ":" (:port n) "\n"
                                 "Agent Ingress: " (:ip n) ":" (:agent-port n) "\n"
-                                (when-let [atp (:agent-tcp-port n)]
-                                  (str "Agent TCP Ingress: " (:ip n) ":" atp "\n"))
-                                (when-let [ih (:ingress-host n)]
-                                  (str "Agent HTTPS/Proxy Ingress: " ih ":" (or (:ingress-port n) 443) "\n"))
+                                (when-let [atp (:agent-tcp-port n)] (str "Agent TCP Ingress: " (:ip n) ":" atp "\n"))
+                                (when-let [ih (:ingress-host n)] (str "Agent HTTPS/Proxy Ingress: " ih ":" (or (:ingress-port n) 443) "\n"))
                                 "Ed25519 Pubkey: " (:pubkey n) "\n"
                                 "DTLS Fingerprint: " (:fingerprint n) "\n"
                                 "ICE Credentials: ufrag=" (:ice-ufrag n) " pwd=" (:ice-pwd n) "\n"))
-                         norm-nodes)]
+                         (boot-codec/normalize-nodes-for-bootstrap (:nodes desc)))]
     (str (str/join "\n" header-lines) "\n\n" (str/join "\n" node-blocks))))
 
 (defn parse-bootstrap-descriptor-pure
@@ -224,57 +234,24 @@
           (string? str-or-map)
           (let [trimmed (str/trim str-or-map)]
             (if (or (str/starts-with? trimmed "{") (str/starts-with? trimmed ";;"))
-              (try
-                (fressian/read-edn-bounded trimmed)
-                (catch #?(:clj Exception :cljs :default) _ nil))
-              (let [lines (str/split-lines trimmed)
-                    node-blocks (rest (str/split trimmed #"(?im)(?=^Node:\s*)"))
-                    nodes-map (into {} (keep boot-codec/parse-single-node-txt-block node-blocks))]
+              (try (fressian/read-edn-bounded trimmed) (catch #?(:clj Exception :cljs :default) _ nil))
+              (let [nodes-map (into {} (keep boot-codec/parse-single-node-txt-block (rest (str/split trimmed #"(?im)(?=^Node:\s*)"))))]
                 (reduce (fn [acc line]
                           (let [t (str/trim line)]
-                            (cond
-                              (re-find #"^Network:\s*(.+)$" t)
-                              (assoc acc :network (keyword (str/lower-case (str/trim (second (re-find #"^Network:\s*(.+)$" t))))))
-                              (re-find #"^Domain:\s*(.+)$" t)
-                              (assoc acc :domain (str/trim (second (re-find #"^Domain:\s*(.+)$" t))))
-                              (re-find #"^Authority Pubkey:\s*(.+)$" t)
-                              (assoc acc :authority-pubkey (str/trim (second (re-find #"^Authority Pubkey:\s*(.+)$" t))))
-                              (re-find #"^Issued Epoch:\s*(\d+)$" t)
-                              (assoc acc :issued-epoch (common/parse-long-safe (second (re-find #"^Issued Epoch:\s*(\d+)$" t)) 0))
-                              (re-find #"^Expires Epoch:\s*(\d+)$" t)
-                              (assoc acc :expires-epoch (common/parse-long-safe (second (re-find #"^Expires Epoch:\s*(\d+)$" t)) 0))
-                              (re-find #"^Authority Signature:\s*(.+)$" t)
-                              (assoc acc :signature (str/trim (second (re-find #"^Authority Signature:\s*(.+)$" t))))
-                              (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)
-                              (let [raw-pp (str/trim (second (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)))
-                                    parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
-                                                (try (:value (fressian/decode-wire-bounded (fressian/hex->bytes raw-pp) :local-persistence))
-                                                     (catch #?(:clj Exception :cljs :default) _ nil)))]
-                                (if (map? parsed-pp)
-                                  (assoc acc :principal-proof parsed-pp)
-                                  (assoc acc :principal-proof-error :invalid-principal-proof)))
-                              (re-find #"^Treasury Public Key:\s*(.+)$" t)
-                              (assoc acc :treasury-pubkey (str/trim (second (re-find #"^Treasury Public Key:\s*(.+)$" t))))
-                              (re-find #"^Custody Public Key:\s*(.+)$" t)
-                              (assoc acc :custody-pubkey (str/trim (second (re-find #"^Custody Public Key:\s*(.+)$" t))))
-                              (re-find #"^Directory Authority Public Key:\s*(.+)$" t)
-                              (assoc acc :directory-pubkey (str/trim (second (re-find #"^Directory Authority Public Key:\s*(.+)$" t))))
-                              (re-find #"(?i)^Economy Enabled:\s*(.+)$" t)
-                              (assoc acc :economy-enabled? (= "true" (str/lower-case (str/trim (second (re-find #"(?i)^Economy Enabled:\s*(.+)$" t))))))
-                              (re-find #"(?i)^Burn Floor:\s*(\d+)$" t)
-                              (assoc acc :burn-floor (common/parse-long-safe (second (re-find #"(?i)^Burn Floor:\s*(\d+)$" t)) 0))
-                              (re-find #"(?i)^Min Signaling Burn:\s*(\d+)$" t)
-                              (assoc acc :min-signaling-burn (common/parse-long-safe (second (re-find #"(?i)^Min Signaling Burn:\s*(\d+)$" t)) 0))
-                              (re-find #"(?i)^(?:Relay URL|relay)[=:]\s*(.+)$" t)
-                              (assoc acc :relay-url (str/trim (second (re-find #"(?i)^(?:Relay URL|relay)[=:]\s*(.+)$" t))))
-                              :else acc)))
+                            (if-let [[_ raw-pp] (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)]
+                              (let [s (str/trim raw-pp)
+                                    pp (when (and (<= (count s) 262144) (even? (count s)))
+                                         (try (:value (fressian/decode-wire-bounded (fressian/hex->bytes s) :local-persistence))
+                                              (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                (if (map? pp) (assoc acc :principal-proof pp) (assoc acc :principal-proof-error :invalid-principal-proof)))
+                              (or (some (fn [[re k xf]] (when-let [[_ v] (re-find re t)] (assoc acc k (xf v)))) bootstrap-parse-rules)
+                                  acc))))
                         {:nodes nodes-map}
-                        lines))))
+                        (str/split-lines trimmed)))))
           :else nil)]
     (when (map? parsed)
       (cond-> parsed
-        (and (nil? (:relay-url parsed))
-             (= "bitecho.org" (:domain parsed)))
+        (and (nil? (:relay-url parsed)) (= "bitecho.org" (:domain parsed)))
         (assoc :relay-url "https://ns1.bitecho.org")))))
 
 (defn verify-federated-domain-bootstrap
@@ -329,7 +306,7 @@
             :anchor-address anchor-addr
             :hot-pubkey (or (:hot-pubkey opts) anchor-pub)
             :active-dac (:dac base-node)
-            :privkey-bytes (:privkey-bytes opts)
+            :hardware-locked? (if (contains? opts :hardware-locked?) (boolean (:hardware-locked? opts)) true)
             :service-offers (or (:service-offers opts) {})
             :pending-offers (or (:pending-offers opts) [])
             :supervised-agents (or (:supervised-agents opts) {})
@@ -409,24 +386,14 @@
 
 (defn register-supervised-agent
   "Registers an autonomous or semi-autonomous agent supervised by this human anchor.
-   Requires a valid signed DAC (either explicitly provided or signed using cold key in state).
-   If no signed DAC can be established, fails closed and returns state unchanged."
-  [state {:keys [agent-id hot-pubkey dac permissions max-spend scopes issued-epoch expires-epoch]}]
-  (let [anchor-pub (:anchor-pubkey state)
-        agent-key-hex (cond
+   Requires a valid signed DAC (signed at the shell KeyProvider boundary).
+   If no signed DAC is provided, fails closed and returns state unchanged."
+  [state {:keys [agent-id hot-pubkey dac permissions scopes]}]
+  (let [agent-key-hex (cond
                         (string? hot-pubkey) (common/normalize-pubkey-hex hot-pubkey)
                         (some? hot-pubkey) (common/normalize-pubkey-hex (basalt/bytes->hex hot-pubkey))
                         :else nil)
-        effective-dac (or dac
-                          (when (and (:privkey-bytes state) agent-key-hex anchor-pub)
-                            (hub-econ/create-dac
-                             (:privkey-bytes state)
-                             {:anchor-pubkey (common/normalize-pubkey-hex anchor-pub)
-                              :agent-pubkey agent-key-hex
-                              :issued-epoch (or issued-epoch 0)
-                              :expires-epoch (or expires-epoch 1000)
-                              :max-spend-per-epoch (or max-spend 10000)
-                              :scopes (or scopes ["gossip" "offer" "settle-intent" "transfer"])})))]
+        effective-dac dac]
     (if-not (and (map? effective-dac) (:signature effective-dac) (:dac-id effective-dac))
       state
       (let [agent-record {:agent-id agent-id
@@ -525,7 +492,7 @@
                                  (or (:petnames state) {})))
         hw-locked? (if (contains? state :hardware-locked?)
                      (boolean (:hardware-locked? state))
-                     (nil? (:privkey-bytes state)))]
+                     (not (some (fn [[k v]] (and (some? v) (keyword? k) (str/includes? (name k) "priv"))) state)))]
     {:hardware-locked hw-locked?
      :hardware-locked? hw-locked?
      :unlocked? (not hw-locked?)

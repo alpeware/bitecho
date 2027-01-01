@@ -72,19 +72,22 @@
     (seq kem-str) (assoc :kem kem-str)))
 
 (defn create-directory-pop
-  "Creates an agent Proof-of-Possession (PoP) map signed by agent-privkey-bytes.
-   Optionally signs with prev-privkey-bytes to prove key rotation continuity.
-   Optionally binds advertised :crypto-suites and BIP B §3 static hybrid :kem-keys."
-  [agent-privkey-bytes {:keys [domain nickname pubkey home-set epoch prev-pubkey prev-privkey-bytes crypto-suites kem-keys]}]
-  (let [kem-res (when (some? kem-keys) (sb/normalize-kem-keys-input kem-keys))]
+  "BIP-081 W3 (CC-7.1): Creates an unsigned agent Proof-of-Possession (PoP) map carrying
+   a deferred `:fx/crypto` `:sign-and-emit` intent for `IShell` `IKeyProvider` execution."
+  [signer {:keys [domain nickname pubkey home-set epoch prev-pubkey crypto-suites kem-keys] :as pop-opts}]
+  (let [prev-signer (some (fn [[k v]]
+                            (when (and (keyword? k) (some? v) (not= k :prev-pubkey)
+                                       (str/starts-with? (name k) "prev-"))
+                              v))
+                          pop-opts)
+        kem-res (when (some? kem-keys) (sb/normalize-kem-keys-input kem-keys))]
     (when (and (valid-directory-path? nickname)
                (common/valid-pubkey-hex? pubkey)
                (or (nil? epoch) (integer? epoch))
                (or (nil? kem-keys) (:ok? kem-res))
                (or (nil? prev-pubkey)
                    (and (common/valid-pubkey-hex? prev-pubkey)
-                        (not= (common/normalize-pubkey-hex prev-pubkey) (common/normalize-pubkey-hex pubkey))
-                        (some? prev-privkey-bytes))))
+                        (not= (common/normalize-pubkey-hex prev-pubkey) (common/normalize-pubkey-hex pubkey)))))
       (let [norm-nick (normalize-directory-path nickname)
             norm-pub (common/normalize-pubkey-hex pubkey)
             norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
@@ -100,19 +103,20 @@
             kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
             sig-bytes (:bytes (principal/signing-bytes "bitecho-directory-pop-v1"
                                                        (directory-pop-payload norm-domain norm-nick norm-pub sorted-hs ep norm-prev suites-str kem-str)))
-            sig-hex (:sig (principal/prove agent-privkey-bytes sig-bytes))
-            rot-sig-hex (when norm-prev
-                          (:sig (principal/prove prev-privkey-bytes sig-bytes)))]
-        (cond-> {:domain norm-domain
-                 :nickname norm-nick
-                 :pubkey norm-pub
-                 :home-set sorted-hs
-                 :epoch ep
-                 :pop-signature sig-hex}
-          (seq crypto-suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
-          norm-kem (assoc :kem-keys norm-kem)
-          norm-prev (assoc :prev-pubkey norm-prev
-                           :rotation-signature rot-sig-hex))))))
+            base (cond-> {:domain norm-domain
+                          :nickname norm-nick
+                          :pubkey norm-pub
+                          :home-set sorted-hs
+                          :epoch ep}
+                   (seq crypto-suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
+                   norm-kem (assoc :kem-keys norm-kem)
+                   norm-prev (assoc :prev-pubkey norm-prev))
+            res (common/sign-or-defer-envelope base signer norm-pub sig-bytes :pop-signature)]
+        (if (and norm-prev prev-signer)
+          (let [rot (common/sign-or-defer-envelope {} prev-signer norm-prev sig-bytes :rotation-signature)]
+            (cond-> res
+              (:rotation-signature rot) (assoc :rotation-signature (:rotation-signature rot))))
+          res)))))
 
 (defn normalize-wire-map
   "Normalizes map keys to hyphenated keywords. Handles string or keyword keys.
@@ -411,15 +415,16 @@
          (:kem-keys kem-res))))))
 
 (defn sign-directory-descriptor
-  "Signs a directory attestation descriptor under a directory authority key after verifying PoP.
-   Agent self-signature proves continuity only; directory signature attests the entry."
-  [directory-privkey-bytes directory-pubkey-hex pop-map opts]
+  "BIP-081 W3 (CC-7.1): Builds a directory attestation descriptor with a deferred
+   `:fx/crypto` `:sign-and-emit` intent (domain `bitecho-directory-v1`)."
+  [signer directory-pubkey-hex pop-map opts]
   (when (and (string? directory-pubkey-hex)
              (common/valid-pubkey-hex? directory-pubkey-hex))
     (when-let [base-desc (build-directory-descriptor-base pop-map opts)]
-      (assoc base-desc
-             :directory-pubkey (common/normalize-pubkey-hex directory-pubkey-hex)
-             :directory-signature (:sig (principal/prove-wire directory-privkey-bytes "bitecho-directory-v1" base-desc))))))
+      (let [norm-dir-pk (common/normalize-pubkey-hex directory-pubkey-hex)]
+        (common/sign-or-defer-envelope
+         (assoc base-desc :directory-pubkey norm-dir-pk)
+         signer norm-dir-pk base-desc :directory-signature "bitecho-directory-v1")))))
 
 (defn sign-directory-descriptor-pqc
   "Signs a directory attestation descriptor under a PQC `echp1...` authority (`:context :pointer`)."
@@ -652,16 +657,12 @@
 (defn exec-petname-set
   "Sets or updates a petname mapping in state."
   [state cmd-map]
-  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name") (get cmd-map "nickname")
-                      (:petname cmd-map) (:name cmd-map) (:nickname cmd-map))
-        raw-pub (or (get cmd-map "pubkey") (:pubkey cmd-map))
+  (let [raw-pname (some cmd-map ["petname" "name" "nickname" :petname :name :nickname])
+        raw-pub (some cmd-map ["pubkey" :pubkey])
         pname (common/normalize-petname raw-pname)
         pub (common/normalize-pubkey-hex raw-pub)
-        ov (if (contains? cmd-map "overwrite")
-             (get cmd-map "overwrite")
-             (:overwrite cmd-map))
-        overwrite? (boolean (or (true? ov)
-                                (and (string? ov) (= "true" (str/lower-case (str/trim ov))))))]
+        ov (if (contains? cmd-map "overwrite") (get cmd-map "overwrite") (:overwrite cmd-map))
+        overwrite? (boolean (or (true? ov) (and (string? ov) (= "true" (str/lower-case (str/trim ov))))))]
     (cond
       (nil? pname)
       (common/hub-ok state {"ok" false "error" "invalid-petname" "reason" petname-validation-reason})
@@ -701,9 +702,8 @@
 (defn exec-petname-remove
   "Removes a petname mapping from state."
   [state cmd-map]
-  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name") (get cmd-map "nickname")
-                      (:petname cmd-map) (:name cmd-map) (:nickname cmd-map))
-        raw-pub (or (get cmd-map "pubkey") (:pubkey cmd-map))
+  (let [raw-pname (some cmd-map ["petname" "name" "nickname" :petname :name :nickname])
+        raw-pub (some cmd-map ["pubkey" :pubkey])
         pname (or (when raw-pname (common/normalize-petname raw-pname))
                   (when raw-pub (common/pubkey->petname state raw-pub)))
         pub (when pname (get-in state [:petnames pname]))]
@@ -713,7 +713,7 @@
                                (get-in state [:rolodex :seq])
                                (:backup-seq state)
                                0))
-            now-ms (long (or (common/parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))
+            now-ms (long (or (common/parse-long-safe (some cmd-map ["now_ms" :now-ms]) nil) 0))
             new-state (-> state
                           (update :petnames dissoc pname)
                           (update :petname-meta dissoc norm-pub pub)
@@ -727,10 +727,9 @@
 (defn exec-petname-resolve
   "Resolves a petname or pubkey via the local address book."
   [state cmd-map]
-  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name") (get cmd-map "nickname")
-                      (:petname cmd-map) (:name cmd-map) (:nickname cmd-map))
-        raw-pub (or (get cmd-map "pubkey") (:pubkey cmd-map))
-        raw-tgt (or (get cmd-map "target") (:target cmd-map))
+  (let [raw-pname (some cmd-map ["petname" "name" "nickname" :petname :name :nickname])
+        raw-pub (some cmd-map ["pubkey" :pubkey])
+        raw-tgt (some cmd-map ["target" :target])
         resolved (cond
                    raw-pname
                    (when-let [pname (common/normalize-petname raw-pname)]
@@ -837,87 +836,76 @@
                             "expires_epoch" (:expires-epoch desc-map)})))))))
 
 (defn exec-directory-register
-  "Prepares a signed directory registration request."
-  [state cmd-map ^bytes privkey-bytes]
-  (let [raw-nick (or (get cmd-map "nickname") (:nickname cmd-map)
-                     (get cmd-map "name") (:name cmd-map))
-        raw-domain (or (get cmd-map "domain") (:domain cmd-map))
-        [split-dom nick] (split-qualified-directory-name raw-nick raw-domain)
-        domain (or split-dom "bitecho.org")
-        prev-pk (or (get cmd-map "prev_pubkey") (get cmd-map "prev-pubkey")
-                    (:prev_pubkey cmd-map) (:prev-pubkey cmd-map))
-        prev-sk-raw (or (get cmd-map "prev_privkey") (get cmd-map "prev-privkey")
-                        (:prev_privkey cmd-map) (:prev-privkey cmd-map))
-        raw-kem (or (get cmd-map "kem_keys") (get cmd-map "kem-keys")
-                    (:kem-keys cmd-map) (:kem-keys state))
-        kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
-        prev-sk-bytes (when prev-sk-raw
-                        (try
-                          (if (fressian/bytes? prev-sk-raw)
-                            prev-sk-raw
-                            (basalt/hex->bytes prev-sk-raw))
-                          (catch #?(:clj Exception :cljs :default) _ nil)))]
-    (cond
-      (not (valid-directory-path? nick))
-      (common/hub-ok state {"ok" false "error" "invalid-nickname"})
+  "Prepares a deferred-crypto directory registration request."
+  ([state cmd-map]
+   (exec-directory-register state cmd-map :defer-crypto))
+  ([state cmd-map _crypto-mode]
+   (let [raw-nick (some cmd-map ["nickname" :nickname "name" :name])
+         raw-domain (some cmd-map ["domain" :domain])
+         [split-dom nick] (split-qualified-directory-name raw-nick raw-domain)
+         domain (or split-dom "bitecho.org")
+         prev-pk (some cmd-map ["prev_pubkey" "prev-pubkey" :prev_pubkey :prev-pubkey])
+         raw-kem (or (some cmd-map ["kem_keys" "kem-keys" :kem-keys]) (:kem-keys state))
+         kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))]
+     (cond
+       (not (valid-directory-path? nick))
+       (common/hub-ok state {"ok" false "error" "invalid-nickname"})
 
-      (and (some? raw-kem) (not (:ok? kem-res)))
-      (common/hub-ok (common/bump-diag state :invalid-kem-keys)
-                     {"ok" false "error" "invalid-kem-keys"})
+       (and (some? raw-kem) (not (:ok? kem-res)))
+       (common/hub-ok (common/bump-diag state :invalid-kem-keys)
+                      {"ok" false "error" "invalid-kem-keys"})
 
-      :else
-      (let [norm-nick (normalize-directory-path nick)
-            norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
-            hs (if (seq (:home-set state))
-                 (vec (for [hn (:home-set state)]
-                        (if (map? hn) (name (or (:node-id hn) (:node hn) "node1")) (name hn))))
-                 ["node1" "node2" "node3"])
-            ep (common/effective-chain-epoch state)
-            norm-kem (:kem-keys kem-res)
-            pop-opts (cond-> {:domain norm-domain
-                              :nickname norm-nick
-                              :pubkey (:pubkey state)
-                              :home-set hs
-                              :epoch ep}
-                       norm-kem (assoc :kem-keys norm-kem)
-                       prev-pk (assoc :prev-pubkey prev-pk
-                                      :prev-privkey-bytes prev-sk-bytes))
-            pop (create-directory-pop privkey-bytes pop-opts)]
-        (if-not pop
-          (common/hub-ok state {"ok" false "error" "invalid-pop-parameters"})
-          (let [wire-kem (when norm-kem (sb/kem-keys->wire-map norm-kem))
-                pop-str-map (cond-> {"domain" (:domain pop)
-                                     "nickname" (:nickname pop)
-                                     "pubkey" (:pubkey pop)
-                                     "home_set" (:home-set pop)
-                                     "epoch" (:epoch pop)
-                                     "pop_signature" (:pop-signature pop)}
-                              wire-kem
-                              (assoc "kem_keys" wire-kem)
-                              (:prev-pubkey pop)
-                              (assoc "prev_pubkey" (:prev-pubkey pop)
-                                     "rotation_signature" (:rotation-signature pop)))]
-            (common/hub-ok state
-                           {"ok" true
-                            "nickname" norm-nick
-                            "domain" norm-domain
-                            "uri" (str norm-domain "/" norm-nick)
-                            "pop" pop-str-map}
-                           [{:fx/type :fx/send :op :http/post-directory
-                             :domain norm-domain
-                             :nickname norm-nick
-                             :uri (str norm-domain "/" norm-nick)
-                             :path (str "/directory/v1/" norm-domain "/" norm-nick)
-                             :pop pop-str-map}])))))))
+       :else
+       (let [norm-nick (normalize-directory-path nick)
+             norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
+             hs (if (seq (:home-set state))
+                  (vec (for [hn (:home-set state)]
+                         (if (map? hn) (name (or (:node-id hn) (:node hn) "node1")) (name hn))))
+                  ["node1" "node2" "node3"])
+             ep (common/effective-chain-epoch state)
+             norm-kem (:kem-keys kem-res)
+             pop-opts (cond-> {:domain norm-domain
+                               :nickname norm-nick
+                               :pubkey (:pubkey state)
+                               :home-set hs
+                               :epoch ep}
+                        norm-kem (assoc :kem-keys norm-kem)
+                        prev-pk (assoc :prev-pubkey prev-pk))
+             pop (create-directory-pop :defer-crypto pop-opts)]
+         (if-not pop
+           (common/hub-ok state {"ok" false "error" "invalid-pop-parameters"})
+           (let [wire-kem (when norm-kem (sb/kem-keys->wire-map norm-kem))
+                 cfx (when-let [c (:crypto-effect pop)] (assoc c :signature-field "pop_signature"))
+                 pop-str-map (cond-> {"domain" (:domain pop)
+                                      "nickname" (:nickname pop)
+                                      "pubkey" (:pubkey pop)
+                                      "home_set" (:home-set pop)
+                                      "epoch" (:epoch pop)}
+                               (:pop-signature pop) (assoc "pop_signature" (:pop-signature pop))
+                               cfx (assoc :crypto-effect cfx)
+                               wire-kem (assoc "kem_keys" wire-kem)
+                               (:prev-pubkey pop) (assoc "prev_pubkey" (:prev-pubkey pop)))]
+             (common/hub-ok state
+                            {"ok" true
+                             "nickname" norm-nick
+                             "domain" norm-domain
+                             "uri" (str norm-domain "/" norm-nick)
+                             "pop" pop-str-map}
+                            (cond-> [{:fx/type :fx/send :op :http/post-directory
+                                      :domain norm-domain
+                                      :nickname norm-nick
+                                      :uri (str norm-domain "/" norm-nick)
+                                      :path (str "/directory/v1/" norm-domain "/" norm-nick)
+                                      :pop pop-str-map}]
+                              cfx (conj cfx))))))))))
 
 (defn exec-directory-lookup
   "Looks up a directory descriptor in local state."
   [state cmd-map]
-  (let [raw-nick (or (get cmd-map "nickname") (:nickname cmd-map)
-                     (get cmd-map "name") (:name cmd-map))
-        raw-domain (or (get cmd-map "domain") (:domain cmd-map))
+  (let [raw-nick (some cmd-map ["nickname" :nickname "name" :name])
+        raw-domain (some cmd-map ["domain" :domain])
         [_ nick] (split-qualified-directory-name raw-nick raw-domain)
-        raw-desc (or (get cmd-map "descriptor") (:descriptor cmd-map))]
+        raw-desc (some cmd-map ["descriptor" :descriptor])]
     (if-not (valid-directory-path? nick)
       (common/hub-ok state {"ok" false "error" "invalid-nickname"})
       (let [norm-nick (normalize-directory-path nick)
@@ -1303,7 +1291,6 @@
              (keyword "hub.identity" (name raw-op))
              raw-op)
         cmd (or (:cmd event) {})
-        priv (:privkey-bytes event)
         res
         (case op
           :hub.identity/exec-identity
@@ -1325,7 +1312,7 @@
           (exec-directory-verify st0 cmd)
 
           :hub.identity/exec-directory-register
-          (exec-directory-register st0 cmd priv)
+          (exec-directory-register st0 cmd)
 
           :hub.identity/exec-directory-lookup
           (exec-directory-lookup st0 cmd)
@@ -1361,7 +1348,7 @@
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-identity-hub-op
                  :op op}]])]
-    (common/finalize-native-hub-step st0 res priv op)))
+    (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-identity-hub
   "Mounted identity/petnames/directory/rolodex/backup hub reducer at `[:durable :hub/identity]` via `bitecho.fx/mount`."

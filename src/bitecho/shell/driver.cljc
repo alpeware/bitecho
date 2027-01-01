@@ -247,8 +247,12 @@
    :put-chunk ishell-exec-one!
    :write-cold-blob ishell-exec-one!
    ;; :fx/crypto
+   :agree ishell-exec-one!
+   :prf ishell-exec-one!
+   :sign ishell-exec-one!
    :sign-and-emit ishell-exec-one!
    :sign-envelope-v2 ishell-exec-one!
+   :sign-mldsa65 ishell-exec-one!
    ;; :fx/emit
    :accept-config-update ishell-exec-one!
    :accept-offer ishell-exec-one!

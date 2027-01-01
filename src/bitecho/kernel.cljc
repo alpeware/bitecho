@@ -805,7 +805,7 @@
            :durable durable-data}]]))))
 
 (def ^:private supported-crypto-sign-ops
-  #{:sign-envelope-v2 :sign-ed25519 :sign-mldsa65})
+  #{:sign :agree :prf :sign-and-emit :sign-envelope-v2 :sign-ed25519 :sign-mldsa65})
 
 (def ^:const max-crypto-pending
   "BIP-061 Wave 4A (`Lumen 1023` L1 / `Vector 2295` L1): Hard upper bound on
@@ -1116,8 +1116,9 @@
 
 (defn- dispatch-mounted-hub-light-command
   "Routes `:light/command` directly through the 8 mounted native `[s fx]` hub reducers
-   with zero special-case bypasses and zero lift/unlift roundtrips (BIP-061 Wave 3D)."
-  [action light-st cmd-map privkey-bytes sub-id opts now-ms]
+   with zero special-case bypasses, zero lift/unlift roundtrips, and zero private key bytes
+   (BIP-081 W3 / CC-7: deferred `:fx/crypto` only)."
+  [action light-st cmd-map sub-id opts now-ms]
   (let [hub-ns (namespace action)
         cmd-with-ts (if (and (integer? now-ms) (map? cmd-map)
                              (nil? (get cmd-map "now_ms")) (nil? (:now-ms cmd-map)))
@@ -1125,7 +1126,7 @@
                       cmd-map)
         omit-ts? (or (#{"hub.session" "hub.airgap"} hub-ns)
                      (#{:hub.storage/exec-capability-list :hub.msg/exec-broadcast} action))
-        eff-opts (cond-> (if (map? opts) opts {})
+        eff-opts (cond-> (assoc (if (map? opts) opts {}) :defer-crypto? true)
                    (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
         sub (or sub-id (:subnet-id light-st))
         [slice-k mount-fn] (get hub-ns->mount hub-ns)
@@ -1136,7 +1137,6 @@
         hub-sub (if (= "hub.airgap" hub-ns) (or sub "global") sub)
         hub-ev (cond-> {:action hub-action
                         :cmd (if omit-ts? cmd-map cmd-with-ts)
-                        :privkey-bytes privkey-bytes
                         :opts hub-opts}
                  (some? hub-sub) (assoc :subnet-id hub-sub)
                  (and (not omit-ts?) (integer? now-ms)) (assoc :now-ms (long now-ms)))
@@ -1146,9 +1146,7 @@
 (defmethod apply-verb :light/command
   [state event]
   (let [cmd-map (or (:cmd-map event) {})
-        cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))
-        privkey-bytes (or (:privkey-bytes event)
-                          (when (true? (get-in event [:opts :defer-crypto?])) :defer-crypto))]
+        cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))]
     (if (contains? #{:wire :rpc :mcp} (:ingress event))
       [state [{:fx/type :fx/diagnose
                :code :light-command-untrusted-ingress
@@ -1158,19 +1156,21 @@
       (let [light-st (or (get-in state [:durable :light]) (:light-state event) {})
             route (get light-command-hub-routes cmd-name)
             eff-opts (let [o (if (map? (:opts event)) (:opts event) {})]
-                       (assoc o :runtime-ctx (assoc (if (map? (:runtime-ctx o)) (:runtime-ctx o) {})
-                                                    :kernel-diagnostics (:diagnostics state))))
+                       (assoc o
+                              :defer-crypto? true
+                              :runtime-ctx (assoc (if (map? (:runtime-ctx o)) (:runtime-ctx o) {})
+                                                  :kernel-diagnostics (:diagnostics state))))
             [raw-light-st raw-hub-fx]
             (if (some? route)
               (dispatch-mounted-hub-light-command
-               route light-st cmd-map privkey-bytes
+               route light-st cmd-map
                (:subnet-id event) eff-opts (:now-ms event))
               [(hub-common/bump-diag light-st :protocol-mismatch)
                [(hub-common/reply-fx {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name})
                 {:fx/type :fx/diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]])
             new-light-st (dissoc (or raw-light-st light-st) :kernel)
-            safe-hub-fx (hub-common/strip-secret-keys (vec (or raw-hub-fx [])) privkey-bytes)
-            defer-crypto? (true? (get-in event [:opts :defer-crypto?]))
+            safe-hub-fx (hub-common/strip-secret-keys (vec (or raw-hub-fx [])))
+            defer-crypto? true
             safe-resp (hub-common/fx-reply safe-hub-fx)
             safe-envs (hub-common/fx-envelopes safe-hub-fx)
             safe-stdout (hub-common/fx-stdout-events safe-hub-fx)
@@ -1433,18 +1433,8 @@
     :else false))
 
 (def secret-event-key-names
-  "Closed set of secret key names forbidden anywhere inside non-legacy `kernel/step-one` events (BIP-061 Wave 2B)."
-  (into hub-common/secret-key-names
-        #{:seed-bytes :seed_bytes "seed-bytes" "seed_bytes"
-          :mldsa65-signer :mldsa65_signer "mldsa65-signer" "mldsa65_signer"
-          :signer-sk :signer_sk "signer-sk" "signer_sk"
-          :mldsa65-sk :mldsa65_sk "mldsa65-sk" "mldsa65_sk"
-          :cold-privkey :cold_privkey "cold-privkey" "cold_privkey"}))
-
-(def ^:private legacy-sync-privkey-ops
-  "Wave 3 migration target ops still permitted to carry `:privkey-bytes` synchronously."
-  #{:hub.storage/exec :hub.economy/exec :hub.msg/exec :hub.sync/exec
-    :hub.identity/exec :hub.ops/exec :hub.airgap/exec :hub.session/exec})
+  "BIP-081 W3 (CC-7.1): Closed set of secret key names forbidden anywhere inside ANY `kernel/step-one` event."
+  (into #{} schema/forbidden-secret-key-names))
 
 (defn contains-secret-key?
   "Pure recursive predicate returning true iff `x` contains any key in `secret-event-key-names`
@@ -1463,16 +1453,9 @@
 
     :else false))
 
-(defn- reject-secret-keys-for-event?
-  [raw-event op]
-  (and (not (contains? legacy-sync-privkey-ops op))
-       (or (not= :light/command op)
-           (true? (get-in raw-event [:opts :defer-crypto?])))
-       (contains-secret-key? raw-event)))
-
 (defn step-one
   "Pure single-event transition enforcing pure-data event hygiene (0 `fn?`, 0 secret keys on
-   non-legacy / deferred-crypto events), central generation fencing (`SC-3`), declarative
+   ANY event per BIP-081 W3 / CC-7.1), central generation fencing (`SC-3`), declarative
    schema conformance (`SC-2`), and diagnostic conservation (`SC-3`). Returns `[state' effects]`."
   [state raw-event]
   (let [op (when (map? raw-event) (:op raw-event))
@@ -1483,7 +1466,7 @@
                                 :code :impure-event-fn-rejected
                                 :op op}] ev-now)
 
-      (reject-secret-keys-for-event? raw-event op)
+      (contains-secret-key? raw-event)
       (fold-diagnostics state [{:fx/type :fx/diagnose
                                 :code :secret-event-rejected
                                 :op op}] ev-now)

@@ -278,12 +278,13 @@
           hot-kp (crypto/generate-keypair)
           anchor-pub (basalt/bytes->hex (:public-key cold-kp))
           agent-pub (basalt/bytes->hex (:public-key hot-kp))
-          st0 (hub-dispatch/init-anchor-state {:pubkey anchor-pub}
-                                              {:privkey-bytes (:private-key cold-kp)})
-          st1 (assoc (hub-fed/register-supervised-agent st0 {:agent-id "agent-worker-1"
-                                                             :hot-pubkey agent-pub
-                                                             :max-spend 5000})
-                     :privkey-bytes (:private-key cold-kp))
+          st0 (hub-dispatch/init-anchor-state {:pubkey anchor-pub})
+          dac (hub-econ/create-dac (:private-key cold-kp)
+                                   {:anchor-pubkey anchor-pub :agent-pubkey agent-pub :max-spend-per-epoch 5000})
+          st1 (hub-fed/register-supervised-agent st0 {:agent-id "agent-worker-1"
+                                                      :hot-pubkey agent-pub
+                                                      :max-spend 5000
+                                                      :dac dac})
           st2 (hub-fed/log-agent-activity st1 "agent-worker-1" {:type :offer-accepted :offer-id "off-abc"})
           dashboard (hub-fed/anchor-dashboard-view st2)]
       (is (= :active (get-in st2 [:supervised-agents "agent-worker-1" :status])))

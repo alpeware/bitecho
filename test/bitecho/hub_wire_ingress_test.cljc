@@ -17,6 +17,7 @@
                [bitecho.hub.persistence :as hub-pers]
                [bitecho.hub.sync :as hub-sync]
                [bitecho.hub.wire-ingress :as hub-wire]
+               [bitecho.rpc.envelope-v2 :as env2]
                [clojure.test :refer [deftest is testing]]
                [clojure.test.check.clojure-test :refer [defspec]]
                [clojure.test.check.generators :as gen]
@@ -188,15 +189,17 @@
                                                "ns2" {:pubkey val2-pub-hex}}}
                            :network-generation 1})
           mk-snap (fn [kp pub-hex]
-                    (hub-sync/sign-chain-state-snapshot
-                     {:pubkey alice-pub-hex
-                      :balance 42000
-                      :spendable 42000
-                      :seq 7
-                      :finalized-epoch 555
-                      :network-generation 2
-                      :validator-pubkey pub-hex}
-                     (:private kp)))
+                    (env2/fulfill-deferred-value
+                     (:private kp)
+                     (hub-sync/sign-chain-state-snapshot
+                      {:pubkey alice-pub-hex
+                       :balance 42000
+                       :spendable 42000
+                       :seq 7
+                       :finalized-epoch 555
+                       :network-generation 2
+                       :validator-pubkey pub-hex}
+                      :defer-crypto)))
           [s1 fx1] (hub-wire/handle-wire-chain-state-snapshot st0 (mk-snap val1-kp val1-pub-hex))
           [s2 fx2] (hub-wire/handle-wire-chain-state-snapshot s1 (mk-snap val2-kp val2-pub-hex))]
       (is (empty? (hub-common/fx-stdout-events fx1)))
@@ -218,10 +221,12 @@
                  st0 {:type :sync-pointer :subnet-id "bitecho.org/dev" :path "storage/k-ts"
                       :blob (:blob s1) :pointer (:pointer s1)} nil opts)
          put-ts #(:timestamp (first (hub-common/fx-envelopes (hub-dispatch/handle-command st0 % (:private alice-kp) opts))))
-         bcast-out (hub-dispatch/handle-command
-                    (base-state {:pubkey bob-pub-hex :account acct})
-                    {"cmd" "broadcast" "text" "hi-wall" "subnet_id" "devnet.bitecho.org"}
-                    (:private bob-kp) opts)
+         bcast-out (env2/fulfill-deferred-value
+                    (:private bob-kp)
+                    (hub-dispatch/handle-command
+                     (base-state {:pubkey bob-pub-hex :account acct})
+                     {"cmd" "broadcast" "text" "hi-wall" "subnet_id" "devnet.bitecho.org"}
+                     :defer-crypto opts))
          bcast-ev (last (get-in (hub-dispatch/handle-wire-payload
                                  st0 (:event (first (hub-common/fx-envelopes bcast-out))) (:private alice-kp) opts)
                                 [:state :event-queue]))]

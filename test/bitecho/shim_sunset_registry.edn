@@ -19,7 +19,6 @@
  {:fn "bitecho.hub.persistence/legacy-v0238-state?" :introduced "BIP-040" :sunset-by "BIP-081-W5"}
  {:fn "bitecho.hub.persistence/check-wire-format-compatibility" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.hub.persistence/check-wire-version-compatibility" :introduced "BIP-040" :sunset-by "BIP-081-W8"}
- {:fn "bitecho.kernel/legacy-sync-privkey-ops" :introduced "BIP-061" :sunset-by "BIP-081-W3"}
  {:fn "bitecho.light-node.cli/legacy-verb-desugar-table" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.light-node.cli/legacy-verb-diagnostics" :introduced "BIP-060" :sunset-by "BIP-081-W8"}
  {:fn "bitecho.schema/legacy-cli-aliases" :introduced "BIP-060" :sunset-by "BIP-081-W8"}

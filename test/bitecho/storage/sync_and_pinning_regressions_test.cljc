@@ -1718,13 +1718,13 @@
         (is (= 5000 (get-in cf-st [:account :spendable])))))
 
     (testing "Rotated echp1 with valid ML-DSA-65 credentials seals Hybrid Ed25519+ML-DSA-65 cleanly"
-      (let [[_ ok-fx] (hub-msg/prepare-broadcast st-rot-enc
-                                                 {"subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
-                                                 ed-priv
-                                                 pqc-opts)
-            wire-env (first (hub-common/fx-envelopes ok-fx))
+      (let [ok-res (hub-dispatch/handle-command st-rot-enc
+                                                {"cmd" "broadcast" "subnet_id" sub "text" "valid-pqc" "now_ms" 1797567000000}
+                                                ed-priv
+                                                pqc-opts)
+            wire-env (first (hub-common/fx-envelopes ok-res))
             inner (when wire-env (hub-wire/unwrap-wire-message wire-env))]
-        (is (true? (hub-common/fx-reply ok-fx "pending")))
+        (is (true? (hub-common/fx-reply ok-res "pending")))
         (is (= :p2p-encrypted-broadcast (:bitecho/type inner)))
         (is (= :hybrid-ed25519-mldsa65 (:sig-alg inner)))))))
 

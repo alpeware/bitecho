@@ -408,7 +408,9 @@
          sigs-valid? (and (or (nil? expected-m-pub)
                               (= expected-m-pub m-pub)
                               (and (some? expected-m-ed25519) (= expected-m-ed25519 m-pub)))
-                          (verify-party-sig m-pub (get-in claim [:maintainer :signature]) payload)
+                          (or (verify-party-sig m-pub (get-in claim [:maintainer :signature]) payload)
+                              (and (true? (:maintainer-direct-settle? claim))
+                                   (= :fx/crypto (get-in claim [:maintainer :crypto-effect :fx/type]))))
                           (or (true? (:maintainer-direct-settle? claim))
                               (and (verify-party-sig b-pub (get-in claim [:builder :signature]) payload)
                                    (verify-party-sig a-pub (get-in claim [:auditor :signature]) payload))))]

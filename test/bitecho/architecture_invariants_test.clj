@@ -65,7 +65,7 @@
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 235
    :max-re-export-aliases 20
-   :max-diag-writes 492
+   :max-diag-writes 480
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -91,7 +91,7 @@
    :max-core-shell-requires 0
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
-   :max-core-io-calls 736
+   :max-core-io-calls 735
    :min-type-table-field-readers 6
    :max-admission-stacks 4
    :max-quorum-counters-outside-verify-threshold 0
@@ -100,21 +100,23 @@
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
    ;; BIP-081 W1 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 263125
+   :max-relocation-neutral-p4-sexprs 263111
    :max-fx-host-families 9
    :max-fx-ops-per-family 29
    :max-registered-topics 10
    :max-host-control-non-host-ops 10
-   :max-shim-registry-count 26
+   :max-shim-registry-count 25
    :max-unregistered-shims 0
    :max-overdue-shims 0
    :max-bespoke-admission-impls 5
    :min-reachable-callers-admit 16
    :min-reachable-callers-authorized 2
    :min-reachable-callers-verify-threshold 22
-   :min-reachable-callers-prove 94
+   :min-reachable-callers-prove 71
    :min-reachable-callers-correlate 3
-   :min-reachable-callers-registry 25})
+   :min-reachable-callers-registry 25
+   ;; BIP-081 W3 (CC-7): Hub custody & deferred :fx/crypto only
+   :max-hub-privkey-refs 0})
 
 (def ^:private v3-metric-specs
   "Flat 4-tuples `[metric-key ceil-key op target-val]` driving targets, CI assertions & distance-to-target."
@@ -173,7 +175,8 @@
    :reachable-callers-verify-threshold :min-reachable-callers-verify-threshold :>= 1
    :reachable-callers-prove :min-reachable-callers-prove :>= 1
    :reachable-callers-correlate :min-reachable-callers-correlate :>= 1
-   :reachable-callers-registry :min-reachable-callers-registry :>= 1])
+   :reachable-callers-registry :min-reachable-callers-registry :>= 1
+   :hub-privkey-refs :max-hub-privkey-refs :<= 0])
 
 (def ratchets-v3-targets
   "BIP-073 explicit target trajectory for every Ratchet v3 / v3.1 metric."
@@ -1643,6 +1646,23 @@
      init
      parsed-files)))
 
+(defn scan-hub-privkey-refs
+  "BIP-081 W3 (CC-7): Scans `src/bitecho/hub/*` AST forms for any symbol or keyword
+   referencing `privkey-bytes` (or `privkey_bytes`), returning `[path token]` hits."
+  [path forms]
+  (let [hits (volatile! [])]
+    (when (str/starts-with? (str path) "src/bitecho/hub/")
+      (doseq [form forms]
+        (ratchet/walk-ast
+         form
+         (fn [x]
+           (when (or (symbol? x) (keyword? x))
+             (let [lc (str/lower-case (name x))]
+               (when (or (str/includes? lc "privkey-bytes")
+                         (str/includes? lc "privkey_bytes"))
+                 (vswap! hits conj [path (str x)]))))))))
+    @hits))
+
 ;; =============================================================================
 ;; Full Ratchet v3 Snapshot Aggregator
 ;; =============================================================================
@@ -1783,6 +1803,10 @@
          bespoke-admits (->> src-parsed
                              (mapcat (fn [[_ fs]] (scan-bespoke-admission-impls (first (ratchet/extract-ns-requires fs)) fs)))
                              sort vec)
+         hub-privkey-hits (->> src-parsed
+                               (filter (fn [[p _]] (str/starts-with? p "src/bitecho/hub/")))
+                               (mapcat (fn [[p fs]] (scan-hub-privkey-refs p fs)))
+                               sort vec)
          base {:primitive-prod-callers prim-callers
                :zero-caller-primitives zero-prims
                :mutable-cells (:total mut-breakdown 0)
@@ -1855,7 +1879,9 @@
                :reachable-callers-verify-threshold (:verify-threshold reach-prim-callers 0)
                :reachable-callers-prove (:prove reach-prim-callers 0)
                :reachable-callers-correlate (:correlate reach-prim-callers 0)
-               :reachable-callers-registry (:registry reach-prim-callers 0)}]
+               :reachable-callers-registry (:registry reach-prim-callers 0)
+               :hub-privkey-refs (count hub-privkey-hits)
+               :hub-privkey-hits hub-privkey-hits}]
      (into base
            (map (fn [k] [(keyword (str (name k) "-count")) (count (get base k))]))
            [:zero-caller-primitives :effect-executors-broad :kernel-clock-rng :dup-names-ge2
@@ -1874,6 +1900,20 @@
 
 (def ^:private gen-var-ident
   (gen/fmap #(str "v-" %) (gen/not-empty gen/string-alphanumeric)))
+
+(defspec ^{:fast true :doc "BIP-081 W3 (CC-7): hub-privkey-refs scanner catches privkey-bytes symbols & keywords in src/bitecho/hub/* and returns 0 on deferred :fx/crypto hub code."}
+  prop-hub-privkey-refs-scanner-catches-privkey-bytes 40
+  (prop/for-all [hub-name (gen/elements ["economy" "session" "airgap" "messaging" "dispatch"])
+                 prefix (gen/elements ["" "anchor-" "agent-" "sender-" "validator-"])]
+                (let [p (str "src/bitecho/hub/" hub-name ".cljc")
+                      bad (scan-hub-privkey-refs
+                           p
+                           (parse-src (str "(defn exec-op [st " prefix "privkey-bytes] (assoc st :privkey-bytes " prefix "privkey-bytes))")))
+                      clean (scan-hub-privkey-refs
+                             p
+                             (parse-src "(defn exec-op [st cmd] [st [{:fx/type :fx/crypto :op :sign :payload cmd}]])"))]
+                  (and (= 3 (count bad))
+                       (empty? clean)))))
 
 (defspec ^{:fast true :doc "Ratchet v3 mutable-cells scanner catches alter-var-root, non-interop set!, defonce ^:dynamic, #js {:v ...}/box-*, (object-array 1)/(make-array ... 1), and ignores JS property interop set!."}
   prop-mutable-cells-catches-alter-var-root-and-set 50

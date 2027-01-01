@@ -79,39 +79,22 @@
   (if-not (map? evt)
     :admission-drop
     (let [ev-type (or (schema/safe-map-get evt "event") (some-> (schema/safe-map-get evt :event) name))
-          enforce-type? (if (contains? opts :enforce-waitable-type?)
-                          (boolean (:enforce-waitable-type? opts))
-                          true)
-          target-cursor (when-let [c (or (:cursor opts) (get opts "cursor"))]
-                          (common/parse-long-safe c nil))
-          ev-eid (common/parse-long-safe (or (schema/safe-map-get evt "event_id")
-                                             (schema/safe-map-get evt :event-id)
-                                             (schema/safe-map-get evt "eid")
-                                             (schema/safe-map-get evt :eid))
-                                         nil)
-          target-sid (or (:session-id opts) (get opts "session_id") (get opts "session-id"))
-          ev-sid (or (schema/safe-map-get evt "session_id") (schema/safe-map-get evt "session-id")
-                     (schema/safe-map-get evt :session-id) (schema/safe-map-get evt :session_id))
-          target-subnet (or (:subnet-id opts) (:subnet opts) (get opts "subnet_id") (get opts "subnet-id"))
-          ev-subnet (or (schema/safe-map-get evt "subnet_id") (schema/safe-map-get evt "subnet-id")
-                        (schema/safe-map-get evt :subnet-id) (schema/safe-map-get evt :subnet_id))
+          enforce-type? (if (contains? opts :enforce-waitable-type?) (boolean (:enforce-waitable-type? opts)) true)
+          target-cursor (some-> (schema/kget opts :cursor "cursor") (common/parse-long-safe nil))
+          ev-eid (common/parse-long-safe (schema/kget evt "event_id" :event-id "eid" :eid) nil)
+          target-sid (schema/kget opts :session-id "session_id" "session-id")
+          ev-sid (schema/kget evt "session_id" "session-id" :session-id :session_id)
+          target-subnet (schema/kget opts :subnet-id :subnet "subnet_id" "subnet-id")
+          ev-subnet (schema/kget evt "subnet_id" "subnet-id" :subnet-id :subnet_id)
           net-uri (or (:network-uri opts) "devnet.bitecho.org")
-          min-seq (when-let [ms (or (:min-seq opts) (get opts "min_seq") (get opts "min-seq"))]
-                    (common/parse-long-safe ms nil))
-          ev-seq (common/parse-long-safe (or (schema/safe-map-get evt "seq") (schema/safe-map-get evt :seq)) nil)
-          min-bseq (when-let [mb (or (:min-broadcast-seq opts) (get opts "min_broadcast_seq") (get opts "min-broadcast-seq"))]
-                     (common/parse-long-safe mb nil))
-          ev-bseq (common/parse-long-safe (or (schema/safe-map-get evt "broadcast_seq")
-                                              (schema/safe-map-get evt "broadcast-seq")
-                                              (schema/safe-map-get evt :broadcast-seq)
-                                              (schema/safe-map-get evt :broadcast_seq))
-                                          nil)
-          after-ts (when-let [at (or (:after-ts opts) (get opts "after_ts") (get opts "after-ts"))]
-                     (common/parse-long-safe at nil))
-          until-ev (let [ue (or (:until-event opts) (get opts "until_event") (get opts "until-event"))]
-                     (when (schema/non-blank-str? ue)
-                       (str/trim ue)))
-          allowed-types (let [raw (or (:types opts) (get opts "types"))]
+          min-seq (some-> (schema/kget opts :min-seq "min_seq" "min-seq") (common/parse-long-safe nil))
+          ev-seq (common/parse-long-safe (schema/kget evt "seq" :seq) nil)
+          min-bseq (some-> (schema/kget opts :min-broadcast-seq "min_broadcast_seq" "min-broadcast-seq") (common/parse-long-safe nil))
+          ev-bseq (common/parse-long-safe (schema/kget evt "broadcast_seq" "broadcast-seq" :broadcast-seq :broadcast_seq) nil)
+          after-ts (some-> (schema/kget opts :after-ts "after_ts" "after-ts") (common/parse-long-safe nil))
+          until-ev (let [ue (schema/kget opts :until-event "until_event" "until-event")]
+                     (when (schema/non-blank-str? ue) (str/trim ue)))
+          allowed-types (let [raw (schema/kget opts :types "types")]
                           (cond
                             (set? raw) (when (seq raw) raw)
                             (sequential? raw) (let [s (into #{} (comp (map str) (map str/trim) (remove str/blank?)) raw)]
@@ -185,7 +168,6 @@
          light-st (if root-in? (or (get-in state [:durable :light]) {}) state)
          kdiag (or (:kernel-diagnostics runtime-ctx)
                    (when root-in? (:diagnostics state))
-                   (get-in runtime-ctx [:kernel :diagnostics])
                    {:dropped 0 :causes {} :info {}})
          k-dropped (long (or (:dropped kdiag) 0))
          state light-st
@@ -375,8 +357,7 @@
 (defn exec-puzzle-hash
   "Computes canonical content CID and UTF-8 byte length for a puzzle source string."
   [state cmd-map]
-  (let [src (or (get cmd-map "puzzle_source") (get cmd-map "puzzle-source")
-                (:puzzle_source cmd-map) (:puzzle-source cmd-map))]
+  (let [src (schema/kget cmd-map "puzzle_source" "puzzle-source" :puzzle_source :puzzle-source)]
     (cond
       (or (nil? src) (and (string? src) (str/blank? src)))
       (common/hub-ok state {"ok" false "error" "missing-puzzle-source"})
@@ -385,10 +366,10 @@
       (common/hub-ok state {"ok" false "error" "sci-runtime-not-loaded"})
 
       :else
-      (let [src-str (str src)
-            cid (puzzle/puzzle-cid src-str)
-            size-bytes (fressian/count-bytes (fressian/utf8->bytes src-str))]
-        (common/hub-ok state {"ok" true "puzzle_hash" cid "size_bytes" size-bytes})))))
+      (let [src-str (str src)]
+        (common/hub-ok state {"ok" true
+                              "puzzle_hash" (puzzle/puzzle-cid src-str)
+                              "size_bytes" (fressian/count-bytes (fressian/utf8->bytes src-str))})))))
 
 (defn exec-puzzle-eval
   "Evaluates an SCI puzzle behind the `#9` isolated fuel-bounded executor boundary."
@@ -894,49 +875,36 @@
       (map? raw) (or (:blob/bytes raw) (:bytes raw))
       :else raw)))
 
+(def ^:private vcs-flag-specs
+  [["--tree-cid" ["tree_cid" :tree-cid] false]
+   ["--base-tree-cid" ["base_tree_cid" :base-tree-cid] false]
+   ["--expected-result-tree-cid" ["expected_result_tree_cid" :expected-result-tree-cid] false]
+   ["--out-dir" ["out_dir" :out-dir] false]
+   ["--in-dir" ["in_dir" :in-dir] false]
+   ["--out" ["out" :out] false]
+   ["--patch" ["patch" :patch] true]
+   ["--patch-file" ["patch_file" :patch-file] false]
+   ["--path" ["path" :path] false]
+   ["--seq" ["seq" :seq] true]
+   ["--burn" ["burn" :burn] true]
+   ["--max-checkout-bytes" ["max_checkout_bytes" :max-checkout-bytes] false]
+   ["--subnet-id" ["subnet_id" "subnet-id" :subnet-id] false]])
+
 (defn vcs-cmd-tokens
   "Purely normalizes a `vcs` command map into the canonical token vector expected by
    `bitecho.vcs.checkout/parse-vcs-ctl-command`."
   [cmd-map]
-  (or (when-let [t (or (get cmd-map "tokens") (:tokens cmd-map))]
-        (when (sequential? t) (vec (map str t))))
-      (let [sub (or (get cmd-map "subcommand") (:subcommand cmd-map))
-            tcid (or (get cmd-map "tree_cid") (:tree-cid cmd-map))
-            btcid (or (get cmd-map "base_tree_cid") (:base-tree-cid cmd-map))
-            exp-cid (or (get cmd-map "expected_result_tree_cid") (:expected-result-tree-cid cmd-map))
-            odir (or (get cmd-map "out_dir") (:out-dir cmd-map))
-            idir (or (get cmd-map "in_dir") (:in-dir cmd-map))
-            ofile (or (get cmd-map "out") (:out cmd-map))
-            pstr (or (get cmd-map "patch") (:patch cmd-map))
-            pfile (or (get cmd-map "patch_file") (:patch-file cmd-map))
-            ptr-path (or (get cmd-map "path") (:path cmd-map))
-            seq-v (or (get cmd-map "seq") (:seq cmd-map))
-            burn-v (or (get cmd-map "burn") (:burn cmd-map))
-            local-only? (boolean (or (true? (get cmd-map "local_only"))
-                                     (true? (get cmd-map "local-only"))
-                                     (true? (:local-only cmd-map))))
-            sync? (boolean (or (true? (get cmd-map "sync"))
-                               (true? (:sync cmd-map))
-                               (true? (:sync? cmd-map))))
-            mcap (or (get cmd-map "max_checkout_bytes") (:max-checkout-bytes cmd-map))
-            sub-id (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))]
-        (cond-> ["vcs"]
-          sub (conj (str sub))
-          tcid (into ["--tree-cid" (str tcid)])
-          btcid (into ["--base-tree-cid" (str btcid)])
-          exp-cid (into ["--expected-result-tree-cid" (str exp-cid)])
-          odir (into ["--out-dir" (str odir)])
-          idir (into ["--in-dir" (str idir)])
-          ofile (into ["--out" (str ofile)])
-          (some? pstr) (into ["--patch" (str pstr)])
-          pfile (into ["--patch-file" (str pfile)])
-          ptr-path (into ["--path" (str ptr-path)])
-          (some? seq-v) (into ["--seq" (str seq-v)])
-          (some? burn-v) (into ["--burn" (str burn-v)])
-          local-only? (conj "--local-only")
-          sync? (conj "--sync")
-          mcap (into ["--max-checkout-bytes" (str mcap)])
-          sub-id (into ["--subnet-id" (str sub-id)])))))
+  (or (when-let [t (schema/kget cmd-map "tokens" :tokens)]
+        (when (sequential? t) (mapv str t)))
+      (let [sub (schema/kget cmd-map "subcommand" :subcommand)
+            base (cond-> ["vcs"] sub (conj (str sub)))
+            with-flags (reduce (fn [acc [flag ks some-only?]]
+                                 (let [v (apply (if some-only? schema/kget-some schema/kget) cmd-map ks)]
+                                   (if (if some-only? (some? v) v) (into acc [flag (str v)]) acc)))
+                               base vcs-flag-specs)]
+        (cond-> with-flags
+          (true? (schema/kget-some cmd-map "local_only" "local-only" :local-only)) (conj "--local-only")
+          (true? (schema/kget-some cmd-map "sync" :sync :sync?)) (conj "--sync")))))
 
 (defn vcs-fail-response
   "Pure Rule-5 failure helper incrementing `[:diagnostics err-k]` and emitting `:diagnose`."
@@ -954,10 +922,11 @@
          :ok? false))
 
 (defn prepare-vcs-write
-  "BIP-052 Phase A (Pure Sans-IO): Phase 1 of fail-closed `vcs import` / `vcs apply`."
+  "BIP-052 Phase A / BIP-081 W3 (Pure Sans-IO): Phase 1 of fail-closed `vcs import` / `vcs apply`.
+   Emits deferred `:fx/crypto` signing intent for pointer replication (zero raw private key bytes)."
   [state {:keys [op parsed tree tree-cid tree-blob file-blobs base-tree-cid
                  files-count total-bytes min-remote-seq now-ms]}
-   privkey-bytes default-sub]
+   crypto-mode default-sub]
   (let [op-name (case op :vcs/import "import" :vcs/apply "apply" (name op))
         burn-amt (long (max 0 (long (or (:burn parsed) 0))))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
@@ -974,25 +943,14 @@
                                          {:blob/cid c
                                           :blob/bytes b
                                           :blob/media-type "application/octet-stream"}))))
-            ordered-blobs (cond-> file-blob-vec
-                            (map? tree-blob) (conj tree-blob))]
+            ordered-blobs (cond-> file-blob-vec (map? tree-blob) (conj tree-blob))
+            base-intent {:op op :op-name op-name :subnet subnet :tree tree :tree-cid tree-cid
+                         :tree-blob tree-blob :file-blobs file-blobs :upload-blobs ordered-blobs
+                         :base-tree-cid base-tree-cid :files-count (long (or files-count (count (:entries tree))))
+                         :total-bytes (long (or total-bytes 0)) :burn burn-amt :local-only? local-only?
+                         :envelopes []}]
         (if-not (schema/non-blank-str? ptr-path)
-          {:ok? true
-           :state state
-           :write-intent {:op op
-                          :op-name op-name
-                          :subnet subnet
-                          :tree tree
-                          :tree-cid tree-cid
-                          :tree-blob tree-blob
-                          :file-blobs file-blobs
-                          :upload-blobs ordered-blobs
-                          :base-tree-cid base-tree-cid
-                          :files-count (long (or files-count (count (:entries tree))))
-                          :total-bytes (long (or total-bytes 0))
-                          :burn burn-amt
-                          :local-only? local-only?
-                          :envelopes []}}
+          {:ok? true :state state :write-intent base-intent}
           (let [local-prev-seq (core-record/state-min-seq state subnet ptr-path)
                 prev-seq (max local-prev-seq (long (or min-remote-seq 0)))
                 seq-num (long (if (some? (:seq parsed)) (:seq parsed) (inc prev-seq)))]
@@ -1001,62 +959,37 @@
               (vcs-fail-response state :stale-pointer-seq
                                  {:seq seq-num :current-seq prev-seq :path ptr-path} op-name)
 
-              (and (not local-only?) (nil? privkey-bytes))
+              (and (not local-only?) (nil? crypto-mode))
               (vcs-fail-response state :vcs-missing-signing-key
                                  {:op op-name :path ptr-path} op-name)
 
               :else
               (let [my-pub (common/normalize-pubkey-hex (:pubkey state))
-                    ts (long (or (common/parse-long-safe now-ms nil)
-                                 (common/parse-long-safe (:now-ms parsed) nil)
-                                 (common/parse-long-safe (:now-ms state) nil)
-                                 0))
-                    replicas (when (sequential? (:artifact-replicas state))
-                               (vec (map str (:artifact-replicas state))))
-                    ptr-res (when (and (not local-only?) privkey-bytes)
-                              (let [unsigned-ptr (cond-> {:pointer/subnet subnet
-                                                          :pointer/path ptr-path
-                                                          :pointer/authority my-pub
-                                                          :pointer/seq seq-num
-                                                          :pointer/leader-term 1
-                                                          :pointer/target tree-cid
-                                                          :pointer/proof (hub-storage/artifact-put-pointer-proof state ptr-path)
-                                                          :pointer/timestamp ts}
-                                                   (seq replicas) (assoc :pointer/replicas replicas))]
-                                (rc/sign-record-pointer privkey-bytes unsigned-ptr)))]
-                (if (and ptr-res (not (:ok? ptr-res)))
-                  (vcs-fail-response state (:error ptr-res) {:op op-name :path ptr-path} op-name)
-                  (let [ptr (when ptr-res
-                              (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
-                                (seq replicas) (assoc :pointer/replicas replicas)))
-                        rep-payload (when ptr
-                                      {:protocol-version common/current-wire-version
-                                       :type :artifact-replicate
-                                       :subnet-id subnet
-                                       :blob tree-blob
-                                       :pointer ptr})
-                        gossip-env (when (and (not local-only?) rep-payload privkey-bytes)
-                                     (common/build-gossip-envelope my-pub privkey-bytes (common/freeze-payload rep-payload) burn-amt subnet))
-                        committed-burn (if gossip-env burn-amt 0)]
-                    {:ok? true
-                     :state state
-                     :write-intent {:op op
-                                    :op-name op-name
-                                    :subnet subnet
-                                    :path ptr-path
-                                    :seq seq-num
-                                    :pointer ptr
-                                    :tree tree
-                                    :tree-cid tree-cid
-                                    :tree-blob tree-blob
-                                    :file-blobs file-blobs
-                                    :upload-blobs ordered-blobs
-                                    :base-tree-cid base-tree-cid
-                                    :files-count (long (or files-count (count (:entries tree))))
-                                    :total-bytes (long (or total-bytes 0))
-                                    :burn committed-burn
-                                    :local-only? local-only?
-                                    :envelopes (if gossip-env [gossip-env] [])}}))))))))))
+                    ts (long (or (some #(common/parse-long-safe % nil) [now-ms (:now-ms parsed) (:now-ms state)]) 0))
+                    replicas (when (sequential? (:artifact-replicas state)) (mapv str (:artifact-replicas state)))
+                    ptr-prep (when (and (not local-only?) crypto-mode)
+                               (rc/prepare-record-pointer-unsigned
+                                (cond-> {:pointer/subnet subnet :pointer/path ptr-path :pointer/authority my-pub
+                                         :pointer/seq seq-num :pointer/leader-term 1 :pointer/target tree-cid
+                                         :pointer/proof (hub-storage/artifact-put-pointer-proof state ptr-path)
+                                         :pointer/timestamp ts}
+                                  (seq replicas) (assoc :pointer/replicas replicas))))
+                    ptr (when (:ok? ptr-prep)
+                          (common/sign-or-defer-envelope
+                           (cond-> (assoc (:canon ptr-prep) :pointer/timestamp ts)
+                             (seq replicas) (assoc :pointer/replicas replicas))
+                           :defer-crypto my-pub (:signing-bytes ptr-prep) :pointer/sig))
+                    rep-payload (when ptr
+                                  {:protocol-version common/current-wire-version :type :artifact-replicate
+                                   :subnet-id subnet :blob tree-blob :pointer ptr})
+                    gossip-env (when (and (not local-only?) rep-payload crypto-mode)
+                                 (common/build-gossip-envelope my-pub :defer-crypto rep-payload burn-amt subnet))]
+                {:ok? true
+                 :state state
+                 :write-intent (assoc base-intent
+                                      :path ptr-path :seq seq-num :pointer ptr
+                                      :burn (if gossip-env burn-amt 0)
+                                      :envelopes (if gossip-env [gossip-env] []))}))))))))
 
 (defn commit-vcs-write-outcome
   "BIP-052 Phase A (Pure Sans-IO): Phase 2 of fail-closed `vcs import` / `vcs apply`."
@@ -1135,7 +1068,7 @@
   "BIP-052 Wave 2 + Phase A: Pure Sans-IO `vcs` handler."
   ([state cmd-map]
    (exec-vcs state cmd-map nil nil))
-  ([state cmd-map privkey-bytes default-sub]
+  ([state cmd-map crypto-mode default-sub]
    (let [tokens (vcs-cmd-tokens cmd-map)
          fail! (fn [err-k detail]
                  (let [r (vcs-fail-response state err-k detail)]
@@ -1265,7 +1198,7 @@
                                         :files-count (count (get-in enc [:tree :entries]))
                                         :total-bytes (reduce + 0 (map fressian/count-bytes (vals (:blobs applied))))
                                         :now-ms now-ms}
-                                       privkey-bytes
+                                       crypto-mode
                                        default-sub)
                                  r (if-not (:ok? prep)
                                      prep
@@ -1429,9 +1362,9 @@
 (defn exec-peer-rpc-send
   "Pure Sans-IO E2EE peer-RPC request builder & correlation admission.
    Requires `:send-fn` and `:correlate-ops` in `opts` (injected by core/shell)."
-  ([state cmd-map privkey-bytes]
-   (exec-peer-rpc-send state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-peer-rpc-send state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [send-fn (or (:send-fn opts) hub-session/exec-send)
          correlate-ops (or (:correlate-ops opts) common/peer-rpc-correlate-ops)
          {:keys [ensure-fn sync-fn transition-fn]} correlate-ops
@@ -1512,7 +1445,7 @@
                                           (assoc (dissoc cmd-map "text" "message" :text :message)
                                                  "cmd" "send" "session_id" session-id
                                                  "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
-                                          privkey-bytes)
+                                          crypto-mode)
                      s-resp (some #(when (= :reply (:channel %)) (:payload %)) s-fx)
                      swept-fx (mapv common/stdout-fx (:events swept))]
                  (if-not (true? (get s-resp "ok"))
@@ -1530,9 +1463,9 @@
 
 (defn exec-peer-rpc-respond
   "Pure Sans-IO E2EE peer-RPC response encoder & devops idempotency recorder."
-  ([state cmd-map privkey-bytes]
-   (exec-peer-rpc-respond state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-peer-rpc-respond state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [gv #(or (get cmd-map %1) (get cmd-map %2))
          send-fn (or (:send-fn opts) hub-session/exec-send)
          session-id (resolve-peer-rpc-session-id state cmd-map)
@@ -1590,7 +1523,7 @@
                                       (assoc (dissoc cmd-map "text" "message" :text :message)
                                              "cmd" "send" "session_id" session-id
                                              "payload_hex" (fressian/bytes->hex wire-bytes) "now_ms" now-ms)
-                                      privkey-bytes)]
+                                      crypto-mode)]
              [s-st (into (mapv common/stdout-fx devops-diag-evts) s-fx)])))))))
 
 (defn exec-peer-rpc-policy
@@ -1733,65 +1666,50 @@
                 (assoc-in [:policy :enable-plugin-rpc?] (boolean enabled?))
                 (assoc-in [:policy :plugin-allow-describe?] (boolean allow-describe?)))))))
 
+(defn- peer-rpc-now-ms
+  [transport-opts opts state]
+  (long (or (some #(common/parse-long-safe (:now-ms %) nil) [transport-opts opts state]) 0)))
+
 (defn handle-peer-rpc-frame-in-session
   "Pure Sans-IO inbound E2EE peer-RPC request/response frame handler."
-  ([state session-id sender msg-seq frame ack-env privkey-bytes transport-opts]
-   (handle-peer-rpc-frame-in-session state session-id sender msg-seq frame ack-env privkey-bytes transport-opts nil))
-  ([state session-id sender _msg-seq frame ack-env privkey-bytes transport-opts opts]
+  ([state session-id sender msg-seq frame ack-env crypto-mode transport-opts]
+   (handle-peer-rpc-frame-in-session state session-id sender msg-seq frame ack-env crypto-mode transport-opts nil))
+  ([state session-id sender _msg-seq frame ack-env crypto-mode transport-opts opts]
    (let [correlate-ops (or (:correlate-ops opts) common/peer-rpc-correlate-ops)
          {:keys [ensure-fn sync-fn transition-fn peer-gen-fn]} correlate-ops
          ftype (:bitecho/type frame)
-        ;; H1: Receiver MUST use its own trusted clock (`transport-opts` -> `opts` -> `state`),
-        ;; NEVER the untrusted peer-supplied `(:ts-ms frame)`.
-         now-ms (long (or (common/parse-long-safe (:now-ms transport-opts) nil)
-                          (common/parse-long-safe (:now-ms opts) nil)
-                          (common/parse-long-safe (:now-ms state) nil)
-                          0))
-         req-ts-ms (when (integer? (:ts-ms frame)) (long (:ts-ms frame)))]
+         now-ms (peer-rpc-now-ms transport-opts opts state)
+         req-ts-ms (when (integer? (:ts-ms frame)) (long (:ts-ms frame)))
+         ack-v (if ack-env [ack-env] [])]
      (cond
        (= ftype :peer-rpc-req)
-       (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
-             verified-subnets (verified-member-subnets-for-peer state sender)
+       (let [verified-subnets (verified-member-subnets-for-peer state sender)
              rev-store (grant/hydrate-revocations state)
-             rev-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
-                                       (get-in rev-store [:principals :ids])
-                                       (get-in rev-store [:grants :ids])))
              opt-st #(or (% opts) (% state))
-             admit-ev {:type :admit-req
-                       :req-id (:req-id frame)
-                       :authenticated-sender sender
-                       :inner-sender (:sender frame)
-                       :op (:op frame)
-                       :expr (:expr frame)
-                       :payload (:payload frame)
-                       :grant (or (:grant frame) (:grant-v1 frame))
-                       :dac (:dac frame)
-                       :revoked-dac-ids (get-in rev-store [:grants :ids])
-                       :member-subnets verified-subnets
-                       :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
-                       :req-epoch (when (integer? (:epoch frame)) (long (:epoch frame)))
-                       :now-ms now-ms
-                       :req-ts-ms req-ts-ms
-                       :app-origin (:app-origin frame)
-                       :capability-scope (:capability-scope frame)
-                       :rotation-registry (opt-st :rotation-registry)
-                       :revoked-ids rev-ids
-                       :trust-anchors (or (:trust-anchors opts) (opt-st :trusted-dac-anchors))
-                       :network-uri (or (opt-st :network-uri)
-                                        (get-in state [:bootstrap :network-uri]) (:subnet-id state) "devnet.bitecho.org")
-                       :genesis-cid (or (:genesis-cid opts) (:network-genesis-cid state))
-                       :require-pqc? (boolean (or (opt-st :require-pqc?) (opt-st :require-pqc-identity?)))}
-             [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server rpc-st admit-ev)
+             [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server
+                           (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+                           (merge (select-keys frame [:req-id :op :expr :payload :dac :app-origin :capability-scope])
+                                  {:type :admit-req :authenticated-sender sender :inner-sender (:sender frame)
+                                   :grant (or (:grant frame) (:grant-v1 frame))
+                                   :revoked-dac-ids (get-in rev-store [:grants :ids])
+                                   :member-subnets verified-subnets
+                                   :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+                                   :req-epoch (when (integer? (:epoch frame)) (long (:epoch frame)))
+                                   :now-ms now-ms :req-ts-ms req-ts-ms
+                                   :rotation-registry (opt-st :rotation-registry)
+                                   :revoked-ids (into #{} (concat (:revoked-ids opts) (:revoked-ids state)
+                                                                  (get-in rev-store [:principals :ids]) (get-in rev-store [:grants :ids])))
+                                   :trust-anchors (or (:trust-anchors opts) (opt-st :trusted-dac-anchors))
+                                   :network-uri (or (opt-st :network-uri) (get-in state [:bootstrap :network-uri]) (:subnet-id state) "devnet.bitecho.org")
+                                   :genesis-cid (or (:genesis-cid opts) (:network-genesis-cid state))
+                                   :require-pqc? (boolean (or (opt-st :require-pqc?) (opt-st :require-pqc-identity?)))}))
              state1 (assoc state :peer-rpc-state rpc-st')
              exec-fx (some #(when (= :execute-peer-rpc (:op %)) %) fx)
              cached-fx (some #(when (= :return-cached-devops-response (:op %)) %) fx)
              diag-fx (first (filter fx/diagnose? fx))
-             ack-v (if ack-env [ack-env] [])
              base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
              respond (fn [m]
-                       (let [[st-r fx-r] (exec-peer-rpc-respond
-                                          state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m)
-                                          privkey-bytes opts)]
+                       (let [[st-r fx-r] (exec-peer-rpc-respond state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m) crypto-mode opts)]
                          [st-r (into [] (keep #(when (= :net-envelope (:op %)) (:envelope %))) fx-r)]))]
          (cond
            cached-fx
@@ -1993,7 +1911,6 @@
              (keyword "hub.ops" (name raw-op))
              raw-op)
         cmd (or (:cmd event) {})
-        priv (:privkey-bytes event)
         opts (:opts event)
         sub-id (or (:subnet-id event) (:subnet-id st0))
         now-ms (:now-ms event)
@@ -2028,17 +1945,17 @@
           (exec-telemetry-reconstruct st0 cmd)
 
           :hub.ops/exec-vcs
-          (exec-vcs st0 cmd priv sub-id)
+          (exec-vcs st0 cmd :defer-crypto sub-id)
 
           :hub.ops/commit-vcs-write
           (let [r (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event))]
             [(:state r) (fx/normalize-effects (:effects r))])
 
           :hub.ops/exec-peer-rpc-send
-          (exec-peer-rpc-send st0 cmd priv eff-opts)
+          (exec-peer-rpc-send st0 cmd :defer-crypto eff-opts)
 
           :hub.ops/exec-peer-rpc-respond
-          (exec-peer-rpc-respond st0 cmd priv eff-opts)
+          (exec-peer-rpc-respond st0 cmd :defer-crypto eff-opts)
 
           :hub.ops/exec-peer-rpc-policy
           (exec-peer-rpc-policy st0 cmd eff-opts)
@@ -2061,7 +1978,7 @@
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-ops-hub-op
                  :op op}]])]
-    (common/finalize-native-hub-step st0 res priv op)))
+    (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-ops-hub
   "Mounted ops/status/wait/protocols/puzzle/datalog/telemetry/vcs/peer-rpc hub reducer

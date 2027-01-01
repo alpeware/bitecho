@@ -146,10 +146,16 @@
     (assoc (:base prep) :signature sig-hex)))
 
 (defn issue-spend-dac
-  "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`."
+  "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`
+   (or attaches deferred `:fx/crypto` when `issuer-privkey` is `:defer-crypto` or `nil`)."
   [issuer-pubkey issuer-privkey opts]
   (let [prep (prepare-spend-dac-unsigned issuer-pubkey opts)]
-    (finalize-spend-dac-with-sig prep (:sig (principal/prove issuer-privkey (:payload prep))))))
+    (if (or (nil? issuer-privkey) (= :defer-crypto issuer-privkey))
+      (assoc (:base prep)
+             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                             :sender (:issuer (:base prep)) :signature-field :signature
+                             :envelope (:base prep) :signing-payload (:payload prep)})
+      (finalize-spend-dac-with-sig prep (:sig (principal/prove issuer-privkey (:payload prep)))))))
 
 (defn verify-spend-dac-signature
   "Verifies the issuer's Ed25519 signature on a `:spend-dac` record."
@@ -241,16 +247,20 @@
 
       :else
       (let [rev-payload ["bitecho-spend-dac-revoke-v1" (str dac-id) norm-issuer (long (or epoch 0))]
-            rev-sig (:sig (principal/prove issuer-privkey rev-payload))
-            updated (assoc allowance
-                           :revoked? true
-                           :revoked-epoch (long (or epoch (:epoch ledger-state) 0))
-                           :revocation-signature rev-sig)
+            base-updated (assoc allowance
+                                :revoked? true
+                                :revoked-epoch (long (or epoch (:epoch ledger-state) 0)))
+            updated (if (= :defer-crypto issuer-privkey)
+                      (assoc base-updated
+                             :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
+                                             :sender norm-issuer :signature-field :revocation-signature
+                                             :envelope base-updated :signing-payload rev-payload})
+                      (assoc base-updated :revocation-signature (:sig (principal/prove issuer-privkey rev-payload))))
             st' (assoc-in ledger-state [:spend-dacs dac-id] updated)]
         {:ok? true
          :spend-dac updated
          :state st'
-         :effects []}))))
+         :effects (if-let [cfx (:crypto-effect updated)] [cfx] [])}))))
 
 (defn validate-and-apply-spend-dac-debit
   "Pure validator/economy reducer (`BIP-010` / `P-FAUCET-2`, Rule 2, Rule 5):

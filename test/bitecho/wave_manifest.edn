@@ -2,7 +2,7 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W2"
+{:wave "BIP-081-W3"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -23,6 +23,8 @@
                  "init-persist-conn"
                  "transition-persist"
                  "make-io-cell"
-                 "step-atom-pair!"]
- :min-delta-total-sexprs -2500
- :note "W2 (CC-1) deletes 5 strata namespaces (runtime, shell/runtime-adapter, light-node/runtime, state/root, bridge/fx), distributes state/root to real owners, routes JVM shell/{http,infra} through driver/step-and-exec!, deletes duplicate SC-4 persist reducer & make-io-cell, adds IShell host-handle registry, and cuts shell atoms & mutable cells."}
+                 "step-atom-pair!"
+                 "legacy-sync-privkey-ops"
+                 "reject-secret-keys-for-event?"]
+ :min-delta-total-sexprs -50
+ :note "W3 (CC-7) drives :hub-privkey-refs to 0 (AT TARGET), deletes legacy-sync-privkey-ops and in-hub synchronous signing, enforces unconditional :secret-event-rejected in kernel/step-one, removes :kernel embedding from light state, and routes all deferred :fx/crypto through IShell IKeyProvider across SimShell/JvmShell/NodeShell/BrowserShell."}

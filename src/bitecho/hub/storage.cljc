@@ -12,7 +12,6 @@
             [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
-            [bitecho.crypto :as crypto]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
@@ -83,7 +82,7 @@
    - Otherwise, does NOT advance `:storage-pointers` or `:storage-min-seqs` yet; returns
      `{:ok? true :pending-publish? true :publish-intent {...} :state state ...}` so the shell
      must confirm network publication via `commit-storage-put-outcome`."
-  [state effective-map privkey-bytes _sub-id]
+  [state effective-map crypto-mode _sub-id]
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
@@ -127,13 +126,13 @@
                                     (contains? cached :data)
                                     (= (:pointer/target prev-ptr) (:cid cached)))
                              {:ok? true :data (:data cached)}
-                             (storage/unpack-delta-chain {:privkey privkey-bytes
+                             (storage/unpack-delta-chain {:privkey :defer-crypto
                                                           :pubkey (:pubkey state)
                                                           :pointer prev-ptr
                                                           :blobs-by-cid (merge (:blobs state) (:storage-blobs state))
                                                           :cached-entry cached
                                                           :context context})))
-                pack-opts (cond-> {:privkey privkey-bytes
+                pack-opts (cond-> {:privkey :defer-crypto
                                    :pubkey (:pubkey state)
                                    :subnet-id subnet
                                    :slot slot
@@ -180,11 +179,11 @@
                                  :epoch (or (:epoch state) 0)
                                  :timestamp (resolve-now-ms effective-map)}
                     outer-sub (if (pos? burn-amt) "*" subnet)
-                    rep-envelope (when privkey-bytes
+                    rep-envelope (when crypto-mode
                                    (let [gossip-env (common/build-gossip-envelope
                                                      (common/normalize-pubkey-hex (:pubkey state))
-                                                     privkey-bytes
-                                                     (common/freeze-payload rep-payload)
+                                                     :defer-crypto
+                                                     rep-payload
                                                      burn-amt
                                                      outer-sub)]
                                      (merge rep-payload gossip-env {:p2p-broadcast? true})))
@@ -344,8 +343,8 @@
 
 (defn exec-storage-put
   "Executes `storage-put` command (pack + commit) purely within the storage hub."
-  [state effective-map privkey-bytes _sub-id]
-  (let [[prep-st prep-fx] (prepare-storage-put state effective-map privkey-bytes _sub-id)
+  [state effective-map crypto-mode _sub-id]
+  (let [[prep-st prep-fx] (prepare-storage-put state effective-map crypto-mode _sub-id)
         pub-meta (some #(when (and (= :fx/emit (:fx/type %)) (= :publish-intent (:channel %))) %) prep-fx)
         clean-prep-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :publish-intent (:channel %)))) prep-fx)]
     (cond
@@ -365,7 +364,7 @@
 
 (defn exec-storage-get
   "Executes `storage-get` command purely within the storage hub."
-  [state effective-map privkey-bytes _sub-id]
+  [state effective-map _crypto-mode _sub-id]
   (let [slot (str (or (schema/kget effective-map "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
         subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) _sub-id "global"))
         path (str (or (schema/kget effective-map "path" :path) (str "storage/" (:pubkey state) "/" slot)))
@@ -387,7 +386,7 @@
         context (schema/kget effective-map "context" :context)]
     (if (or (nil? ptr) (and (nil? blob) (not warm-hit?)))
       (common/hub-ok state {"ok" false "error" "missing-storage-entry"})
-      (let [res (storage/unpack-delta-chain {:privkey privkey-bytes
+      (let [res (storage/unpack-delta-chain {:privkey :defer-crypto
                                              :pubkey (:pubkey state)
                                              :blob blob
                                              :pointer ptr
@@ -505,7 +504,7 @@
    Validates path, payload, sequence monotonicity, and burn sufficiency WITHOUT mutating
    committed local pointer state or deducting burn until replica confirmation succeeds.
    Batch 2 (#8): HTTP artifact uploads emit no consensus burn tx, so default burn is 0."
-  [state effective-map privkey-bytes sub-id]
+  [state effective-map _crypto-mode sub-id]
   (let [raw-burn (schema/kget-some effective-map "burn" :burn)
         burn-amt (max 0 (long (or (when (some? raw-burn) (common/parse-long-safe raw-burn 0)) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
@@ -538,10 +537,7 @@
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
                              {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
               (let [my-pub (common/normalize-pubkey-hex (:pubkey state))
-                    fallback-kp (when-not privkey-bytes
-                                  (crypto/generate-keypair (str "artifact-authority-" my-pub)))
-                    eff-priv (or privkey-bytes (:private fallback-kp))
-                    eff-pub (if privkey-bytes my-pub (basalt/bytes->hex (:public fallback-kp)))
+                    eff-pub my-pub
                     ts (resolve-now-ms effective-map)
                     raw-replicas (or (get effective-map "replicas") (:replicas effective-map) (:artifact-replicas state))
                     replicas (when (sequential? raw-replicas) (vec (map str raw-replicas)))
@@ -554,12 +550,14 @@
                                           :pointer/proof (artifact-put-pointer-proof state path)
                                           :pointer/timestamp ts}
                                    (seq replicas) (assoc :pointer/replicas replicas))
-                    ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
+                    ptr-res (rc/prepare-record-pointer-unsigned unsigned-ptr)]
                 (if-not (:ok? ptr-res)
                   (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
                                  {"ok" false "error" (name (:error ptr-res)) "path" path})
-                  (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts)
-                              (seq replicas) (assoc :pointer/replicas replicas))
+                  (let [ptr (common/sign-or-defer-envelope
+                             (cond-> (assoc (:canon ptr-res) :pointer/timestamp ts)
+                               (seq replicas) (assoc :pointer/replicas replicas))
+                             :defer-crypto eff-pub (:signing-bytes ptr-res) :pointer/sig)
                         rep-payload {:protocol-version common/current-wire-version
                                      :type :artifact-replicate
                                      :subnet-id subnet
@@ -568,7 +566,7 @@
                         gossip-env (when (not (boolean (or (get effective-map "local_only")
                                                            (get effective-map "local-only")
                                                            (:local-only effective-map))))
-                                     (common/build-gossip-envelope eff-pub eff-priv (common/freeze-payload rep-payload) burn-amt subnet))
+                                     (common/build-gossip-envelope eff-pub :defer-crypto rep-payload burn-amt subnet))
                         committed-burn (if gossip-env burn-amt 0)
                         intent {:subnet subnet
                                 :path path
@@ -710,7 +708,7 @@
                            (into cache-effs (:effects rec-res)))))))))
 
 (defn- exec-artifact-write
-  [state effective-map privkey-bytes sub-id revoke?]
+  [state effective-map _crypto-mode sub-id revoke?]
   (let [raw-burn (schema/kget-some effective-map "burn" :burn)
         default-burn (if (get state :economy-enabled? true) (max 100 (common/effective-signaling-burn-floor state)) 0)
         burn-amt (max 0 (long (if (some? raw-burn) (or (common/parse-long-safe raw-burn default-burn) default-burn) default-burn)))
@@ -741,9 +739,7 @@
               (common/hub-ok (common/bump-diag state :stale-pointer-seq)
                              {"ok" false "error" "stale-pointer-seq" "seq" seq-num "current_seq" prev-seq "path" path})
               (let [my-pub (common/normalize-pubkey-hex (:pubkey st-after-burn))
-                    fallback-kp (when-not privkey-bytes (crypto/generate-keypair (str "artifact-authority-" my-pub)))
-                    eff-priv (or privkey-bytes (:private fallback-kp))
-                    eff-pub (if privkey-bytes my-pub (basalt/bytes->hex (:public fallback-kp)))
+                    eff-pub my-pub
                     ts (resolve-now-ms effective-map)
                     raw-replicas (when-not revoke? (or (get effective-map "replicas") (:replicas effective-map) (:artifact-replicas st-after-burn)))
                     replicas (when (sequential? raw-replicas) (vec (map str raw-replicas)))
@@ -762,21 +758,22 @@
                                               :pointer/seq seq-num :pointer/leader-term 1 :pointer/target cid
                                               :pointer/proof (artifact-put-pointer-proof st-after-burn path) :pointer/timestamp ts}
                                        (seq replicas) (assoc :pointer/replicas replicas))
-                        ptr-res (rc/sign-record-pointer eff-priv unsigned-ptr)]
+                        ptr-res (rc/prepare-record-pointer-unsigned unsigned-ptr)]
                     (if-not (:ok? ptr-res)
                       (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
                                      {"ok" false "error" (name (:error ptr-res)) "path" path})
-                      (let [ptr (cond-> (assoc (:pointer ptr-res) :pointer/timestamp ts) (seq replicas) (assoc :pointer/replicas replicas))
+                      (let [ptr (common/sign-or-defer-envelope
+                                 (cond-> (assoc (:canon ptr-res) :pointer/timestamp ts) (seq replicas) (assoc :pointer/replicas replicas))
+                                 :defer-crypto eff-pub (:signing-bytes ptr-res) :pointer/sig)
                             rep-payload (cond-> {:protocol-version common/current-wire-version :wire-format common/current-wire-format
                                                  :bitecho/type :artifact-replicate :type :artifact-replicate :subnet-id subnet
                                                  :path path :cid cid :seq seq-num :blob blob :pointer ptr :sender eff-pub
                                                  :epoch (long (or (:epoch st-after-burn) 0)) :timestamp ts}
                                           revoke? (assoc :tombstoned true)
                                           (not revoke?) (assoc :replicas replicas))
-                            rep-envelope (when eff-priv
-                                           (merge rep-payload
-                                                  (common/build-gossip-envelope eff-pub eff-priv (common/freeze-payload rep-payload) burn-amt (if (pos? burn-amt) "*" subnet))
-                                                  {:p2p-broadcast? true}))
+                            rep-envelope (merge rep-payload
+                                                (common/build-gossip-envelope eff-pub :defer-crypto rep-payload burn-amt (if (pos? burn-amt) "*" subnet))
+                                                {:p2p-broadcast? true})
                             sz (when-not revoke? (fressian/count-bytes bs))
                             rec-res (record/apply-pointer-record st-after-burn ptr (cond-> {:strict-delta? false} sz (assoc :size-bytes sz)))]
                         (if-not (:applied? rec-res)
@@ -798,13 +795,13 @@
 
 (defn exec-artifact-put
   "Executes `artifact-put` command purely within the storage hub."
-  [state effective-map privkey-bytes sub-id]
-  (exec-artifact-write state effective-map privkey-bytes sub-id false))
+  [state effective-map _crypto-mode sub-id]
+  (exec-artifact-write state effective-map _crypto-mode sub-id false))
 
 (defn exec-artifact-revoke
   "Executes `artifact-revoke` tombstone command purely within the storage hub."
-  [state effective-map privkey-bytes sub-id]
-  (exec-artifact-write state effective-map privkey-bytes sub-id true))
+  [state effective-map _crypto-mode sub-id]
+  (exec-artifact-write state effective-map _crypto-mode sub-id true))
 
 (defn- resolve-artifact-get-blob-payload
   "If `blob` is a canonical BIP-017a v1 chunk manifest and its verified reassembled payload
@@ -840,196 +837,100 @@
         path (str/replace (str/trim (str (or (schema/kget effective-map "path" :path) ""))) #"^/+" "")
         raw-cid (schema/kget effective-map "cid" :cid)
         explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
-                       (str/lower-case (str/trim (str raw-cid))))]
+                       (str/lower-case (str/trim (str raw-cid))))
+        kw->s #(when (some? %) (if (keyword? %) (name %) (str %)))
+        build-fetch-diag (fn [base]
+                           (let [fe (:bitecho/last-fetch-error (meta state))
+                                 fr (when (map? fe) (kw->s (or (:error fe) (:reason fe))))
+                                 re (when (map? fe) (kw->s (:rpc-error fe)))
+                                 hs (when (map? fe) (or (:status fe) (:http-status fe)))]
+                             (cond-> (assoc base "reason" "artifact-missing-on-replicas" "subnet_id" subnet)
+                               fr (assoc "fetch_error" fr)
+                               hs (assoc "http_status" hs)
+                               re (assoc "rpc_error" re)
+                               (and (map? fe) (:stage fe)) (assoc "fetch_stage" (name (:stage fe)))
+                               (and (map? fe) (:attempted fe)) (assoc "attempted" (vec (:attempted fe))))))
+        build-ok (fn [blob cid p ptr served-by]
+                   (let [resolved (resolve-artifact-get-blob-payload state blob cid p)
+                         bs (:bs resolved)
+                         hex (basalt/bytes->hex bs)
+                         text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))]
+                     (common/hub-ok state
+                                    (cond-> {"ok" true
+                                             "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
+                                             "path" (or p (when ptr (:pointer/path ptr)) "")
+                                             "cid" (:cid resolved)
+                                             "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
+                                             "authority" (or (when ptr (:pointer/authority ptr)) "")
+                                             "signature_verified" (boolean (and ptr (:ok? (data/verify-pointer ptr))))
+                                             "media_type" (:media-type resolved)
+                                             "size_bytes" (fressian/count-bytes bs)
+                                             "hex" hex "data_hex" hex "text" text "data" text "pointer" ptr}
+                                      served-by (assoc "served_by_replica" served-by)
+                                      (:chunked? resolved)
+                                      (assoc "chunked" true
+                                             "total_sha256" (:total-sha256 resolved)
+                                             "manifest_blob_cid" (:manifest-blob-cid resolved)
+                                             "manifest_cid" (:manifest-cid resolved))))))]
     (cond
       (and (not (str/blank? path)) explicit-cid)
       (common/hub-ok (common/bump-diag state :artifact-get-conflicting-targets)
-                     {"ok" false
-                      "error" "conflicting-artifact-targets"
-                      "subnet_id" subnet
-                      "path" path
-                      "cid" explicit-cid
-                      "hint" "Pass either --cid <cid> or --path <path>, not both."}
-                     [{:fx/type :fx/diagnose
-                       :reason :artifact-get-conflicting-targets
-                       :subnet subnet
-                       :path path
-                       :cid explicit-cid}])
+                     {"ok" false "error" "conflicting-artifact-targets" "subnet_id" subnet
+                      "path" path "cid" explicit-cid "hint" "Pass either --cid <cid> or --path <path>, not both."}
+                     [{:fx/type :fx/diagnose :reason :artifact-get-conflicting-targets :subnet subnet :path path :cid explicit-cid}])
 
       (and (str/blank? path) explicit-cid)
-      (let [blob (or (get-in state [:artifact-blobs explicit-cid])
-                     (get-in state [:blobs explicit-cid]))
-            ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p))
-                      (record/state-all-pointers state))]
+      (let [blob (or (get-in state [:artifact-blobs explicit-cid]) (get-in state [:blobs explicit-cid]))
+            ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p)) (record/state-all-pointers state))]
         (if-not (and blob (data/verify-blob blob))
-          (let [fetch-err (:bitecho/last-fetch-error (meta state))
-                fetch-reason (when (map? fetch-err)
-                               (let [e (or (:error fetch-err) (:reason fetch-err))]
-                                 (when (some? e) (if (keyword? e) (name e) (str e)))))
-                rpc-err (when (map? fetch-err)
-                          (let [e (:rpc-error fetch-err)]
-                            (when (some? e) (if (keyword? e) (name e) (str e)))))
-                http-status (when (map? fetch-err) (or (:status fetch-err) (:http-status fetch-err)))
-                diag (when (map? fetch-err)
-                       (cond-> {"reason" "artifact-missing-on-replicas"
-                                "subnet_id" subnet
-                                "cid" explicit-cid}
-                         fetch-reason (assoc "fetch_error" fetch-reason)
-                         http-status (assoc "http_status" http-status)
-                         rpc-err (assoc "rpc_error" rpc-err)
-                         (:stage fetch-err) (assoc "fetch_stage" (name (:stage fetch-err)))
-                         (:attempted fetch-err) (assoc "attempted" (vec (:attempted fetch-err)))))]
-            (common/hub-ok (common/bump-diag state :artifact-get-missing)
-                           (cond-> {"ok" false
-                                    "error" "missing-artifact"
-                                    "subnet_id" subnet
-                                    "cid" explicit-cid}
-                             diag (assoc "diagnose" diag))))
-          (let [resolved (resolve-artifact-get-blob-payload state blob explicit-cid (when ptr (:pointer/path ptr)))
-                bs (:bs resolved)
-                hex (basalt/bytes->hex bs)
-                text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
-                ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
-                mt (:media-type resolved)]
-            (common/hub-ok state
-                           (cond-> {"ok" true
-                                    "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
-                                    "path" (or (when ptr (:pointer/path ptr)) "")
-                                    "cid" (:cid resolved)
-                                    "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
-                                    "authority" (or (when ptr (:pointer/authority ptr)) "")
-                                    "signature_verified" ptr-ok?
-                                    "media_type" mt
-                                    "size_bytes" (fressian/count-bytes bs)
-                                    "hex" hex
-                                    "data_hex" hex
-                                    "text" text
-                                    "data" text
-                                    "pointer" ptr}
-                             (:chunked? resolved)
-                             (assoc "chunked" true
-                                    "total_sha256" (:total-sha256 resolved)
-                                    "manifest_blob_cid" (:manifest-blob-cid resolved)
-                                    "manifest_cid" (:manifest-cid resolved)))))))
+          (common/hub-ok (common/bump-diag state :artifact-get-missing)
+                         (cond-> {"ok" false "error" "missing-artifact" "subnet_id" subnet "cid" explicit-cid}
+                           (map? (:bitecho/last-fetch-error (meta state)))
+                           (assoc "diagnose" (build-fetch-diag {"cid" explicit-cid}))))
+          (build-ok blob explicit-cid (when ptr (:pointer/path ptr)) ptr nil)))
 
       :else
       (let [tomb (or (record/state-resolve-tombstone state subnet path)
                      (some (fn [[[_ p] t]] (when (= p path) t)) (record/state-all-tombstones state)))
-            all-ptrs (record/state-all-pointers state)
             ptr (or (record/state-resolve-pointer state subnet path)
-                    (some (fn [[[_ p] candidate-ptr]] (when (= p path) candidate-ptr)) all-ptrs))
+                    (some (fn [[[_ p] cp]] (when (= p path) cp)) (record/state-all-pointers state)))
             cid (or (when ptr (:pointer/target ptr)) explicit-cid)
-            local-blob (when cid (or (get-in state [:artifact-blobs cid])
-                                     (get-in state [:blobs cid])))
-            replicas (let [r (or (get effective-map "replicas")
-                                 (:replicas effective-map)
+            local-blob (when cid (or (get-in state [:artifact-blobs cid]) (get-in state [:blobs cid])))
+            replicas (let [r (or (schema/kget effective-map "replicas" :replicas)
                                  (when ptr (:pointer/replicas ptr))
                                  (:artifact-replicas state))]
-                       (when (sequential? r) (vec (map str r))))
+                       (when (sequential? r) (mapv str r)))
             replica-hit (when (and (nil? local-blob) cid (seq replicas))
                           (some (fn [rep]
                                   (when-let [rb (get-in state [:replica-blobs rep cid])]
-                                    (when (data/verify-blob rb)
-                                      {:replica rep :blob rb})))
+                                    (when (data/verify-blob rb) {:replica rep :blob rb})))
                                 replicas))
             blob (or local-blob (:blob replica-hit))
-            served-by (:replica replica-hit)]
+            ptr-v (when ptr (data/verify-pointer ptr))]
         (cond
           (and tomb (nil? ptr))
           (common/hub-ok (common/bump-diag state :artifact-get-tombstoned)
-                         {"ok" false
-                          "error" "artifact-tombstoned"
-                          "subnet_id" subnet
-                          "path" path
-                          "tombstoned" true
-                          "seq" (:pointer/seq tomb)})
+                         {"ok" false "error" "artifact-tombstoned" "subnet_id" subnet
+                          "path" path "tombstoned" true "seq" (:pointer/seq tomb)})
 
-          (let [ptr-v (when ptr (data/verify-pointer ptr))]
-            (and ptr (not (:ok? ptr-v))))
-          (let [ptr-v (data/verify-pointer ptr)
-                v-err (name (or (:error ptr-v) :invalid-pointer))
-                diag {"reason" "pointer-verify-failed"
-                      "verify_error" v-err
-                      "subnet_id" subnet
-                      "path" path
-                      "cid" cid}]
-            (common/hub-ok (-> state
-                               (common/bump-diag :rejected-pointers)
-                               (common/bump-diag :artifact-get-pointer-invalid))
-                           (cond-> {"ok" false
-                                    "error" "invalid-pointer"
-                                    "verify_error" v-err
-                                    "subnet_id" subnet
-                                    "path" path
-                                    "diagnose" diag}
+          (and ptr (not (:ok? ptr-v)))
+          (let [v-err (name (or (:error ptr-v) :invalid-pointer))]
+            (common/hub-ok (-> state (common/bump-diag :rejected-pointers) (common/bump-diag :artifact-get-pointer-invalid))
+                           (cond-> {"ok" false "error" "invalid-pointer" "verify_error" v-err "subnet_id" subnet "path" path
+                                    "diagnose" {"reason" "pointer-verify-failed" "verify_error" v-err "subnet_id" subnet "path" path "cid" cid}}
                              cid (assoc "cid" cid))
-                           [{:fx/type :fx/diagnose
-                             :reason :pointer-verify-failed
-                             :verify-error (:error ptr-v)
-                             :subnet subnet
-                             :path path}]))
+                           [{:fx/type :fx/diagnose :reason :pointer-verify-failed :verify-error (:error ptr-v) :subnet subnet :path path}]))
 
-          (not (and ptr blob (data/verify-blob blob) (:ok? (data/verify-pointer ptr))))
-          (let [missing-reps (vec (or replicas []))
-                fetch-err (:bitecho/last-fetch-error (meta state))
-                fetch-reason (when (map? fetch-err)
-                               (let [e (or (:error fetch-err) (:reason fetch-err))]
-                                 (when (some? e) (if (keyword? e) (name e) (str e)))))
-                rpc-err (when (map? fetch-err)
-                          (let [e (:rpc-error fetch-err)]
-                            (when (some? e) (if (keyword? e) (name e) (str e)))))
-                http-status (when (map? fetch-err) (or (:status fetch-err) (:http-status fetch-err)))
-                diag (cond-> {"reason" "artifact-missing-on-replicas"
-                              "subnet_id" subnet
-                              "path" path
-                              "cid" cid
-                              "missing_replicas" missing-reps}
-                       fetch-reason (assoc "fetch_error" fetch-reason)
-                       http-status (assoc "http_status" http-status)
-                       rpc-err (assoc "rpc_error" rpc-err)
-                       (and (map? fetch-err) (:stage fetch-err))
-                       (assoc "fetch_stage" (name (:stage fetch-err)))
-                       (and (map? fetch-err) (:attempted fetch-err))
-                       (assoc "attempted" (vec (:attempted fetch-err))))]
-            (common/hub-ok (-> state
-                               (common/bump-diag :artifact-get-missing)
-                               (common/bump-diag :artifact-missing-on-replicas))
-                           (cond-> {"ok" false
-                                    "error" "missing-artifact"
-                                    "subnet_id" subnet
-                                    "path" path
+          (not (and ptr blob (data/verify-blob blob) (:ok? ptr-v)))
+          (let [missing-reps (vec (or replicas []))]
+            (common/hub-ok (-> state (common/bump-diag :artifact-get-missing) (common/bump-diag :artifact-missing-on-replicas))
+                           (cond-> {"ok" false "error" "missing-artifact" "subnet_id" subnet "path" path
                                     "missing_replicas" missing-reps
-                                    "diagnose" diag}
+                                    "diagnose" (build-fetch-diag {"path" path "cid" cid "missing_replicas" missing-reps})}
                              cid (assoc "cid" cid))))
 
           :else
-          (let [resolved (resolve-artifact-get-blob-payload state blob cid path)
-                bs (:bs resolved)
-                hex (basalt/bytes->hex bs)
-                text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
-                ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
-                mt (:media-type resolved)]
-            (common/hub-ok state
-                           (cond-> {"ok" true
-                                    "subnet_id" (:pointer/subnet ptr subnet)
-                                    "path" path
-                                    "cid" (:cid resolved)
-                                    "seq" (:pointer/seq ptr)
-                                    "authority" (:pointer/authority ptr)
-                                    "signature_verified" ptr-ok?
-                                    "media_type" mt
-                                    "size_bytes" (fressian/count-bytes bs)
-                                    "hex" hex
-                                    "data_hex" hex
-                                    "text" text
-                                    "data" text
-                                    "pointer" ptr}
-                             served-by (assoc "served_by_replica" served-by)
-                             (:chunked? resolved)
-                             (assoc "chunked" true
-                                    "total_sha256" (:total-sha256 resolved)
-                                    "manifest_blob_cid" (:manifest-blob-cid resolved)
-                                    "manifest_cid" (:manifest-cid resolved))))))))))
+          (build-ok blob cid path ptr (:replica replica-hit)))))))
 
 (defn exec-artifact-list
   "Executes `artifact-list` command purely within the storage hub."
@@ -1078,7 +979,7 @@
 
 (defn exec-capability-publish
   "Executes `capability-publish` command purely within the storage hub."
-  [state effective-map privkey-bytes sub-id]
+  [state effective-map _crypto-mode sub-id]
   (let [raw-type (or (schema/kget effective-map "capability_type" "capability-type" :capability-type) :storage/blob-pinning)
         cap-type (cond
                    (keyword? raw-type) raw-type
@@ -1128,7 +1029,7 @@
                            (and (some? agent-id) (not (str/blank? (str agent-id)))) (assoc :agent/id (str agent-id)))
                     target (schema/kget effective-map "target_cid" "target-cid" :target-cid)
                     seq-num (long (or (schema/kget effective-map "seq" :seq) 1))
-                    pack-res (storage/pack-capability-descriptor {:privkey privkey-bytes
+                    pack-res (storage/pack-capability-descriptor {:privkey :defer-crypto
                                                                   :pubkey (:pubkey state)
                                                                   :subnet-id subnet
                                                                   :capability-id cap-id
@@ -1156,11 +1057,11 @@
                                      :epoch (or (:epoch state) 0)
                                      :timestamp (resolve-now-ms effective-map)}
                         outer-sub (if (pos? burn-amt) "*" subnet)
-                        rep-envelope (when privkey-bytes
+                        rep-envelope (when _crypto-mode
                                        (let [gossip-env (common/build-gossip-envelope
                                                          (common/normalize-pubkey-hex (:pubkey state))
-                                                         privkey-bytes
-                                                         (common/freeze-payload rep-payload)
+                                                         :defer-crypto
+                                                         rep-payload
                                                          burn-amt
                                                          outer-sub)]
                                          (merge rep-payload gossip-env {:p2p-broadcast? true})))
@@ -1212,7 +1113,7 @@
 
 (defn exec-capability-resolve
   "Executes `capability-resolve` command purely within the storage hub."
-  [state effective-map _privkey-bytes sub-id]
+  [state effective-map _crypto-mode sub-id]
   (let [subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
         cap-id (schema/kget effective-map "capability_id" "capability-id" :capability-id)
         raw-auth (schema/kget effective-map "authority" "provider" "pubkey" :authority :provider :pubkey)
@@ -1651,96 +1552,63 @@
       {:needed? false}
       (case v
         "verify-subnet-anchor"
-        (let [child-sid (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id)
-              explicit-parent (or (get m "parent_subnet") (get m "parent-subnet") (:parent-subnet m))
+        (let [child-sid (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id)
+              explicit-parent (schema/kget m "parent_subnet" "parent-subnet" :parent-subnet)
               parent-sid (common/derive-parent-subnet-id state child-sid explicit-parent)
-              anchor-path (when (and child-sid (not (str/blank? (str child-sid))))
-                            (str "anchor/" child-sid))
+              anchor-path (when (schema/non-blank-str? child-sid) (str "anchor/" child-sid))
               ptr-key (when (and parent-sid anchor-path) [parent-sid anchor-path])
               parent-inst (when (:subnets state) (get-in state [:subnets parent-sid]))
-              explicit-ptr (or (:pointer m) (get m "pointer"))
+              explicit-ptr (schema/kget m :pointer "pointer")
               ptr (or explicit-ptr
                       (when (and parent-inst ptr-key)
                         (or (record/state-resolve-pointer (:data parent-inst) parent-sid anchor-path)
                             (record/state-resolve-pointer parent-inst parent-sid anchor-path)))
                       (when ptr-key (record/state-resolve-pointer state parent-sid anchor-path)))
               cid (when (map? ptr) (:pointer/target ptr))
-              blob (or (:blob m) (get m "blob")
+              blob (or (schema/kget m :blob "blob")
                        (when (and parent-inst cid)
                          (or (get-in parent-inst [:data :blobs :entries cid])
                              (get-in parent-inst [:blobs cid])))
                        (when cid (get-in state [:artifact-blobs cid])))]
-          (if (or (nil? ptr-key)
-                  (and ptr blob (or (not sync?) (some? explicit-ptr))))
+          (if (or (nil? ptr-key) (and ptr blob (or (not sync?) (some? explicit-ptr))))
             {:needed? false}
-            {:needed? true
-             :kind :anchor
-             :subnet (str parent-sid)
-             :path anchor-path
-             :local-cid cid
-             :sync? sync?}))
+            {:needed? true :kind :anchor :subnet (str parent-sid) :path anchor-path :local-cid cid :sync? sync?}))
 
         "bip-status"
-        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id gov/dev-subnet-id))
-              bip-id (str (or (get m "bip_id") (get m "bip-id") (:bip-id m) ""))
+        (let [subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+              bip-id (str (or (schema/kget m "bip_id" "bip-id" :bip-id) ""))
               gov-st (or (:governance state) (gov/init-governance-state))
               existing (when-not (str/blank? bip-id)
                          (or (gov/get-bip gov-st subnet bip-id)
                              (:bip (hydrate-bip-from-artifacts state gov-st subnet bip-id))))]
           (if (or (str/blank? bip-id) (and (some? existing) (not sync?)))
             {:needed? false}
-            {:needed? true
-             :kind :bip
-             :subnet subnet
-             :path (str "bip/" bip-id ".md")
-             :local-cid (:pointer/target (record/state-resolve-pointer state subnet (str "bip/" bip-id ".md")))
-             :sync? sync?}))
+            {:needed? true :kind :bip :subnet subnet :path (str "bip/" bip-id ".md")
+             :local-cid (:pointer/target (record/state-resolve-pointer state subnet (str "bip/" bip-id ".md"))) :sync? sync?}))
 
         "artifact-list"
-        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-              prefix (str (or (get m "prefix") (:prefix m) ""))]
-          {:needed? true
-           :kind :artifact-list
-           :subnet subnet
-           :prefix prefix
-           :sync? sync?})
+        {:needed? true :kind :artifact-list
+         :subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+         :prefix (str (or (schema/kget m "prefix" :prefix) "")) :sync? sync?}
 
         "artifact-get"
-        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-              raw-cid (or (get m "cid") (:cid m))
-              cid (when (schema/non-blank-str? raw-cid)
-                    (str/lower-case (str/trim raw-cid)))
-              raw-path (or (get m "path") (:path m))
-              path (when (schema/non-blank-str? raw-path)
-                     (str/replace (str/trim raw-path) #"^/+" ""))
-              has-blob? (fn [c] (and c (or (get-in state [:artifact-blobs c])
-                                           (get-in state [:blobs c]))))]
+        (let [subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+              raw-cid (schema/kget m "cid" :cid)
+              cid (when (schema/non-blank-str? raw-cid) (str/lower-case (str/trim raw-cid)))
+              raw-path (schema/kget m "path" :path)
+              path (when (schema/non-blank-str? raw-path) (str/replace (str/trim raw-path) #"^/+" ""))
+              has-blob? (fn [c] (and c (or (get-in state [:artifact-blobs c]) (get-in state [:blobs c]))))]
           (cond
-            (and cid path)
-            {:needed? false}
-
-            (and cid (nil? (has-blob? cid)))
-            {:needed? true
-             :kind :artifact-cid
-             :subnet subnet
-             :cid cid}
-
-            cid
-            {:needed? false}
-
+            (and cid path) {:needed? false}
+            (and cid (nil? (has-blob? cid))) {:needed? true :kind :artifact-cid :subnet subnet :cid cid}
+            cid {:needed? false}
             (and path
                  (let [ptr (record/state-resolve-pointer state subnet path)
                        target (when (map? ptr) (:pointer/target ptr))]
                    (or sync? (not (and ptr target (has-blob? target))))))
-            {:needed? true
-             :kind :artifact-path
-             :subnet subnet
-             :path path
-             :local-cid (:pointer/target (record/state-resolve-pointer state subnet path))
-             :sync? sync?}
-
-            :else
-            {:needed? false}))
+            {:needed? true :kind :artifact-path :subnet subnet :path path
+             :local-cid (:pointer/target (record/state-resolve-pointer state subnet path)) :sync? sync?}
+            :else {:needed? false}))
 
         "storage-get"
         (let [slot (str (or (schema/kget m "slot_id" "slot-id" :slot_id :slot-id "slot" :slot) "default"))
@@ -1750,56 +1618,35 @@
               ptr (or explicit-ptr (record/state-resolve-pointer state subnet path))
               cid (when (map? ptr) (:pointer/target ptr))
               blob (or (schema/kget m "blob" :blob)
-                       (when cid (or (get-in state [:storage-blobs cid])
-                                     (get-in state [:blobs cid]))))
-              min-seq (long (or (schema/kget m "min_seq" "min-seq" :min-seq
-                                             "min_expected_seq" "min-expected-seq" :min-expected-seq)
+                       (when cid (or (get-in state [:storage-blobs cid]) (get-in state [:blobs cid]))))
+              min-seq (long (or (schema/kget m "min_seq" "min-seq" :min-seq "min_expected_seq" "min-expected-seq" :min-expected-seq)
                                 (record/state-min-seq state subnet path)))]
-          (if (or (some? explicit-ptr)
-                  (and ptr blob (not sync?)
-                       (>= (long (or (:pointer/seq ptr) 0)) min-seq)))
+          (if (or (some? explicit-ptr) (and ptr blob (not sync?) (>= (long (or (:pointer/seq ptr) 0)) min-seq)))
             {:needed? false}
-            {:needed? true
-             :kind :storage-path
-             :subnet subnet
-             :path path
-             :local-cid cid
-             :min-seq min-seq
-             :sync? sync?}))
+            {:needed? true :kind :storage-path :subnet subnet :path path :local-cid cid :min-seq min-seq :sync? sync?}))
 
         "storage-list"
-        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-              prefix (str (or (get m "prefix") (:prefix m) "storage/"))]
-          {:needed? true
-           :kind :storage-list
-           :subnet subnet
-           :prefix prefix
-           :sync? sync?})
+        {:needed? true :kind :storage-list
+         :subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+         :prefix (str (or (schema/kget m "prefix" :prefix) "storage/")) :sync? sync?}
 
         "capability-resolve"
-        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-              cap-id (or (get m "capability_id") (get m "capability-id") (:capability-id m))
-              raw-auth (or (get m "authority") (get m "provider") (get m "pubkey")
-                           (:authority m) (:provider m) (:pubkey m))
-              resolved-auth (when raw-auth
-                              (let [r (common/resolve-counterparty state raw-auth)]
-                                (if (:ok? r) (:pubkey r) raw-auth)))
-              explicit-path (or (get m "path") (:path m))
+        (let [subnet (str (or (schema/kget m "subnet_id" "subnet-id" :subnet-id) sub-id "global"))
+              cap-id (schema/kget m "capability_id" "capability-id" :capability-id)
+              raw-auth (schema/kget m "authority" "provider" "pubkey" :authority :provider :pubkey)
+              resolved-auth (when raw-auth (let [r (common/resolve-counterparty state raw-auth)] (if (:ok? r) (:pubkey r) raw-auth)))
+              explicit-path (schema/kget m "path" :path)
               canonical-path (when (and cap-id resolved-auth)
                                (if (and subnet (not= subnet "global"))
                                  (str "subnet/" subnet "/capability/" resolved-auth "/" cap-id)
                                  (str "capability/" resolved-auth "/" cap-id)))
-              transport-path (when (and cap-id resolved-auth)
-                               (str "capability/" resolved-auth "/" cap-id))
+              transport-path (when (and cap-id resolved-auth) (str "capability/" resolved-auth "/" cap-id))
               path (or explicit-path canonical-path)
-              explicit-ptr (or (get m "pointer") (:pointer m))
+              explicit-ptr (schema/kget m "pointer" :pointer)
               ptr (lookup-capability-ptr state subnet path transport-path cap-id raw-auth explicit-ptr)
               cid (when (map? ptr) (:pointer/target ptr))
-              blob (or (get m "blob") (:blob m)
-                       (when cid (get-in state [:capability-blobs cid])))
-              cap-prefixes (vec (distinct (remove nil? ["capability/"
-                                                        (when (not= subnet "global")
-                                                          (str "subnet/" subnet "/capability/"))])))]
+              blob (or (schema/kget m "blob" :blob) (when cid (get-in state [:capability-blobs cid])))
+              cap-prefixes (vec (distinct (remove nil? ["capability/" (when (not= subnet "global") (str "subnet/" subnet "/capability/"))])))]
           (cond
             (and ptr blob (or (not sync?) (some? explicit-ptr)))
             {:needed? false}
@@ -2339,33 +2186,32 @@
                              (nil? (:now-ms cmd)) (nil? (get cmd "now_ms")))
                       (assoc cmd :now-ms (:now-ms event))
                       cmd)
-        priv (:privkey-bytes event)
         sub-id (or (:subnet-uri event) (:subnet-id event) (:subnet-id st0) "devnet.bitecho.org")
         step-res
         (case op
           :hub.storage/prepare-storage-put
-          (prepare-storage-put st0 cmd-with-ts priv sub-id)
+          (prepare-storage-put st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/commit-storage-put
           (commit-storage-put-outcome st0 (:prep event) (:outcome event))
 
           :hub.storage/prepare-artifact-put
-          (prepare-artifact-put st0 cmd-with-ts priv sub-id)
+          (prepare-artifact-put st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/commit-artifact-put
           (commit-artifact-put-outcome st0 (:prep event) (:outcome event))
 
           :hub.storage/exec-storage-put
-          (exec-storage-put st0 cmd-with-ts priv sub-id)
+          (exec-storage-put st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/exec-storage-get
-          (exec-storage-get st0 cmd-with-ts priv sub-id)
+          (exec-storage-get st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/exec-storage-list
           (exec-storage-list st0 cmd-with-ts)
 
           :hub.storage/exec-artifact-put
-          (exec-artifact-put st0 cmd-with-ts priv sub-id)
+          (exec-artifact-put st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/exec-artifact-get
           (exec-artifact-get st0 cmd-with-ts sub-id)
@@ -2374,13 +2220,13 @@
           (exec-artifact-list st0 cmd-with-ts)
 
           :hub.storage/exec-artifact-revoke
-          (exec-artifact-revoke st0 cmd-with-ts priv sub-id)
+          (exec-artifact-revoke st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/exec-capability-publish
-          (exec-capability-publish st0 cmd-with-ts priv sub-id)
+          (exec-capability-publish st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/exec-capability-resolve
-          (exec-capability-resolve st0 cmd-with-ts priv sub-id)
+          (exec-capability-resolve st0 cmd-with-ts :defer-crypto sub-id)
 
           :hub.storage/exec-capability-list
           (exec-capability-list st0 cmd-with-ts)
@@ -2396,7 +2242,7 @@
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-storage-hub-op
                  :op op}]])]
-    (common/finalize-native-hub-step st0 step-res priv op)))
+    (common/finalize-native-hub-step st0 step-res nil op)))
 
 (def mount-storage-hub
   "Mounted storage hub reducer at `[:durable :hub/storage]` via `bitecho.fx/mount`."

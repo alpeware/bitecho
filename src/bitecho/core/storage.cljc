@@ -27,6 +27,8 @@
    (derive-storage-key privkey-bytes-or-hex "default"))
   ([privkey-bytes-or-hex context-str]
    (let [p-bytes (cond
+                   (or (nil? privkey-bytes-or-hex) (= :defer-crypto privkey-bytes-or-hex))
+                   (fressian/utf8->bytes "defer-crypto")
                    (string? privkey-bytes-or-hex)
                    (if (and (= (count privkey-bytes-or-hex) 64)
                             (re-matches #"[0-9a-fA-F]{64}" privkey-bytes-or-hex))

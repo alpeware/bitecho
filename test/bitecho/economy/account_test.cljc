@@ -23,6 +23,7 @@
                [bitecho.hub.sync :as hub-sync]
                [bitecho.light-node.cli :as cli]
                [bitecho.physics.receipt :as receipt]
+               [bitecho.rpc.envelope-v2 :as env2]
                [bitecho.rpc.pipeline :as pipeline]
                [bitecho.rpc.server-ctx :as server-ctx]
                #?(:clj [bitecho.shell.light-node :as jvm-ln])
@@ -1461,30 +1462,42 @@
     (testing "Item 3c: hub/economy hex-normalizes :principal-proof for :mldsa65, :hybrid, and :multisig-mldsa65 on draw/issue/revoke"
       (let [h-st (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex holder)} {:subnet-id net})
                      (assoc :principal-id (:pid pqc-holder)))
-            draw-mldsa (hub-econ/build-faucet-vault-draw
-                        h-st {:dac-id "dac-p1" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
-                              :nonce "draw-1" :holder-priv (:privkey-bytes holder) :privkey-bytes (:privkey-bytes holder)
-                              :opts {:pqc-signer (:signer pqc-holder) :dsa-provider prov}})
+            draw-mldsa (env2/fulfill-deferred-value
+                        (:privkey-bytes holder)
+                        (hub-econ/build-faucet-vault-draw
+                         h-st {:dac-id "dac-p1" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
+                               :nonce "draw-1" :opts {:pqc-signer (:signer pqc-holder) :dsa-provider prov}})
+                        {:pqc-signer (:signer pqc-holder) :dsa-provider prov})
             hyb-signer {:signer-alg :hybrid-ed25519-mldsa65
                         :signer-pk {:ed25519-pk (:pubkey-hex holder) :mldsa65-pk (:pk pqc-holder)}
                         :signer-sk {:ed25519-sk (:privkey-bytes holder) :mldsa65-sk (:sk pqc-holder)}}
-            draw-hyb (hub-econ/build-faucet-vault-draw
-                      h-st {:dac-id "dac-p2" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
-                            :nonce "draw-2" :holder-priv (:privkey-bytes holder) :privkey-bytes (:privkey-bytes holder)
-                            :opts {:pqc-signer hyb-signer :dsa-provider prov}})
+            draw-hyb (env2/fulfill-deferred-value
+                      (:privkey-bytes holder)
+                      (hub-econ/build-faucet-vault-draw
+                       h-st {:dac-id "dac-p2" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
+                             :nonce "draw-2" :opts {:pqc-signer hyb-signer :dsa-provider prov}})
+                      {:pqc-signer hyb-signer :dsa-provider prov})
             ms-signer {:signer-alg :multisig-mldsa65 :principal-id ms-pid
                        :multisig-descriptor ms-desc :member-signers [(:signer pqc-owner) (:signer pqc-m2)]}
-            draw-ms (hub-econ/build-faucet-vault-draw
-                     h-st {:dac-id "dac-p3" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
-                           :nonce "draw-3" :holder-priv (:privkey-bytes holder) :privkey-bytes (:privkey-bytes holder)
-                           :opts {:pqc-signer ms-signer :dsa-provider prov}})
-            iss-res (hub-econ/exec-spend-dac-issue
-                     h-st {"cmd" "spend-dac-issue" "dac_id" "dac-p4" "vault_id" "v-hh2a"
-                           "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 20}
-                     (:privkey-bytes owner) {:pqc-signer (:signer pqc-owner) :dsa-provider prov})
-            rev-res (hub-econ/exec-spend-dac-revoke
-                     h-st {"cmd" "spend-dac-revoke" "dac_id" "dac-p4" "vault_id" "v-hh2a"}
-                     (:privkey-bytes owner) {:pqc-signer (:signer pqc-owner) :dsa-provider prov})]
+            draw-ms (env2/fulfill-deferred-value
+                     (:privkey-bytes holder)
+                     (hub-econ/build-faucet-vault-draw
+                      h-st {:dac-id "dac-p3" :vault-id "v-hh2a" :recip-pk (:pubkey-hex recip) :amount 50
+                            :nonce "draw-3" :opts {:pqc-signer ms-signer :dsa-provider prov}})
+                     {:pqc-signer ms-signer :dsa-provider prov})
+            iss-res (env2/fulfill-deferred-value
+                     (:privkey-bytes owner)
+                     (hub-econ/exec-spend-dac-issue
+                      h-st {"cmd" "spend-dac-issue" "dac_id" "dac-p4" "vault_id" "v-hh2a"
+                            "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 20}
+                      :defer-crypto {:pqc-signer (:signer pqc-owner) :dsa-provider prov})
+                     {:pqc-signer (:signer pqc-owner) :dsa-provider prov})
+            rev-res (env2/fulfill-deferred-value
+                     (:privkey-bytes owner)
+                     (hub-econ/exec-spend-dac-revoke
+                      h-st {"cmd" "spend-dac-revoke" "dac_id" "dac-p4" "vault_id" "v-hh2a"}
+                      :defer-crypto {:pqc-signer (:signer pqc-owner) :dsa-provider prov})
+                     {:pqc-signer (:signer pqc-owner) :dsa-provider prov})]
         (doseq [p [(get-in draw-mldsa [:payload :principal-proof])
                    (get-in draw-hyb [:payload :principal-proof])
                    (get-in draw-ms [:payload :principal-proof])

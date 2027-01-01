@@ -4,7 +4,6 @@
    `export-offer`, `export-send`, `export-ack`, `wait`, `retransmit-outbox`, and flags:
    `--since-seq`, `--since-broadcast-seq`, `--control-port`, `--max-epoch-skew`, etc."
   (:require [bitecho.browser-cli :as browser-cli]
-            [bitecho.crypto :as crypto]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
@@ -582,7 +581,6 @@
 (let [w4b-st (hub-pers/init-light-state {:pubkey-hex "0000000000000000000000000000000000000000000000000000000000000001"}
                                         {:subnet-id "devnet.bitecho.org"})
       w4b-k0 (kernel/init-kernel-state {:genesis-cid kernel/zero-genesis-cid})
-      w4b-priv (:private (crypto/generate-keypair))
       hub-ns-set #{"hub.storage" "hub.economy" "hub.msg" "hub.sync" "hub.identity" "hub.ops" "hub.session" "hub.airgap"}]
   (defspec ^{:doc "BIP-060 W4-B: Every verb in schema/cli-verb-catalog with a :hub-route dispatches natively through kernel :light/command with zero :dispatch-fn fallback."}
     prop-catalog-hub-routes-dispatch-without-fallback 120
@@ -590,7 +588,7 @@
                   (let [route (get-in schema/cli-verb-catalog [v :hub-route])
                         [_ fx] (kernel/step-one w4b-k0 {:op :light/command :genesis-cid kernel/zero-genesis-cid
                                                         :light-state w4b-st :cmd-map {"cmd" v}
-                                                        :privkey-bytes w4b-priv :subnet-id "devnet.bitecho.org"})
+                                                        :subnet-id "devnet.bitecho.org"})
                         reply (some #(when (= :light/command-result (:op %)) %) fx)]
                     (and (keyword? route)
                          (contains? hub-ns-set (namespace route))

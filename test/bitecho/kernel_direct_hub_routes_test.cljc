@@ -168,18 +168,17 @@
    "verify-subnet-anchor"])
 
 (defn- kernel-light-cmd
-  ([k0 state cmd privkey opts]
-   (kernel-light-cmd k0 state cmd privkey opts nil))
-  ([k0 state cmd privkey opts _ignored]
+  ([k0 state cmd _privkey opts]
+   (kernel-light-cmd k0 state cmd _privkey opts nil))
+  ([k0 state cmd _privkey opts _ignored]
    (kernel/step-one
     k0
-    (cond-> {:op :light/command
-             :genesis-cid test-genesis-cid
-             :light-state state
-             :cmd-map cmd
-             :subnet-id "devnet.bitecho.org"
-             :opts (or opts {})}
-      (some? privkey) (assoc :privkey-bytes privkey)))))
+    {:op :light/command
+     :genesis-cid test-genesis-cid
+     :light-state state
+     :cmd-map cmd
+     :subnet-id "devnet.bitecho.org"
+     :opts (assoc (or opts {}) :defer-crypto? true)})))
 
 ;; =============================================================================
 ;; 1. Direct Kernel Routing Parity & Zero Fallback for All 27 Wave 8C Verbs
@@ -232,12 +231,12 @@
       (is (= 1 (get-in (kernel/light-state k1) [:diagnostics :invalid-offer-action])))))
 
   (testing "broadcast routed via kernel preserves exact 0-ts-ms semantics when cmd omits now_ms"
-    (let [{:keys [state privkey]} (fresh-light-state)
+    (let [{:keys [state _privkey]} (fresh-light-state)
           [_ fx] (kernel/step-one
                   (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
                   {:op :light/command :genesis-cid test-genesis-cid :light-state state
                    :cmd-map {"cmd" "broadcast" "text" "deterministic-ts-check" "burn" 100}
-                   :privkey-bytes privkey :subnet-id "devnet.bitecho.org" :now-ms 1797999999999})
+                   :subnet-id "devnet.bitecho.org" :now-ms 1797999999999})
           resp (get-in (first (filter #(= :light/command-result (:op %)) fx)) [:payload :response])]
       (is (true? (get resp "ok")))
       (is (true? (get resp "pending_delivery")))
@@ -251,7 +250,7 @@
           calls (volatile! 0)
           [k-imp fx-imp] (kernel/step-one
                           k0 {:op :light/command :genesis-cid test-genesis-cid :light-state state
-                              :cmd-map {"cmd" "custom-non-routed-verb-8c"} :privkey-bytes privkey
+                              :cmd-map {"cmd" "custom-non-routed-verb-8c"}
                               :dispatch-fn (fn [st _ _ _] (vswap! calls inc) {:state st :response {"ok" true}})})
           [k1 fx-unk] (kernel-light-cmd k0 state {"cmd" "no-such-verb-8c"} privkey {})
           resp-unk (get-in (first (filter #(= :light/command-result (:op %)) fx-unk)) [:payload :response])]
@@ -282,8 +281,7 @@
                                 :genesis-cid test-genesis-cid
                                 :ingress bad-ingress
                                 :light-state state
-                                :cmd-map {"cmd" verb "text" extra-text}
-                                :privkey-bytes sentinel})
+                                :cmd-map {"cmd" verb "text" extra-text}})
                       diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
                   (and (= (:durable k0) (:durable k1))
                        (nil? (get-in k1 [:ephemeral :light/last-state]))
@@ -296,7 +294,7 @@
 
 (deftest wave8c-stale-generation-fence-preserved-test
   (testing "Axiom 2912 M1: generation fence rejects stale :generation < cur-gen before route lookup"
-    (let [{:keys [state privkey]} (fresh-light-state)
+    (let [{:keys [state _privkey]} (fresh-light-state)
           k0 (assoc-in (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
                        [:ephemeral :kernel/generations [test-genesis-cid :session]]
                        5)
@@ -307,8 +305,7 @@
                     :scope :session
                     :generation 4
                     :light-state state
-                    :cmd-map {"cmd" "inbox"}
-                    :privkey-bytes privkey})]
+                    :cmd-map {"cmd" "inbox"}})]
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :stale-generation-ignored (:code %)))
                 fx))
@@ -434,28 +431,37 @@
       (is (= 1 (get-in d [:causes :faucet-claim-failed])))
       (is (diag-conserved? d)))))
 
+(declare contains-secret-key?)
+
+(defn- assert-hub-ingress-guard!
+  [{:keys [op hub-key action cmd untrusted-cause unknown-cause strict-cli? check-no-secrets? opt-key]}]
+  (is (contains? schema/verb-registry op))
+  (when strict-cli? (is (true? (get-in schema/verb-registry [op :strict-cli?]))))
+  (when opt-key (is (contains? (get-in schema/verb-registry [op :opt]) opt-key)))
+  (let [k0 (kernel/init-kernel-state)]
+    (doseq [bad-ing [:wire :rpc :mcp]]
+      (let [ev (cond-> {:op op :ingress bad-ing :genesis-cid test-genesis-cid :action action}
+                 cmd (assoc :cmd cmd)
+                 (= :wire bad-ing) (assoc :schema-version 1))
+            r (kernel/step k0 [ev])
+            d (get-in r [:state :diagnostics])]
+        (is (nil? (get-in (:state r) [:durable hub-key])))
+        (is (= 1 (get-in d [:causes untrusted-cause])))
+        (is (diag-conserved? d))
+        (when check-no-secrets? (is (false? (contains-secret-key? (:effects r)))))))
+    (when unknown-cause
+      (let [r-unk (kernel/step k0 [{:op op :genesis-cid test-genesis-cid :action :nonexistent-hub-action}])
+            d (get-in r-unk [:state :diagnostics])]
+        (is (= 1 (get-in d [:causes unknown-cause])))
+        (is (diag-conserved? d))
+        (when check-no-secrets? (is (false? (contains-secret-key? (:effects r-unk)))))))))
+
 (deftest sync-hub-ingress-guard-and-schema-test
   (testing "H1 template: :hub.sync/exec is in schema/verb-registry and rejects :wire/:rpc/:mcp fail-closed"
-    (is (contains? schema/verb-registry :hub.sync/exec))
-    (let [k0 (kernel/init-kernel-state)]
-      (doseq [bad-ing [:wire :rpc :mcp]]
-        (let [ev (cond-> {:op :hub.sync/exec
-                          :ingress bad-ing
-                          :genesis-cid test-genesis-cid
-                          :action :exec-bip-submit
-                          :cmd {"cmd" "bip-submit" "bip_id" "BIP-999"}}
-                   (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
-              d (get-in r [:state :diagnostics])]
-          (is (nil? (get-in (:state r) [:durable :hub/sync])))
-          (is (= 1 (get-in d [:causes :hub-sync-untrusted-ingress])))
-          (is (diag-conserved? d))))
-      (let [r-unk (kernel/step k0 [{:op :hub.sync/exec
-                                    :genesis-cid test-genesis-cid
-                                    :action :nonexistent-sync-action}])
-            d (get-in r-unk [:state :diagnostics])]
-        (is (= 1 (get-in d [:causes :unknown-sync-hub-op])))
-        (is (diag-conserved? d))))))
+    (assert-hub-ingress-guard!
+     {:op :hub.sync/exec :hub-key :hub/sync :action :exec-bip-submit
+      :cmd {"cmd" "bip-submit" "bip_id" "BIP-999"}
+      :untrusted-cause :hub-sync-untrusted-ingress :unknown-cause :unknown-sync-hub-op})))
 
 (deftest runtime-adapter-unconditional-generation-fence-test
   (testing "All generation-bound callbacks fail closed on nil or non-integer :generation even at cur-gen == 0"
@@ -569,17 +575,13 @@
 
 (defn- tree-contains-privkey-leak?
   [x sentinel]
-  (cond
-    (identical? x sentinel) true
-    (and (string? x) (str/includes? x "SENSITIVE-PRIVKEY-SENTINEL")) true
-    (map? x) (boolean
-              (some (fn [[k v]]
-                      (or (contains? #{:privkey-bytes "privkey-bytes" "privkey_bytes"} k)
-                          (tree-contains-privkey-leak? k sentinel)
-                          (tree-contains-privkey-leak? v sentinel)))
-                    x))
-    (coll? x) (boolean (some #(tree-contains-privkey-leak? % sentinel) x))
-    :else false))
+  (or (tree-contains-sentinel? x sentinel)
+      (tree-contains-any-key? x #{:privkey-bytes "privkey-bytes" "privkey_bytes"})
+      (cond
+        (and (string? x) (str/includes? x "SENSITIVE-PRIVKEY-SENTINEL")) true
+        (map? x) (boolean (some (fn [[k v]] (or (tree-contains-privkey-leak? k sentinel) (tree-contains-privkey-leak? v sentinel))) x))
+        (coll? x) (boolean (some #(tree-contains-privkey-leak? % sentinel) x))
+        :else false)))
 
 (deftest kernel-light-command-untrusted-ingress-m1-test
   (testing "M1: :light/command rejects :wire, :rpc, and :mcp fail-closed, never mutating state"
@@ -592,59 +594,13 @@
                         :genesis-cid test-genesis-cid
                         :ingress bad-ingress
                         :light-state state
-                        :cmd-map {"cmd" "identity"}
-                        :privkey-bytes privkey})
+                        :cmd-map {"cmd" "identity"}})
               diag (first (filter fx/diagnose? fx))]
           (is (= (:durable k0) (:durable k1)) "durable kernel state unchanged on untrusted ingress")
           (is (= :light-command-untrusted-ingress (:code diag)))
           (is (= bad-ingress (:ingress diag)))
           (is (not (tree-contains-privkey-leak? fx privkey)))
           (is (not (tree-contains-privkey-leak? k1 privkey))))))))
-
-(deftest kernel-light-command-privkey-non-leakage-l1-test
-  (testing "Axiom L1: :privkey-bytes NEVER leaks into effects, diagnostics, responses, or kernel state across all paths"
-    (let [{:keys [state]} (fresh-light-state)
-          sentinel #?(:clj (byte-array [1 2 3 4 5 6 7 8])
-                      :cljs (js/Uint8Array. #js [1 2 3 4 5 6 7 8]))
-          k0 (kernel/init-kernel-state {:genesis-cid test-genesis-cid})]
-      ;; 1) Unknown verb path
-      (let [[k1 fx1] (kernel/step-one
-                      k0
-                      {:op :light/command
-                       :genesis-cid test-genesis-cid
-                       :light-state state
-                       :cmd-map {"cmd" "totally-unknown-verb-xyz"}
-                       :privkey-bytes sentinel})]
-        (is (some #(and (= :fx/diagnose (:fx/type %)) (= :protocol-mismatch (:code %))) fx1))
-        (is (not (tree-contains-privkey-leak? fx1 sentinel)))
-        (is (not (tree-contains-privkey-leak? k1 sentinel))))
-      ;; 2) Untrusted ingress path
-      (let [[k2 fx2] (kernel/step-one
-                      k0
-                      {:op :light/command
-                       :genesis-cid test-genesis-cid
-                       :ingress :wire
-                       :light-state state
-                       :cmd-map {"cmd" "storage-list"}
-                       :privkey-bytes sentinel})]
-        (is (not (tree-contains-privkey-leak? fx2 sentinel)))
-        (is (not (tree-contains-privkey-leak? k2 sentinel))))
-      ;; 3) Shared secret scrubber strips all secret keys and sentinel bytes across nested shapes
-      (let [scrubbed (hub-common/strip-secret-keys
-                      {:response {"ok" true "privkey_bytes" sentinel "mldsa65_privkey_bytes" "secret"}
-                       :privkey-bytes sentinel
-                       :fanout-intent {:route :mesh :peers 2 :mldsa65-privkey-bytes sentinel}
-                       :p2p-dial {:peer "peer-1" :ephemeral-priv "secret"}
-                       :p2p-dials [{:peer "peer-2"}]
-                       :net-envelopes [{:type :test :privkey-bytes sentinel :ok true}]
-                       :effects [{:fx/type :fx/diagnose :code :test-leak :privkey-bytes sentinel}]}
-                      sentinel)]
-        (is (not (tree-contains-privkey-leak? scrubbed sentinel)))
-        (is (= {:route :mesh :peers 2} (:fanout-intent scrubbed)))
-        (is (= {:peer "peer-1"} (:p2p-dial scrubbed)))
-        (is (= [{:peer "peer-2"}] (:p2p-dials scrubbed)))
-        (is (= [{:type :test :ok true}] (hub-common/fx-envelopes scrubbed)))
-        (is (nil? (hub-common/fx-reply scrubbed "mldsa65_privkey_bytes")))))))
 
 (deftest handle-command-preserves-fanout-intent-and-p2p-dial-h1-test
   (testing "H1: handle-command via kernel/step preserves :fanout-intent (broadcast) and never drops extra keys"
@@ -678,7 +634,7 @@
                         :genesis-cid test-genesis-cid
                         :light-state state
                         :cmd-map cmd
-                        :privkey-bytes privkey
+
                         :subnet-id "devnet.bitecho.org"})
               reply (first (filter #(and (= :fx/emit (:fx/type %)) (= :light/command-result (:op %))) fx))
               direct (hub-dispatch/handle-command state cmd privkey)]
@@ -794,34 +750,18 @@
 
 (deftest identity-hub-ingress-guard-schema-and-secret-strip-test
   (testing "H1 template: :hub.identity/exec is in schema/verb-registry and rejects :wire/:rpc/:mcp fail-closed"
-    (is (contains? schema/verb-registry :hub.identity/exec))
-    (let [k0 (kernel/init-kernel-state)]
-      (doseq [bad-ing [:wire :rpc :mcp]]
-        (let [ev (cond-> {:op :hub.identity/exec
-                          :ingress bad-ing
-                          :genesis-cid test-genesis-cid
-                          :action :exec-petname-set
-                          :cmd {"name" "evil" "pubkey" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
-                   (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
-              d (get-in r [:state :diagnostics])]
-          (is (nil? (get-in (:state r) [:durable :hub/identity])))
-          (is (= 1 (get-in d [:causes :hub-identity-untrusted-ingress])))
-          (is (diag-conserved? d))))
-      (let [r-unk (kernel/step k0 [{:op :hub.identity/exec
-                                    :genesis-cid test-genesis-cid
-                                    :action :nonexistent-identity-action}])
-            d (get-in r-unk [:state :diagnostics])]
-        (is (= 1 (get-in d [:causes :unknown-identity-hub-op])))
-        (is (diag-conserved? d)))))
+    (assert-hub-ingress-guard!
+     {:op :hub.identity/exec :hub-key :hub/identity :action :exec-petname-set
+      :cmd {"name" "evil" "pubkey" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+      :untrusted-cause :hub-identity-untrusted-ingress :unknown-cause :unknown-identity-hub-op}))
 
   (testing "Axiom 2895 L1: :privkey-bytes never leaks into emitted responses, effects, or diagnostics"
-    (let [{st0 :state priv :privkey-bytes} (make-id-light-state)
+    (let [{st0 :state _priv :privkey-bytes} (make-id-light-state)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/identity] st0)
           k-res (kernel/step k0 [{:op :hub.identity/exec
                                   :genesis-cid test-genesis-cid
                                   :action :exec-directory-register
-                                  :privkey-bytes priv
+
                                   :cmd {"name" "alice"
                                         "directory_pubkey" "1111111111111111111111111111111111111111111111111111111111111111"}}])]
       (is (false? (contains-secret-key? (:effects k-res))))
@@ -833,7 +773,7 @@
           smap (into (sorted-map) [["alice" "pk-a"] ["bob" "pk-b"] ["private_key" "leak"]])
           nested {:ok true
                   :petnames smap
-                  :privkey-bytes sentinel
+
                   :privkey_bytes "s1"
                   "privkey-bytes" "s2"
                   "privkey_bytes" "s3"
@@ -890,7 +830,7 @@
 
 (deftest ops-hub-h1-untrusted-ingress-and-unknown-action-test
   (testing "H1: :hub.ops/exec rejects :wire, :rpc, and :mcp fail-closed without mutating durable slice"
-    (let [{:keys [state privkey]} (fresh-light-state)
+    (let [{:keys [state _privkey]} (fresh-light-state)
           k0 (assoc-in (kernel/init-kernel-state {:genesis-cid test-genesis-cid})
                        [:durable :hub/ops] state)]
       (doseq [bad-ingress [:wire :rpc :mcp]]
@@ -900,8 +840,7 @@
                         :genesis-cid test-genesis-cid
                         :ingress bad-ingress
                         :action :exec-status
-                        :cmd {"cmd" "status"}
-                        :privkey-bytes privkey})
+                        :cmd {"cmd" "status"}})
               diag (first (filter #(= :fx/diagnose (:fx/type %)) fx))]
           (is (= (:durable k0) (:durable k1)))
           (is (= :hub-ops-untrusted-ingress (:code diag)))
@@ -970,7 +909,7 @@
                        :genesis-cid test-genesis-cid
                        :light-state state
                        :cmd-map cmd
-                       :privkey-bytes privkey
+
                        :subnet-id "devnet.bitecho.org"})
               reply (first (filter #(= :light/command-result (:op %)) fx))
               direct (hub-dispatch/handle-command state cmd privkey)]
@@ -983,8 +922,7 @@
                      :genesis-cid test-genesis-cid
                      :ingress :rpc
                      :light-state state
-                     :cmd-map {"cmd" "datalog-query"}
-                     :privkey-bytes privkey})]
+                     :cmd-map {"cmd" "datalog-query"}})]
         (is (some #(= :light-command-untrusted-ingress (:code %)) fx))))))
 
 ;; =============================================================================
@@ -1021,34 +959,22 @@
 ;; =============================================================================
 
 (defn- make-airgap-light-state []
-  (let [kp (crypto/generate-keypair)
-        pub-hex (fressian/bytes->hex (:public kp))]
-    {:state (assoc (hub-pers/init-light-state {:pubkey-hex pub-hex}
-                                              {:subnet-id "devnet.bitecho.org"})
-                   :epoch 75
-                   :balance 50000)
-     :pubkey-hex pub-hex
-     :privkey-bytes (:private kp)}))
+  (let [{:keys [state pubkey privkey]} (fresh-light-state)]
+    {:state (assoc state :epoch 75 :balance 50000) :pubkey-hex pubkey :privkey-bytes privkey}))
 
 (def ^:private gen-hex-chunk
   (gen/fmap (fn [chars] (apply str chars))
             (gen/vector (gen/elements (vec "0123456789abcdef")) 4 16)))
 
-(defspec ^{:doc "Generative parity: chunk prefix verification & checksum rejection match between light-core and hub/airgap."}
+(defspec ^{:doc "Generative parity: chunk prefix verification & checksum rejection match in hub/airgap."}
   prop-airgap-hub-chunk-prefix-parity 25
   (prop/for-all [payload gen-hex-chunk]
                 (let [sha8 (subs (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes payload))) 0 8)
-                      good-line (str "L01 [" (count payload) "c sha=" sha8 "]: " payload)
-                      bad-sha (if (= sha8 "00000000") "ffffffff" "00000000")
-                      bad-line (str "L01 [" (count payload) "c sha=" bad-sha "]: " payload)]
-                  (and (= (hub-airgap/verify-and-strip-chunk-prefixes good-line)
-                          (hub-airgap/verify-and-strip-chunk-prefixes good-line))
-                       (= payload (:hex (hub-airgap/verify-and-strip-chunk-prefixes good-line)))
-                       (= (hub-airgap/verify-and-strip-chunk-prefixes bad-line)
-                          (hub-airgap/verify-and-strip-chunk-prefixes bad-line))
-                       (false? (:ok? (hub-airgap/verify-and-strip-chunk-prefixes bad-line)))))))
+                      good (hub-airgap/verify-and-strip-chunk-prefixes (str "L01 [" (count payload) "c sha=" sha8 "]: " payload))
+                      bad (hub-airgap/verify-and-strip-chunk-prefixes (str "L01 [" (count payload) "c sha=" (if (= sha8 "00000000") "ffffffff" "00000000") "]: " payload))]
+                  (and (= payload (:hex good)) (false? (:ok? bad))))))
 
-(defspec ^{:doc "Generative parity: build-ack-request-map produces identical signed PoP maps across light-core and hub/airgap."}
+(defspec ^{:doc "Generative parity: build-ack-request-map is deterministic in hub/airgap."}
   prop-airgap-hub-ack-request-parity 20
   (prop/for-all [ack-seq (gen/choose 0 5000)
                  ack-bseq (gen/choose 0 5000)
@@ -1076,12 +1002,14 @@
           k-res (kernel/step k0 [{:op :hub.airgap/exec
                                   :genesis-cid test-genesis-cid
                                   :action :exec-export-poll
-                                  :privkey-bytes priv
+
                                   :cmd {"since_seq" 12 "now_ms" 42000}}])
-          reply (some #(when (and (= :fx/emit (:fx/type %))
-                                  (= :response (:op %)))
-                         (:payload %))
-                      (:effects k-res))]
+          reply (env2/fulfill-deferred-value
+                 priv
+                 (some #(when (and (= :fx/emit (:fx/type %))
+                                   (= :response (:op %)))
+                          (:payload %))
+                       (:effects k-res)))]
       (is (true? (get reply "ok")))
       (is (= 12 (get-in reply ["poll_request" "since_seq"])))
       (is (string? (get-in reply ["poll_request" "signature"])))))
@@ -1102,34 +1030,16 @@
 
 (deftest airgap-hub-ingress-guard-schema-and-secret-strip-test
   (testing "H1 template: :hub.airgap/exec is in schema/verb-registry and rejects :wire/:rpc/:mcp fail-closed"
-    (is (contains? schema/verb-registry :hub.airgap/exec))
-    (is (contains? (get-in schema/verb-registry [:hub.airgap/exec :opt]) :opts))
-    (let [k0 (kernel/init-kernel-state)]
-      (doseq [bad-ing [:wire :rpc :mcp]]
-        (let [ev (cond-> {:op :hub.airgap/exec
-                          :ingress bad-ing
-                          :genesis-cid test-genesis-cid
-                          :action :exec-export-poll
-                          :cmd {"since_seq" 1}}
-                   (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
-              d (get-in r [:state :diagnostics])]
-          (is (nil? (get-in (:state r) [:durable :hub/airgap])))
-          (is (= 1 (get-in d [:causes :hub-airgap-untrusted-ingress])))
-          (is (diag-conserved? d))))
-      (let [r-unk (kernel/step k0 [{:op :hub.airgap/exec
-                                    :genesis-cid test-genesis-cid
-                                    :action :nonexistent-airgap-action}])
-            d (get-in r-unk [:state :diagnostics])]
-        (is (= 1 (get-in d [:causes :unknown-airgap-hub-op])))
-        (is (diag-conserved? d)))))
+    (assert-hub-ingress-guard!
+     {:op :hub.airgap/exec :hub-key :hub/airgap :action :exec-export-poll :cmd {"since_seq" 1}
+      :opt-key :opts :untrusted-cause :hub-airgap-untrusted-ingress :unknown-cause :unknown-airgap-hub-op}))
 
   (testing "Widened secret scrubbing removes all secret keys from responses, effects, and diagnostics"
-    (let [{st0 :state priv :privkey-bytes} (make-airgap-light-state)
+    (let [{st0 :state _priv :privkey-bytes} (make-airgap-light-state)
           [_ fx] (hub-airgap/step-airgap-hub
                   st0
                   {:action :exec-export-offer
-                   :privkey-bytes priv
+
                    :cmd {"to" "alice"}
                    :opts {:exec-offer (fn [s _ _]
                                         [s [{:fx/type :fx/emit :channel :reply :op :response
@@ -1163,10 +1073,7 @@
                        :stdout-events []})
           [routed-st _] (hub-fed/route-multiplexed-envelope mux {:subnet-id "sub-a"} nil
                                                             {:handle-wire-payload fake-wire})]
-      (is (= 3 (get-in routed-st [:diagnostics :subnet-mismatch-dropped])))
-      (is (identical? hub-fed/init-multi-subnet-multiplexer hub-fed/init-multi-subnet-multiplexer))
-      (is (identical? hub-fed/parse-bootstrap-descriptor-pure hub-fed/parse-bootstrap-descriptor-pure))
-      (is (identical? hub-fed/anchor-dashboard-view hub-fed/anchor-dashboard-view)))))
+      (is (= 3 (get-in routed-st [:diagnostics :subnet-mismatch-dropped]))))))
 
 (deftest ^:fast hub-airgap-exec-export-send-nil-env-guard-test
   (testing "Prism 160 L2: exec-export-send tolerates empty :net-envelopes without throwing"
@@ -1183,16 +1090,12 @@
 ;; Graduated Hub S6 Suites (Storage, Messaging, Economy, Session)
 ;; =============================================================================
 
-(defn- make-storage-light-state
-  [{:keys [pubkey-hex]}]
-  (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {})
-      (assoc :subnet-id "bitecho.org/dev"
-             :epoch 100
-             :account {:balance 10000 :spendable 10000 :seq 0})))
+(defn- make-storage-light-state [{:keys [pubkey-hex]}]
+  (assoc (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {}) :subnet-id "bitecho.org/dev" :epoch 100 :account {:balance 10000 :spendable 10000 :seq 0}))
 
 (defspec ^{:doc "Generative parity between legacy light-core, hub.storage, and mounted kernel/step."}
   prop-storage-hub-artifact-put-get-parity 25
-  (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 12)))
+  (prop/for-all [slug (gen/not-empty gen/string-alphanumeric)
                  payload (gen/not-empty gen/string-ascii)
                  ts (gen/choose 1700000000000 1800000000000)]
                 (let [ident (env2-h/make-spki-identity (str "s6-1-prop-" slug))
@@ -1205,15 +1108,16 @@
                            "local_only" true
                            "now_ms" ts}
                       legacy-res (hub-dispatch/handle-command st0 cmd (:privkey ident))
-                      hub-direct (hub-storage/exec-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev")
+                      hub-direct (env2/fulfill-deferred-value (:privkey ident) (hub-storage/exec-artifact-put st0 cmd :defer-crypto "bitecho.org/dev"))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
-                      k-put (kernel/step k0 [{:op :hub.storage/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :exec-artifact-put
-                                              :cmd cmd
-                                              :privkey-bytes (:privkey ident)
-                                              :subnet-uri "bitecho.org/dev"
-                                              :now-ms ts}])
+                      k-put (env2/fulfill-deferred-value
+                             (:privkey ident)
+                             (kernel/step k0 [{:op :hub.storage/exec
+                                               :genesis-cid test-genesis-cid
+                                               :action :exec-artifact-put
+                                               :cmd cmd
+                                               :subnet-uri "bitecho.org/dev"
+                                               :now-ms ts}]))
                       k-get (kernel/step (:state k-put) [{:op :hub.storage/exec
                                                           :genesis-cid test-genesis-cid
                                                           :action :exec-artifact-get
@@ -1339,7 +1243,7 @@
           r (kernel/step k0 [{:op :hub.storage/exec
                               :genesis-cid test-genesis-cid
                               :action :prepare-storage-put
-                              :privkey-bytes (:privkey ident)
+
                               :cmd {"cmd" "storage-put" "slot_id" "s1" "now_ms" 1797916000000}}])
           d (get-in r [:state :diagnostics])
           diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects r))]
@@ -1390,8 +1294,8 @@
 
 (defspec ^{:doc "Generative parity between legacy light-core, hub.messaging, and mounted kernel/step on broadcast prepare + receive + dedup."}
   prop-messaging-hub-broadcast-dedup-and-parity 25
-  (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 12)))
-                 text (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")) 2 24)))]
+  (prop/for-all [slug (gen/not-empty gen/string-alphanumeric)
+                 text (gen/not-empty gen/string-alphanumeric)]
                 (let [alice (env2-h/make-spki-identity (str "s6-2-alice-" slug))
                       bob (env2-h/make-spki-identity (str "s6-2-bob-" slug))
                       sub "bitecho.org/welcome-01"
@@ -1401,20 +1305,20 @@
                            "subnet_id" sub
                            "text" text
                            "burn" 0}
-                      leg-prep (hub-msg/prepare-broadcast a-st cmd (:privkey alice))
-                      hub-prep (hub-msg/prepare-broadcast a-st cmd (:privkey alice))
+                      hub-prep (env2/fulfill-deferred-value (:privkey alice) (hub-msg/prepare-broadcast a-st cmd :defer-crypto))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
-                      k-prep (kernel/step k0 [{:op :hub.msg/exec
-                                               :genesis-cid test-genesis-cid
-                                               :action :prepare-broadcast
-                                               :cmd cmd
-                                               :privkey-bytes (:privkey alice)}])
+                      k-prep (env2/fulfill-deferred-value
+                              (:privkey alice)
+                              (kernel/step k0 [{:op :hub.msg/exec
+                                                :genesis-cid test-genesis-cid
+                                                :action :prepare-broadcast
+                                                :cmd cmd}]))
                       prep-reply (first (filter #(= :response (:op %)) (:effects k-prep)))
-                      wire-msg (let [env (first (hub-common/fx-envelopes leg-prep))
+                      wire-msg (let [env (first (hub-common/fx-envelopes hub-prep))
                                      pbytes (get-in env [:event :message :payload])]
                                  (assoc (fressian/decode-wire pbytes) :sender (:pubkey-hex alice)))
-                      [leg-rx1-st leg-rx1-fx] (hub-msg/handle-wire-broadcast b-st wire-msg)
-                      [_ leg-rx2-fx] (hub-msg/handle-wire-broadcast leg-rx1-st wire-msg)
+                      [rx1-st rx1-fx] (hub-msg/handle-wire-broadcast b-st wire-msg)
+                      [_ rx2-fx] (hub-msg/handle-wire-broadcast rx1-st wire-msg)
                       kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] b-st)
                       k-rx (kernel/step kb0 [{:op :hub.msg/exec
                                               :genesis-cid test-genesis-cid
@@ -1425,12 +1329,11 @@
                                               :action :handle-wire-broadcast
                                               :msg wire-msg}])
                       k-diag (get-in k-rx [:state :diagnostics])]
-                  (and (= "prepared" (hub-common/fx-reply leg-prep "status"))
-                       (true? (hub-common/fx-reply leg-prep "pending"))
-                       (= (hub-common/fx-reply leg-prep) (hub-common/fx-reply hub-prep))
-                       (= (hub-common/fx-reply leg-prep) (:payload prep-reply))
-                       (= 1 (count (hub-common/fx-stdout-events leg-rx1-fx)))
-                       (empty? (hub-common/fx-stdout-events leg-rx2-fx))
+                  (and (= "prepared" (hub-common/fx-reply hub-prep "status"))
+                       (true? (hub-common/fx-reply hub-prep "pending"))
+                       (= (hub-common/fx-reply hub-prep) (:payload prep-reply))
+                       (= 1 (count (hub-common/fx-stdout-events rx1-fx)))
+                       (empty? (hub-common/fx-stdout-events rx2-fx))
                        (= 1 (count (get-in (:state k-rx) [:durable :hub/messaging :broadcast-inbox])))
                        (= 1 (get-in k-diag [:causes :broadcast-duplicates-dropped]))
                        (= 1 (get-in k-diag [:causes :received-but-not-emitted]))
@@ -1438,44 +1341,27 @@
 
 (defspec ^{:doc "Generative P2P candidate parse, session-id determinism, failure & stale-session invalidation."}
   prop-messaging-hub-p2p-signaling-and-stale-session 25
-  (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
+  (prop/for-all [slug (gen/not-empty gen/string-alphanumeric)
                  port (gen/choose 1024 65530)
                  sig-seq (gen/choose 1 50)]
                 (let [alice (env2-h/make-spki-identity (str "s6-2-p2p-a-" slug))
                       bob (env2-h/make-spki-identity (str "s6-2-p2p-b-" slug))
-                      sid-leg (hub-msg/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
                       sid-hub (hub-msg/compute-session-id (:pubkey-hex alice) (:pubkey-hex bob) sig-seq)
-                      cand-str (str "udp://198.51.100.10:" port)
-                      parsed-leg (hub-msg/parse-p2p-candidate cand-str)
-                      parsed-hub (hub-msg/parse-p2p-candidate cand-str)
-                      st0 (-> (make-msg-light-state alice)
-                              (assoc-in [:sessions sid-hub]
-                                        {:session-id sid-hub
-                                         :peer (:pubkey-hex bob)
-                                         :status :open
-                                         :p2p {:connected? true
-                                               :channel-open? true
-                                               :local-signal-seq sig-seq
-                                               :remote-offer-seq 2}
-                                         :p2p-meta {:connected? true
-                                                    :direct-route? true
-                                                    :transport :udp}}))
-                      inv-leg (hub-msg/invalidate-stale-p2p-sessions st0)
+                      parsed-hub (hub-msg/parse-p2p-candidate (str "udp://198.51.100.10:" port))
+                      st0 (assoc-in (make-msg-light-state alice) [:sessions sid-hub]
+                                    {:session-id sid-hub :peer (:pubkey-hex bob) :status :open
+                                     :p2p {:connected? true :channel-open? true :local-signal-seq sig-seq :remote-offer-seq 2}
+                                     :p2p-meta {:connected? true :direct-route? true :transport :udp}})
                       inv-hub (hub-msg/invalidate-stale-p2p-sessions st0)
-                      fail-leg (hub-msg/handle-p2p-connection-failure st0 sid-hub "ice-failed")
+                      fail-st (hub-msg/handle-p2p-connection-failure st0 sid-hub "ice-failed")
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] st0)
-                      k-inv (kernel/step k0 [{:op :hub.msg/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :invalidate-stale-p2p-sessions}])]
-                  (and (= sid-leg sid-hub)
-                       (= parsed-leg parsed-hub)
-                       (= "udp" (:scheme parsed-hub))
+                      k-inv (kernel/step k0 [{:op :hub.msg/exec :genesis-cid test-genesis-cid :action :invalidate-stale-p2p-sessions}])]
+                  (and (= "udp" (:scheme parsed-hub))
                        (= port (:port parsed-hub))
-                       (= inv-leg inv-hub)
                        (= inv-hub (get-in (:state k-inv) [:durable :hub/messaging]))
                        (nil? (get-in inv-hub [:sessions sid-hub :p2p :connected?]))
                        (= sig-seq (get-in inv-hub [:sessions sid-hub :p2p :local-signal-seq]))
-                       (false? (boolean (get-in fail-leg [:sessions sid-hub :p2p :connected?])))))))
+                       (false? (boolean (get-in fail-st [:sessions sid-hub :p2p :connected?])))))))
 
 (deftest messaging-hub-e2ee-keybox-rotation-and-cleartext-reject-test
   (testing "key-epoch 1 -> 2 outbound E2EE broadcast, encrypted receive, and cleartext rejection with 0 double-counting"
@@ -1506,16 +1392,14 @@
           k-rej (kernel/step k0 [{:op :hub.msg/exec
                                   :genesis-cid test-genesis-cid
                                   :action :prepare-broadcast
-                                  :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" 0}
-                                  :privkey-bytes (:privkey alice)}])
+                                  :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" 0}}])
           diag-rej (get-in k-rej [:state :diagnostics])
           ;; Now verify invalid-burn exact 1:1 count (no double-count)
           k-bad-burn (kernel/step (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
                                   [{:op :hub.msg/exec
                                     :genesis-cid test-genesis-cid
                                     :action :prepare-broadcast
-                                    :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" -5}
-                                    :privkey-bytes (:privkey alice)}])
+                                    :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" -5}}])
           diag-burn (get-in k-bad-burn [:state :diagnostics])]
       (is (= 1 (get-in diag-rej [:causes :encrypted-broadcast-missing-key])))
       (is (diag-conserved? diag-rej))
@@ -1548,39 +1432,29 @@
       (is (diag-conserved? d)))))
 
 (defn- make-econ-light-state
-  [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
-                            :or {balance 100000 epoch 50 network-uri "devnet.bitecho.org"}}]]
-  (-> (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id network-uri})
-      (assoc :epoch epoch
-             :network-uri network-uri
-             :account {:balance balance
-                       :spendable balance
-                       :seq 0
-                       :finalized-epoch epoch})))
+  [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri] :or {balance 100000 epoch 50 network-uri "devnet.bitecho.org"}}]]
+  (assoc (hub-pers/init-light-state {:pubkey-hex pubkey-hex} {:subnet-id network-uri})
+         :epoch epoch :network-uri network-uri :account {:balance balance :spendable balance :seq 0 :finalized-epoch epoch}))
 
 (defspec ^{:doc "Generative parity: gross-up-vault-dac-draw settlement-take exactness & DAC create/verify/attach/revoke across legacy, hub, and kernel."}
   prop-economy-hub-gross-up-and-dac-parity 25
   (prop/for-all [net-needed (gen/choose 0 500000)
-                 slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
+                 slug (gen/not-empty gen/string-alphanumeric)
                  max-spend (gen/choose 100 50000)]
-                (let [g-leg (hub-econ/gross-up-vault-dac-draw net-needed)
-                      g-hub (hub-econ/gross-up-vault-dac-draw net-needed)
+                (let [g-hub (hub-econ/gross-up-vault-dac-draw net-needed)
                       take-g (if (pos? g-hub) (escrow/calculate-escrow-settlement-take g-hub) 0)
                       prev-g (dec g-hub)
                       prev-net (if (pos? prev-g) (- prev-g (escrow/calculate-escrow-settlement-take prev-g)) 0)
                       anchor (env2-h/make-spki-identity (str "s6-5b-anc-" slug))
                       agent (env2-h/make-spki-identity (str "s6-5b-agt-" slug))
-                      dac-opts {:anchor-pubkey (:pubkey-hex anchor)
+                      dac-hub (hub-econ/create-dac
+                               (:privkey anchor)
+                               {:anchor-pubkey (:pubkey-hex anchor)
                                 :agent-pubkey (:pubkey-hex agent)
                                 :issued-epoch 10
                                 :expires-epoch 200
                                 :max-spend-per-epoch max-spend
-                                :scopes ["transfer" "lock-intent"]}
-                      dac-leg (hub-econ/create-dac (:privkey anchor) dac-opts)
-                      dac-hub (hub-econ/create-dac (:privkey anchor) dac-opts)
-                      v-leg (hub-econ/verify-dac dac-leg {:expected-agent-pubkey (:pubkey-hex agent)
-                                                          :current-epoch 50
-                                                          :required-scope "transfer"})
+                                :scopes ["transfer" "lock-intent"]})
                       v-hub (hub-econ/verify-dac dac-hub {:expected-agent-pubkey (:pubkey-hex agent)
                                                           :current-epoch 50
                                                           :required-scope "transfer"})
@@ -1601,12 +1475,9 @@
                                            :action :exec-dac-revoke
                                            :cmd {"cmd" "dac-revoke" "revocation" rev-hub}}])
                       d (get-in k1 [:state :diagnostics])]
-                  (and (= g-leg g-hub)
-                       (>= (- g-hub take-g) net-needed)
+                  (and (>= (- g-hub take-g) net-needed)
                        (or (zero? net-needed) (< prev-net net-needed))
-                       (= dac-leg dac-hub)
-                       (true? (:ok? v-leg))
-                       (= (:ok? v-leg) (:ok? v-hub))
+                       (true? (:ok? v-hub))
                        (true? (hub-econ/verify-dac-revocation rev-hub))
                        (nil? (get-in k1 [:state :durable :hub/economy :dac]))
                        (contains? (get-in k1 [:state :durable :hub/economy :revoked-dacs]) (:dac-id dac-hub))
@@ -1614,20 +1485,21 @@
 
 (defspec ^{:doc "Generative parity: exec-transfer + handle-wire-transfer + network replay rejection across legacy, hub, and kernel."}
   prop-economy-hub-transfer-and-wire-replay-parity 25
-  (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
+  (prop/for-all [slug (gen/not-empty gen/string-alphanumeric)
                  amount (gen/choose 10 5000)]
                 (let [alice (env2-h/make-spki-identity (str "s6-5b-tx-a-" slug))
                       bob (env2-h/make-spki-identity (str "s6-5b-tx-b-" slug))
                       a-st (make-econ-light-state alice {:balance 50000 :epoch 60})
                       b-st (make-econ-light-state bob {:balance 1000 :epoch 60})
                       cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" amount}
-                      hub-tx (hub-econ/exec-transfer a-st cmd (:privkey alice))
+                      hub-tx (env2/fulfill-deferred-value (:privkey alice) (hub-econ/exec-transfer a-st cmd :defer-crypto))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] a-st)
-                      k-tx (kernel/step k0 [{:op :hub.economy/exec
-                                             :genesis-cid test-genesis-cid
-                                             :action :exec-transfer
-                                             :cmd cmd
-                                             :privkey-bytes (:privkey alice)}])
+                      k-tx (env2/fulfill-deferred-value
+                            (:privkey alice)
+                            (kernel/step k0 [{:op :hub.economy/exec
+                                              :genesis-cid test-genesis-cid
+                                              :action :exec-transfer
+                                              :cmd cmd}]))
                       tx-reply (first (filter #(= :response (:op %)) (:effects k-tx)))
                       env (first (hub-common/fx-envelopes hub-tx))
                       wire-msg (fressian/decode-wire (get-in env [:event :message :payload]))
@@ -1680,32 +1552,10 @@
 
 (deftest economy-hub-ingress-guard-privkey-scrub-and-schema-test
   (testing "H1 & L1: :hub.economy/exec in schema/verb-registry, rejects :wire/:rpc/:mcp fail-closed, never leaks :privkey-bytes"
-    (is (contains? schema/verb-registry :hub.economy/exec))
-    (is (true? (get-in schema/verb-registry [:hub.economy/exec :strict-cli?])))
-    (let [k0 (kernel/init-kernel-state)
-          secret-bytes (fressian/utf8->bytes "secret-privkey-sentinel")]
-      (doseq [bad-ing [:wire :rpc :mcp]]
-        (let [ev (cond-> {:op :hub.economy/exec
-                          :ingress bad-ing
-                          :genesis-cid test-genesis-cid
-                          :action :exec-transfer
-                          :cmd {"cmd" "transfer" "amount" 100}
-                          :privkey-bytes secret-bytes}
-                   (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
-              d (get-in r [:state :diagnostics])]
-          (is (nil? (get-in (:state r) [:durable :hub/economy])))
-          (is (= 1 (get-in d [:causes :hub-economy-untrusted-ingress])))
-          (is (diag-conserved? d))
-          (is (not (some #(contains? % :privkey-bytes) (:effects r))))))
-      (let [r-unk (kernel/step k0 [{:op :hub.economy/exec
-                                    :genesis-cid test-genesis-cid
-                                    :action :nonexistent-economy-action
-                                    :privkey-bytes secret-bytes}])
-            d (get-in r-unk [:state :diagnostics])]
-        (is (= 1 (get-in d [:causes :unknown-economy-hub-op])))
-        (is (diag-conserved? d))
-        (is (not (some #(contains? % :privkey-bytes) (:effects r-unk))))))))
+    (assert-hub-ingress-guard!
+     {:op :hub.economy/exec :hub-key :hub/economy :action :exec-transfer :cmd {"cmd" "transfer" "amount" 100}
+      :strict-cli? true :check-no-secrets? true
+      :untrusted-cause :hub-economy-untrusted-ingress :unknown-cause :unknown-economy-hub-op})))
 
 (defn- make-sess-light-state
   [{:keys [pubkey-hex]} & [{:keys [balance epoch network-uri]
@@ -1721,7 +1571,7 @@
 
 (defspec ^{:doc "Generative parity: offer-hash, matching-offer-hash?, and canonical rendezvous strings agree between light-core and hub/session."}
   prop-session-hub-offer-hash-and-rendezvous-parity 25
-  (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))
+  (prop/for-all [slug (gen/not-empty gen/string-alphanumeric)
                  epoch (gen/choose 1 500000)
                  burn (gen/choose 0 5000)]
                 (let [alice (env2-h/make-spki-identity (str "s6-5e-oh-a-" slug))
@@ -1732,22 +1582,16 @@
                              :epoch epoch
                              :burn burn
                              :network-uri "devnet.bitecho.org"}
-                      h-leg (hub-sess/compute-offer-hash offer)
                       h-hub (hub-sess/compute-offer-hash offer)
                       st-sub {:subnet-id "devnet.bitecho.org"}
                       sid (str "sid-" slug)
                       xpub "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                       ack-sig "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
-                  (and (= h-leg h-hub)
+                  (and (string? h-hub)
                        (true? (hub-sess/matching-offer-hash? offer st-sub h-hub))
-                       (= (hub-sess/matching-offer-hash? offer st-sub h-hub)
-                          (hub-sess/matching-offer-hash? offer st-sub h-hub))
-                       (= (hub-sess/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1")
-                          (hub-sess/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1"))
-                       (= (hub-sess/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig)
-                          (hub-sess/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig))
-                       (= (hub-sess/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch)
-                          (hub-sess/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch))))))
+                       (string? (hub-sess/canonical-rendezvous-header-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub epoch burn "topic" "node1" "dac1"))
+                       (string? (hub-sess/canonical-rendezvous-ack-str (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch ack-sig))
+                       (string? (hub-sess/canonical-rendezvous-reveal-str sid (:pubkey-hex alice) (:pubkey-hex bob) h-hub xpub epoch))))))
 
 (defn- extract-gossip-msg
   [envelopes]
@@ -1756,20 +1600,20 @@
 
 (defspec ^{:doc "Generative parity: full sealed session offer -> wire-offer -> accept -> wire-accept -> close lifecycle across hub/session and mounted kernel."}
   prop-session-hub-offer-accept-close-lifecycle 20
-  (prop/for-all [slug (gen/not-empty (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "abcdefghijklmnopqrstuvwxyz0123456789")) 3 10)))]
+  (prop/for-all [slug (gen/not-empty gen/string-alphanumeric)]
                 (let [alice (env2-h/make-spki-identity (str "s6-5e-lc-a-" slug))
                       bob (env2-h/make-spki-identity (str "s6-5e-lc-b-" slug))
                       a0 (make-sess-light-state alice {:epoch 100})
                       b0 (make-sess-light-state bob {:epoch 100})
                       off-cmd {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500}
-                      [off-st off-fx] (hub-sess/exec-offer a0 off-cmd (:privkey alice))
+                      [off-st off-fx] (env2/fulfill-deferred-value (:privkey alice) (hub-sess/exec-offer a0 off-cmd :defer-crypto))
                       sid (hub-common/fx-reply off-fx "session_id")
                       off-msg (extract-gossip-msg (hub-common/fx-envelopes off-fx))
                       [b1-st _] (hub-sess/handle-wire-offer b0 off-msg)
-                      [acc-st acc-fx] (hub-sess/exec-accept b1-st {"cmd" "accept" "session_id" sid} (:privkey bob))
+                      [acc-st acc-fx] (env2/fulfill-deferred-value (:privkey bob) (hub-sess/exec-accept b1-st {"cmd" "accept" "session_id" sid} :defer-crypto))
                       acc-msg (extract-gossip-msg (hub-common/fx-envelopes acc-fx))
                       [a2-st _] (hub-sess/handle-wire-accept off-st acc-msg)
-                      [send-st send-fx] (hub-sess/exec-send a2-st {"cmd" "send" "session_id" sid "text" (str "hi-" slug) "now_ms" 1700000000000} (:privkey alice))
+                      [send-st send-fx] (env2/fulfill-deferred-value (:privkey alice) (hub-sess/exec-send a2-st {"cmd" "send" "session_id" sid "text" (str "hi-" slug) "now_ms" 1700000000000} :defer-crypto))
                       send-msg (extract-gossip-msg (hub-common/fx-envelopes send-fx))
                       [b2-st _] (hub-sess/handle-wire-sealed-msg acc-st send-msg (:privkey bob))
                       ib-res (hub-sess/exec-inbox b2-st {"cmd" "inbox" "session_id" sid})
@@ -1777,7 +1621,7 @@
                       ka-close (kernel/step ka0 [{:op :hub.session/exec
                                                   :genesis-cid test-genesis-cid
                                                   :action :exec-close
-                                                  :privkey-bytes (:privkey alice)
+
                                                   :cmd {"cmd" "close" "session_id" sid}}])
                       d (get-in ka-close [:state :diagnostics])]
                   (and (true? (hub-common/fx-reply off-fx "ok"))
@@ -1819,33 +1663,10 @@
 
 (deftest session-hub-ingress-guard-schema-and-secret-strip-test
   (testing "H1 & L1: :hub.session/exec is in schema/verb-registry with :opts, rejects :wire/:rpc/:mcp fail-closed, never leaks secrets"
-    (is (contains? schema/verb-registry :hub.session/exec))
-    (is (true? (get-in schema/verb-registry [:hub.session/exec :strict-cli?])))
-    (is (contains? (get-in schema/verb-registry [:hub.session/exec :opt]) :opts))
-    (let [k0 (kernel/init-kernel-state)
-          secret-bytes (fressian/utf8->bytes "s6-5e-privkey-sentinel")]
-      (doseq [bad-ing [:wire :rpc :mcp]]
-        (let [ev (cond-> {:op :hub.session/exec
-                          :ingress bad-ing
-                          :genesis-cid test-genesis-cid
-                          :action :exec-offer
-                          :cmd {"cmd" "offer"}
-                          :privkey-bytes secret-bytes}
-                   (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
-              d (get-in r [:state :diagnostics])]
-          (is (nil? (get-in (:state r) [:durable :hub/session])))
-          (is (= 1 (get-in d [:causes :hub-session-untrusted-ingress])))
-          (is (diag-conserved? d))
-          (is (false? (contains-secret-key? (:effects r))))))
-      (let [r-unk (kernel/step k0 [{:op :hub.session/exec
-                                    :genesis-cid test-genesis-cid
-                                    :action :nonexistent-session-action
-                                    :privkey-bytes secret-bytes}])
-            d (get-in r-unk [:state :diagnostics])]
-        (is (= 1 (get-in d [:causes :unknown-session-hub-op])))
-        (is (diag-conserved? d))
-        (is (false? (contains-secret-key? (:effects r-unk))))))))
+    (assert-hub-ingress-guard!
+     {:op :hub.session/exec :hub-key :hub/session :action :exec-offer :cmd {"cmd" "offer"}
+      :strict-cli? true :opt-key :opts :check-no-secrets? true
+      :untrusted-cause :hub-session-untrusted-ingress :unknown-cause :unknown-session-hub-op})))
 
 (defn- make-pqc-test-fixture
   []
@@ -1855,7 +1676,7 @@
         dsa-kp (pqc/mldsa65-keygen (pqc/default-mldsa65-provider))
         pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))
         ident {:pubkey-hex pk-hex
-               :privkey-bytes sk
+
                :principal-id pid
                :mldsa65-pk-hex (basalt/bytes->hex (:public-key dsa-kp))
                :mldsa65-privkey-bytes (:private-key dsa-kp)}
@@ -2172,43 +1993,10 @@
              :min-snapshot-schema-version 3}
             overrides))))
 
-(defn- p1a-fresh-light-state
-  []
-  (let [kp (crypto/generate-keypair)
-        pub-hex (basalt/bytes->hex (:public kp))
-        st (-> (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "devnet.bitecho.org"})
-               (assoc :epoch 500 :finalized-epoch 500)
-               (assoc-in [:account :balance] 100000)
-               (assoc-in [:account :spendable] 100000))]
-    {:state st
-     :pubkey pub-hex
-     :privkey (:private kp)}))
+(defn- p1a-fresh-light-state [] (fresh-light-state))
 
-(defn- p1a-tree-contains-sentinel?
-  [x sentinel]
-  (cond
-    (and (some? sentinel) (identical? x sentinel)) true
-    (map? x) (boolean (some (fn [[k v]]
-                              (or (p1a-tree-contains-sentinel? k sentinel)
-                                  (p1a-tree-contains-sentinel? v sentinel)))
-                            x))
-    (coll? x) (boolean (some #(p1a-tree-contains-sentinel? % sentinel) x))
-    :else false))
-
-(defn- p1a-tree-contains-any-key?
-  [x key-set]
-  (cond
-    (map? x)
-    (boolean
-     (some (fn [[k v]]
-             (or (contains? key-set k)
-                 (p1a-tree-contains-any-key? v key-set)))
-           x))
-
-    (coll? x)
-    (boolean (some #(p1a-tree-contains-any-key? % key-set) x))
-
-    :else false))
+(defn- p1a-tree-contains-sentinel? [x sentinel] (tree-contains-sentinel? x sentinel))
+(defn- p1a-tree-contains-any-key? [x key-set] (tree-contains-any-key? x key-set))
 
 (def ^:private gen-sm-event
   (gen/one-of
@@ -2397,7 +2185,7 @@
                                  :genesis-cid p1a-genesis-cid
                                  :light-state state
                                  :cmd-map cmd
-                                 :privkey-bytes privkey
+
                                  :subnet-id "devnet.bitecho.org"
                                  :now-ms 1700000000000})
                       reply (first (filter #(and (= :fx/emit (:fx/type %))
@@ -9597,29 +9385,35 @@
                       storage-path (str "storage/" pubkey "/" slot)
                       art-path (str "notes/doc-" (if (str/blank? art-suffix) "x" art-suffix) ".txt")
                       ;; 1. hub/storage: local-only storage-put -> storage-get -> storage-list
-                      [st1 fx1] (hub-storage/exec-storage-put
-                                 state
-                                 {"subnet_id" sub "slot_id" slot "data" {:v v1} "local_only" true "burn" 0}
-                                 privkey sub)
+                      [st1 fx1] (env2/fulfill-deferred-value
+                                 privkey
+                                 (hub-storage/exec-storage-put
+                                  state
+                                  {"subnet_id" sub "slot_id" slot "data" {:v v1} "local_only" true "burn" 0}
+                                  :defer-crypto sub))
                       rep1 (hub-common/fx-reply fx1)
                       rec-s1 (record/resolve-record (:record-table st1) sub storage-path)
-                      [_ fx-get1] (hub-storage/exec-storage-get st1 {"subnet_id" sub "slot_id" slot} privkey sub)
+                      [_ fx-get1] (hub-storage/exec-storage-get st1 {"subnet_id" sub "slot_id" slot} :defer-crypto sub)
                       rep-get1 (hub-common/fx-reply fx-get1)
                       [_ fx-list1] (hub-storage/exec-storage-list st1 {"subnet_id" sub})
                       rep-list1 (hub-common/fx-reply fx-list1)
                       ;; 2. hub/storage: artifact-put -> artifact-get -> artifact-revoke
-                      [st2 fx2] (hub-storage/exec-artifact-put
-                                 st1
-                                 {"subnet_id" sub "path" art-path "text" (str "v1:" v1) "burn" 0}
-                                 privkey sub)
+                      [st2 fx2] (env2/fulfill-deferred-value
+                                 privkey
+                                 (hub-storage/exec-artifact-put
+                                  st1
+                                  {"subnet_id" sub "path" art-path "text" (str "v1:" v1) "burn" 0}
+                                  :defer-crypto sub))
                       rep2 (hub-common/fx-reply fx2)
                       rec-a1 (record/resolve-record (:record-table st2) sub art-path)
                       [_ fx-aget] (hub-storage/exec-artifact-get st2 {"subnet_id" sub "path" art-path} sub)
                       rep-aget (hub-common/fx-reply fx-aget)
-                      [st3 _] (hub-storage/exec-artifact-revoke
-                               st2
-                               {"subnet_id" sub "path" art-path "burn" 0}
-                               privkey sub)
+                      [st3 _] (env2/fulfill-deferred-value
+                               privkey
+                               (hub-storage/exec-artifact-revoke
+                                st2
+                                {"subnet_id" sub "path" art-path "burn" 0}
+                                :defer-crypto sub))
                       rec-a1-after-rev (record/resolve-record (:record-table st3) sub art-path)
                       ;; 3. hub/wire_ingress: storage-replicate & artifact-replicate into fresh peer
                       {peer0 :state} (fresh-light-state)
@@ -9629,10 +9423,12 @@
                                   :blob (get rep1 "blob") :pointer (get rep1 "pointer")})
                       peer-rec-s1 (record/resolve-record (:record-table peer1) sub storage-path)
                       ;; Replay / downgrade on wire_ingress MUST fail closed & keep record-table unchanged
-                      [st-s2 fx-s2] (hub-storage/exec-storage-put
-                                     st1
-                                     {"subnet_id" sub "slot_id" slot "data" {:v v2} "local_only" true "burn" 0}
-                                     privkey sub)
+                      [st-s2 fx-s2] (env2/fulfill-deferred-value
+                                     privkey
+                                     (hub-storage/exec-storage-put
+                                      st1
+                                      {"subnet_id" sub "slot_id" slot "data" {:v v2} "local_only" true "burn" 0}
+                                      :defer-crypto sub))
                       rep-s2 (hub-common/fx-reply fx-s2)
                       [peer2 _] (hub-wire/handle-wire-storage-replicate
                                  peer1
@@ -10237,6 +10033,70 @@
                          [(mapv :bseq rel)
                           (get-in s [:ephemeral :persist :last-fsync-seq])
                           (get-in s [:ephemeral :persist :committed])]))))))
+
+;; =============================================================================
+;; BIP-081 W3 (CC-7): Strict TDD RED-first defspecs
+;; =============================================================================
+
+(defspec ^{:fast true :doc "BIP-081 W3 (CC-7.1): kernel/step-one unconditionally rejects any secret-bearing event."}
+  prop-bip081-w3-kernel-rejects-any-event-carrying-key-material 50
+  (prop/for-all [op (gen/elements [:light/command :hub.storage/exec :hub.economy/exec :hub.msg/exec :hub.sync/exec
+                                   :hub.identity/exec :hub.ops/exec :hub.airgap/exec :hub.session/exec :crypto/sign :chain/event])
+                 sec-k (gen/elements [:privkey-bytes :seed-bytes :private-key :mldsa-privkey :mldsa65-privkey
+                                      :signer-sk :cold-privkey "privkey_bytes" "private_key" "mldsa_privkey"])
+                 nested? gen/boolean]
+                (let [k0 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid})
+                      sv #?(:clj (byte-array [9 9 9 9]) :cljs (js/Uint8Array. #js [9 9 9 9]))
+                      ev (assoc {:op op :ingress :cli :genesis-cid p1a-genesis-cid :scope :light/command :generation 1 :cmd-map {"cmd" "identity"}}
+                                (if nested? :opts sec-k) (if nested? {:nested [1 {sec-k sv}]} sv))
+                      [k1 fx] (kernel/step-one k0 ev)
+                      d (first fx)]
+                  (and #?(:clj (nil? (ns-resolve 'bitecho.kernel 'legacy-sync-privkey-ops)) :cljs true)
+                       (= (:durable k0) (:durable k1))
+                       (= 1 (count fx))
+                       (= :secret-event-rejected (:code d))
+                       (= op (:op d))
+                       (= 1 (long (get-in k1 [:diagnostics :causes :secret-event-rejected] 0)))
+                       (= 1 (long (get-in k1 [:diagnostics :dropped] 0)))
+                       (diag-conserved? (:diagnostics k1))))))
+
+(defn- verify-ishell-deferred-crypto-ops
+  [make-shell payload-str domain-str]
+  (let [kp1 (mem-kp)
+        bs (fressian/utf8->bytes payload-str)
+        sh-ok (make-shell {:allow-memory-only? true :key-provider kp1})
+        sh-lk (make-shell {:allow-memory-only? true :key-provider nil})
+        run (fn [sh fx] (let [o (atom [])] (fx/exec-effects! sh [fx] #(swap! o into %)) (first @o)))
+        b {:fx/type :fx/crypto :genesis-cid p1a-genesis-cid :scope :crypto :generation 1}
+        rs (run sh-ok (assoc b :op :sign :req-id "s" :payload bs))
+        ra (run sh-ok (assoc b :op :agree :req-id "a" :peer-pubkey-bytes (kp/public-key-bytes (mem-kp))))
+        rp (run sh-ok (assoc b :op :prf :req-id "p" :domain domain-str))
+        re (run sh-ok (assoc b :op :sign-and-emit :req-id "e" :envelope {:type :test-env :payload payload-str} :signature-field :signature :signing-payload bs))
+        rl (run sh-lk (assoc b :op :sign :req-id "l" :payload bs))]
+    (and (= :crypto/done (:op rs) (:op ra) (:op rp) (:op re))
+         (fressian/bytes? (:signature rs))
+         (fressian/bytes? (get-in ra [:result :shared-secret]))
+         (fressian/bytes? (get-in rp [:result :derived-key]))
+         (string? (get-in re [:signed-envelope :signature]))
+         (= [:crypto/failed :keystore-locked] [(:op rl) (:reason rl)]))))
+
+(defspec ^{:fast true :doc "BIP-081 W3 (CC-7.1): All 4 IShell KeyProviders execute deferred :fx/crypto and fail closed when locked."}
+  prop-bip081-w3-ishell-key-providers-execute-deferred-crypto 20
+  (prop/for-all [p (gen/not-empty gen/string-alphanumeric) d (gen/not-empty gen/string-alphanumeric)]
+                (and (verify-ishell-deferred-crypto-ops sim/create-sim-shell p d)
+                     #?(:clj (verify-ishell-deferred-crypto-ops jvm-shell/create-jvm-shell p d)
+                        :cljs (and (verify-ishell-deferred-crypto-ops node-shell/create-node-shell p d)
+                                   (verify-ishell-deferred-crypto-ops browser-shell/create-browser-shell p d))))))
+
+(defspec ^{:fast true :doc "BIP-081 W3 (CC-7.2): hub/dispatch/handle-command never reads or writes :kernel in light state."}
+  prop-bip081-w3-hub-dispatch-never-reads-or-writes-kernel-root 25
+  (prop/for-all [cmd (gen/elements [{"cmd" "identity"} {"cmd" "vault-status"} {"cmd" "discover"} {"cmd" "storage-list"}])]
+                (let [st (assoc (:state (fresh-light-state)) :kernel {:ephemeral {:kernel/generations {[p1a-genesis-cid :light/command] 999999}}})
+                      res (hub-dispatch/handle-command st cmd :defer-crypto)]
+                  (and (true? (hub-common/fx-reply res "ok"))
+                       (not (contains? (:state res) :kernel))
+                       (not= 999999 (get-in (:kernel res) [:ephemeral :kernel/generations [p1a-genesis-cid :light/command]]))))))
+
 
 
 

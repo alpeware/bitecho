@@ -71,8 +71,7 @@
     {:state s :effects fx}))
 
 (defn- wire-accept [st msg priv]
-  (let [[s fx] (hub-session/handle-wire-accept st msg priv)]
-    {:state s :effects fx}))
+  (hub-dispatch/handle-wire-payload st msg priv))
 
 (defn- make-test-node [opts]
   (let [kp-ed (crypto/generate-keypair)

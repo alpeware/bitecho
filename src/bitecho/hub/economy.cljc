@@ -10,7 +10,6 @@
             [bitecho.core.executor :as executor]
             [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.bundle :as bundle]
@@ -90,18 +89,20 @@
    (let [signed (if (and (map? pqc-opts) (:principal-id pqc-opts))
                   (if-let [dsa (:dsa-provider pqc-opts)]
                     (account/create-pqc-transfer (:principal-id pqc-opts) (:mldsa65-pk-hex pqc-opts)
-                                                 (:mldsa65-privkey-bytes pqc-opts) transfer-opts dsa)
+                                                 (:mldsa65-crypto-mode pqc-opts) transfer-opts dsa)
                     (account/create-pqc-transfer (:principal-id pqc-opts) (:mldsa65-pk-hex pqc-opts)
-                                                 (:mldsa65-privkey-bytes pqc-opts) transfer-opts))
+                                                 (:mldsa65-crypto-mode pqc-opts) transfer-opts))
                   (account/create-transfer sender-priv-bytes (assoc transfer-opts :sender sender-pub-hex)))
-         payload-bytes (fressian/encode-canonical {:transfer (reduce-kv assoc {} signed)})]
-     {:envelope (common/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
+         payload-or-map (if (:crypto-effect signed)
+                          {:transfer signed}
+                          (fressian/encode-canonical {:transfer (reduce-kv assoc {} signed)}))]
+     {:envelope (common/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-or-map burn-amount)
       :transfer signed
       :transfer-hash (account/transfer-hash signed)})))
 
 (defn create-dac
   "Creates a Delegated Agent Certificate (DAC) signed by an anchor cold key."
-  [anchor-privkey-bytes {:keys [anchor-pubkey agent-pubkey issued-epoch expires-epoch max-spend-per-epoch scopes]}]
+  [anchor-crypto-mode {:keys [anchor-pubkey agent-pubkey issued-epoch expires-epoch max-spend-per-epoch scopes]}]
   (when (and (string? anchor-pubkey)
              (common/valid-pubkey-hex? anchor-pubkey)
              (string? agent-pubkey)
@@ -128,19 +129,20 @@
                                                   (or scopes ["broadcast" "gossip" "offer" "settle-intent" "transfer"])))))
           canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
           dac-id (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
-          sig-hex (:sig (principal/prove-wire anchor-privkey-bytes "bitecho-dac-v1"
-                                              {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
-                                               :issued-epoch iss-ep :expires-epoch exp-ep
-                                               :max-spend-per-epoch max-spend :scopes sorted-scopes}))]
-      {:bitecho/type :dac
-       :dac-id dac-id
-       :anchor-pubkey norm-anchor
-       :agent-pubkey norm-agent
-       :issued-epoch iss-ep
-       :expires-epoch exp-ep
-       :max-spend-per-epoch max-spend
-       :scopes sorted-scopes
-       :signature sig-hex})))
+          base {:bitecho/type :dac
+                :dac-id dac-id
+                :anchor-pubkey norm-anchor
+                :agent-pubkey norm-agent
+                :issued-epoch iss-ep
+                :expires-epoch exp-ep
+                :max-spend-per-epoch max-spend
+                :scopes sorted-scopes}]
+      (common/sign-or-defer-envelope
+       base anchor-crypto-mode norm-anchor
+       {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
+        :issued-epoch iss-ep :expires-epoch exp-ep
+        :max-spend-per-epoch max-spend :scopes sorted-scopes}
+       :signature "bitecho-dac-v1"))))
 
 (defn issue-hub-grant
   "Pure BIP-070 Wave 1 root `:grant-v1` issuer delegating directly to `bitecho.core.grant/issue-grant`."
@@ -165,19 +167,21 @@
   {:anchor-pubkey anchor :agent-pubkey agent :dac-id dac-id :revoked-epoch ep})
 
 (defn create-dac-revocation
-  "Creates a DAC revocation map signed by an anchor cold key."
-  [anchor-privkey-bytes {:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch] :as req}]
+  "BIP-081 W3 (CC-7.1): Creates a DAC revocation map with deferred `:fx/crypto` signing intent."
+  [crypto-mode {:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch] :as req}]
   (when (valid-dac-rev-inputs? req)
     (let [norm-anchor (common/normalize-pubkey-hex anchor-pubkey)
           norm-agent (common/normalize-pubkey-hex agent-pubkey)
           rev-ep (long (or revoked-epoch 0))]
-      {:bitecho/type :dac-revocation
-       :dac-id dac-id
-       :anchor-pubkey norm-anchor
-       :agent-pubkey norm-agent
-       :revoked-epoch rev-ep
-       :signature (:sig (principal/prove-wire anchor-privkey-bytes "bitecho-dac-revoke-v1"
-                                              (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)))})))
+      (common/sign-or-defer-envelope
+       {:bitecho/type :dac-revocation
+        :dac-id dac-id
+        :anchor-pubkey norm-anchor
+        :agent-pubkey norm-agent
+        :revoked-epoch rev-ep}
+       crypto-mode norm-anchor
+       (dac-revoke-payload norm-anchor norm-agent dac-id rev-ep)
+       :signature "bitecho-dac-revoke-v1"))))
 
 (defn verify-dac-revocation
   "Verifies a DAC revocation map under its anchor public key (N-1 Dual-Verify: legacy pipe + canonical Fressian).
@@ -251,7 +255,7 @@
 
 (def ^:private pqc-kw-keys #{:signer-alg :sig-alg :context})
 (def ^:private pqc-byte-keys
-  #{:signer-sk :mldsa65-sk :ed25519-sk :mldsa65-privkey-bytes :mldsa65-sig-priv :ed25519-sig-priv :signing-key})
+  #{:signer-sk :mldsa65-sk :ed25519-sk :mldsa65-crypto-mode :mldsa65-sig-priv :ed25519-sig-priv :signing-key})
 
 (defn- norm-pqc-val
   [v]
@@ -280,51 +284,28 @@
    Normalizes both keyword-keyed and JSON string-keyed (snake_case/kebab-case) maps."
   [state tuple opts]
   (let [o (if (map? opts) (norm-pqc-val opts) {})
-        pqc-signer (let [s (or (:pqc-signer o) (:principal-signer o) (:pqc-signer state))]
-                     (when (map? s) (norm-pqc-val s)))
         pre-proof (let [p (or (:principal-proof o) (:principal-proof state))]
                     (when (map? p) (norm-pqc-val p)))
-        dsa-prov (or (:dsa-provider o) (pqc/default-mldsa65-provider))
-        sign-one #(let [s (cond-> %
-                            (and (nil? (:signer-alg %)) (:sig-alg %)) (assoc :signer-alg (:sig-alg %))
-                            (and (nil? (:signer-pk %)) (:public-key %)) (assoc :signer-pk (:public-key %))
-                            (and (nil? (:signer-sk %)) (or (:signing-key %) (:mldsa65-sig-priv %)))
-                            (assoc :signer-sk (or (:signing-key %) (:mldsa65-sig-priv %))))
-                        r (principal/prove s tuple {:context :tx :dsa-provider dsa-prov})]
-                    (when (:ok? r) (:proof r)))
-        pid (or (:principal-id state) (:principal-id o))
-        mldsa-sk (or (:mldsa65-privkey-bytes o) (:mldsa65-sig-priv o) (:signing-key o))
-        pk-raw (or (:mldsa65-pk-hex o) (:public-key o) (:mldsa65-pk o))]
-    (some->
-     (cond
-       pre-proof pre-proof
+        pid (or (:principal-id state) (:principal-id o))]
+    (cond
+      pre-proof (grant/normalize-proof-hex pre-proof)
+      (and (string? pid) (str/starts-with? pid "echp1"))
+      {:fx/type :fx/crypto :op :sign-mldsa65 :context :tx
+       :principal-id pid :payload (fressian/encode-canonical tuple)}
+      :else nil)))
 
-       (and pqc-signer (= :multisig-mldsa65 (or (:signer-alg pqc-signer) (:sig-alg pqc-signer))))
-       (let [desc (:multisig-descriptor pqc-signer)
-             mpid (or (:principal-id pqc-signer) (:principal-id (principal/derive-principal-id :multisig-mldsa65 desc)))
-             mproofs (vec (keep sign-one (:member-signers pqc-signer)))]
-         (when (and mpid (seq mproofs))
-           {:principal-id mpid :signer-alg :multisig-mldsa65
-            :multisig-descriptor desc :member-proofs mproofs :context :tx}))
-
-       pqc-signer (sign-one pqc-signer)
-
-       (and (string? pid) (str/starts-with? pid "echp1") (some? mldsa-sk) (some? pk-raw))
-       (let [pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
-             alg (or (:sig-alg o) (:signer-alg o) :mldsa65)]
-         (sign-one
-          (if (= :hybrid-ed25519-mldsa65 alg)
-            {:signer-alg :hybrid-ed25519-mldsa65
-             :signer-pk {:ed25519-pk (or (:ed25519-pk o) (:pubkey state)) :mldsa65-pk pk-bytes}
-             :signer-sk {:ed25519-sk (or (:ed25519-sk o) (:ed25519-sig-priv o) (:holder-priv o)) :mldsa65-sk mldsa-sk}}
-            {:signer-alg :mldsa65 :signer-pk pk-bytes :signer-sk mldsa-sk}))))
-     grant/normalize-proof-hex)))
+(defn- attach-vault-sigs
+  [m pubkey tuple pqc-proof]
+  (let [p0 (common/sign-or-defer-envelope
+            (cond-> m (and (map? pqc-proof) (not= :fx/crypto (:fx/type pqc-proof))) (assoc :principal-proof pqc-proof))
+            :defer-crypto pubkey tuple :signature)]
+    (if (= :fx/crypto (:fx/type pqc-proof))
+      (update-in p0 [:crypto-effect :extra-signs] (fnil conj []) (assoc pqc-proof :signature-field :principal-proof))
+      p0)))
 
 (defn build-faucet-vault-draw
-  "Pure helper building a signed consensus `:vault-spend-dac-spend` envelope drawing `amount`
-   from a claimed faucet Spend-DAC (`dac-id`, `vault-id`) to `recip-pk`.
-   Attaches hex-normalized `:principal-proof` when PQC signer opts are present."
-  [state {:keys [dac-id vault-id recip-pk amount nonce holder-priv privkey-bytes opts]}]
+  "BIP-081 W3 (CC-7.1): Pure helper building a deferred-crypto `:vault-spend-dac-spend` envelope."
+  [state {:keys [dac-id vault-id recip-pk amount nonce opts]}]
   (let [cur-ep (common/effective-chain-epoch state)
         {:keys [network-uri network-genesis-cid]} (effective-network-domain state)
         eff-nonce (str (or nonce
@@ -338,19 +319,18 @@
                 :amount amount
                 :epoch cur-ep
                 :nonce eff-nonce})
-        sig-hex (:sig (principal/prove holder-priv tuple))
-        pqc-proof (build-pqc-vault-proof state tuple (assoc (or opts {}) :holder-priv holder-priv))
-        payload (cond-> {:type :vault-spend-dac-spend
-                         :dac-id (str dac-id)
-                         :vault-id (str vault-id)
-                         :receiver recip-pk
-                         :amount amount
-                         :epoch cur-ep
-                         :nonce eff-nonce
-                         :signature sig-hex
-                         :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" eff-nonce)}
-                  pqc-proof (assoc :principal-proof pqc-proof))
-        envelope (common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)
+        pqc-proof (build-pqc-vault-proof state tuple (or opts {}))
+        payload (attach-vault-sigs
+                 {:type :vault-spend-dac-spend
+                  :dac-id (str dac-id)
+                  :vault-id (str vault-id)
+                  :receiver recip-pk
+                  :amount amount
+                  :epoch cur-ep
+                  :nonce eff-nonce
+                  :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" eff-nonce)}
+                 (:pubkey state) tuple pqc-proof)
+        envelope (common/wrap-agent-event payload (:pubkey state) :defer-crypto nil opts)
         tracked? (contains? (:faucet-spend-dacs state {}) (str dac-id))
         next-st (cond-> (update state :used-spend-dac-nonces (fnil conj #{}) eff-nonce)
                   tracked? (update-in [:faucet-spend-dacs (str dac-id) :drawn] (fnil + 0) amount))]
@@ -373,16 +353,14 @@
 (defn exec-transfer
   "Executes a signed balance transfer command."
 
-  ([state cmd-map privkey-bytes]
-   (exec-transfer state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode]
+   (exec-transfer state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "transfer")
      (let [raw-receiver (cmd-get cmd-map "receiver" "recipient" :receiver :recipient)
            amount (cmd-long cmd-map 0 "amount" :amount)
-           principal-id (or (:principal-id state) (:principal-id opts))
-           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))]
+           {:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)]
        (cond
          (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)) (<= amount 0))
          (err-reply state "invalid-transfer-params")
@@ -414,18 +392,20 @@
                            pqc-opts (when rotated?
                                       (cond-> {:principal-id principal-id
                                                :mldsa65-pk-hex (:mldsa65-pk-hex opts)
-                                               :mldsa65-privkey-bytes (:mldsa65-privkey-bytes opts)}
+                                               :mldsa65-crypto-mode (:mldsa65-crypto-mode opts)}
                                         (:dsa-provider opts) (assoc :dsa-provider (:dsa-provider opts))))
                            res (build-transfer-gossip-envelope
-                                (:pubkey state) privkey-bytes
+                                (:pubkey state) crypto-mode
                                 (cond-> {:receiver receiver :amount amount :seq seq-num :deps deps}
                                   (schema/non-blank-str? net-uri) (assoc :network-uri net-uri))
                                 burn-amt pqc-opts)
-                           deliver-env (common/wrap-agent-event
-                                        {:type :on-deliver
-                                         :payload (mapv long (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer res))}))
-                                         :message-id (:transfer-hash res)}
-                                        (:pubkey state) privkey-bytes nil opts)
+                           deliver-env (cond-> (common/wrap-agent-event
+                                                {:type :on-deliver
+                                                 :payload (mapv long (fressian/encode-canonical {:transfer (reduce-kv assoc {} (dissoc (:transfer res) :crypto-effect))}))
+                                                 :message-id (:transfer-hash res)}
+                                                (:pubkey state) crypto-mode nil opts)
+                                         (:crypto-effect (:transfer res))
+                                         (assoc-in [:crypto-effect :deferred-on-deliver-transfer] (:transfer res)))
                            new-state (cond-> (-> state
                                                  (assoc :transfer-seq seq-num
                                                         :pending-transfer-seq (max (long0 state :pending-transfer-seq) seq-num)
@@ -442,6 +422,30 @@
                                    pname (assoc "receiver_petname" pname "recipient_petname" pname))
                                  [(:envelope res) deliver-env])))))))))))))
 
+(defn patch-signed-transfer-hash
+  "Recomputes canonical signed transfer hash after deferred `:fx/crypto` fulfillment."
+  [res]
+  (let [envs (common/fx-envelopes res)
+        tx (some (fn [e]
+                   (when-let [bs (or (get-in e [:event :payload])
+                                     (get-in e [:body :payload :event :payload])
+                                     (get-in e [:event :message :payload])
+                                     (get-in e [:body :payload :event :message :payload]))]
+                     (when (fressian/bytes? bs)
+                       (:transfer (:value (fressian/decode-wire-bounded bs))))))
+                 envs)]
+    (if-not (map? tx)
+      res
+      (let [h (account/transfer-hash tx)
+            st' (cond-> (assoc (:state res) :last-transfer-hash h)
+                  (map? (get-in res [:state :account])) (assoc-in [:account :deps] [h]))
+            fx' (mapv (fn [ef]
+                        (if (and (= :fx/emit (:fx/type ef)) (= :reply (:channel ef)) (map? (:payload ef)))
+                          (update ef :payload assoc "transfer_hash" h "tx_id" h)
+                          ef))
+                      (:effects res))]
+        (assoc res :state st' :effects fx')))))
+
 (defn attach-event-principal-proof
   "Delegates to `bitecho.hub.common/attach-event-principal-proof`."
   [event-map opts]
@@ -450,16 +454,14 @@
 (defn exec-settle-intent
   "Executes a signed settle-intent command."
 
-  ([state cmd-map privkey-bytes]
-   (exec-settle-intent state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode]
+   (exec-settle-intent state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "settle-intent")
      (let [raw-receiver (cmd-get cmd-map "receiver" "recipient" :receiver :recipient)
            amount (cmd-long cmd-map 0 "amount" :amount)
-           principal-id (or (:principal-id state) (:principal-id opts))
-           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))
+           {:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
            payer-id (if rotated? principal-id (:pubkey state))]
        (cond
          (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)) (<= amount 0))
@@ -493,28 +495,24 @@
                                     :amount amount :epoch curr-ep :receipt-id rid}
                            signed-ev (if rotated?
                                        (attach-event-principal-proof base-ev opts)
-                                       (assoc base-ev :signature
-                                              (:sig (principal/prove privkey-bytes (fressian/encode-canonical base-ev)))))
+                                       (common/sign-or-defer-envelope base-ev :defer-crypto (:pubkey state) (fressian/encode-canonical base-ev) :signature))
                            new-state (cond-> (assoc state :intent-seq next-intent-seq :dac-spend (:new-dac-spend dac-auth))
                                        acct (update-in [:account :spendable] - amount))]
                        (ok-reply new-state
                                  (cond-> {"ok" true "receipt_id" rid "payer" payer-id "receiver" receiver
                                           "amount" amount "take" take-amt "net_amount" net-amt}
                                    pname (assoc "receiver_petname" pname))
-                                 [(common/wrap-agent-event signed-ev (:pubkey state) privkey-bytes nil opts)])))))))))))))
+                                 [(common/wrap-agent-event signed-ev (:pubkey state) crypto-mode nil opts)])))))))))))))
 
 (defn exec-lock-intent
   "Executes a signed escrow lock-intent command."
 
-  ([state cmd-map privkey-bytes]
-   (exec-lock-intent state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode]
+   (exec-lock-intent state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "lock-intent")
-     (let [principal-id (or (:principal-id state) (:principal-id opts))
-           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                           (some? (:mldsa65-pk-hex opts)))
+     (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
            payer-id (if rotated? principal-id (:pubkey state))
            raw-receiver (cmd-get cmd-map "receiver" "recipient" "to" :receiver :recipient :to)
            raw-amount (cmd-get cmd-map "amount" :amount)
@@ -613,15 +611,13 @@
                                          (err-reply state "missing-mldsa65-keypair" :lock-intent-missing-mldsa65-keypair)
                                          (let [intent-payload (if rotated?
                                                                 (attach-event-principal-proof base-payload opts)
-                                                                (assoc base-payload
-                                                                       :signature (:sig (principal/prove privkey-bytes
-                                                                                                         (fressian/encode-canonical base-payload)))))
+                                                                (common/sign-or-defer-envelope base-payload :defer-crypto (:pubkey state) (fressian/encode-canonical base-payload) :signature))
                                                active-dac (when-let [d (:dac state)]
                                                             (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
                                                                                        :current-epoch curr-ep
                                                                                        :revoked-dac-ids (:revoked-dacs state)}))
                                                               d))
-                                               envelope (common/wrap-agent-event intent-payload (:pubkey state) privkey-bytes active-dac opts)
+                                               envelope (common/wrap-agent-event intent-payload (:pubkey state) crypto-mode active-dac opts)
                                                local-escrow (cond-> {:escrow-id escrow-id :payer payer-id :receiver receiver-pub
                                                                      :amount amount :deliverable-hash deliverable-hash
                                                                      :created-epoch curr-ep :expires-epoch expires-epoch :status :locked}
@@ -648,19 +644,13 @@
 (defn exec-release-intent
   "Executes a signed escrow release-intent command."
 
-  ([state cmd-map privkey-bytes]
-   (exec-release-intent state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode]
+   (exec-release-intent state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "release-intent")
-     (let [principal-id (or (:principal-id state) (:principal-id opts))
-           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                           (some? (:mldsa65-pk-hex opts)))
-           escrow-id (or (get cmd-map "intent_id") (get cmd-map "intent-id")
-                         (:intent_id cmd-map) (:intent-id cmd-map)
-                         (get cmd-map "escrow_id") (get cmd-map "escrow-id")
-                         (:escrow_id cmd-map) (:escrow-id cmd-map))]
+     (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
+           escrow-id (cmd-get cmd-map "intent_id" "intent-id" :intent_id :intent-id "escrow_id" "escrow-id" :escrow_id :escrow-id)]
        (if (or (nil? escrow-id) (and (string? escrow-id) (str/blank? escrow-id)))
          (err-reply state "missing-escrow-id")
          (let [preimage (cmd-get cmd-map "preimage" :preimage "deliverable" :deliverable)
@@ -742,9 +732,8 @@
                                  (and (some? principal-id) (= principal-id local-payer)))
                    needs-pqc-proof? (and rotated? (not is-puzzle?) (nil? preimage)
                                          (or is-payer? (nil? local-escrow)))
-                   final-sig (or raw-sig
-                                 (when (and (not is-puzzle?) (not rotated?) (= (:pubkey state) local-payer) (string? d-hash))
-                                   (escrow/sign-escrow-release privkey-bytes escrow-id d-hash)))]
+                   defer-payer-sig? (and (nil? raw-sig) (not is-puzzle?) (not rotated?) (= (:pubkey state) local-payer) (string? d-hash))
+                   final-sig raw-sig]
                (if (and needs-pqc-proof? (not has-mldsa?))
                  (err-reply state "missing-mldsa65-keypair" :release-intent-missing-mldsa65-keypair)
                  (let [base-payload (cond-> {:type :release-intent :escrow-id escrow-id
@@ -754,24 +743,31 @@
                                       final-sig (assoc :payer-signature final-sig)
                                       raw-psrc (assoc :puzzle-source raw-psrc)
                                       (some? solution) (assoc :solution solution))
-                       release-payload (if (and needs-pqc-proof? has-mldsa?)
+                       release-payload (cond
+                                         (and needs-pqc-proof? has-mldsa?)
                                          (attach-event-principal-proof base-payload opts)
-                                         base-payload)
-                       envelope (common/wrap-agent-event release-payload (:pubkey state) privkey-bytes nil opts)
+
+                                         defer-payer-sig?
+                                         (common/sign-or-defer-envelope
+                                          base-payload :defer-crypto (:pubkey state)
+                                          {:escrow-id (schema/normalize-hex escrow-id)
+                                           :deliverable-hash (schema/normalize-hex d-hash)}
+                                          :payer-signature "bitecho-escrow-release-v1")
+
+                                         :else base-payload)
+                       envelope (common/wrap-agent-event release-payload (:pubkey state) crypto-mode nil opts)
                        new-state (if local-escrow (assoc-in state [:escrows escrow-id :status] :release-submitted) state)]
                    (ok-reply new-state {"ok" true "escrow_id" escrow-id "intent_id" escrow-id "status" "release-submitted"} [envelope])))))))))))
 
 (defn exec-refund-intent
   "Executes a signed escrow refund-intent command."
 
-  ([state cmd-map privkey-bytes]
-   (exec-refund-intent state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode]
+   (exec-refund-intent state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "refund-intent")
-     (let [principal-id (or (:principal-id state) (:principal-id opts))
-           rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-           has-mldsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))
+     (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
            escrow-id (cmd-get cmd-map "intent_id" "intent-id" :intent_id :intent-id "escrow_id" "escrow-id" :escrow_id :escrow-id)]
        (if (or (nil? escrow-id) (and (string? escrow-id) (str/blank? escrow-id)))
          (err-reply state "missing-escrow-id")
@@ -792,7 +788,7 @@
                (let [base-payload {:type :refund-intent :escrow-id escrow-id
                                    :epoch current-epoch :receipt-id (str "refund:" escrow-id)}
                      refund-payload (if rotated? (attach-event-principal-proof base-payload opts) base-payload)
-                     envelope (common/wrap-agent-event refund-payload (:pubkey state) privkey-bytes nil opts)
+                     envelope (common/wrap-agent-event refund-payload (:pubkey state) crypto-mode nil opts)
                      new-state (if local-escrow (assoc-in state [:escrows escrow-id :status] :refund-submitted) state)]
                  (ok-reply new-state {"ok" true "escrow_id" escrow-id "intent_id" escrow-id "status" "refund-submitted"} [envelope]))))))))))
 
@@ -833,9 +829,9 @@
 
 (defn exec-submit-vouchers
   "Compacts and submits signed payment vouchers."
-  ([state cmd-map privkey-bytes]
-   (exec-submit-vouchers state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-submit-vouchers state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [raw-vouchers (or (get cmd-map "vouchers")
                           (:vouchers cmd-map)
                           (:vouchers state)
@@ -862,7 +858,7 @@
                  [(common/wrap-agent-event
                    {:type :submit-vouchers :vouchers (mapv #(reduce-kv assoc {} %) compacted)
                     :epoch (common/effective-chain-epoch state)}
-                   (:pubkey state) privkey-bytes nil opts)])))))
+                   (:pubkey state) crypto-mode nil opts)])))))
 
 (def ^:private default-faucet-spend-dac-cap-ech
   "Confirmed INC-001 faucet Spend-DAC default cap: 1,000,000 ECH."
@@ -942,17 +938,13 @@
                "vault_spend_dacs" vdacs-map})))
 
 (defn- sign-htlc-and-submit
-  [state verb base resp privkey-bytes opts]
+  [state _verb base resp _crypto-mode opts]
   (let [pid (or (:principal-id state) (:principal-id opts))
         rot? (and (string? pid) (str/starts-with? pid "echp1"))
-        has-dsa? (and (some? (:mldsa65-privkey-bytes opts)) (some? (:mldsa65-pk-hex opts)))]
-    (if (and rot? (not has-dsa?))
-      (err-reply state "missing-mldsa65-keypair" (keyword (str verb "-missing-mldsa65-keypair")))
-      (let [payload (if rot?
-                      (attach-event-principal-proof base opts)
-                      (assoc base :signature
-                             (:sig (principal/prove privkey-bytes (fressian/encode-canonical base)))))]
-        (ok-reply state resp [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)])))))
+        payload (if rot?
+                  (attach-event-principal-proof base opts)
+                  (common/sign-or-defer-envelope base :defer-crypto (:pubkey state) (fressian/encode-canonical base) :signature))]
+    (ok-reply state resp [(common/wrap-agent-event payload (:pubkey state) :defer-crypto nil opts)])))
 
 (defn- htlc-actor [state opts]
   (let [pid (or (:principal-id state) (:principal-id opts))]
@@ -960,9 +952,9 @@
 
 (defn exec-htlc-lock
   "L-C1B-2: Pure `/ctl` handler submitting a signed consensus `:htlc-lock` envelope."
-  ([state cmd-map privkey-bytes] (exec-htlc-lock state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode] (exec-htlc-lock state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "htlc-lock")
      (let [payer-id (htlc-actor state opts)
            hid (cmd-get cmd-map "htlc_id" "htlc-id" :htlc_id :htlc-id)
@@ -989,13 +981,13 @@
            :receipt-id (str "htlc-lock:" hid)}
           {"ok" true "status" "submitted" "htlc_id" hid "payer" payer-id "receiver" recv
            "amount" amt "hashlock" hl "timelock_epoch" tl}
-          privkey-bytes opts))))))
+          crypto-mode opts))))))
 
 (defn exec-htlc-claim
   "L-C1B-2: Pure `/ctl` handler submitting a signed consensus `:htlc-claim` envelope."
-  ([state cmd-map privkey-bytes] (exec-htlc-claim state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode] (exec-htlc-claim state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "htlc-claim")
      (let [caller (htlc-actor state opts)
            hid (cmd-get cmd-map "htlc_id" "htlc-id" :htlc_id :htlc-id)
@@ -1009,13 +1001,13 @@
           {:type :htlc-claim :htlc-id hid :caller caller :preimage pre
            :epoch (common/effective-chain-epoch state) :receipt-id (str "htlc-claim:" hid)}
           {"ok" true "status" "submitted" "htlc_id" hid "caller" caller}
-          privkey-bytes opts))))))
+          crypto-mode opts))))))
 
 (defn exec-htlc-refund
   "L-C1B-2: Pure `/ctl` handler submitting a consensus `:htlc-refund` envelope."
-  ([state cmd-map privkey-bytes] (exec-htlc-refund state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (if (nil? privkey-bytes)
+  ([state cmd-map crypto-mode] (exec-htlc-refund state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (if (nil? crypto-mode)
      (keystore-locked-result state "htlc-refund")
      (let [hid (cmd-get cmd-map "htlc_id" "htlc-id" :htlc_id :htlc-id)]
        (if (or (not (string? hid)) (str/blank? hid))
@@ -1024,16 +1016,16 @@
           state "htlc-refund"
           {:type :htlc-refund :htlc-id hid :epoch (common/effective-chain-epoch state) :receipt-id (str "htlc-refund:" hid)}
           {"ok" true "status" "submitted" "htlc_id" hid}
-          privkey-bytes opts))))))
+          crypto-mode opts))))))
 
 (defn exec-vault-create
   "BIP-038 Gate 3 + Gate G-A (`S-GC-1`): Pure `/ctl` handler creating a persistent consensus vault
    (`:vault-create`). Signs `account/vault-create-signing-tuple` with ML-DSA-65 `:principal-proof`
    (`:context :tx`) for rotated `echp1...` principals (or classical Ed25519 `:signature` for
    unrotated accounts) and emits a consensus `:vault-create` envelope to validators."
-  ([state cmd-map privkey-bytes]
-   (exec-vault-create state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-vault-create state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
          amount (cmd-long cmd-map 0 "amount" :amount "balance" :balance)
          cur-ep (common/effective-chain-epoch state)
@@ -1044,8 +1036,9 @@
          pqc-opts (norm-pqc-val (resolve-pqc-opts cmd-map opts))
          principal-id (or (:principal-id state) (:principal-id pqc-opts))
          rotated? (and (string? principal-id) (str/starts-with? (str/lower-case principal-id) "echp1"))
-         has-mldsa? (or (map? (:pqc-signer pqc-opts)) (map? (:principal-signer pqc-opts)) (map? (:principal-proof pqc-opts))
-                        (and (some? (or (:mldsa65-privkey-bytes pqc-opts) (:mldsa65-sig-priv pqc-opts) (:signing-key pqc-opts)))
+         has-mldsa? (or (common/has-mldsa-signer? pqc-opts)
+                        (map? (:pqc-signer pqc-opts)) (map? (:principal-signer pqc-opts)) (map? (:principal-proof pqc-opts))
+                        (and (some? (or (:mldsa65-crypto-mode pqc-opts) (:mldsa65-sig-priv pqc-opts) (:signing-key pqc-opts)))
                              (some? (or (:mldsa65-pk-hex pqc-opts) (:public-key pqc-opts) (:mldsa65-pk pqc-opts)))))
          payer-pk (if rotated?
                     (str/lower-case (str/trim principal-id))
@@ -1057,7 +1050,7 @@
        (< amount account/default-min-vault-balance-ech)
        (ok-reply state {"ok" false "error" "vault-below-min-balance" "min_balance" account/default-min-vault-balance-ech})
        (and rotated? (not has-mldsa?)) (err-reply state "missing-mldsa65-keypair" :vault-create-missing-mldsa65-keypair)
-       (and (not rotated?) (nil? privkey-bytes)) (err-reply state "missing-privkey")
+       (and (not rotated?) (nil? crypto-mode)) (err-reply state "missing-privkey")
        :else
        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
              tuple (account/vault-create-signing-tuple
@@ -1065,20 +1058,20 @@
                      :vault-id (str vault-id) :entity-uri entity-uri :custody-bucket custody-bucket
                      :puzzle-hash puzzle-hash :payer payer-pk :balance amount :created-epoch cur-ep})
              pqc-proof (when rotated? (build-pqc-vault-proof state tuple pqc-opts))
-             sig (when (and (not rotated?) (some? privkey-bytes))
-                   (:sig (principal/prove privkey-bytes tuple)))]
-         (if (and rotated? (nil? pqc-proof))
-           (err-reply state "vault-create-pqc-sign-failed" :vault-create-pqc-sign-failed)
-           (let [payload (cond-> {:type :vault-create :vault-id (str vault-id) :entity-uri entity-uri
-                                  :custody-bucket custody-bucket :puzzle-hash puzzle-hash :payer payer-pk
-                                  :balance amount :created-epoch cur-ep}
-                           pqc-proof (assoc :principal-proof pqc-proof)
-                           sig (assoc :signature sig))
-                 wrap-pk (or (:pubkey state) payer-pk)]
-             (ok-reply state
-                       {"ok" true "mode" "consensus-vault" "status" "submitted"
-                        "vault_id" (str vault-id) "payer" payer-pk "balance" amount "created_epoch" cur-ep}
-                       [(common/wrap-agent-event payload wrap-pk privkey-bytes nil opts)]))))))))
+             base-payload (cond-> {:type :vault-create :vault-id (str vault-id) :entity-uri entity-uri
+                                   :custody-bucket custody-bucket :puzzle-hash puzzle-hash :payer payer-pk
+                                   :balance amount :created-epoch cur-ep}
+                            (and (map? pqc-proof) (not= :fx/crypto (:fx/type pqc-proof))) (assoc :principal-proof pqc-proof))
+             payload (if rotated?
+                       (if (= :fx/crypto (:fx/type pqc-proof))
+                         (assoc base-payload :crypto-effect pqc-proof)
+                         base-payload)
+                       (common/sign-or-defer-envelope base-payload :defer-crypto (or (:pubkey state) payer-pk) tuple :signature))
+             wrap-pk (or (:pubkey state) payer-pk)]
+         (ok-reply state
+                   {"ok" true "mode" "consensus-vault" "status" "submitted"
+                    "vault_id" (str vault-id) "payer" payer-pk "balance" amount "created_epoch" cur-ep}
+                   [(common/wrap-agent-event payload wrap-pk :defer-crypto nil opts)]))))))
 
 (defn exec-spend-dac-issue
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler issuing a Spend-DAC.
@@ -1087,9 +1080,9 @@
      when PQC signer opts are present.
    - Otherwise: issues a local off-chain/RPC `bitecho-spend-dac-v1` voucher
      (`:mode \"local-only\"`, `:net-envelopes []`)."
-  ([state cmd-map privkey-bytes]
-   (exec-spend-dac-issue state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-spend-dac-issue state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [dac-id (cmd-get cmd-map "dac_id" "dac-id" :dac_id :dac-id)
          vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
          raw-holder (cmd-get cmd-map "holder" "holder_pubkey" :holder :holder-pubkey)
@@ -1111,20 +1104,20 @@
                     {:network-uri network-uri :network-genesis-cid network-genesis-cid
                      :dac-id (str dac-id) :vault-id (str vault-id) :holder-pubkey (str holder-pk)
                      :max-per-epoch-bps max-bps :issued-epoch cur-ep :expires-epoch exp-ep})
-             sig-hex (:sig (principal/prove privkey-bytes tuple))
              pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
-             payload (cond-> {:type :vault-spend-dac-issue :dac-id (str dac-id) :vault-id (str vault-id)
-                              :holder-pubkey (str holder-pk) :max-per-epoch-bps max-bps
-                              :issued-epoch cur-ep :expires-epoch exp-ep
-                              :signer-pubkey (:pubkey state) :signature sig-hex
-                              :receipt-id (str "vdac-issue:" vault-id ":" dac-id)}
-                       pqc-proof (assoc :principal-proof pqc-proof))]
+             payload (attach-vault-sigs
+                      {:type :vault-spend-dac-issue :dac-id (str dac-id) :vault-id (str vault-id)
+                       :holder-pubkey (str holder-pk) :max-per-epoch-bps max-bps
+                       :issued-epoch cur-ep :expires-epoch exp-ep
+                       :signer-pubkey (:pubkey state)
+                       :receipt-id (str "vdac-issue:" vault-id ":" dac-id)}
+                      (:pubkey state) tuple pqc-proof)]
          (ok-reply state
                    {"ok" true "mode" "consensus-vault" "status" "submitted"
                     "dac_id" (str dac-id) "vault_id" (str vault-id) "issuer" (:pubkey state)
                     "holder" (str holder-pk) "max_per_epoch_bps" max-bps
                     "issued_epoch" cur-ep "expires_epoch" exp-ep "revoked" false}
-                   [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)]))
+                   [(common/wrap-agent-event payload (:pubkey state) :defer-crypto nil opts)]))
 
        (not (pos? cap)) (err-reply state "invalid-cap")
        (and (some? allowed-ops) (empty? allowed-ops)) (err-reply state "empty-allowed-ops")
@@ -1132,7 +1125,7 @@
        :else
        (let [eff-allowed-ops (if (some? allowed-ops) allowed-ops spend-dac/default-faucet-allowed-ops)
              rec (spend-dac/issue-spend-dac
-                  (:pubkey state) privkey-bytes
+                  (:pubkey state) crypto-mode
                   {:dac-id (str dac-id) :holder (str holder-pk) :cap cap
                    :issued-epoch cur-ep :expiry-epoch exp-ep :allowed-ops eff-allowed-ops})]
          (ok-reply (assoc-in state [:spend-dacs (str dac-id)] rec)
@@ -1187,9 +1180,9 @@
      signs and emits a consensus `:vault-spend-dac-spend` envelope (`:mode \"consensus-vault\"`).
    - Otherwise: validates and applies local off-chain `bitecho-spend-dac-v1` debit
      (`:mode \"local-only\"`, `:net-envelopes []`)."
-  ([state cmd-map privkey-bytes]
-   (exec-spend-dac-spend state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-spend-dac-spend state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [dac-id (cmd-get cmd-map "dac_id" "dac-id" :dac_id :dac-id)
          faucet-rec (when (and (some? dac-id) (not (str/blank? (str dac-id))))
                       (get-in state [:faucet-spend-dacs (str dac-id)]))
@@ -1206,7 +1199,7 @@
          amount (cmd-long cmd-map 0 "amount" :amount)
          holder-priv-hex (cmd-get cmd-map "holder_privkey_hex" "holder-privkey-hex" :holder_privkey_hex :holder-privkey-hex)
          holder-priv (if (schema/non-blank-str? holder-priv-hex)
-                       (basalt/hex->bytes holder-priv-hex) privkey-bytes)
+                       (basalt/hex->bytes holder-priv-hex) crypto-mode)
          faucet-rem-cap (faucet-spend-dac-remaining-cap faucet-rec)]
      (if (schema/non-blank-str? vault-id)
        (cond
@@ -1225,7 +1218,7 @@
                (build-faucet-vault-draw
                 state {:dac-id (str dac-id) :vault-id (str vault-id) :recip-pk recip-pk :amount amount
                        :nonce (cmd-get cmd-map "nonce" :nonce) :holder-priv holder-priv
-                       :privkey-bytes privkey-bytes :opts (resolve-pqc-opts cmd-map opts)})]
+                       :crypto-mode crypto-mode :opts (resolve-pqc-opts cmd-map opts)})]
            (ok-reply next-st {"ok" true "mode" "consensus-vault" "status" "submitted"
                               "dac_id" (str dac-id) "vault_id" (str vault-id) "receiver" recip-pk
                               "amount" amount "epoch" draw-ep "nonce" draw-nonce} [envelope])))
@@ -1260,9 +1253,9 @@
      envelope (`:mode \"consensus-vault\"`), attaching hex-normalized `:principal-proof`
      when PQC signer opts are present.
    - Otherwise: revokes local off-chain `bitecho-spend-dac-v1` (`:mode \"local-only\"`)."
-  ([state cmd-map privkey-bytes]
-   (exec-spend-dac-revoke state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-spend-dac-revoke state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [dac-id (cmd-get cmd-map "dac_id" "dac-id" :dac_id :dac-id)
          vault-id (cmd-get cmd-map "vault_id" "vault-id" :vault_id :vault-id)
          cur-ep (common/effective-chain-epoch state)]
@@ -1273,17 +1266,17 @@
              tuple (account/dac-revoke-signing-tuple {:network-uri network-uri :network-genesis-cid network-genesis-cid
                                                       :dac-id (str dac-id) :vault-id (str vault-id)})
              pqc-proof (build-pqc-vault-proof state tuple (resolve-pqc-opts cmd-map opts))
-             payload (cond-> {:type :vault-spend-dac-revoke :dac-id (str dac-id) :vault-id (str vault-id)
-                              :signer-pubkey (:pubkey state)
-                              :signature (:sig (principal/prove privkey-bytes tuple))
-                              :receipt-id (str "vdac-revoke:" vault-id ":" dac-id)}
-                       pqc-proof (assoc :principal-proof pqc-proof))]
+             payload (attach-vault-sigs
+                      {:type :vault-spend-dac-revoke :dac-id (str dac-id) :vault-id (str vault-id)
+                       :signer-pubkey (:pubkey state)
+                       :receipt-id (str "vdac-revoke:" vault-id ":" dac-id)}
+                      (:pubkey state) tuple pqc-proof)]
          (ok-reply state {"ok" true "mode" "consensus-vault" "status" "submitted"
                           "dac_id" (str dac-id) "vault_id" (str vault-id) "pending_revocation" true}
-                   [(common/wrap-agent-event payload (:pubkey state) privkey-bytes nil opts)]))
+                   [(common/wrap-agent-event payload (:pubkey state) :defer-crypto nil opts)]))
        :else
        (let [res (spend-dac/revoke-spend-dac {:spend-dacs (or (:spend-dacs state) {}) :epoch cur-ep}
-                                             (:pubkey state) privkey-bytes (str dac-id) cur-ep)]
+                                             (:pubkey state) crypto-mode (str dac-id) cur-ep)]
          (if (:ok? res)
            (ok-reply (assoc state :spend-dacs (get-in res [:state :spend-dacs]))
                      {"ok" true "mode" "local-only" "dac_id" (str dac-id) "revoked" true})
@@ -1452,12 +1445,11 @@
       (let [rev-reason (or reason "emergency-human-anchor-revocation")
             dac (:dac agent)
             dac-id (:dac-id dac)
-            anchor-priv (:privkey-bytes state)
             anchor-pub (:anchor-pubkey state)
             agent-pub (:hot-pubkey agent)
-            revocation (when (and anchor-priv anchor-pub agent-pub dac-id)
+            revocation (when (and anchor-pub agent-pub dac-id)
                          (create-dac-revocation
-                          anchor-priv
+                          :defer-crypto
                           {:anchor-pubkey anchor-pub
                            :agent-pubkey agent-pub
                            :dac-id dac-id
@@ -1486,7 +1478,11 @@
         action (:action event)
         cmd (or (:cmd event) {})
         opts (or (:opts event) {})
-        sk (:privkey-bytes event)
+        sk (if (or (true? (:keystore-locked? event))
+                   (true? (:keystore-locked? opts))
+                   (= :webauthn-locked (:keystore-security-tier st)))
+             nil
+             :defer-crypto)
         res (case action
               :exec-transfer (exec-transfer st cmd sk opts)
               :exec-settle-intent (exec-settle-intent st cmd sk opts)
@@ -1510,7 +1506,7 @@
               ::unknown)]
     (if (= res ::unknown)
       [st [{:fx/type :fx/diagnose :code :unknown-economy-hub-op :action action}]]
-      (common/finalize-native-hub-step st res sk {:source :hub/economy}))))
+      (common/finalize-native-hub-step st res nil {:source :hub/economy}))))
 
 (def mount-economy-hub
   "Kernel-mounted pure Economy Hub lens over `[:durable :hub/economy]`."

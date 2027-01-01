@@ -9,7 +9,6 @@
             [bitecho.core.record :as core-record]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
@@ -70,47 +69,26 @@
   [raw]
   (cond
     (map? raw)
-    (let [msgs (or (get raw "messages") (:messages raw) [])
-          bcasts (or (get raw "broadcasts") (:broadcasts raw) [])
-          snap (or (get raw "chain_state_snapshot") (get raw "chain-state-snapshot")
-                   (get raw :chain-state-snapshot) (get raw :chain_state_snapshot)
-                   (when (or (get raw "validator_pubkey") (get raw :validator-pubkey)) raw))
-          extract-hex (fn [entry]
-                        (let [raw-h (or (get entry "envelope_hex") (get entry "envelope")
-                                        (:envelope-hex entry) (:envelope entry) "")
-                              v-res (verify-and-strip-chunk-prefixes raw-h)]
-                          (if-not (:ok? v-res)
-                            v-res
-                            (:hex v-res))))
+    (let [msgs (or (some raw ["messages" :messages]) [])
+          bcasts (or (some raw ["broadcasts" :broadcasts]) [])
+          snap (or (some raw ["chain_state_snapshot" "chain-state-snapshot" :chain-state-snapshot :chain_state_snapshot])
+                   (when (some raw ["validator_pubkey" :validator-pubkey]) raw))
+          extract-hex (fn [e]
+                        (let [v (verify-and-strip-chunk-prefixes (or (some e ["envelope_hex" "envelope" :envelope-hex :envelope]) ""))]
+                          (if (:ok? v) (:hex v) v)))
           snap-hex (when (map? snap)
-                     (let [raw-h (or (get snap "envelope_hex") (get snap "envelope")
-                                     (:envelope-hex snap) (:envelope snap))]
-                       (if (and raw-h (string? raw-h))
-                         (extract-hex snap)
-                         (basalt/bytes->hex (fressian/encode-wire snap)))))
-          snap-err (when (and (map? snap-hex) (false? (:ok? snap-hex))) snap-hex)
-          msg-items (mapv (fn [m]
-                            (let [h (extract-hex m)]
-                              {:hex h
-                               :relay-seq (long (or (get m "relay_seq") (get m "relay-seq") (:relay-seq m) 0))
-                               :broadcast-seq 0}))
-                          msgs)
-          msg-err (some (fn [m] (when (and (map? (:hex m)) (false? (:ok? (:hex m)))) (:hex m))) msg-items)
-          bcast-items (mapv (fn [b]
-                              (let [h (extract-hex b)]
-                                {:hex h
-                                 :relay-seq 0
-                                 :broadcast-seq (long (or (get b "broadcast_seq") (get b "broadcast-seq") (:broadcast-seq b) 0))}))
-                            bcasts)
-          bcast-err (some (fn [b] (when (and (map? (:hex b)) (false? (:ok? (:hex b)))) (:hex b))) bcast-items)]
-      (cond
-        snap-err snap-err
-        msg-err msg-err
-        bcast-err bcast-err
-        :else
-        (cond-> (into [] (concat msg-items bcast-items))
-          (and snap-hex (string? snap-hex))
-          (conj {:hex snap-hex :relay-seq 0 :broadcast-seq 0}))))
+                     (if (string? (some snap ["envelope_hex" "envelope" :envelope-hex :envelope]))
+                       (extract-hex snap)
+                       (basalt/bytes->hex (fressian/encode-wire snap))))
+          parse-items (fn [xs seq-k ks]
+                        (mapv #(assoc {:hex (extract-hex %) :relay-seq 0 :broadcast-seq 0}
+                                      seq-k (long (or (some % ks) 0)))
+                              xs))
+          items (into (parse-items msgs :relay-seq ["relay_seq" "relay-seq" :relay-seq])
+                      (parse-items bcasts :broadcast-seq ["broadcast_seq" "broadcast-seq" :broadcast-seq]))
+          err (or (when (and (map? snap-hex) (false? (:ok? snap-hex))) snap-hex)
+                  (some #(when (and (map? (:hex %)) (false? (:ok? (:hex %)))) (:hex %)) items))]
+      (or err (cond-> items (string? snap-hex) (conj {:hex snap-hex :relay-seq 0 :broadcast-seq 0}))))
 
     (string? raw)
     (let [trimmed (str/trim raw)]
@@ -135,16 +113,16 @@
   (str "bitecho-relay-poll-v1|" pk "|" (long (or seq-num 0)) "|" (long (or ts 0)) "|" nonce))
 
 (defn build-ack-request-map
-  "Builds an authenticated Proof-of-Possession ack request map signed by privkey-bytes
-   (or attaches deferred `:fx/crypto` when `privkey-bytes` is `nil` / `:defer-crypto`)."
-  [pubkey-hex privkey-bytes ack-seq ack-bseq now-ms]
+  "Builds an authenticated Proof-of-Possession ack request map signed by crypto-mode
+   (or attaches deferred `:fx/crypto` when `crypto-mode` is `nil` / `:defer-crypto`)."
+  [pubkey-hex crypto-mode ack-seq ack-bseq now-ms]
   (let [pk (common/normalize-pubkey-hex pubkey-hex)
         seq-num (long (or ack-seq 0))
         ts (long (or now-ms 0))
         nonce (str "ack-" seq-num "-" (subs pk 0 (min 8 (count pk))) "-" ts)
         base (cond-> {"pubkey" pk "ack_seq" seq-num "timestamp_ms" ts "nonce" nonce}
                (pos? (long (or ack-bseq 0))) (assoc "ack_broadcast_seq" (long ack-bseq)))]
-    (common/sign-or-defer-envelope base privkey-bytes pk (canonical-relay-poll-string pk seq-num ts nonce) "signature")))
+    (common/sign-or-defer-envelope base crypto-mode pk (canonical-relay-poll-string pk seq-num ts nonce) "signature")))
 
 (defn- chunk-mismatch-res
   [state r]
@@ -153,11 +131,11 @@
                  [(common/stdout-fx {"event" "chunk-checksum-mismatch" "error" (:error r) "expected" (:expected r) "actual" (:actual r)})]))
 
 (defn- resolve-ack-request
-  [state privkey-bytes ack-seq ack-bseq now-ms]
-  (if (nil? privkey-bytes)
+  [state crypto-mode ack-seq ack-bseq now-ms]
+  (if (nil? crypto-mode)
     {:state (common/bump-diag state :keystore-locked-ack-skipped)
      :fx [{:fx/type :fx/diagnose :code :keystore-locked-ack-skipped :reason :keystore-locked-ack-skipped :max-relay-seq ack-seq}]}
-    (let [raw (build-ack-request-map (:pubkey state) privkey-bytes ack-seq ack-bseq now-ms)]
+    (let [raw (build-ack-request-map (:pubkey state) crypto-mode ack-seq ack-bseq now-ms)]
       (if-let [ce (:crypto-effect raw)]
         {:state state :deferred? true :fx [ce]}
         {:state state :ack-req raw :fx []}))))
@@ -166,9 +144,9 @@
   "Pure reducer for import-poll. Ingests raw poll JSON, chunked lines, or hex envelopes.
    Passes each envelope through handle-wire-payload, updates :last-relay-seq and :last-broadcast-seq,
    and generates a signed ack_request."
-  ([state cmd-map privkey-bytes]
-   (exec-import-poll state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-import-poll state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [wire-fn (or (:handle-wire-payload opts) hub-wire/handle-wire-payload)
          raw-data (some #(get cmd-map %) ["file_content" "file-content" "json" :json "text" :text "payload" :payload])
          payloads (parse-poll-payloads raw-data)]
@@ -190,7 +168,7 @@
                                      bs (try (basalt/hex->bytes h) (catch #?(:clj Exception :cljs :default) _ nil))]
                                  (if-not bs
                                    acc
-                                   (let [w-raw (if (fn? wire-fn) (wire-fn (:state acc) bs privkey-bytes) [(:state acc) []])
+                                   (let [w-raw (if (fn? wire-fn) (wire-fn (:state acc) bs crypto-mode) [(:state acc) []])
                                          w-st (if (vector? w-raw) (first w-raw) (:state w-raw))
                                          w-dials (common/fx-p2p-dials w-raw)]
                                      (cond-> (-> acc
@@ -209,7 +187,7 @@
                             :last-relay-seq max-relay-seq
                             :last-broadcast-seq (:max-bseq reduced))
              ack-res (if (pos? max-relay-seq)
-                       (resolve-ack-request base-st privkey-bytes max-relay-seq (:max-bseq reduced) nil)
+                       (resolve-ack-request base-st (when-not (:keystore-locked? opts) crypto-mode) max-relay-seq (:max-bseq reduced) nil)
                        {:state base-st :fx []})
              ack-req (:ack-req ack-res)
              extra-fx (cond-> (into (mapv common/send-fx (:envelopes reduced))
@@ -228,9 +206,9 @@
 (defn exec-import
   "Pure reducer for import. Ingests a hex envelope string (or chunked lines),
    passes it through handle-wire-payload, and returns native `[state fx]`."
-  ([state cmd-map privkey-bytes]
-   (exec-import state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-import state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [wire-fn (or (:handle-wire-payload opts) hub-wire/handle-wire-payload)
          raw-hex (some #(get cmd-map %) ["hex" :hex "file_content" "file-content" "text" :text])
          v-res (verify-and-strip-chunk-prefixes raw-hex)]
@@ -240,7 +218,7 @@
              bs (try (basalt/hex->bytes clean-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
          (if (or (nil? bs) (zero? (fressian/count-bytes bs)))
            (common/hub-ok state {"ok" false "error" "invalid-hex-envelope"})
-           (let [w-raw (if (fn? wire-fn) (wire-fn state bs privkey-bytes) [state []])
+           (let [w-raw (if (fn? wire-fn) (wire-fn state bs crypto-mode) [state []])
                  w-st (if (vector? w-raw) (first w-raw) (:state w-raw))
                  events (common/fx-stdout-events w-raw)
                  w-dials (common/fx-p2p-dials w-raw)
@@ -256,9 +234,9 @@
 
 (defn exec-export-poll
   "Pure helper for export-poll. Generates a signed Proof-of-Possession poll request map."
-  ([state cmd-map privkey-bytes]
-   (exec-export-poll state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-export-poll state cmd-map crypto-mode nil))
+  ([state cmd-map _crypto-mode opts]
    (let [subs-fn (or (:effective-subscribed-subnets opts) common/effective-subscribed-subnets)
          pk (common/normalize-pubkey-hex (:pubkey state))
          since-seq (long (or (some #(get cmd-map %) ["since_seq" "since-seq" :since_seq :since-seq]) (:last-relay-seq state) 0))
@@ -266,17 +244,17 @@
          ts (long (or (some #(get cmd-map %) ["now_ms" :now-ms "timestamp_ms" "timestamp-ms"]) (:epoch state 0)))
          nonce (str "poll-" since-seq "-" (subs pk 0 (min 8 (count pk))) "-" ts)
          signing-str (canonical-relay-poll-string pk since-seq ts nonce)
-         sig-hex (:sig (principal/prove privkey-bytes signing-str))
          eff-subnets (vec (sort (if (fn? subs-fn) (subs-fn state) (or (:subscribed-subnets state) #{}))))
-         req {"pubkey" pk
-              "since_seq" since-seq
-              "since_broadcast_seq" since-bseq
-              "subnets" eff-subnets
-              "subnet_ids" eff-subnets
-              "timestamp_ms" ts
-              "nonce" nonce
-              "signature" sig-hex}]
-     (common/hub-ok state {"ok" true "poll_request" req}))))
+         base-req {"pubkey" pk
+                   "since_seq" since-seq
+                   "since_broadcast_seq" since-bseq
+                   "subnets" eff-subnets
+                   "subnet_ids" eff-subnets
+                   "timestamp_ms" ts
+                   "nonce" nonce}
+         req (common/sign-or-defer-envelope base-req :defer-crypto pk signing-str "signature")]
+     (common/hub-ok state {"ok" true "poll_request" req}
+                    (when-let [cfx (:crypto-effect req)] [cfx])))))
 
 (def ^:private ack-target-keys
   ["session_id" "session-id" "session" :session_id :session-id :session "to" :to "peer" :peer "callee" :callee])
@@ -284,9 +262,9 @@
 (defn exec-ack
   "Pure helper for ack. If session target is provided, emits a session-ack envelope for that session.
    Otherwise emits a relay ack_request."
-  ([state cmd-map privkey-bytes]
-   (exec-ack state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode]
+   (exec-ack state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [resolve-fn (or (:resolve-session-id opts) hub-msg/resolve-session-id)
          ack-env-fn (or (:build-session-ack-envelope opts) hub-msg/build-session-ack-envelope)
          target (some #(get cmd-map %) ack-target-keys)]
@@ -307,7 +285,7 @@
                (let [contig (long (or (:contiguous-rx-seq session) 0))
                      msg-seq (long (or (get cmd-map "seq") (:seq cmd-map) contig))
                      seen-seqs (vec (sort (or (:seen (:replay-window session)) [])))
-                     env (when (fn? ack-env-fn) (ack-env-fn state sid (:peer session) contig msg-seq seen-seqs privkey-bytes))]
+                     env (when (fn? ack-env-fn) (ack-env-fn state sid (:peer session) contig msg-seq seen-seqs crypto-mode))]
                  (common/hub-ok state
                                 {"ok" true "session_id" sid "ack_seq" contig "acked_seq" msg-seq}
                                 (when env [(common/send-fx env)])))))))
@@ -315,7 +293,7 @@
              up-to-bseq (when-let [b (some #(get cmd-map %) ["up_to_broadcast_seq" "up-to-broadcast-seq" :up_to_broadcast_seq :up-to-broadcast-seq])]
                           (long b))
              now-ms (long (or (some #(get cmd-map %) ["now_ms" :now-ms "timestamp_ms" "timestamp-ms"]) (:epoch state 0)))
-             ack-res (resolve-ack-request state privkey-bytes up-to-seq up-to-bseq now-ms)]
+             ack-res (resolve-ack-request state crypto-mode up-to-seq up-to-bseq now-ms)]
          (common/hub-ok (:state ack-res)
                         (cond
                           (:ack-req ack-res) {"ok" true "ack_request" (:ack-req ack-res)}
@@ -342,53 +320,53 @@
                   fx)]))))
 
 (defn- delegate-export
-  [state cmd-map privkey-bytes opts fn-key default-fn missing-err pick-fn include-all?]
+  [state cmd-map crypto-mode opts fn-key default-fn missing-err pick-fn include-all?]
   (let [f (or (get opts fn-key) default-fn)
         res (if (fn? f)
-              (f state cmd-map privkey-bytes)
+              (f state cmd-map crypto-mode)
               (common/hub-ok state {"ok" false "error" missing-err}))]
     (attach-env-hex res pick-fn include-all?)))
 
 (defn exec-export-ack
   "Pure helper for export-ack. If session target is provided, emits a session-ack envelope and returns envelope_hex.
    Otherwise emits a signed Proof-of-Possession ack request map."
-  ([state cmd-map privkey-bytes] (exec-export-ack state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode] (exec-export-ack state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [target (some #(get cmd-map %) ack-target-keys)
-         res (exec-ack state cmd-map privkey-bytes opts)]
+         res (exec-ack state cmd-map crypto-mode opts)]
      (if target (attach-env-hex res first false) res))))
 
 (defn exec-export-offer
   "Pure helper for export-offer. Emits a channel offer and returns its envelope hex."
-  ([state cmd-map privkey-bytes] (exec-export-offer state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
+  ([state cmd-map crypto-mode] (exec-export-offer state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
    (let [callee (some #(get cmd-map %) ["to" "callee" "peer" "session_id" "session-id"
                                         :to :callee :peer :session_id :session-id])]
-     (delegate-export state (assoc cmd-map "callee" callee) privkey-bytes opts :exec-offer hub-session/exec-offer "missing-offer-fn" last false))))
+     (delegate-export state (assoc cmd-map "callee" callee) crypto-mode opts :exec-offer hub-session/exec-offer "missing-offer-fn" last false))))
 
 (defn exec-export-send
   "Pure helper for export-send. Emits a sealed message and returns its envelope hex."
-  ([state cmd-map privkey-bytes] (exec-export-send state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-send hub-session/exec-send "missing-send-fn" first false)))
+  ([state cmd-map crypto-mode] (exec-export-send state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (delegate-export state cmd-map crypto-mode opts :exec-send hub-session/exec-send "missing-send-fn" first false)))
 
 (defn exec-export-reveal
   "Pure helper for export-reveal. Emits rendezvous reveal / ack vouchers and returns envelope_hex."
-  ([state cmd-map privkey-bytes] (exec-export-reveal state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-rendezvous-accept hub-session/exec-rendezvous-accept "missing-rendezvous-accept-fn" first true)))
+  ([state cmd-map crypto-mode] (exec-export-reveal state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (delegate-export state cmd-map crypto-mode opts :exec-rendezvous-accept hub-session/exec-rendezvous-accept "missing-rendezvous-accept-fn" first true)))
 
 (defn exec-export-p2p-offer
   "Pure helper for export-p2p-offer. Emits a p2p-offer envelope and returns envelope_hex."
-  ([state cmd-map privkey-bytes] (exec-export-p2p-offer state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-offer hub-session/exec-p2p-offer "missing-p2p-offer-fn" last false)))
+  ([state cmd-map crypto-mode] (exec-export-p2p-offer state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (delegate-export state cmd-map crypto-mode opts :exec-p2p-offer hub-session/exec-p2p-offer "missing-p2p-offer-fn" last false)))
 
 (defn exec-export-p2p-answer
   "Pure helper for export-p2p-answer. Emits a p2p-answer envelope and returns envelope_hex."
-  ([state cmd-map privkey-bytes] (exec-export-p2p-answer state cmd-map privkey-bytes nil))
-  ([state cmd-map privkey-bytes opts]
-   (delegate-export state cmd-map privkey-bytes opts :exec-p2p-answer hub-session/exec-p2p-answer "missing-p2p-answer-fn" last false)))
+  ([state cmd-map crypto-mode] (exec-export-p2p-answer state cmd-map crypto-mode nil))
+  ([state cmd-map crypto-mode opts]
+   (delegate-export state cmd-map crypto-mode opts :exec-p2p-answer hub-session/exec-p2p-answer "missing-p2p-answer-fn" last false)))
 
 (defn derive-parent-subnet-id
   "BIP-026 S4.1: Delegates to `bitecho.hub.common/derive-parent-subnet-id`."
@@ -397,12 +375,12 @@
 
 (defn ensure-light-node-subnet-mux
   "Ensures local parent/child subnet mux instances exist for `sub-id`."
-  ([state sub-id privkey-bytes]
-   (ensure-light-node-subnet-mux state sub-id privkey-bytes nil))
-  ([state sub-id privkey-bytes explicit-parent]
+  ([state sub-id crypto-mode]
+   (ensure-light-node-subnet-mux state sub-id crypto-mode nil))
+  ([state sub-id crypto-mode explicit-parent]
    (if (or (contains? (:subnets state) sub-id)
            (:bitecho.subnet/unified? state)
-           (nil? privkey-bytes)
+           (nil? crypto-mode)
            (nil? (:pubkey state))
            (= sub-id "global"))
      state
@@ -419,7 +397,7 @@
                          :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{(:pubkey state)}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}
                          :subnet/anchoring {:trigger :epoch
-                                            :authority-privkey privkey-bytes
+                                            :authority-privkey crypto-mode
                                             :authority-pubkey (:pubkey state)}}
            parent-inst (:instance (core-subnet/init-subnet-instance parent-policy))
            child-inst (:instance (core-subnet/init-subnet-instance child-policy))]
@@ -430,8 +408,8 @@
 
 (defn anchor-effects->net-envelopes
   "Converts `:anchor-to-parent` effects into signed gossip envelopes."
-  [state privkey-bytes effects]
-  (if-not privkey-bytes
+  [state crypto-mode effects]
+  (if-not crypto-mode
     []
     (vec
      (keep (fn [eff]
@@ -439,7 +417,7 @@
                (let [parent-sid (str (or (:parent-subnet eff) "global"))
                      payload (common/freeze-payload (merge {:type :anchor-to-parent} eff))
                      burn-amt (max 100 (common/effective-signaling-burn-floor state))]
-                 (common/build-gossip-envelope (:pubkey state) privkey-bytes payload burn-amt parent-sid))))
+                 (common/build-gossip-envelope (:pubkey state) crypto-mode payload burn-amt parent-sid))))
            effects))))
 
 (defn- store-anchor-in-parent-subnet-with-fx
@@ -462,7 +440,8 @@
              cid (:blob/cid blob)]
          (if (and parent-sid ptr-path cid
                   (contains? (:subnets st) parent-sid)
-                  (not (:bitecho.subnet/unified? (get-in st [:subnets parent-sid]))))
+                  (or (not (:bitecho.subnet/unified? (get-in st [:subnets parent-sid])))
+                      (map? (:crypto-effect ptr))))
            (let [d0 (or (get-in st [:subnets parent-sid :data]) {})
                  ptr-res (core-record/apply-pointer-record d0 ptr)
                  d1 (if (:applied? ptr-res)
@@ -482,24 +461,24 @@
 
 (defn exec-anchor-subnet
   "Anchors a child subnet's Merkle root into its parent subnet."
-  ([state effective-map privkey-bytes sub-id]
-   (exec-anchor-subnet state effective-map privkey-bytes sub-id nil))
-  ([state effective-map privkey-bytes sub-id opts]
+  ([state effective-map crypto-mode sub-id]
+   (exec-anchor-subnet state effective-map crypto-mode sub-id nil))
+  ([state effective-map crypto-mode sub-id opts]
    (let [mux-fn (or (:dispatch-multiplexed-command opts) hub-fed/dispatch-multiplexed-command)
          explicit-parent (or (get effective-map "parent_subnet")
                              (get effective-map "parent-subnet")
                              (:parent-subnet effective-map))
-         state (ensure-light-node-subnet-mux state sub-id privkey-bytes explicit-parent)]
+         state (ensure-light-node-subnet-mux state sub-id crypto-mode explicit-parent)]
      (cond
        (contains? (:subnets state) sub-id)
        (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
                        (:dac state) (assoc :dac (:dac state)))
-             raw-res (when (fn? mux-fn) (mux-fn state sub-id anc-cmd privkey-bytes))
+             raw-res (when (fn? mux-fn) (mux-fn state sub-id anc-cmd crypto-mode))
              [res-mux res-fx] (cond
                                 (and (vector? raw-res) (= 2 (count raw-res))) raw-res
                                 (map? raw-res) [(:mux raw-res) (vec (or (:effects raw-res) []))]
                                 :else [state []])
-             anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
+             anchor-envs (anchor-effects->net-envelopes state crypto-mode res-fx)
              resp (or (common/fx-reply res-fx) {"ok" false "error" "missing-multiplex-fn"})
              [next-mux anchor-ptr-fx] (if raw-res
                                         (store-anchor-in-parent-subnet-with-fx res-mux res-fx (get resp "anchor"))
@@ -514,7 +493,7 @@
        (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
                        (:dac state) (assoc :dac (:dac state)))
              res (core-subnet/reduce-subnet state anc-cmd)
-             anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))]
+             anchor-envs (anchor-effects->net-envelopes state crypto-mode (:effects res))]
          (common/hub-ok (:state res)
                         (if (:applied? res)
                           (cond-> {"ok" true "subnet" (:subnet/id (:policy state))}
@@ -528,9 +507,9 @@
 
 (defn exec-epoch-tick
   "Advances epoch governance upgrades and optional subnet anchoring ticks."
-  ([state effective-map privkey-bytes sub-id]
-   (exec-epoch-tick state effective-map privkey-bytes sub-id nil))
-  ([state effective-map privkey-bytes sub-id opts]
+  ([state effective-map crypto-mode sub-id]
+   (exec-epoch-tick state effective-map crypto-mode sub-id nil))
+  ([state effective-map crypto-mode sub-id opts]
    (let [mux-fn (or (:dispatch-multiplexed-command opts) hub-fed/dispatch-multiplexed-command)
          explicit-ep (common/parse-long-safe (or (get effective-map "epoch") (:epoch effective-map)) nil)
          target-ep (long (or explicit-ep (inc (long (or (:epoch state) 0)))))
@@ -539,15 +518,15 @@
          state (-> state
                    (assoc :governance gov-st)
                    (cond-> explicit-ep (assoc :epoch target-ep))
-                   (ensure-light-node-subnet-mux sub-id privkey-bytes))]
+                   (ensure-light-node-subnet-mux sub-id crypto-mode))]
      (cond
        (contains? (:subnets state) sub-id)
-       (let [raw-res (when (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) privkey-bytes))
+       (let [raw-res (when (fn? mux-fn) (mux-fn state sub-id (assoc effective-map :type :epoch-tick) crypto-mode))
              [res-mux res-fx] (cond
                                 (and (vector? raw-res) (= 2 (count raw-res))) raw-res
                                 (map? raw-res) [(:mux raw-res) (vec (or (:effects raw-res) []))]
                                 :else [state []])
-             anchor-envs (anchor-effects->net-envelopes state privkey-bytes res-fx)
+             anchor-envs (anchor-effects->net-envelopes state crypto-mode res-fx)
              mux-st (assoc (if raw-res res-mux state) :governance gov-st)
              resp (or (common/fx-reply res-fx) {"ok" true "epoch" target-ep "unchanged" true})
              non-reply-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) res-fx)
@@ -556,7 +535,7 @@
 
        (:bitecho.subnet/unified? state)
        (let [res (core-subnet/reduce-subnet state (assoc effective-map :type :epoch-tick))
-             anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))]
+             anchor-envs (anchor-effects->net-envelopes state crypto-mode (:effects res))]
          (common/hub-ok (assoc (:state res) :governance gov-st)
                         (if (:applied? res)
                           (cond-> {"ok" true "subnet" (:subnet/id (:policy state))}
@@ -640,46 +619,46 @@
              (keyword "hub.airgap" (name raw-op))
              raw-op)
         cmd (or (:cmd event) {})
-        priv (:privkey-bytes event)
+        crypto-mode :defer-crypto
         opts (:opts event)
         sub-id (or (:subnet-id event) (:subnet-id st0))
         res
         (case op
           :hub.airgap/exec-import-poll
-          (exec-import-poll st0 cmd priv opts)
+          (exec-import-poll st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-import
-          (exec-import st0 cmd priv opts)
+          (exec-import st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-poll
-          (exec-export-poll st0 cmd priv opts)
+          (exec-export-poll st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-ack
-          (exec-ack st0 cmd priv opts)
+          (exec-ack st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-ack
-          (exec-export-ack st0 cmd priv opts)
+          (exec-export-ack st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-offer
-          (exec-export-offer st0 cmd priv opts)
+          (exec-export-offer st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-send
-          (exec-export-send st0 cmd priv opts)
+          (exec-export-send st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-reveal
-          (exec-export-reveal st0 cmd priv opts)
+          (exec-export-reveal st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-p2p-offer
-          (exec-export-p2p-offer st0 cmd priv opts)
+          (exec-export-p2p-offer st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-export-p2p-answer
-          (exec-export-p2p-answer st0 cmd priv opts)
+          (exec-export-p2p-answer st0 cmd crypto-mode opts)
 
           :hub.airgap/exec-anchor-subnet
-          (exec-anchor-subnet st0 cmd priv sub-id opts)
+          (exec-anchor-subnet st0 cmd crypto-mode sub-id opts)
 
           :hub.airgap/exec-epoch-tick
-          (exec-epoch-tick st0 cmd priv sub-id opts)
+          (exec-epoch-tick st0 cmd crypto-mode sub-id opts)
 
           :hub.airgap/exec-verify-subnet-anchor
           (exec-verify-subnet-anchor st0 cmd sub-id)
@@ -687,7 +666,7 @@
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-airgap-hub-op
                  :op op}]])]
-    (common/finalize-native-hub-step st0 res priv op)))
+    (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-airgap-hub
   "Mounted air-gap transport & subnet-anchor hub reducer at `[:durable :hub/airgap]` via `bitecho.fx/mount`."

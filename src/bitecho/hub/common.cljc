@@ -9,7 +9,6 @@
             [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.fressian :as fressian]
@@ -18,7 +17,6 @@
             [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
-            [bitecho.sieve.core :as sieve]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]))
 
@@ -39,43 +37,39 @@
   "fressian-v1")
 
 (def secret-key-names
-  "BIP-059-S6-5d (Lumen 464 L1 + Axiom 2896/2897/2899/2901 L1): Single-source canonical
-   set of secret/private key names scrubbed across kernel, economy, identity, airgap, and ops."
-  #{:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-    :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-    :private-key :private_key "private-key" "private_key"
-    :privkey "privkey"
-    :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"})
+  "BIP-059-S6-5d / BIP-081 W3 (CC-7.1): Single-source canonical set of secret/private
+   key names derived from `schema/forbidden-secret-key-names`."
+  (into #{} schema/forbidden-secret-key-names))
 
 (defn strip-secret-keys
   "Single-source recursive secret scrubber shared by `kernel`, `hub/economy`, `hub/identity`,
    `hub/airgap`, and `hub/ops`. Strips all keys in `secret-key-names` and (in 2-arg form)
-   any value `identical?` to `privkey-bytes`. CLJS string-keyed `sorted-map`-safe."
+   any value `identical?` to `secret-val`. CLJS string-keyed `sorted-map`-safe."
   ([x]
    (strip-secret-keys x nil))
-  ([x privkey-bytes]
+  ([x secret-val]
    (cond
-     (and (some? privkey-bytes) (identical? x privkey-bytes))
+     (and (some? secret-val) (identical? x secret-val))
      nil
 
      (map? x)
      (reduce-kv
       (fn [acc k v]
         (if (or (contains? secret-key-names k)
-                (and (some? privkey-bytes) (identical? v privkey-bytes)))
+                (and (some? secret-val) (identical? v secret-val)))
           acc
-          (assoc acc k (strip-secret-keys v privkey-bytes))))
+          (assoc acc k (strip-secret-keys v secret-val))))
       (if (sorted? x) (empty x) {})
       x)
 
      (vector? x)
-     (mapv #(strip-secret-keys % privkey-bytes) x)
+     (mapv #(strip-secret-keys % secret-val) x)
 
      (set? x)
-     (into (empty x) (map #(strip-secret-keys % privkey-bytes)) x)
+     (into (empty x) (map #(strip-secret-keys % secret-val)) x)
 
      (sequential? x)
-     (doall (map #(strip-secret-keys % privkey-bytes) x))
+     (doall (map #(strip-secret-keys % secret-val) x))
 
      :else x)))
 
@@ -605,82 +599,108 @@
     "global"))
 
 (defn sign-or-defer-envelope
-  "BIP-079B: Pure canonical signing helper for hub envelopes/records.
-   When `privkey` is `nil` or `:defer-crypto`, attaches a canonical deferred
-   `:crypto-effect {:fx/type :fx/crypto :op :sign-and-emit ...}` instead of
-   requiring raw secret bytes in core; otherwise signs via `principal/prove`
-   and attaches `sig-field` (default `:signature`)."
-  ([envelope privkey pubkey signing-payload]
-   (sign-or-defer-envelope envelope privkey pubkey signing-payload :signature))
-  ([envelope privkey pubkey signing-payload sig-field]
-   (if (or (nil? privkey) (= :defer-crypto privkey))
-     (assoc envelope
-            :crypto-effect {:fx/type :fx/crypto :op :sign-and-emit
-                            :sender pubkey :signature-field sig-field
-                            :envelope envelope :signing-payload signing-payload})
-     (assoc envelope sig-field (:sig (principal/prove privkey signing-payload))))))
+  "BIP-081 W3 (CC-7.1): Pure deferred `:fx/crypto` signing helper for hub envelopes/records.
+   Attaches `:crypto-effect {:fx/type :fx/crypto :op :sign-and-emit ...}` for `IShell`
+   `IKeyProvider` execution. When a non-deferred `signer` (`IKeyProvider`) is explicitly
+   passed by an outer boundary caller, fulfills the `:fx/crypto` effect via `env2/fulfill-deferred-value`."
+  ([envelope signer pubkey signing-payload]
+   (sign-or-defer-envelope envelope signer pubkey signing-payload :signature nil))
+  ([envelope signer pubkey signing-payload sig-field]
+   (sign-or-defer-envelope envelope signer pubkey signing-payload sig-field nil))
+  ([envelope signer pubkey signing-payload sig-field domain]
+   (let [deferred (assoc envelope
+                         :crypto-effect (cond-> {:fx/type :fx/crypto :op :sign-and-emit
+                                                 :sender pubkey :signature-field sig-field
+                                                 :envelope envelope :signing-payload signing-payload}
+                                          (string? domain) (assoc :domain domain)))]
+     (if (and (some? signer) (not= :defer-crypto signer))
+       (env2/fulfill-deferred-value signer deferred)
+       deferred))))
 
 (defn wrap-agent-event
-  "Pure portable `.cljc` agent envelope wrapper (identical wire layout across JVM and CLJS,
-   zero dependency on `bitecho.core.mesh` or `bitecho.rpc.*`).
-   5-arity accepts optional `opts`; when `:envelope-v2-emit?` is strictly `true`, signs
-   directly as `:v 2` ONCE via `:envelope-v2-encoder` (zero Ed25519 `crypto/sign`) and fails
-   closed without falling back to Ed25519 if v2 encoding fails (or emits canonical deferred
-   `{:fx/type :fx/crypto :op :sign-and-emit ...}` when `privkey` is `nil` / `:defer-crypto`)."
-  ([event pubkey privkey]
-   (wrap-agent-event event pubkey privkey nil nil))
-  ([event pubkey privkey dac]
-   (wrap-agent-event event pubkey privkey dac nil))
-  ([event pubkey privkey dac opts]
+  "BIP-081 W3 (CC-7.1): Pure portable `.cljc` agent envelope wrapper emitting deferred `:fx/crypto`
+   (or fulfilling via `env2/fulfill-deferred-value` when an outer boundary `IKeyProvider` is supplied)."
+  ([event pubkey]
+   (wrap-agent-event event pubkey nil nil nil))
+  ([event pubkey signer]
+   (wrap-agent-event event pubkey signer nil nil))
+  ([event pubkey signer dac]
+   (wrap-agent-event event pubkey signer dac nil))
+  ([event pubkey signer dac opts]
    (let [sub-id (str (or (:subnet-id event) "global"))
          clean (dissoc event :sender :sender-pubkey-bytes :rng)
          effective-dac (or dac (:dac event))
          v2-emit? (and (map? opts) (true? (:envelope-v2-emit? opts)))
-         v2-enc (when v2-emit?
-                  (or (when (fn? (:envelope-v2-encoder opts)) (:envelope-v2-encoder opts))
-                      env2/wrap-agent-event-detailed))
-         v2-raw (when (fn? v2-enc)
-                  (v2-enc clean pubkey privkey effective-dac opts))
-         v2-cand (if (and (map? v2-raw) (map? (:envelope v2-raw))) (:envelope v2-raw) v2-raw)
-         base (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
-                       :subnet-id sub-id :agent-pubkey pubkey :event clean}
-                effective-dac (assoc :dac effective-dac))
-         signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]]
-     (cond
-       (and (map? v2-cand) (= 2 (:v v2-cand)) (map? (:proof v2-cand)))
-       v2-cand
+         v2-missing-pqc? (and v2-emit?
+                              (not= :defer-crypto signer)
+                              (not (true? (:defer-crypto? opts)))
+                              (nil? (or (:mldsa65-signer opts) (:env2-signer opts) (:pqc-signer opts))))]
+     (if v2-missing-pqc?
+       {:ok? false :v2-failed? true :v2-error :env2-pqc-signer-required :error :env2-pqc-signer-required}
+       (let [base (cond-> {:protocol-version current-wire-version :wire-format current-wire-format
+                           :subnet-id sub-id :agent-pubkey pubkey :event clean}
+                    effective-dac (assoc :dac effective-dac))
+             signing-payload [(or pubkey "") (crypto/canonicalize-agent-event clean)]
+             deferred (if (and v2-emit? (not= :defer-crypto signer))
+                        (assoc base
+                               :crypto-effect {:fx/type :fx/crypto
+                                               :op :sign-envelope-v2
+                                               :sender pubkey
+                                               :event clean
+                                               :opts (select-keys opts [:net :net-uri :network-uri :subnet-id :epoch :to :allow-v0?])})
+                        (sign-or-defer-envelope base :defer-crypto pubkey signing-payload))]
+         (if (and (some? signer) (not= :defer-crypto signer) (not (true? (:defer-crypto? opts))))
+           (env2/fulfill-deferred-value signer deferred opts)
+           deferred))))))
 
-       (or (nil? privkey) (= :defer-crypto privkey))
-       (sign-or-defer-envelope base privkey pubkey signing-payload)
+(defn has-mldsa-signer?
+  "Returns true when `opts` indicates an ML-DSA-65 signer is available at the shell boundary."
+  [opts]
+  (boolean (and (map? opts)
+                (or (true? (:has-mldsa65-signer? opts))
+                    (some? (:mldsa65-crypto-mode opts))))))
 
-       v2-emit?
-       (let [reason (or (get-in v2-raw [:diagnose :reason]) (:error v2-raw) (:reason v2-raw)
-                        :env2-sign-failed)]
-         {:ok? false :v2-failed? true :error reason :reason reason
-          :diagnose (or (:diagnose v2-raw) {:fx/type :fx/diagnose :code reason :reason reason :event-type (:type clean)})
-          :subnet-id sub-id :agent-pubkey pubkey :event clean})
+(defn rotated-mldsa-ctx
+  "Returns `{:principal-id :rotated? :has-mldsa?}` for rotated PQC principal checks."
+  [state opts]
+  (let [pid (or (:principal-id state) (:principal-id opts))]
+    {:principal-id pid
+     :rotated? (and (string? pid) (str/starts-with? pid "echp1"))
+     :has-mldsa? (and (has-mldsa-signer? opts) (some? (:mldsa65-pk-hex opts)))}))
 
-       :else
-       (sign-or-defer-envelope base privkey pubkey signing-payload)))))
+(defn- contains-crypto-effect?
+  [x]
+  (cond
+    (map? x) (or (and (not (sorted? x)) (= :fx/crypto (get-in x [:crypto-effect :fx/type])))
+                 (boolean (some (fn [[k v]] (and (not= k :crypto-effect) (contains-crypto-effect? v))) x)))
+    (sequential? x) (boolean (some contains-crypto-effect? x))
+    :else false))
 
 (defn build-gossip-envelope
-  "Builds and signs a `:receive-gossip` agent envelope purely across JVM and CLJS."
-  ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount]
-   (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount "global" nil))
-  ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id]
-   (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id nil))
-  ([sender-pub-hex sender-priv-bytes payload-bytes burn-amount subnet-id opts]
-   (let [pub-bytes (if (fressian/bytes? sender-pub-hex) sender-pub-hex (basalt/hex->bytes sender-pub-hex))
-         pub-hex (if (string? sender-pub-hex) sender-pub-hex (basalt/bytes->hex sender-pub-hex))
-         defer? (or (nil? sender-priv-bytes) (= :defer-crypto sender-priv-bytes))
-         sieve-msg (if defer?
-                     {:payload payload-bytes :sender pub-hex :burn-amount burn-amount}
-                     (sieve/wrap-message payload-bytes sender-priv-bytes pub-bytes burn-amount))
+  "BIP-081 W3 (CC-7.1): Builds a deferred-crypto `:receive-gossip` agent envelope purely across JVM and CLJS."
+  ([sender-pub-hex signer payload-or-bytes burn-amount]
+   (build-gossip-envelope sender-pub-hex signer payload-or-bytes burn-amount "global" nil))
+  ([sender-pub-hex signer payload-or-bytes burn-amount subnet-id]
+   (build-gossip-envelope sender-pub-hex signer payload-or-bytes burn-amount subnet-id nil))
+  ([sender-pub-hex signer payload-or-bytes burn-amount subnet-id opts]
+   (let [pub-hex (if (string? sender-pub-hex) sender-pub-hex (basalt/bytes->hex sender-pub-hex))
+         deferred-inner (when (and (map? payload-or-bytes) (contains-crypto-effect? payload-or-bytes))
+                          payload-or-bytes)
+         payload-bytes (if (map? payload-or-bytes)
+                         (fressian/encode (dissoc payload-or-bytes :crypto-effect))
+                         payload-or-bytes)
+         sieve-msg {:payload payload-bytes :sender pub-hex :burn-amount burn-amount}
          message-id (basalt/bytes->hex (crypto/sha256 payload-bytes))
          agent-event {:type :receive-gossip
                       :subnet-id (str (or subnet-id "global"))
-                      :message (assoc sieve-msg :message-id message-id)}]
-     (wrap-agent-event agent-event pub-hex sender-priv-bytes nil opts))))
+                      :message (assoc sieve-msg :message-id message-id)}
+         env (wrap-agent-event agent-event pub-hex :defer-crypto nil opts)
+         env-with-inner (if (and deferred-inner (map? (:crypto-effect env)))
+                          (assoc-in env [:crypto-effect :deferred-inner-payload] deferred-inner)
+                          env)]
+     (if (and (some? signer) (not= :defer-crypto signer))
+       (env2/fulfill-deferred-value signer env-with-inner opts)
+       env-with-inner))))
 
 (def stale-chain-cache-dissoc-keys
   "Chain/consensus cache keys cleared on Option B genesis CID or network-generation reset."
@@ -743,18 +763,12 @@
                               :dac-required-missing 0 :broadcast-dac-invalid 0}
    :fanout {:mesh-submitted 0 :p2p-direct 0 :peers-targeted 0 :mesh-submit-failed 0}})
 
-(def ^:private hub-result-secret-keys
-  [:privkey-bytes :privkey_bytes "privkey-bytes" "privkey_bytes"
-   :mldsa65-privkey-bytes :mldsa65_privkey_bytes "mldsa65-privkey-bytes" "mldsa65_privkey_bytes"
-   :private-key :private_key "private-key" "private_key"
-   :privkey "privkey" :ephemeral-priv :ephemeral_priv "ephemeral-priv" "ephemeral_priv"])
-
 (defn sanitize-hub-result
   "Dissocs secret key fields and recursively scrubs `:response`/`:effects`/`:net-envelopes`/`:stdout-events`."
-  [raw-res priv]
+  [raw-res secret-val]
   (if (map? raw-res)
-    (reduce (fn [m k] (if (contains? m k) (update m k #(strip-secret-keys % priv)) m))
-            (apply dissoc raw-res hub-result-secret-keys)
+    (reduce (fn [m k] (if (contains? m k) (update m k #(strip-secret-keys % secret-val)) m))
+            (apply dissoc raw-res secret-key-names)
             [:response :effects :net-envelopes :stdout-events])
     raw-res))
 
@@ -1475,21 +1489,24 @@
               :reason :keystore-locked-write-rejected :keystore-security-tier tier :verb (str verb)}])))
 
 (defn attach-event-principal-proof
-  "Attaches an ML-DSA-65 `:principal-proof` (`:context :tx`) to an unsigned event map."
+  "BIP-081 W3 (CC-7.1): Attaches a deferred `:fx/crypto` `:sign-mldsa65` (`:context :tx`)
+   intent to an unsigned event map — zero raw PQC private keys in `hub/*`."
   [event-map opts]
-  (let [pk-raw (:mldsa65-pk-hex opts)
-        pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
-        dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-        unsigned-ev (reduce-kv assoc (sorted-map)
+  (let [unsigned-ev (reduce-kv assoc (sorted-map)
                                (fressian/strip-untrusted-crypto-tags
                                 (dissoc event-map :sender :sender-pubkey-bytes :rng
                                         :signature :principal-proof "principal_proof"
                                         :protocol-version :dac
                                         :envelope-version "envelope-version" "envelope_version")))
-        proof-res (principal/sign-principal-proof
-                   {:signer-alg :mldsa65 :signer-pk pk-bytes :signer-sk (:mldsa65-privkey-bytes opts) :context :tx}
-                   (fressian/encode-canonical unsigned-ev) dsa-prov)]
-    (when-not (:ok? proof-res)
-      (throw (ex-info (str "Failed to sign event principal-proof: " (or (:error proof-res) :sign-failed))
-                      {:error (:error proof-res)})))
-    (assoc event-map :principal-proof (:proof proof-res))))
+        deferred (assoc event-map
+                        :crypto-effect (cond-> {:fx/type :fx/crypto
+                                                :op :sign-mldsa65
+                                                :context :tx
+                                                :signature-field :principal-proof
+                                                :envelope event-map
+                                                :payload (fressian/encode-canonical unsigned-ev)}
+                                         (:principal-id opts) (assoc :principal-id (:principal-id opts))
+                                         (:mldsa65-pk-hex opts) (assoc :mldsa65-pk-hex (:mldsa65-pk-hex opts))))]
+    (if (and (map? opts) (not (true? (:defer-crypto? opts))))
+      (env2/fulfill-deferred-value nil deferred opts)
+      deferred)))

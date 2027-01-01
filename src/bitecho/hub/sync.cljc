@@ -62,15 +62,16 @@
   (relay/canonical-chain-state-snapshot-str snapshot))
 
 (defn sign-chain-state-snapshot
-  "Signs a chain state snapshot map using validator private key bytes.
-   Returns snapshot with :bitecho/type :chain-state-snapshot, :type :chain-state-snapshot, and :signature hex."
-  [snapshot ^bytes validator-privkey-bytes]
-  (assoc snapshot
-         :protocol-version common/current-wire-version
-         :bitecho/type :chain-state-snapshot
-         :type :chain-state-snapshot
-         :signature (:sig (principal/prove-wire validator-privkey-bytes "bitecho-chain-state-snapshot-v1"
-                                                (relay/canonical-chain-state-snapshot-payload snapshot)))))
+  "BIP-081 W3 (CC-7.1): Attaches deferred `:fx/crypto` signing intent to a chain state snapshot map."
+  [snapshot crypto-mode]
+  (let [base (assoc snapshot
+                    :protocol-version common/current-wire-version
+                    :bitecho/type :chain-state-snapshot
+                    :type :chain-state-snapshot)]
+    (common/sign-or-defer-envelope
+     base crypto-mode (:validator-pubkey snapshot)
+     (relay/canonical-chain-state-snapshot-payload snapshot)
+     :signature "bitecho-chain-state-snapshot-v1")))
 
 (defn trusted-validators-for-epoch
   "Pure BIP-026 §1.2 P2.3 (B4) helper: resolves the set of trusted validator public keys
@@ -426,7 +427,7 @@
 (defn build-chain-state-query-envelope
   "Builds and wraps an authenticated :query-chain-state agent envelope.
    opts can be a map (e.g. {:nonce ... :epoch ... :target-pubkey ...}) or a string nonce."
-  [pubkey-hex ^bytes privkey-bytes opts]
+  [pubkey-hex ^bytes crypto-mode opts]
   (let [opts-map (if (map? opts) opts {:nonce (str opts)})
         epoch-val (long (or (:epoch opts-map) 0))
         target-pk (or (:target-pubkey opts-map) pubkey-hex)
@@ -435,7 +436,7 @@
                  :pubkey target-pk
                  :epoch epoch-val
                  :nonce (or (:nonce opts-map) default-nonce)}]
-    (common/wrap-agent-event payload pubkey-hex privkey-bytes nil opts-map)))
+    (common/wrap-agent-event payload pubkey-hex crypto-mode nil opts-map)))
 
 ;; =============================================================================
 ;; 2. Faucet Claim Two-Phase Reducers (BIP-038 Onboarding DX)
@@ -479,16 +480,18 @@
    (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))])
 
 (defn sign-holder-spend-dac-pop
-  "Signs the canonical holder proof-of-possession tuple with `holder-privkey`."
-  [holder-privkey network-uri nonce holder-pubkey]
-  (:sig (principal/prove
-         holder-privkey
-         (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey))))
+  "BIP-081 W3 (CC-7.1): Returns a deferred `:fx/crypto` `:sign` intent for the canonical holder PoP tuple,
+   or fulfills via `common/sign-or-defer-envelope` when an outer signer/KeyProvider is passed."
+  [signer network-uri nonce holder-pubkey]
+  (let [res (common/sign-or-defer-envelope {} signer
+                                           (or (principal/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))
+                                           (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)
+                                           :signature)]
+    (or (:signature res) (:crypto-effect res))))
 
 (defn build-spend-dac-claim-request
-  "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5).
-   Signs the canonical v2 Fressian holder PoP tuple and fails closed with a counted
-   `:diagnose` effect on any missing/invalid input."
+  "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5 / BIP-081 W3).
+   Attaches a deferred `:fx/crypto` `:sign-and-emit` intent for the holder PoP tuple."
   [{:keys [holder-privkey holder-pubkey network-uri nonce invite-code]}]
   (let [fail! (fn [err detail]
                 {:ok? false
@@ -519,16 +522,19 @@
       (fail! :missing-invite-code "missing-or-blank-invite-code")
 
       :else
-      (let [pop-sig (sign-holder-spend-dac-pop holder-privkey net-uri clean-nonce norm-pk)]
-        {:ok? true
-         :network-uri net-uri
-         :holder-pubkey norm-pk
-         :holder-pop-sig pop-sig
-         :body {"nonce" clean-nonce
-                "network_uri" net-uri
-                "holder_pubkey" norm-pk
-                "holder_pop_sig" pop-sig
-                "invite_code" clean-invite}}))))
+      (let [tuple (holder-spend-dac-pop-tuple net-uri clean-nonce norm-pk)
+            body (common/sign-or-defer-envelope
+                  {"nonce" clean-nonce
+                   "network_uri" net-uri
+                   "holder_pubkey" norm-pk
+                   "invite_code" clean-invite}
+                  holder-privkey norm-pk tuple "holder_pop_sig")]
+        (cond-> {:ok? true
+                 :network-uri net-uri
+                 :holder-pubkey norm-pk
+                 :body body}
+          (string? (get body "holder_pop_sig")) (assoc :holder-pop-sig (get body "holder_pop_sig"))
+          (:crypto-effect body) (assoc :effects [(:crypto-effect body)]))))))
 
 (defn prepare-faucet-claim
   "Pure Sans-IO pre-flight validator for `faucet-claim` (BIP-038 onboarding DX).
@@ -658,11 +664,11 @@
 
 (defn build-governance-replicate-envelope
   "Builds a signed governance replication envelope with explicit `now-ms`
-   (or attaches canonical deferred `:fx/crypto` when `privkey-bytes` is `:defer-crypto`)."
-  ([state privkey-bytes subnet-id op body burn-amt]
-   (build-governance-replicate-envelope state privkey-bytes subnet-id op body burn-amt 0))
-  ([state privkey-bytes subnet-id op body burn-amt now-ms]
-   (when privkey-bytes
+   (or attaches canonical deferred `:fx/crypto` when `crypto-mode` is `:defer-crypto`)."
+  ([state crypto-mode subnet-id op body burn-amt]
+   (build-governance-replicate-envelope state crypto-mode subnet-id op body burn-amt 0))
+  ([state crypto-mode subnet-id op body burn-amt now-ms]
+   (when crypto-mode
      (let [sender (common/normalize-pubkey-hex (:pubkey state))
            ep (long (or (:epoch state) 0))
            signing-payload (canonical-governance-replicate-payload subnet-id op sender ep body)
@@ -676,12 +682,12 @@
                      :epoch ep
                      :timestamp (long (or now-ms 0))
                      :body body}
-           rep-payload (common/sign-or-defer-envelope base-rep privkey-bytes sender signing-payload)
+           rep-payload (common/sign-or-defer-envelope base-rep crypto-mode sender signing-payload)
            outer-sub (if (pos? burn-amt) "*" subnet-id)
            gossip-env (common/build-gossip-envelope
                        sender
-                       privkey-bytes
-                       (common/freeze-payload rep-payload)
+                       crypto-mode
+                       rep-payload
                        burn-amt
                        outer-sub)]
        (merge rep-payload gossip-env {:p2p-broadcast? true})))))
@@ -697,7 +703,7 @@
 
 (defn exec-bip-submit
   "Submits a governance BIP proposal and builds its replication envelope."
-  [state effective-map privkey-bytes sub-id]
+  [state effective-map crypto-mode sub-id]
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
@@ -737,9 +743,9 @@
                           (map? policy-map) (assoc :policy-theta policy-map)
                           (map? oracle-map) (assoc :oracle-receipts oracle-map)
                           (some? act-ep) (assoc :activate-at-epoch (long act-ep)))
-            fallback-kp (when-not privkey-bytes
+            fallback-kp (when-not crypto-mode
                           (crypto/generate-keypair (str "bip-author-" (:pubkey state))))
-            eff-priv (or privkey-bytes (:private fallback-kp))
+            eff-priv (or crypto-mode (:private fallback-kp))
             gov-st (or (:governance st-after-burn) (gov/init-governance-state))
             res (gov/submit-bip gov-st bip-payload eff-priv)]
         (if-not (:ok? res)
@@ -752,7 +758,7 @@
           (let [bip-rec (gov/get-bip (:state res) subnet bip-id)
                 rep-env (build-governance-replicate-envelope
                          st-after-burn
-                         privkey-bytes
+                         crypto-mode
                          subnet
                          :bip-submit
                          {:subnet-id subnet
@@ -799,7 +805,7 @@
           :trailing-burned-ech w})))))
 
 (defn- exec-bip-response
-  [state effective-map privkey-bytes sub-id objection?]
+  [state effective-map crypto-mode sub-id objection?]
   (let [burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
         burn-chk (common/check-and-deduct-burn state burn-amt)]
     (if-not (:ok? burn-chk)
@@ -820,7 +826,7 @@
             eval-res (gov/evaluate-tri-circle-consent (:state resp-res) subnet bip-id)
             member-weight (long (or (get-in (:state eval-res) [:circles [subnet circle-kw] my-pub :weight]) weight 100))
             rep-env (build-governance-replicate-envelope
-                     st-after-burn privkey-bytes subnet :bip-response
+                     st-after-burn crypto-mode subnet :bip-response
                      {:subnet-id subnet :bip-id bip-id :circle circle-kw :member-pubkey my-pub
                       :weight member-weight :response response-map}
                      burn-amt)]
@@ -835,13 +841,13 @@
 
 (defn exec-bip-consent
   "Records a circle consent vote on a BIP and builds its replication envelope."
-  [state effective-map privkey-bytes sub-id]
-  (exec-bip-response state effective-map privkey-bytes sub-id false))
+  [state effective-map crypto-mode sub-id]
+  (exec-bip-response state effective-map crypto-mode sub-id false))
 
 (defn exec-bip-object
   "Records a circle objection on a BIP and builds its replication envelope."
-  [state effective-map privkey-bytes sub-id]
-  (exec-bip-response state effective-map privkey-bytes sub-id true))
+  [state effective-map crypto-mode sub-id]
+  (exec-bip-response state effective-map crypto-mode sub-id true))
 
 (defn exec-bip-status
   "Queries governance BIP status, hydrating from local artifacts when needed."
@@ -871,15 +877,18 @@
                     "regression_vectors_count" (count reg-vecs)
                     "active_policy" (get-in gov-st' [:subnet-policies subnet])})))
 
+(defn- missing-mldsa-res
+  [state diag-k]
+  (common/hub-ok (common/bump-diag state diag-k)
+                 {"ok" false "error" "missing-mldsa65-keypair"}
+                 [{:fx/type :fx/diagnose :code diag-k :reason diag-k}]))
+
 (defn exec-bounty-create
   "Creates a classic or generalized bounty escrow."
-  ([state effective-map privkey-bytes sub-id]
-   (exec-bounty-create state effective-map privkey-bytes sub-id nil))
-  ([state effective-map privkey-bytes sub-id opts]
-   (let [principal-id (or (:principal-id state) (:principal-id opts))
-         rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-         has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                         (some? (:mldsa65-pk-hex opts)))
+  ([state effective-map crypto-mode sub-id]
+   (exec-bounty-create state effective-map crypto-mode sub-id nil))
+  ([state effective-map crypto-mode sub-id opts]
+   (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
          subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
          bounty-id (str/trim (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) "")))
          target-cid (str (or (schema/kget effective-map "target_bip_cid" "target-bip-cid" :target-bip-cid "bip_id" "bip-id" :bip-id) ""))
@@ -893,9 +902,7 @@
        (common/hub-ok state {"ok" false "error" "invalid-bounty-amount"})
 
        (and rotated? (not has-mldsa?))
-       (common/hub-ok (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
-                      {"ok" false "error" "missing-mldsa65-keypair"}
-                      [{:fx/type :fx/diagnose :code :bounty-create-missing-mldsa65-keypair :reason :bounty-create-missing-mldsa65-keypair}])
+       (missing-mldsa-res state :bounty-create-missing-mldsa65-keypair)
 
        :else
        (let [total-deduct (+ gross burn-amt)
@@ -918,7 +925,7 @@
                                :take-bps take-bps
                                :builder-bps builder-bps}
                         rotated? (assoc :maintainer-ed25519-pubkey (common/normalize-pubkey-hex (:pubkey state))))
-                      privkey-bytes)
+                      crypto-mode)
                  bounty (:bounty res)
                  cap-cid (:capability-cid res)
                  cap-blob (:capability-blob res)
@@ -948,15 +955,14 @@
                          :epoch (:epoch state 0)}
                  b-rcpt-signed (cond
                                  rotated? (common/attach-event-principal-proof b-rcpt opts)
-                                 privkey-bytes (let [c-bytes (fressian/encode-canonical (dissoc b-rcpt :signature "signature"))
-                                                     sig (:sig (principal/prove privkey-bytes c-bytes))]
-                                                 (assoc b-rcpt :signature sig))
+                                 crypto-mode (let [c-bytes (fressian/encode-canonical (dissoc b-rcpt :signature "signature"))]
+                                               (common/sign-or-defer-envelope b-rcpt :defer-crypto (:pubkey state) c-bytes :signature))
                                  :else b-rcpt)
-                 rcpt-env (when privkey-bytes
-                            (common/wrap-agent-event b-rcpt-signed (:pubkey state) privkey-bytes nil opts))
+                 rcpt-env (when crypto-mode
+                            (common/wrap-agent-event b-rcpt-signed (:pubkey state) :defer-crypto nil opts))
                  rep-env (build-governance-replicate-envelope
                           st-after-deduct
-                          privkey-bytes
+                          crypto-mode
                           subnet
                           :bounty-create
                           {:subnet-id subnet
@@ -1003,26 +1009,21 @@
 
 (defn exec-bounty-settle
   "Settles a classic or generalized bounty escrow."
-  ([state effective-map privkey-bytes sub-id]
-   (exec-bounty-settle state effective-map privkey-bytes sub-id nil))
-  ([state effective-map privkey-bytes sub-id opts]
-   (let [principal-id (or (:principal-id state) (:principal-id opts))
-         rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-         has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                         (some? (:mldsa65-pk-hex opts)))
-         subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-         bounty-id (str (or (get effective-map "bounty_id") (get effective-map "bounty-id") (:bounty-id effective-map) ""))
-         explicit-claim (parse-edn-safe (or (get effective-map "claim_edn") (get effective-map "claim-edn") (:claim-edn effective-map)))
-         raw-patch-cid (or (get effective-map "patch_cid") (get effective-map "patch-cid") (:patch-cid effective-map)
+  ([state effective-map crypto-mode sub-id]
+   (exec-bounty-settle state effective-map crypto-mode sub-id nil))
+  ([state effective-map crypto-mode sub-id opts]
+   (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
+         subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+         bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
+         explicit-claim (parse-edn-safe (schema/kget effective-map "claim_edn" "claim-edn" :claim-edn))
+         raw-patch-cid (or (schema/kget effective-map "patch_cid" "patch-cid" :patch-cid)
                            (when (map? explicit-claim) (:patch-bundle-cid explicit-claim)))]
      (cond
        (not (valid-patch-cid? raw-patch-cid))
        (common/hub-ok state {"ok" false "error" "invalid-patch-cid" "bounty_id" bounty-id})
 
        (and rotated? (not has-mldsa?))
-       (common/hub-ok (common/bump-diag state :bounty-settle-missing-mldsa65-keypair)
-                      {"ok" false "error" "missing-mldsa65-keypair"}
-                      [{:fx/type :fx/diagnose :code :bounty-settle-missing-mldsa65-keypair :reason :bounty-settle-missing-mldsa65-keypair}])
+       (missing-mldsa-res state :bounty-settle-missing-mldsa65-keypair)
 
        :else
        (let [burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
@@ -1044,13 +1045,9 @@
                  builder-pub (canon-party raw-builder)
                  auditor-pub (canon-party raw-auditor)
                  my-pub (common/normalize-pubkey-hex (:pubkey state))
-                 fallback-kp (when-not privkey-bytes
-                               (crypto/generate-keypair (str "bounty-maintainer-" my-pub)))
-                 eff-priv (or privkey-bytes (:private fallback-kp))
                  claim (if (seq explicit-claim)
                          explicit-claim
-                         (let [payload (gov/canonical-bounty-claim-payload bounty-id patch-cid sha256)
-                               m-sig (:sig (principal/prove eff-priv payload))]
+                         (let [payload (gov/canonical-bounty-claim-payload bounty-id patch-cid sha256)]
                            {:bounty-id bounty-id
                             :patch-bundle-cid patch-cid
                             :reproducible-sha256 sha256
@@ -1061,8 +1058,7 @@
                                       :tests-passed? true
                                       :lint-clean? true
                                       :reproducible-sha256 sha256}
-                            :maintainer {:pubkey my-pub
-                                         :signature m-sig}}))
+                            :maintainer (common/sign-or-defer-envelope {:pubkey my-pub} :defer-crypto my-pub payload :signature)}))
                  gov-st (or (:governance st-after-burn) (gov/init-governance-state))
                  res (gov/settle-bounty-escrow gov-st subnet bounty-id claim)]
              (if-not (:ok? res)
@@ -1085,15 +1081,14 @@
                                   :epoch (:epoch state 0)}
                      settle-rcpt-signed (cond
                                           rotated? (common/attach-event-principal-proof settle-rcpt opts)
-                                          eff-priv (let [c-bytes (fressian/encode-canonical (dissoc settle-rcpt :signature "signature"))
-                                                         sig (:sig (principal/prove eff-priv c-bytes))]
-                                                     (assoc settle-rcpt :signature sig))
+                                          crypto-mode (let [c-bytes (fressian/encode-canonical (dissoc settle-rcpt :signature "signature"))]
+                                                        (common/sign-or-defer-envelope settle-rcpt :defer-crypto (:pubkey state) c-bytes :signature))
                                           :else settle-rcpt)
-                     rcpt-env (when privkey-bytes
-                                (common/wrap-agent-event settle-rcpt-signed (:pubkey state) privkey-bytes nil opts))
+                     rcpt-env (when crypto-mode
+                                (common/wrap-agent-event settle-rcpt-signed (:pubkey state) :defer-crypto nil opts))
                      rep-env (build-governance-replicate-envelope
                               st-after-burn
-                              privkey-bytes
+                              crypto-mode
                               subnet
                               :bounty-settle
                               {:subnet-id subnet
@@ -1187,8 +1182,8 @@
                       (nil? (get cmd-map "claim_edn")))))))
 
 (defn- build-cap-rep-env
-  [state privkey-bytes subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map]
-  (when privkey-bytes
+  [state crypto-mode subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map]
+  (when crypto-mode
     (let [payload {:protocol-version common/current-wire-version
                    :wire-format common/current-wire-format
                    :bitecho/type :capability-replicate
@@ -1197,8 +1192,8 @@
                    :timestamp (resolve-now-ms effective-map)}]
       (merge payload
              (common/build-gossip-envelope
-              (common/normalize-pubkey-hex (:pubkey state)) privkey-bytes
-              (common/freeze-payload payload) burn-amt (if (pos? burn-amt) "*" subnet))
+              (common/normalize-pubkey-hex (:pubkey state)) crypto-mode
+              payload burn-amt (if (pos? burn-amt) "*" subnet))
              {:p2p-broadcast? true}))))
 
 (defn- store-bounty-entry
@@ -1212,13 +1207,10 @@
 
 (defn exec-generalized-bounty-create
   "Creates a predicate-based generalized bounty escrow."
-  [state effective-map privkey-bytes sub-id opts]
-  (if (nil? privkey-bytes)
+  [state effective-map crypto-mode sub-id opts]
+  (if (nil? crypto-mode)
     (common/keystore-locked-result state "bounty-create")
-    (let [principal-id (or (:principal-id state) (:principal-id opts))
-          rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-          has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                          (some? (:mldsa65-pk-hex opts)))
+    (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
           subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
           bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
           payer-id (if rotated? principal-id (common/normalize-pubkey-hex (:pubkey state)))
@@ -1255,9 +1247,7 @@
                                             (when extra-diag {:detail extra-diag}))]))]
       (cond
         (and rotated? (not has-mldsa?))
-        (common/hub-ok (common/bump-diag state :bounty-create-missing-mldsa65-keypair)
-                       {"ok" false "error" "missing-mldsa65-keypair"}
-                       [{:fx/type :fx/diagnose :code :bounty-create-missing-mldsa65-keypair :reason :bounty-create-missing-mldsa65-keypair}])
+        (missing-mldsa-res state :bounty-create-missing-mldsa65-keypair)
 
         (or (str/blank? bounty-id) (boolean (re-find #"[/\|\s\r\n\x00-\x1f]" bounty-id)))
         (fail-gen "invalid-bounty-id")
@@ -1342,12 +1332,12 @@
                                                                                :current-epoch curr-ep
                                                                                :revoked-dac-ids (:revoked-dacs state)}))
                                                  d))
-                                  lock-env (common/wrap-agent-event lock-payload (:pubkey state) privkey-bytes active-dac opts)
+                                  lock-env (common/wrap-agent-event lock-payload (:pubkey state) crypto-mode active-dac opts)
                                   cap-path (str "bounty/" bounty-id)
                                   prev-cap-ptr (record/state-resolve-capability st-after-deduct subnet cap-path)
                                   cap-seq (inc (long (:pointer/seq prev-cap-ptr 0)))
                                   packed-cap (storage/pack-capability-descriptor
-                                              {:privkey privkey-bytes
+                                              {:privkey crypto-mode
                                                :pubkey (common/normalize-pubkey-hex (:pubkey state))
                                                :capability-id bounty-id
                                                :path cap-path
@@ -1412,7 +1402,7 @@
                                                         :status :locked}
                                                  (some? bounty-cap-type)
                                                  (assoc :capability-type bounty-cap-type))
-                                  cap-rep-env (build-cap-rep-env state privkey-bytes subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map)
+                                  cap-rep-env (build-cap-rep-env state crypto-mode subnet cap-path cap-blob cap-ptr curr-ep burn-amt effective-map)
                                   cap-res (record/apply-pointer-record st-after-deduct cap-ptr {:capability? true})
                                   next-st (-> (:state cap-res)
                                               (assoc-in [:escrows escrow-id] local-escrow)
@@ -1455,62 +1445,44 @@
 
 (defn exec-generalized-bounty-settle
   "Settles a predicate-based generalized bounty escrow."
-  [state effective-map privkey-bytes sub-id opts]
-  (if (nil? privkey-bytes)
+  [state effective-map crypto-mode sub-id opts]
+  (if (nil? crypto-mode)
     (common/keystore-locked-result state "bounty-settle")
-    (let [principal-id (or (:principal-id state) (:principal-id opts))
-          rotated? (and (string? principal-id) (str/starts-with? principal-id "echp1"))
-          has-mldsa? (and (some? (:mldsa65-privkey-bytes opts))
-                          (some? (:mldsa65-pk-hex opts)))
-          subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
-          bounty-id (str (or (get effective-map "bounty_id") (get effective-map "bounty-id") (:bounty-id effective-map) ""))
+    (let [{:keys [principal-id rotated? has-mldsa?]} (common/rotated-mldsa-ctx state opts)
+          subnet (str (or (schema/kget effective-map "subnet_id" "subnet-id" :subnet-id) sub-id gov/dev-subnet-id))
+          bounty-id (str (or (schema/kget effective-map "bounty_id" "bounty-id" :bounty-id) ""))
           stored (or (get-in state [:bounties [subnet bounty-id]])
                      (get-in state [:bounties bounty-id])
                      (get-in state [:governance :bounties [subnet bounty-id]])
                      (get-in state [:governance :bounties bounty-id])
                      (get-in state [:bounty-escrows bounty-id]))
-          explicit-eid (or (get effective-map "escrow_id") (get effective-map "escrow-id")
-                           (:escrow_id effective-map) (:escrow-id effective-map)
-                           (get effective-map "intent_id") (:intent-id effective-map))
+          explicit-eid (schema/kget effective-map "escrow_id" "escrow-id" :escrow_id :escrow-id "intent_id" :intent-id)
           escrow-id (or (:escrow-id stored) explicit-eid)
-          raw-deliv (or (get effective-map "deliverable") (:deliverable effective-map))
+          raw-deliv (schema/kget effective-map "deliverable" :deliverable)
           parsed-deliv (when (some? raw-deliv) (common/parse-structured-arg raw-deliv))
           deliv (if (map? parsed-deliv)
-                  (cond-> parsed-deliv
-                    (string? (get parsed-deliv "trace_head_hash"))
-                    (-> (dissoc "trace_head_hash")
-                        (assoc :trace-head-hash (get parsed-deliv "trace_head_hash")))
-                    (string? (:trace_head_hash parsed-deliv))
-                    (-> (dissoc :trace_head_hash)
-                        (assoc :trace-head-hash (:trace_head_hash parsed-deliv))))
+                  (let [th (or (get parsed-deliv "trace_head_hash") (:trace_head_hash parsed-deliv))]
+                    (cond-> (dissoc parsed-deliv "trace_head_hash" :trace_head_hash)
+                      (string? th) (assoc :trace-head-hash th)))
                   parsed-deliv)
-          raw-traces (or (get effective-map "traces") (:traces effective-map))
+          raw-traces (schema/kget effective-map "traces" :traces)
           parsed-traces (when (some? raw-traces) (common/parse-structured-arg raw-traces))
-          norm-traces (if (some? parsed-traces)
-                        (escrow/normalize-traces-for-eval parsed-traces)
-                        [])
+          norm-traces (if (some? parsed-traces) (escrow/normalize-traces-for-eval parsed-traces) [])
           pred-src (or (:predicate-src stored)
-                       (get effective-map "puzzle_source")
-                       (get effective-map "predicate_source")
-                       (:puzzle-source effective-map)
-                       (:predicate-source effective-map))
+                       (schema/kget effective-map "puzzle_source" "predicate_source" :puzzle-source :predicate-source))
           amount (or (:gross-amount stored) (:amount stored)
-                     (common/parse-long-safe (or (get effective-map "amount") (:amount effective-map)) nil))
+                     (common/parse-long-safe (schema/kget effective-map "amount" :amount) nil))
           raw-claimant (or (:claimant-pubkey stored)
-                           (get effective-map "claimant")
-                           (get effective-map "claimant_pubkey")
-                           (:claimant effective-map)
-                           (:claimant-pubkey effective-map)
+                           (schema/kget effective-map "claimant" "claimant_pubkey" :claimant :claimant-pubkey)
                            (if rotated? principal-id (common/normalize-pubkey-hex (:pubkey state))))
           claimant-pub (escrow/normalize-party raw-claimant)
           floor-bps (long (max 1 (long (or (:settlement-take-bps state)
                                            (get-in state [:bootstrap :settlement-take-bps])
                                            burn/default-settlement-take-bps))))
-          raw-tb (or (:take-bps stored)
-                     (common/parse-long-safe (or (get effective-map "take_bps") (:take-bps effective-map)) nil))
+          raw-tb (or (:take-bps stored) (common/parse-long-safe (schema/kget effective-map "take_bps" :take-bps) nil))
           take-bps (if (some? raw-tb) raw-tb floor-bps)
           curr-ep (long (common/effective-chain-epoch state))
-          burn-amt (max 0 (long (or (common/parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+          burn-amt (max 0 (long (or (common/parse-long-safe (schema/kget effective-map "burn" :burn) 0) 0)))
           replay-mismatch? (and (some? explicit-eid)
                                 (some? (:escrow-id stored))
                                 (not= (schema/normalize-hex (str explicit-eid))
@@ -1537,9 +1509,7 @@
         (fail-settle "bounty-not-locked")
 
         (and rotated? (not has-mldsa?))
-        (common/hub-ok (common/bump-diag state :release-intent-missing-mldsa65-keypair)
-                       {"ok" false "error" "missing-mldsa65-keypair"}
-                       [{:fx/type :fx/diagnose :code :release-intent-missing-mldsa65-keypair :reason :release-intent-missing-mldsa65-keypair}])
+        (missing-mldsa-res state :release-intent-missing-mldsa65-keypair)
 
         :else
         (let [burn-chk (common/check-and-deduct-burn state burn-amt)]
@@ -1580,7 +1550,7 @@
                                                                    :current-epoch curr-ep
                                                                    :revoked-dac-ids (:revoked-dacs state)}))
                                      d))
-                      rel-env (common/wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac opts)
+                      rel-env (common/wrap-agent-event rel-payload (:pubkey state) crypto-mode active-dac opts)
                       cap-path (str "bounty/" bounty-id)
                       prev-cap-ptr (or (record/state-resolve-capability st-after-burn subnet cap-path)
                                        (:capability-pointer stored))
@@ -1594,7 +1564,7 @@
                                             b-scope (or (:scope stored) :subnet-only)
                                             b-cap-type (:capability-type stored)]
                                         (storage/pack-capability-descriptor
-                                         {:privkey privkey-bytes
+                                         {:privkey crypto-mode
                                           :pubkey self-pub
                                           :capability-id bounty-id
                                           :path cap-path
@@ -1622,7 +1592,7 @@
                       ref-cap-blob (:blob refreshed-cap)
                       ref-cap-ptr (:pointer refreshed-cap)
                       ref-cap-rep-env (when refreshed-cap
-                                        (build-cap-rep-env state privkey-bytes subnet cap-path ref-cap-blob ref-cap-ptr curr-ep burn-amt effective-map))
+                                        (build-cap-rep-env state crypto-mode subnet cap-path ref-cap-blob ref-cap-ptr curr-ep burn-amt effective-map))
                       updated-bounty (when stored
                                        (cond-> (assoc stored
                                                       :status :settled
@@ -1817,7 +1787,7 @@
                              (nil? (:now-ms cmd)) (nil? (get cmd "now_ms")))
                       (assoc cmd :now-ms (:now-ms event))
                       cmd)
-        priv (:privkey-bytes event)
+        crypto-mode :defer-crypto
         sub-id (or (:subnet-uri event) (:subnet-id event) (:subnet-id st0) "devnet.bitecho.org")
         opts (:opts event)
         res
@@ -1829,7 +1799,7 @@
                               (:epoch st0)
                               0))
                 now (long (or (:now-ms event) (resolve-now-ms cmd-with-ts)))
-                r (dissoc (evaluate-auto-sync-stall st0 fin now (or opts {})) :privkey-bytes)
+                r (common/strip-secret-keys (evaluate-auto-sync-stall st0 fin now (or opts {})))
                 st1 (or (:state r) st0)
                 resp (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))]
             (common/hub-ok st1 resp (fx/normalize-effects (:effects r))))
@@ -1843,7 +1813,7 @@
               (common/hub-ok st0 r)))
 
           :hub.sync/prepare-faucet-claim
-          (let [r (dissoc (prepare-faucet-claim st0 cmd-with-ts) :privkey-bytes)]
+          (let [r (common/strip-secret-keys (prepare-faucet-claim st0 cmd-with-ts))]
             [(or (:state r) st0) (fx/normalize-effects (:effects r))])
 
           :hub.sync/commit-faucet-claim
@@ -1851,13 +1821,13 @@
             [(:state r) (fx/normalize-effects (:effects r))])
 
           :hub.sync/exec-bip-submit
-          (exec-bip-submit st0 cmd-with-ts priv sub-id)
+          (exec-bip-submit st0 cmd-with-ts crypto-mode sub-id)
 
           :hub.sync/exec-bip-consent
-          (exec-bip-consent st0 cmd-with-ts priv sub-id)
+          (exec-bip-consent st0 cmd-with-ts crypto-mode sub-id)
 
           :hub.sync/exec-bip-object
-          (exec-bip-object st0 cmd-with-ts priv sub-id)
+          (exec-bip-object st0 cmd-with-ts crypto-mode sub-id)
 
           :hub.sync/exec-bip-status
           (exec-bip-status st0 cmd-with-ts sub-id)
@@ -1866,13 +1836,13 @@
           ((if (generalized-bounty-create-cmd? cmd-with-ts)
              exec-generalized-bounty-create
              exec-bounty-create)
-           st0 cmd-with-ts priv sub-id opts)
+           st0 cmd-with-ts crypto-mode sub-id opts)
 
           :hub.sync/exec-bounty-settle
           ((if (generalized-bounty-settle-cmd? st0 cmd-with-ts sub-id)
              exec-generalized-bounty-settle
              exec-bounty-settle)
-           st0 cmd-with-ts priv sub-id opts)
+           st0 cmd-with-ts crypto-mode sub-id opts)
 
           :hub.sync/exec-bounties
           (exec-bounties st0 (if (and (map? cmd-with-ts) (nil? (get cmd-with-ts "subnet_id")) (nil? (:subnet-id cmd-with-ts))) (assoc cmd-with-ts :subnet-id sub-id) cmd-with-ts))
@@ -1883,7 +1853,7 @@
           :hub.sync/exec-query-chain-state
           (common/hub-ok st0
                          {"ok" true "query_sent" true}
-                         [(common/send-fx (build-chain-state-query-envelope (:pubkey st0) priv cmd-with-ts))])
+                         [(common/send-fx (build-chain-state-query-envelope (:pubkey st0) crypto-mode cmd-with-ts))])
 
           :hub.sync/exec-faucet-claim
           (let [r (prepare-faucet-claim st0 cmd-with-ts)]
@@ -1892,7 +1862,7 @@
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-sync-hub-op
                  :op op}]])]
-    (common/finalize-native-hub-step st0 res priv op)))
+    (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-sync-hub
   "Mounted sync/faucet/governance/bounty hub reducer at `[:durable :hub/sync]` via `bitecho.fx/mount`."

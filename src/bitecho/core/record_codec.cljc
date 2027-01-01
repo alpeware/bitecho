@@ -222,12 +222,24 @@
      :effects []}))
 
 (defn sign-record-pointer
-  "Canonical Phase-1 signed Record writer helper (`BIP-059-S5b r2` §2.3.1)."
+  "Canonical Phase-1 signed Record writer helper (`BIP-059-S5b r2` §2.3.1 / BIP-081 W3).
+   When `authority-privkey` is `:defer-crypto` or `nil`, attaches a deferred `:fx/crypto`
+   `:sign-and-emit` intent on the canonical unsigned pointer."
   ([authority-privkey ptr] (sign-record-pointer authority-privkey ptr {}))
   ([authority-privkey ptr opts]
    (let [prep (prepare-record-pointer-unsigned ptr opts)]
      (if-not (:ok? prep)
        prep
-       {:ok? true
-        :pointer (data/sign-pointer authority-privkey (:sanitized prep))
-        :effects []}))))
+       (if (or (nil? authority-privkey) (= :defer-crypto authority-privkey))
+         {:ok? true
+          :pointer (assoc (:canon prep)
+                          :crypto-effect {:fx/type :fx/crypto
+                                          :op :sign-and-emit
+                                          :sender (:pointer/authority (:canon prep))
+                                          :signature-field :pointer/sig
+                                          :envelope (:canon prep)
+                                          :signing-payload (:signing-bytes prep)})
+          :effects []}
+         {:ok? true
+          :pointer (data/sign-pointer authority-privkey (:sanitized prep))
+          :effects []})))))
