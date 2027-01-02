@@ -12,9 +12,9 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -43,7 +43,7 @@
   [cur delta]
   (and (integer? cur) (integer? delta)
        (>= cur 0) (>= delta 0)
-       (<= cur (- receipt/max-safe-integer delta))))
+       (<= cur (- rollup/max-safe-integer delta))))
 
 (defn validate-swap-timelocks
   "Validates asymmetric cross-domain HTLC timelocks (`BIP-051 §3.1`, `Lumen L1`):
@@ -85,7 +85,7 @@
      (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
            amt (schema/long0 v)]
-       (assoc acc k (if (htlc-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
+       (assoc acc k (if (htlc-add-ok? cur amt) (+ cur amt) rollup/max-safe-integer))))
    {}
    (or m {})))
 
@@ -143,7 +143,7 @@
       (or (not (integer? amount)) (< amount 1))
       {:ok? false :error :htlc-invalid-amount}
 
-      (> amount receipt/max-safe-integer)
+      (> amount rollup/max-safe-integer)
       {:ok? false :error :htlc-amount-exceeds-safe-int}
 
       (not (schema/valid-cid64? norm-hl))
@@ -209,7 +209,7 @@
 (defn claim-htlc
   "Claims a `:locked` HTLC strictly before `:timelock-epoch` (`0 <= current-epoch < timelock-epoch`)
    by presenting the exact 32-byte `:preimage` whose lowercase `SHA-256` equals `:hashlock`.
-   Enforces lowercase hex-normalized caller (`Axiom L3`) and `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
+   Enforces lowercase hex-normalized caller (`Axiom L3`) and `<= rollup/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id caller preimage current-epoch]}]
   (let [norm-caller (schema/normalize-hex caller)]
     (settle-htlc
@@ -228,7 +228,7 @@
   "Permissionlessly refunds a `:locked` HTLC strictly at/after `:timelock-epoch`
    (`current-epoch >= timelock-epoch`) back to `:sender` (exclusive boundary with `claim-htlc`,
    `Axiom/Prism L1`). Permissionless by design because funds strictly return to `:sender` (`Axiom L3`).
-   Enforces `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
+   Enforces `<= rollup/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id current-epoch]}]
   (settle-htlc
    ledger htlc-id current-epoch :sender :refunded

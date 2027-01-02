@@ -19,6 +19,7 @@
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -26,7 +27,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as datalog]
             [bitecho.light-node.cli :as cli]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.shell.browser :as browser]
@@ -1808,7 +1808,7 @@
                                                     (:pub-hex op) 0
                                                     (:pub-hex treas) 0})
                               (assoc-in [:config :default-split-policy]
-                                        (assoc receipt/default-split-policy :treasury-principal (:pub-hex treas))))
+                                        (assoc rollup/default-split-policy :treasury-principal (:pub-hex treas))))
                       pre-supply (treasury/total-supply-ech st0)
                       lk-res (sm/handle-event st0 {:type :lock-rollup-escrow
                                                    :dac-id dac-id

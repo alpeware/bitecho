@@ -687,7 +687,7 @@
                                  :poll-epoch ep
                                  :nonce nonce
                                  :signature sig
-                                 :current-epoch (+ ep 200)
+                                 :current-epoch (+ ep 1500)
                                  :now-ms 1700000000000}
                                 ip)]
                   (every? (fn [s]

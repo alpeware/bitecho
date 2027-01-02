@@ -8,7 +8,6 @@
      core/data pointers, subnet pointer-verify-ctx, Streamlet BFT blocks/votes/checkpoint QCs,
      key-substitution & pinned anti-downgrade guards, and DTLS 1.3 + X25519MLKEM768 diagnostics."
   (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.bip043 :as bip043]
                [bitecho.core.data :as data]
                [bitecho.core.infra :as core-infra]
                [bitecho.core.mesh :as core-mesh]
@@ -105,15 +104,6 @@
      :spki-pub spki-pub
      :pub-bytes (:public ed)
      :dsa-pk-hex dsa-pk-hex}))
-
-(defn- sample-manifest []
-  {:manifest/version 1
-   :storage-format :git-bundle-v2
-   :repo "alpeware/bitecho"
-   :ref "refs/heads/main"
-   :commit-sha "56daa30bd0d70db1ac085df0eb88c01ecbeced44"
-   :manifest-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-   :bundle-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
 
 (def ^:private kat-kem-seed-hex (apply str (map byte->hex2 (range 64))))
 (def ^:private kat-kem-msg-hex (apply str (map #(byte->hex2 (+ 128 %)) (range 32))))
@@ -344,31 +334,6 @@
           (= :fx/diagnose (get-in ver-bad-dsa [:diagnose :fx/type]))
           (string? acct-id)
           (= 64 (count acct-id))))))
-
-(defspec ^{:doc "BIP-043 repo-manifest accepts hybrid v2 sigs, mixed v1+v2 quorums, and fails closed on either sig tampered."}
-  prop-bip043-hybrid-manifest-quorum-and-tamper-fail-closed 8
-  (prop/for-all
-   [commit-prefix (gen/vector (gen/elements [\0 \1 \2 \3 \4 \5 \6 \7 \8 \9 \a \b \c \d \e \f]) 40)]
-   (let [sha40 (apply str commit-prefix)
-         m0 (assoc (sample-manifest) :commit-sha sha40)
-         k1 (crypto/generate-keypair)
-         k2 (crypto/generate-keypair)
-         p1 (kp/make-hybrid-software-key-provider (kp/extract-ed25519-seed (:private k1)))
-         p2-pub (basalt/bytes->hex (:public k2))
-         m-hyb (bip043/sign-repo-manifest-hybrid m0 p1)
-         m-mixed (bip043/sign-repo-manifest m-hyb (:private k2) p2-pub)
-         trusted [(kp/public-key p1) p2-pub]
-         q-hyb1 (bip043/verify-repo-manifest-quorum m-hyb trusted 1)
-         q-mixed2 (bip043/verify-repo-manifest-quorum m-mixed trusted 2)
-         q-bad-dsa (bip043/verify-repo-manifest-quorum (update-in m-hyb [:sigs 0 :mldsa65-sig] flip-first-hex) trusted 1)
-         q-bad-ed (bip043/verify-repo-manifest-quorum (update-in m-hyb [:sigs 0 :sig] flip-first-hex) trusted 1)
-         q-bad-alg (bip043/verify-repo-manifest-quorum (assoc-in m-hyb [:sigs 0 :sig-alg] :unknown-sig-alg) trusted 1)]
-     (and (true? (:ok? q-hyb1))
-          (true? (:ok? q-mixed2))
-          (= 2 (count (:verified-signers q-mixed2)))
-          (false? (:ok? q-bad-dsa))
-          (false? (:ok? q-bad-ed))
-          (false? (:ok? q-bad-alg))))))
 
 (defspec ^{:doc "core/data hybrid pointers verify both Ed25519 & ML-DSA-65, preserve N+1 v1 compat, and fail closed on tampering."}
   prop-hybrid-pointer-sign-verify-and-fail-closed 8
@@ -841,28 +806,10 @@
           crqc-bind-sig (kp/sign (:provider alice) (pqc/mldsa65-pk-binding-bytes (:raw-pub alice) (:dsa-pk-hex eve)))
           crqc-ptr (assoc mitm-ptr :pointer/mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
           alice-hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider alice))
-          m0 (sample-manifest)
-          alice-v1-m (bip043/sign-repo-manifest m0 (get-in alice [:ed :private]) (:raw-pub alice))
-          m-bytes (fressian/utf8->bytes (bip043/canonical-repo-manifest-signing-str m0))
-          eve-m-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) m-bytes))
-          mitm-m (assoc-in alice-v1-m [:sigs 0]
-                           (assoc (first (:sigs alice-v1-m))
-                                  :sig-alg :hybrid-ed25519-mldsa65
-                                  :mldsa65-pk (:dsa-pk-hex eve)
-                                  :mldsa65-sig (basalt/bytes->hex eve-m-sig)
-                                  :mldsa65-pk-sig (basalt/bytes->hex eve-bind-sig)))
-          crqc-m (assoc-in mitm-m [:sigs 0 :mldsa65-pk-sig] (basalt/bytes->hex crqc-bind-sig))
-          alice-hyb-m (bip043/sign-repo-manifest-hybrid m0 (:provider alice))
           pin-ctx {:path-acl [{:pattern "plans/*" :principal {:type :allowlist :signers #{(:raw-pub alice)}}}]
                    :trusted-mldsa65-pubkeys {(:raw-pub alice) (:dsa-pk-hex alice)}}
-          parent-bytes (fressian/utf8->bytes "parent-bundle")
-          parent-cid (data/compute-cid parent-bytes)
           tip-bytes (fressian/utf8->bytes "tip-bundle")
           tip-cid (data/compute-cid tip-bytes)
-          parent-m0 (assoc m0 :bundle-cid parent-cid :base-bundle-cid nil)
-          parent-hyb (bip043/sign-repo-manifest-hybrid parent-m0 (:provider alice))
-          parent-v1 (bip043/sign-repo-manifest parent-m0 (get-in alice [:ed :private]) (:raw-pub alice))
-          tip-hyb (bip043/sign-repo-manifest-hybrid (assoc m0 :bundle-cid tip-cid :base-bundle-cid parent-cid) (:provider alice))
           subnet-instance {:policy {:subnet/id "bitecho.org/dev"
                                     :subnet/gate {:gate/type :allowlist
                                                   :gate/trust-anchors #{(:spki-pub alice)}
@@ -882,18 +829,12 @@
                                                      (get-in alice [:ed :private]))
           stored-ptr (record/state-resolve-pointer (:state repl-res) "bitecho.org/dev" "plans/repl-test.edn")]
       (is (and (false? (:ok? (data/verify-pointer mitm-ptr)))
-               (= :invalid-pointer-pqc-signature (:error (data/verify-pointer mitm-ptr)))
-               (false? (:ok? (bip043/verify-repo-manifest-quorum mitm-m [(:raw-pub alice)] 1)))))
+               (= :invalid-pointer-pqc-signature (:error (data/verify-pointer mitm-ptr)))))
       (let [ok-ptr (data/verify-pointer alice-hyb-ptr pin-ctx)]
         (is (true? (:ok? ok-ptr)))
         (is (= (:pointer/mldsa65-pk-sig alice-hyb-ptr) (get-in ok-ptr [:pointer :pointer/mldsa65-pk-sig]))))
-      (is (and (true? (:ok? (bip043/verify-repo-manifest-quorum alice-hyb-m [(:raw-pub alice)] 1 pin-ctx)))
-               (= :pqc-mldsa65-pk-mismatch (:error (data/verify-pointer crqc-ptr pin-ctx)))
-               (false? (:ok? (bip043/verify-repo-manifest-quorum crqc-m [(:raw-pub alice)] 1 pin-ctx)))
+      (is (and (= :pqc-mldsa65-pk-mismatch (:error (data/verify-pointer crqc-ptr pin-ctx)))
                (= :pqc-downgrade-rejected (:error (data/verify-pointer alice-v1-ptr pin-ctx)))
-               (false? (:ok? (bip043/verify-repo-manifest-quorum alice-v1-m [(:raw-pub alice)] 1 pin-ctx)))
-               (true? (:ok? (bip043/resolve-repo-fetch-plan tip-hyb {:trusted-owners [(:raw-pub alice)] :quorum-threshold 1 :trusted-mldsa65-pubkeys {(:raw-pub alice) (:dsa-pk-hex alice)} :manifest-by-bundle-cid {parent-cid parent-hyb} :blob-bytes-by-cid {parent-cid parent-bytes tip-cid tip-bytes}})))
-               (false? (:ok? (bip043/resolve-repo-fetch-plan tip-hyb {:trusted-owners [(:raw-pub alice)] :quorum-threshold 1 :trusted-mldsa65-pubkeys {(:raw-pub alice) (:dsa-pk-hex alice)} :manifest-by-bundle-cid {parent-cid parent-v1} :blob-bytes-by-cid {parent-cid parent-bytes tip-cid tip-bytes}})))
                (= {(:spki-pub alice) (:dsa-pk-hex alice)} (:trusted-mldsa65-pubkeys subnet-ctx))
                (true? (:ok? (data/verify-pointer (core-infra/normalize-artifact-pointer alice-hyb-ptr) subnet-ctx)))
                (= :pqc-downgrade-rejected (:error (data/verify-pointer (core-infra/normalize-artifact-pointer alice-v1-ptr) subnet-ctx)))

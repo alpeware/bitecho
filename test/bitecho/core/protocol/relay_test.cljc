@@ -825,7 +825,7 @@
                                   :nonce nonce :signature sig}
                         unsynced-req (assoc skew-req :current-epoch 0)
                         forged-req (assoc skew-req :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
-                        stale-ts-req (assoc skew-req :timestamp-ms (- now-ms 600000))
+                        stale-ts-req (assoc skew-req :timestamp-ms (- now-ms 10000000))
                         zero-ts-req (assoc skew-req :timestamp-ms 0)
                         ancient-ep 1
                         ancient-sig (relay/sign-poll-request
@@ -840,7 +840,6 @@
                         r-zero-ts (relay/extract-authenticated-relay-poll-source {} zero-ts-req remote-ip)
                         r-ancient (relay/extract-authenticated-relay-poll-source {} ancient-req remote-ip)
                         r-replay (relay/extract-authenticated-relay-poll-source used-state skew-req remote-ip)
-                                   ;; Verify downstream reduce-relay STILL rejects skewed/unsynced (zero auth bypass!)
                         d-skew (relay/reduce-relay (relay/init-relay-state) skew-req)
                         d-unsync (relay/reduce-relay (relay/init-relay-state) unsynced-req)]
                     (and (true? (:authenticated? r-skew))
@@ -849,12 +848,13 @@
                          (true? (:authenticated? r-unsynced))
                          (= :zero-burn-relay-authenticated (:traffic-class r-unsynced))
                          (= (str "principal:" pk-hex) (:source-id r-unsynced))
+                         ;; BIP-082 W1 R3: -10_000_000 ms wall-clock drift & zero timestamp-ms are ignored!
+                         (true? (:authenticated? r-stale))
+                         (= (str "principal:" pk-hex) (:source-id r-stale))
+                         (true? (:authenticated? r-zero-ts))
+                         (= (str "principal:" pk-hex) (:source-id r-zero-ts))
                          (false? (:authenticated? r-forged))
                          (= remote-ip (:source-id r-forged))
-                         (false? (:authenticated? r-stale))
-                         (= remote-ip (:source-id r-stale))
-                         (false? (:authenticated? r-zero-ts))
-                         (= remote-ip (:source-id r-zero-ts))
                          (false? (:authenticated? r-ancient))
                          (= remote-ip (:source-id r-ancient))
                          (false? (:authenticated? r-replay))

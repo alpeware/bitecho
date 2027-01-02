@@ -3,8 +3,8 @@
    - Zero atoms, zero I/O, zero static `sci.core`/`edamame` requires.
    - Canonical RPC admission, caller-auth, dual-signed settlement receipts, WAL leases,
      channel-meta derivation, and dry-run quotes live in `bitecho.rpc.pipeline`."
-  (:require [bitecho.hub.common :as hub-common]
-            [bitecho.physics.receipt :as receipt]
+  (:require [bitecho.economy.rollup :as rollup]
+            [bitecho.hub.common :as hub-common]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -49,7 +49,7 @@
   [raw flag-name]
   (let [s (str/trim (str raw))
         n (when (re-matches #"[0-9]+" s) (platform/parse-long s 10))]
-    (if (and (number? n) (receipt/safe-nat-int? n) (pos? n))
+    (if (and (number? n) (rollup/safe-nat-int? n) (pos? n))
       n
       (throw (ex-info (str "Invalid " flag-name ": " (pr-str raw) " (expected positive integer)")
                       {:error :invalid-service-gateway-flag :flag flag-name :value raw})))))

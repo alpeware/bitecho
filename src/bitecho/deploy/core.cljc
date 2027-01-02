@@ -22,7 +22,6 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -466,7 +465,7 @@
                                                   :config-hash (:config-hash m-ptr)}})
                          st' (-> (:state audit-res)
                                  (update :staged-config-pointers dissoc missed-ep)
-                                 (fx/record-diag :config-activation-missed))]
+                                 (schema/record-diag :config-activation-missed))]
                      [st' (conj effs diag (deploy-audit-fx audit-res))]))
                  [(assoc state :epoch ep) []]
                  missed-eps)]
@@ -604,7 +603,7 @@
                                   :actual-cid actual-cid}})
             st' (-> (:state audit-res)
                     (dissoc :staged-code-switch)
-                    (fx/record-diag :code-switch-rejected))]
+                    (schema/record-diag :code-switch-rejected))]
         {:ok? false
          :error :code-verification-failed
          :cause failure-cause
@@ -823,7 +822,7 @@
                   :current-generation cur-gen}
             st' (-> rollout-state
                     (update :dropped schema/inc0)
-                    (fx/record-diag :stale-generation-callback))]
+                    (schema/record-diag :stale-generation-callback))]
         [st' [diag]])
       (case (:type event)
         :start-rollout
@@ -929,7 +928,7 @@
                                    :nodes restored-nodes
                                    :last-error (:reason verdict))
                             (update :generation inc)
-                            (fx/record-diag :rollout-gate-failed-auto-rollback))]
+                            (schema/record-diag :rollout-gate-failed-auto-rollback))]
               [st-rb
                [diag
                 (deploy-audit-fx a-fail)
@@ -962,7 +961,7 @@
         :corrupt-artifact-hash
         (-> rollout-state
             (assoc-in [:nodes target-nid :active-code-cid] (:old-code-cid plan))
-            (fx/record-diag :code-switch-rejected))
+            (schema/record-diag :code-switch-rejected))
 
         :byzantine-wrong-code-hash
         (assoc-in rollout-state [:nodes target-nid :active-code-cid]
@@ -1323,7 +1322,7 @@
             diag {:fx/type :fx/diagnose
                   :reason :genesis-reset-rejected
                   :cause cause}
-            st' (fx/record-diag state :genesis-reset-rejected)]
+            st' (schema/record-diag state :genesis-reset-rejected)]
         {:ok? false
          :error :genesis-reset-rejected
          :cause cause
@@ -1659,7 +1658,7 @@
                   :reason :stale-network-generation
                   :envelope-generation (long env-gen)
                   :current-generation st-gen}
-            st' (fx/record-diag state :stale-network-generation)]
+            st' (schema/record-diag state :stale-network-generation)]
         {:ok? false
          :error :stale-network-generation
          :state st'

@@ -190,34 +190,39 @@
                        (= :capability-authority-mismatch (:error spoof-unpack))
                        (= :capability-authority-mismatch (get-in spoof-unpack [:diagnose :reason]))))))
 
-(defspec ^{:doc "BIP-042 §4.1.3 & §4.1.4: Same-seq different-CID equivocation rejected; expiry beyond 120000ms skew rejected."}
+(defspec ^{:doc "BIP-042 §4.1.3 & BIP-082 W1 R3: Same-seq different-CID equivocation rejected; expiry beyond 60-epoch skew rejected regardless of +-10_000_000 ms wall-clock drift."}
   prop-bip042-equivocation-and-expiry-skew 25
   (prop/for-all [seq-num (gen/choose 2 30)
+                 cur-ep (gen/choose 500 50000)
                  now-ms (gen/choose 500000 1000000)]
                 (let [alice (make-kp (str "eq-" seq-num))
                       exp-path (str "capability/" (:pubkey alice) "/transport")
-                      p1 (make-transport-desc alice seq-num now-ms 3600000 [{:kind :webrtc :endpoint "webrtc://v1"}])
-                      p2 (make-transport-desc alice seq-num now-ms 3600000 [{:kind :webrtc :endpoint "webrtc://v2"}])
-          ;; Same seq, different CID -> :capability-equivocation
+                      p1 (make-transport-desc alice seq-num now-ms 3600000 [{:kind :webrtc :endpoint "webrtc://v1" :expires-epoch (+ cur-ep 100)}])
+                      p2 (make-transport-desc alice seq-num now-ms 3600000 [{:kind :webrtc :endpoint "webrtc://v2" :expires-epoch (+ cur-ep 100)}])
                       eq-res (storage/unpack-capability-descriptor
                               {:blob (:blob p2)
                                :pointer (:pointer p2)
                                :expected-path exp-path
                                :hwm-entry {:seq seq-num :cid (:cid p1)}
+                               :current-epoch cur-ep
                                :now-ms now-ms})
-          ;; Expired beyond 120000ms skew tolerance -> :expired-transport-descriptor
-                      past-exp (make-transport-desc alice (inc seq-num) now-ms -120001 [{:kind :webrtc :endpoint "webrtc://old"}])
+                      ;; Expired beyond 60-epoch skew tolerance (even with +10_000_000 ms future wall-clock :expires!) -> :expired-transport-descriptor
+                      past-exp (make-transport-desc alice (inc seq-num) now-ms 10000000
+                                                    [{:kind :webrtc :endpoint "webrtc://old" :expires-epoch (- cur-ep 61)}])
                       exp-res (storage/unpack-capability-descriptor
                                {:blob (:blob past-exp)
                                 :pointer (:pointer past-exp)
                                 :expected-path exp-path
+                                :current-epoch cur-ep
                                 :now-ms now-ms})
-          ;; Within 120000ms skew tolerance -> accepted
-                      within-skew (make-transport-desc alice (inc seq-num) now-ms -60000 [{:kind :webrtc :endpoint "webrtc://skew-ok"}])
+                      ;; Within 60-epoch skew tolerance (even with -10_000_000 ms past wall-clock :expires!) -> accepted
+                      within-skew (make-transport-desc alice (inc seq-num) now-ms -10000000
+                                                       [{:kind :webrtc :endpoint "webrtc://skew-ok" :expires-epoch (- cur-ep 30)}])
                       skew-res (storage/unpack-capability-descriptor
                                 {:blob (:blob within-skew)
                                  :pointer (:pointer within-skew)
                                  :expected-path exp-path
+                                 :current-epoch cur-ep
                                  :now-ms now-ms})]
                   (and (false? (:ok? eq-res))
                        (= :capability-equivocation (:error eq-res))

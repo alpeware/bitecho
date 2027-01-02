@@ -3,13 +3,12 @@
    effect executor, SC-4 global FIFO persistence barrier fence, bounded inbound
    event queue, and coalescing diagnostic aggregator (`AGENTS.md` Rules 2, 4, 5).
    - 0 local atoms (`create-driver` reuses `runtime/create-runtime`'s single root atom).
-   - Strictly closed over the 10 registered `:fx/*` families (`bitecho.fx/effect-families`).
+   - Strictly closed over the 10 registered `:fx/*` families (`bitecho.schema/effect-families`).
    - Zero silent drops: every unknown effect, throwing handler, stale callback,
      barrier failure, or inbound-queue overflow emits a counted `:fx/diagnose`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.rpc.envelope-v2 :as env2]
@@ -133,7 +132,7 @@
   [state effects]
   (reduce
    (fn [[st out] raw-fx]
-     (let [fx (fx/normalize-effect raw-fx)
+     (let [fx (schema/normalize-effect raw-fx)
            p (get-in st [:ephemeral :persist])]
        (cond
          (= :fx/diagnose (:fx/type fx)) [(record-coalesced-diagnostic st fx false) (conj out fx)]
@@ -226,12 +225,12 @@
 ;; Canonical 10-Family Effect Op Dispatch Table (IShell Boundary)
 ;; =============================================================================
 
-(defn- ishell-exec-one! [shell fx enq!] (fx/exec-effects! shell [fx] enq!))
-(defn- ishell-barrier! [shell fx enq!] (fx/write-barrier-fsync! shell fx enq!))
-(defn- ishell-async-persist! [shell fx enq!] (fx/write-async-atomic! shell fx enq!))
-(defn- ishell-http-ctrl! [shell fx enq!] (fx/http-request! shell (assoc fx :pool (or (:pool fx) :control)) enq!))
-(defn- ishell-http-bulk! [shell fx enq!] (fx/http-request! shell (assoc fx :pool :bulk-replication) enq!))
-(defn- ishell-host! [shell fx enq!] (fx/host-control! shell fx enq!))
+(defn- ishell-exec-one! [shell fx enq!] (schema/exec-effects! shell [fx] enq!))
+(defn- ishell-barrier! [shell fx enq!] (schema/write-barrier-fsync! shell fx enq!))
+(defn- ishell-async-persist! [shell fx enq!] (schema/write-async-atomic! shell fx enq!))
+(defn- ishell-http-ctrl! [shell fx enq!] (schema/http-request! shell (assoc fx :pool (or (:pool fx) :control)) enq!))
+(defn- ishell-http-bulk! [shell fx enq!] (schema/http-request! shell (assoc fx :pool :bulk-replication) enq!))
+(defn- ishell-host! [shell fx enq!] (schema/host-control! shell fx enq!))
 
 (def canonical-op-handlers
   "BIP-081 W4 (CC-2): Orthogonal 28-op dispatch table across the 9 host-mechanic `:fx/*` families
@@ -277,16 +276,16 @@
 
 (defn dispatch-canonical-op!
   "Dispatches a single normalized canonical `:fx/*` effect through `canonical-op-handlers`
-   against `shell` (implementing `bitecho.fx/IShell`)."
+   against `shell` (implementing `bitecho.schema/IShell`)."
   [shell fx enqueue-events!]
-  (let [nfx (fx/normalize-effect fx)
+  (let [nfx (schema/normalize-effect fx)
         ft (:fx/type nfx)
         h (get canonical-op-handlers (:op nfx))]
     (cond
       (and (= :fx/persist ft) (contains? nfx :barrier?))
       (if (:barrier? nfx)
-        (fx/write-barrier-fsync! shell nfx enqueue-events!)
-        (fx/write-async-atomic! shell nfx enqueue-events!))
+        (schema/write-barrier-fsync! shell nfx enqueue-events!)
+        (schema/write-async-atomic! shell nfx enqueue-events!))
 
       (and (= :fx/http ft) (= :request (:op nfx)))
       (if (#{:bulk :bulk-replication} (:pool nfx))
@@ -294,7 +293,7 @@
         (ishell-http-ctrl! shell nfx enqueue-events!))
 
       (fn? h) (h shell nfx enqueue-events!)
-      :else (fx/exec-effects! shell [nfx] enqueue-events!))))
+      :else (schema/exec-effects! shell [nfx] enqueue-events!))))
 
 ;; =============================================================================
 ;; Shared IShell Adapter Helpers (Zero Duplication Across JVM/Node/Browser/Sim)
@@ -451,6 +450,11 @@
          {:allow-memory-only? (boolean (:allow-memory-only? opts))
           :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))}))
 
+(defn init-ishell-atom
+  "Constructs the single canonical root atom for `JvmShell` and `NodeShell`."
+  [opts]
+  (atom (init-ishell-state opts)))
+
 ;; =============================================================================
 ;; IShell Host-Handle Registry (BIP-081 CC-1.3 — Domain Code Never Touches It)
 ;; =============================================================================
@@ -545,7 +549,7 @@
               (fn [st]
                 (if (#{:persist/saved :persist/failed} (:op event))
                   (handle-persist-callback st event)
-                  (let [[st1 raw-fx] (fx/normalize-step-result st (step-fn st event))]
+                  (let [[st1 raw-fx] (schema/normalize-step-result st (step-fn st event))]
                     (fence-effects st1 raw-fx)))))]
     (when (seq effs)
       (let [enq! (fn [evs] (doseq [ev evs] (dispatch-driver-event! driver ev)))]
@@ -558,7 +562,7 @@
   [driver event]
   (let [diags (swap-transition! (:state-atom driver) #(enqueue-inbound % event))]
     (when (seq diags)
-      (fx/exec-effects! (:shell driver) diags (fn [_] nil)))
+      (schema/exec-effects! (:shell driver) diags (fn [_] nil)))
     {:accepted? (empty? diags) :diagnostics diags}))
 
 (defn drain-driver-queue!
@@ -591,7 +595,7 @@
         h #(when (fn? %1) [%1 %2])]
     (or (when-not unk? (h (get handlers [nt op]) norm-eff))
         (when (and (not unk?) (some? op)) (h (get handlers op) norm-eff))
-        (h (get handlers raw-tag) (if (and (fx/effect-families raw-tag) (not= :fx/diagnose raw-tag)) norm-eff raw-eff))
+        (h (get handlers raw-tag) (if (and (schema/effect-families raw-tag) (not= :fx/diagnose raw-tag)) norm-eff raw-eff))
         (when-not unk? (h (get handlers nt) (if (= :fx/diagnose nt) raw-eff norm-eff)))
         (when (and (= :fx/diagnose nt) (not unk?)) (h (get handlers :diagnose) raw-eff))
         (h default-h raw-eff))))
@@ -614,7 +618,7 @@
   ([effects handlers] (exec-effects! effects handlers nil))
   ([effects handlers {:keys [on-diagnose! default-handler persist-barrier-fn on-barrier-rollback!]}]
    (let [raw-vec (vec effects)
-         pairs (mapv vector raw-vec (fx/normalize-effects raw-vec))
+         pairs (mapv vector raw-vec (schema/normalize-effects raw-vec))
          hmap (if (map? handlers) handlers {})
          out? #(outbound-send-effect? (first %) (second %))
          init-bst (if (and (fn? persist-barrier-fn) (some out? pairs)) :pending :ok)
@@ -684,7 +688,7 @@
            (let [[fx step-r] (swap-transition! root-atom
                                                (fn [st]
                                                  (let [raw (step-fn st (first q))
-                                                       [st' effs] (fx/normalize-step-result
+                                                       [st' effs] (schema/normalize-step-result
                                                                    st
                                                                    (if (and (vector? raw) (= 3 (count raw)))
                                                                      (subvec raw 0 2)
@@ -814,7 +818,7 @@
 
 (defn make-shell-exec-handlers
   "Builds a canonical cross-platform `step-and-exec!` handler map delegating all
-   10 `:fx/*` families to any `bitecho.fx/IShell` instance."
+   10 `:fx/*` families to any `bitecho.schema/IShell` instance."
   [shell]
   (let [delegate! (fn [eff]
                     #?(:clj
@@ -825,7 +829,7 @@
                        (let [fevs #js []]
                          (dispatch-canonical-op! shell eff #(doseq [ev %] (.push fevs ev)))
                          {:follow-up-events (vec (array-seq fevs))})))]
-    (zipmap fx/effect-families (repeat delegate!))))
+    (zipmap schema/effect-families (repeat delegate!))))
 
 ;; =============================================================================
 ;; Shell Lifecycle State Machine & Role-Agnostic Shell Helpers
@@ -962,7 +966,7 @@
                              (or (:shell-lifecycle %) (init-shell-lifecycle {:peer-id (:peer-id %)}))
                              {:op :dial-start})]
                 [(assoc % :shell-lifecycle nlc) e]))]
-    (run! #(when (and (fn? on-diag!) (fx/diagnose? %)) (on-diag! %)) lfx)))
+    (run! #(when (and (fn? on-diag!) (schema/diagnose? %)) (on-diag! %)) lfx)))
 
 (defn build-node-spawn-args
   "Pure helper constructing Node.js child-process argv (`[...exec-argv script ...subcommand-args]`)."
@@ -987,8 +991,8 @@
                                                  :token my-tok :runtime (or (:runtime opts) "light-node") :generation 1})
                      {:type :acquire-requested :now-ms now-ms})]
     (loop [st st0 effs effs0 diags []]
-      (let [diags' (into diags (filter fx/diagnose? effs))
-            act (first (remove fx/diagnose? effs))
+      (let [diags' (into diags (filter schema/diagnose? effs))
+            act (first (remove schema/diagnose? effs))
             step #(lock-core/transition-lock st (assoc % :generation (:generation act) :now-ms now-ms))]
         (case (or (:mode act) (:action act) (:kind act) (:op act))
           (:create-exclusive :fs-create-exclusive)
@@ -1190,7 +1194,7 @@
        state-atom
        (fn [st]
          (let [r (verify-fn st norm-cid raw-bytes ctx)]
-           [(if (:ok? r) (:state r) (fx/record-diag st (or (:error r) :cold-root-recovery-rejected))) r]))))))
+           [(if (:ok? r) (:state r) (schema/record-diag st (or (:error r) :cold-root-recovery-rejected))) r]))))))
 
 (defn alloc-root-slot!
   "Allocates an ephemeral sub-map slot under `[:rt-slots group id]` inside a single `root-atom`."

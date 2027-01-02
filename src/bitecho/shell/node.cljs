@@ -1,5 +1,5 @@
 (ns bitecho.shell.node
-  "BIP-048 Wave 2: Unified `NodeShell` implementing `bitecho.fx/IShell` across
+  "BIP-048 Wave 2: Unified `NodeShell` implementing `bitecho.schema/IShell` across
    all 6 canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`, `SC-6`).
    - `<= 1` root atom per `NodeShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
@@ -10,7 +10,6 @@
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
   (:require [bitecho.cap.witness :as witness]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
@@ -199,7 +198,7 @@
 
 (defrecord ^{:doc "Node.js `IShell` implementation with exclusive `wx` + write-loop + `fs.fsyncSync` + `fs.renameSync` + parent-dir fsync persistence."}
  NodeShell [state-atom]
-  fx/IShell
+  schema/IShell
   (exec-effects! [_ effects enqueue-events!]
     (doseq [fx effects] (driver/exec-shell-effect! state-atom fx enqueue-events! node-persist!)))
   (write-barrier-fsync! [_ req enqueue-events!]
@@ -228,7 +227,7 @@
   ([]
    (create-node-shell {}))
   ([opts]
-   (->NodeShell (atom (driver/init-ishell-state opts)))))
+   (->NodeShell (driver/init-ishell-atom opts))))
 
 (defn exec-node-cas!
   "BIP-061 Wave 4B (Lumen 1029): Executes a single `:fx/cas` effect through `node-shell`
@@ -253,7 +252,7 @@
                          (assoc durable-map :voted-epochs (:voted-epochs-floor st-after))
                          durable-map)
         outcome (volatile! {:ok? false :error :persist-no-outcome})]
-    (fx/exec-effects!
+    (schema/exec-effects!
      node-shell
      [{:fx/type :fx/persist
        :op :barrier

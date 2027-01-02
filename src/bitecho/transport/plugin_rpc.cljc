@@ -20,7 +20,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
@@ -1500,7 +1499,7 @@
    and is NOT enabled. Returns `{:registry reg' :sources {scid src-str} :diagnostics [...]}`."
   [init-opts pins blob-lookup-fn now-ms]
   (let [ts (schema/long0 now-ms)
-        diags-of #(filterv fx/diagnose? %)]
+        diags-of #(filterv schema/diagnose? %)]
     (reduce-kv
      (fn [{:keys [registry sources diagnostics]} svc pin]
        (let [mcid (schema/normalize-cid64 (:manifest-cid pin))
@@ -1555,6 +1554,6 @@
   (reduce-kv
    (fn [{:keys [gateway diagnostics]} _svc entry]
      (let [[gw' fx] (register-plugin-entry-in-gateway gateway entry)]
-       {:gateway gw' :diagnostics (into diagnostics (filter #(and (fx/diagnose? %) (not= :info (:severity %)))) fx)}))
+       {:gateway gw' :diagnostics (into diagnostics (filter #(and (schema/diagnose? %) (not= :info (:severity %)))) fx)}))
    {:gateway (or pipe-state (pipeline/init-pipeline-state {:role :light-node})) :diagnostics []}
    (or (:plugins registry) {})))

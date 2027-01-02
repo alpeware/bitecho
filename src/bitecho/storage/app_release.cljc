@@ -10,7 +10,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as cc]
             [bitecho.util.platform :as platform]
@@ -1193,7 +1192,7 @@
       {:delivered? true
        :transports-tried tried-ids
        :succeeded-transports succeeded-ids
-       :state (fx/record-diag state :control-plane-mirrored-deliveries)
+       :state (schema/record-diag state :control-plane-mirrored-deliveries)
        :effects (mapv (fn [tid]
                         {:fx/type :fx/send :op :envelope :action :send-transport
                          :transport tid
@@ -1204,7 +1203,7 @@
                   :peer peer
                   :envelope-type (schema/kget envelope :bitecho/type :type)
                   :transports-tried tried-ids}
-            st' (fx/record-diag state :control-plane-transports-exhausted)]
+            st' (schema/record-diag state :control-plane-transports-exhausted)]
         {:delivered? false
          :transports-tried tried-ids
          :succeeded-transports []
@@ -1516,9 +1515,9 @@
   [st reason]
   (-> st
       (update :dropped schema/inc0)
-      (fx/record-diag :dropped)
+      (schema/record-diag :dropped)
       (update-in [:diagnostics :causes reason] schema/inc0)
-      (fx/record-diag reason)))
+      (schema/record-diag reason)))
 
 (defn init-light-updater-state
   "Initializes single-authority generation-tagged P-UPD-1 / BIP-022 Stage D.1 pointer auto-update

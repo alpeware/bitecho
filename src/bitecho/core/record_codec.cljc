@@ -12,14 +12,13 @@
             [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.crypto.principal :as principal]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (defn- fail-record
   ([code] (fail-record code {}))
   ([code detail]
-   {:ok? false :error code :effects [(fx/diag-fx code (assoc detail :reason code))]}))
+   {:ok? false :error code :effects [(schema/diag-fx code (assoc detail :reason code))]}))
 
 (defn- parse-optional-cid64
   "Validates an optional 64-hex CID string without collapsing malformed non-nil values to nil (L3)."

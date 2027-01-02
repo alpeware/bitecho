@@ -7,9 +7,9 @@
   (:require [bitecho.basalt.core :as basalt]            [bitecho.bech32m :as bech32m]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
             [clojure.string :as str]
@@ -80,20 +80,20 @@
 (defspec ^{:doc "Differential FX conversion property (BigInteger oracle on JVM; safe-int bounds on CLJS)."}
   prop-bridge-fx-convert-amount-oracle #?(:clj 2000 :cljs 100)
   (prop/for-all
-   [in-amt (gen/one-of [(gen/choose 1 1000000) (gen/choose 1000000000000 receipt/max-safe-integer)])
+   [in-amt (gen/one-of [(gen/choose 1 1000000) (gen/choose 1000000000000 rollup/max-safe-integer)])
     rate-num (gen/one-of [(gen/choose 1 10000) (gen/choose 1 kernel/max-rate-component)])
     rate-den (gen/one-of [(gen/choose 1 10000) (gen/choose 1 kernel/max-rate-component)])]
    (let [res (kernel/convert-amount in-amt rate-num rate-den)]
      #?(:clj
         (let [exact (.divide (.multiply (biginteger in-amt) (biginteger rate-num)) (biginteger rate-den))
-              max-bi (biginteger receipt/max-safe-integer)]
+              max-bi (biginteger rollup/max-safe-integer)]
           (cond
             (> (.compareTo exact max-bi) 0) (and (false? (:ok? res)) (= :fx-amount-exceeds-safe-int (:error res)))
             (zero? (.signum exact)) (and (false? (:ok? res)) (= :fx-zero-output-rejected (:error res)))
             :else (and (true? (:ok? res)) (= (.longValueExact exact) (:out-amt res)))))
         :cljs
         (if (:ok? res)
-          (and (integer? (:out-amt res)) (>= (:out-amt res) 1) (<= (:out-amt res) receipt/max-safe-integer))
+          (and (integer? (:out-amt res)) (>= (:out-amt res) 1) (<= (:out-amt res) rollup/max-safe-integer))
           (contains? #{:fx-amount-exceeds-safe-int :fx-zero-output-rejected} (:error res)))))))
 
 (defspec ^{:doc "HTLC command-sequence model proves exact asset conservation across lock/claim/refund/faults."}
@@ -169,8 +169,8 @@
              (= :fx-amount-exceeds-safe-int (:error (kernel/convert-amount 1125899906842624 16 1)))
              (= (* 1125899906842624 7) (:out-amt (kernel/convert-amount 1125899906842624 7 1)))
              (= :fx-zero-output-rejected (:error (kernel/convert-amount 1 1 67108864)))
-             (= receipt/max-safe-integer (:out-amt (kernel/convert-amount receipt/max-safe-integer 1 1)))
-             (= :fx-amount-exceeds-safe-int (:error (kernel/convert-amount (inc receipt/max-safe-integer) 1 1)))))
+             (= rollup/max-safe-integer (:out-amt (kernel/convert-amount rollup/max-safe-integer 1 1)))
+             (= :fx-amount-exceeds-safe-int (:error (kernel/convert-amount (inc rollup/max-safe-integer) 1 1)))))
     (let [r-fee (kernel/compute-fee-split 100000 500 default-split :ECHO)
           maker (make-kp)
           q (make-signed-quote maker {:quote-id "q-1" :network-uri "devnet.bitecho.org" :subnet-id "bitecho.org/dev" :expiry-epoch 200 :fee-bps 50 :min-amt 100})
@@ -255,7 +255,7 @@
           h1 (str/lower-case (crypto/sha256-hex pre1))
           pre2 (fressian/utf8->bytes "22222222222222222222222222222222")
           h2 (str/lower-case (crypto/sha256-hex pre2))
-          l-ovf (htlc/init-htlc-ledger {[maker :ECHO] 1000 [taker :ECHO] (- receipt/max-safe-integer 5)})
+          l-ovf (htlc/init-htlc-ledger {[maker :ECHO] 1000 [taker :ECHO] (- rollup/max-safe-integer 5)})
           ok-ovf (htlc/lock-htlc l-ovf {:htlc-id "h-ovf" :sender maker :receiver taker :asset-id :ECHO :amount 10 :hashlock h1 :timelock-epoch 20 :current-epoch 10})
           l-cap (htlc/init-htlc-ledger {[maker-upper :ECHO] 10000})
           lk1 (htlc/lock-htlc l-cap {:htlc-id "h-1" :sender maker :receiver taker :asset-id :ECHO :amount 10 :hashlock h1 :timelock-epoch 120 :current-epoch 100 :max-active-per-principal 1})
@@ -290,7 +290,7 @@
                (= [:unauthorized-generation-bump :duplicate-bridge-swap :bridge-in-flight-cap-exceeded 2]
                   [(:code (first fx1)) (:code (first fx3)) (:code (first fx4)) (:generation c5)])
                (and (empty? fx5)
-                    (= :fx-balance-overflow (:error (kernel/execute-atomic-swap (kernel/init-fx-ledger {:balances {[taker :ECHO] 1000 [taker token-asset] (- receipt/max-safe-integer 92)} :escrow {[maker token-asset] 1000}}) q-alias {:taker taker :in-amt 100 :min-out-amt 1 :operator taker :subnet-treasury taker} ctx)))
+                    (= :fx-balance-overflow (:error (kernel/execute-atomic-swap (kernel/init-fx-ledger {:balances {[taker :ECHO] 1000 [taker token-asset] (- rollup/max-safe-integer 92)} :escrow {[maker token-asset] 1000}}) q-alias {:taker taker :in-amt 100 :min-out-amt 1 :operator taker :subnet-treasury taker} ctx)))
                     (contains? (:consumed-quotes (kernel/prune-consumed-quotes (:ledger r-prune) {:current-epoch 120})) "q-prune-1")
                     (not (contains? (:consumed-quotes (kernel/prune-consumed-quotes (:ledger r-prune) {:current-epoch 121})) "q-prune-1"))
                     (= 300 (get-in (kernel/init-fx-ledger {:balances {[maker :ECHO] 100 [maker-upper :ECHO] 200}}) [:balances [maker :ECHO]]))

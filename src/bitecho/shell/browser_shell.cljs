@@ -1,5 +1,5 @@
 (ns bitecho.shell.browser-shell
-  "BIP-048 Wave 2: `BrowserShell` implementing `bitecho.fx/IShell` across all 6
+  "BIP-048 Wave 2: `BrowserShell` implementing `bitecho.schema/IShell` across all 6
    canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`).
    - `<= 1` root atom per `BrowserShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
@@ -12,7 +12,6 @@
    - Hook exceptions (`:on-stream-send` / `:on-telemetry`) and unknown `:fx/type` are
      isolated and recorded as counted `:diagnose` telemetry entries (Zero Silent Failures)."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
@@ -211,7 +210,7 @@
 
 (defrecord ^{:doc "Browser `IShell` implementation with synchronous pluggable storage persistence."}
  BrowserShell [state-atom]
-  fx/IShell
+  schema/IShell
   (exec-effects! [_ effects enqueue-events!]
     (doseq [fx effects] (execute-browser-effect! state-atom fx enqueue-events!)))
   (write-barrier-fsync! [_ req enqueue-events!]

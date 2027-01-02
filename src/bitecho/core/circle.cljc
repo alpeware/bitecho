@@ -11,7 +11,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
-            [bitecho.memento.constants :as mem-const]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -281,7 +280,7 @@
          owner-ms (:owner-multisig desc)
          pks (principal/dedup-spki-pubkeys (:pubkeys owner-ms))
          th (schema/long0 (:threshold owner-ms))
-         disc (mem-const/validate-pointer-discipline desc)
+         disc (principal/validate-pointer-discipline desc)
          hier (valid-hierarchy-and-containment? desc)
          tuple (descriptor-signing-tuple desc)
          expected-net (:network-uri ctx)

@@ -25,7 +25,6 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
@@ -195,13 +194,13 @@
                             (when (and (some? (:channel conn)) (not= (:channel conn) ch)) (:channel conn))
                             why))
         drop-step (fn [c diag-k kind reason fx-extra]
-                    [(-> c (fx/record-diag diag-k) (assoc-in [:diagnostics :last-error] reason)
+                    [(-> c (schema/record-diag diag-k) (assoc-in [:diagnostics :last-error] reason)
                          (rec-diag kind (:phase c) reason nil))
                      [(diag-fx kind (assoc fx-extra :reason reason))]])]
     (if is-stale?
       (let [stale-close (when (#{:attach-transport :open} (:type event))
                           (close-transport-effect (:transport event) (:channel event) "stale-generation-handle"))]
-        [(cond-> (-> conn (fx/record-diag :ignored-stale)
+        [(cond-> (-> conn (schema/record-diag :ignored-stale)
                      (rec-diag :ignored-stale (:phase conn) "stale-generation-event" {:event-gen event-gen}))
            (not= :open (:phase conn)) (assoc-in [:diagnostics :last-error] "stale-generation-event"))
          (with-close stale-close (with-ts {:fx/type :fx/diagnose :kind :ignored-stale :peer-id peer-id
@@ -268,7 +267,7 @@
             (drop-step conn :unsupported-format-dropped :unsupported-format "unsupported-wire-format" {:wire-format wire-fmt})
 
             :else
-            [(if (= (:visibility-state conn) "hidden") (fx/record-diag conn :background-throttled-events) conn)
+            [(if (= (:visibility-state conn) "hidden") (schema/record-diag conn :background-throttled-events) conn)
              [{:type :deliver-message :generation curr-gen :envelope env}]]))
 
         :visibility-change
@@ -294,7 +293,7 @@
             (let [term? (#{:ice-failed :ice-closed :connection-failed :connection-closed} kind)
                   np (cond term? :closed (= :open (:phase base)) :degraded :else (:phase base))
                   tc (when term? (close-transport-effect (:transport base) (:channel base) (name kind)))]
-              [(-> base (assoc :phase np) (cond-> term? (assoc :channel nil :transport nil) ice? (fx/record-diag :ice-disconnects))
+              [(-> base (assoc :phase np) (cond-> term? (assoc :channel nil :transport nil) ice? (schema/record-diag :ice-disconnects))
                    (assoc-in [:diagnostics :phase] np) (assoc-in [:diagnostics :last-error] (name kind))
                    (rec-diag kind np (name kind) extra))
                (with-close tc (diag-fx kind (assoc extra :phase np)))])
@@ -302,13 +301,13 @@
             (#{:ice-reconnected :connection-reconnected} kind)
             (let [rp (if (and (= :degraded (:phase base)) (some? (:channel base))) :open (:phase base))]
               [(-> base (assoc :phase rp) (assoc-in [:diagnostics :phase] rp) (assoc-in [:diagnostics :last-error] nil)
-                   (cond-> ice? (fx/record-diag :ice-reconnects))
+                   (cond-> ice? (schema/record-diag :ice-reconnects))
                    (rec-diag kind rp (name kind) extra))
                [(diag-fx kind (assoc extra :phase rp))]])
 
             :else [base []]))
 
-        [(-> conn (fx/record-diag :dropped) (assoc-in [:diagnostics :last-error] "unknown-event")
+        [(-> conn (schema/record-diag :dropped) (assoc-in [:diagnostics :last-error] "unknown-event")
              (rec-diag :unknown-event (:phase conn) "unknown-event" nil))
          [(diag-fx :unknown-event {:event event})]]))))
 
@@ -1224,7 +1223,7 @@
               (fn [st]
                 (if (contains? st :light-state)
                   (update-in st [:light-state :diagnostics reason] schema/inc0)
-                  (fx/record-diag st reason))))))))
+                  (schema/record-diag st reason))))))))
 
 #?(:cljs
    (defn- idb-has-store?
@@ -1839,7 +1838,7 @@
            (if-not deliver-eff
              [s-conn-next r-conn-next r-state]
              (let [res (hub-dispatch/handle-wire-payload r-state (:envelope deliver-eff) receiver-priv)]
-               [s-conn-next r-conn-next (fx/fold-state-fx (:state res) (:effects res) :wire-diagnose)]))))))
+               [s-conn-next r-conn-next (schema/fold-state-fx (:state res) (:effects res) :wire-diagnose)]))))))
    [sender-conn receiver-conn receiver-state]
    envelopes))
 
@@ -2235,7 +2234,7 @@
                            :local-version (str local-version)
                            :remote-version (str remote-ver)}
                     cid-stale? (assoc :local-cid local-cid :remote-cid remote-cid))
-             st' (fx/record-diag st :stale-browser-bundle)]
+             st' (schema/record-diag st :stale-browser-bundle)]
          {:ok? false
           :fresh? false
           :local-version (str local-version)
@@ -2684,7 +2683,7 @@
         sid (:session-id event)
         ev-gen (:generation event)
         prev (get-in st0 [:peers pid])
-        stale-drop #(vector (fx/record-diag st0 :ignored-stale)
+        stale-drop #(vector (schema/record-diag st0 :ignored-stale)
                             [{:fx/type :fx/diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation %)}])
         failover-fx (fn [pk s-id gen down-r diag-r extra]
                       [{:fx/type :fx/stream :op :close :target :p2p-peer :peer-pk pk :session-id s-id :generation gen}
@@ -2726,7 +2725,7 @@
           (if (= :closed (:phase prev))
             [st0 []]
             [(-> st0 (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
-                 (fx/record-diag :ice-failovers))
+                 (schema/record-diag :ice-failovers))
              (failover-fx pid (or sid (:session-id prev)) (:generation prev) (str "p2p-ice-" ice-s) :p2p-ice-failover {:ice-state ice-s})])
           (= "disconnected" ice-s)
           [(assoc-in st0 [:peers pid] (assoc prev :ice-state "disconnected" :ice-disconnected-since-ms (or (:ice-disconnected-since-ms prev) now-ms))) []]
@@ -2745,13 +2744,13 @@
                (and (pos? (schema/long0 (:unacked-count p))) (some? (:unacked-since-ms p))
                     (>= (- now-ms (long (:unacked-since-ms p))) stall-ms))
                [(-> acc-st (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
-                    (fx/record-diag :asymmetric-stall-failovers))
+                    (schema/record-diag :asymmetric-stall-failovers))
                 (into acc-effs (failover-fx pk (:session-id p) (:generation p) "p2p-asymmetric-stall" :p2p-asymmetric-stall-failover nil))]
 
                (and (= "disconnected" (:ice-state p)) (some? (:ice-disconnected-since-ms p))
                     (>= (- now-ms (long (:ice-disconnected-since-ms p))) grace-ms))
                [(-> acc-st (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
-                    (fx/record-diag :ice-failovers))
+                    (schema/record-diag :ice-failovers))
                 (into acc-effs (failover-fx pk (:session-id p) (:generation p) "p2p-ice-disconnect-timeout" :p2p-ice-failover {:ice-state "disconnected"}))]
 
                :else [acc-st acc-effs])))
@@ -2764,7 +2763,7 @@
                p' (assoc p :generation ng :phase :closed :ice-state "closed"
                          :unacked-count 0 :unacked-since-ms nil :ice-disconnected-since-ms nil)]
            (if (= :open (:phase p))
-             [(-> acc-st (assoc-in [:peers pk] p') (fx/record-diag :reconnect-teardowns))
+             [(-> acc-st (assoc-in [:peers pk] p') (schema/record-diag :reconnect-teardowns))
               (into acc-effs (failover-fx pk (:session-id p) ng "reconnect-teardown" :p2p-reconnect-teardown nil))]
              [(assoc-in acc-st [:peers pk] p') acc-effs])))
        [st0 []] (:peers st0))
@@ -2916,7 +2915,7 @@
              (assoc (hub-common/fx-res st {:reply resp :extra effs})
                     :ok? ok?))]
     (if-not (true? (:ok? outcome))
-      (let [st' (fx/record-diag light-state :directory-lookup-http-failed)
+      (let [st' (schema/record-diag light-state :directory-lookup-http-failed)
             err (or (:error outcome) "directory-entry-not-found")]
         (mk false st'
             (cond-> {"ok" false "error" (if (keyword? err) (name err) (str err))}
@@ -2928,7 +2927,7 @@
                                                                               (schema/kget parsed :descriptor "descriptor")
                                                                               parsed))))]
         (if-not (and (map? raw-desc) (seq raw-desc) norm-nick)
-          (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
+          (mk false (schema/record-diag light-state :directory-lookup-verify-failed)
               {"ok" false "error" "directory-descriptor-invalid" "failure_type" "protocol-mismatch"}
               [{:fx/type :fx/diagnose :reason :directory-lookup-verify-failed}])
           (let [dir-pk (schema/kget cmd-map "directory_pubkey" "directory-pubkey" :directory-pubkey :directory_pubkey)
@@ -2945,7 +2944,7 @@
                   (cond-> (assoc v-resp "remote" true "verified" true)
                     (:url outcome) (assoc "source_url" (:url outcome)))
                   (hub-common/fx-extras (:effects v-res)))
-              (mk false (fx/record-diag light-state :directory-lookup-verify-failed)
+              (mk false (schema/record-diag light-state :directory-lookup-verify-failed)
                   (assoc v-resp
                          "ok" false
                          "error" (or (get v-resp "error") "directory-descriptor-invalid")

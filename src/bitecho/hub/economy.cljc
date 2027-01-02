@@ -3,7 +3,7 @@
    Voucher Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
-   - Mounted into `bitecho.kernel` at `[:durable :hub/economy]` via `bitecho.fx/mount`."
+   - Mounted into `bitecho.kernel` at `[:durable :hub/economy]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
@@ -18,7 +18,6 @@
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rendezvous.core :as rendezvous]
@@ -1490,4 +1489,4 @@
 
 (def mount-economy-hub
   "Kernel-mounted pure Economy Hub lens over `[:durable :hub/economy]`."
-  (fx/mount [:durable :hub/economy] dispatch-economy-hub))
+  (schema/mount [:durable :hub/economy] dispatch-economy-hub))

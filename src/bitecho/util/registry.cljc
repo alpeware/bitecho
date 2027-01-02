@@ -5,7 +5,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock (caller passes `now-ms`), 0 unseeded rand (Rule 2).
    - Every mutating op returns `[reg' fx]` and emits a counted `:fx/diagnose` on every
      eviction or cap rejection (Rule 5)."
-  (:require [bitecho.fx :as fx]))
+  (:require [bitecho.schema :as schema]))
 
 (def ^:const default-max-entries
   "Default ceiling on tracked entries."
@@ -58,10 +58,10 @@
 
 (defn- evict-diag
   [reg reason k v]
-  (fx/diag-fx :registry-evicted
-              (cond-> {:registry (:name reg) :reason reason :key k :evicted-entry v
-                       :cap (:max-entries reg)}
-                (:max-bytes reg) (assoc :max-bytes (:max-bytes reg)))))
+  (schema/diag-fx :registry-evicted
+                  (cond-> {:registry (:name reg) :reason reason :key k :evicted-entry v
+                           :cap (:max-entries reg)}
+                    (:max-bytes reg) (assoc :max-bytes (:max-bytes reg)))))
 
 (defn- remove-key-internal
   [reg k]
@@ -155,15 +155,15 @@
          next-bytes (+ (- (long (or (:total-bytes r1) 0)) old-sz) sz)]
      (cond
        (and (some? max-b) (> sz (long max-b)))
-       [r1 (conj ttl-fx (fx/diag-fx :registry-entry-too-large
-                                    {:registry (:name r1) :key k :bytes sz :max-bytes max-b}))]
+       [r1 (conj ttl-fx (schema/diag-fx :registry-entry-too-large
+                                        {:registry (:name r1) :key k :bytes sz :max-bytes max-b}))]
 
        (and (= :reject (:on-full r1))
             (or (and (not exists?) (>= (count (:entries r1)) (long (:max-entries r1))))
                 (and (some? max-b) (> next-bytes (long max-b)))))
-       [r1 (conj ttl-fx (fx/diag-fx :registry-cap-rejected
-                                    (cond-> {:registry (:name r1) :key k :cap (:max-entries r1)}
-                                      max-b (assoc :max-bytes max-b))))]
+       [r1 (conj ttl-fx (schema/diag-fx :registry-cap-rejected
+                                        (cond-> {:registry (:name r1) :key k :cap (:max-entries r1)}
+                                          max-b (assoc :max-bytes max-b))))]
 
        :else
        (let [ord' (if exists?
@@ -180,8 +180,8 @@
                                 (dissoc (:sizes r1) k))
                        :total-bytes next-bytes)
              ov-fx (if (and exists? (:emit-overwrite-diag? opts))
-                     [(fx/diag-fx :registry-overwritten
-                                  {:registry (:name r1) :key k :evicted-entry old-v})]
+                     [(schema/diag-fx :registry-overwritten
+                                      {:registry (:name r1) :key k :evicted-entry old-v})]
                      [])
              [r3 ev-fx] (evict-to-fit r2 k)]
          [r3 (into (into ttl-fx ov-fx) ev-fx)])))))
@@ -200,12 +200,12 @@
          tot (reduce + 0 (map count (vals cur)))]
      (cond
        (>= (count gmap) max-p)
-       [cur false [(fx/diag-fx (or (:per-group-reason opts) :registry-per-group-cap-exceeded)
-                               {:group group-k :pubkey group-k :cap max-p})]]
+       [cur false [(schema/diag-fx (or (:per-group-reason opts) :registry-per-group-cap-exceeded)
+                                   {:group group-k :pubkey group-k :cap max-p})]]
 
        (>= tot max-g)
-       [cur false [(fx/diag-fx (or (:global-reason opts) :registry-global-cap-exceeded)
-                               {:total tot :cap max-g})]]
+       [cur false [(schema/diag-fx (or (:global-reason opts) :registry-global-cap-exceeded)
+                                   {:total tot :cap max-g})]]
 
        :else
        [(assoc-in cur [group-k item-k] v) true []]))))

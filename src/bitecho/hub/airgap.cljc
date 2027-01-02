@@ -2,7 +2,7 @@
   "BIP-059-S6-5f: Pure Sans-IO Air-Gap Transport & Subnet-Anchor Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
-   - Mounts into `bitecho.kernel` at `[:durable :hub/airgap]` via `bitecho.fx/mount` matching the
+   - Mounts into `bitecho.kernel` at `[:durable :hub/airgap]` via `bitecho.schema/mount` matching the
      locked S6 template (`H1` untrusted ingress guard, recursive secret scrubbing covering all
      widened keys, subtracted `diag-delta-effects`, and `:extra` key pass-through)."
   (:require [bitecho.basalt.core :as basalt]
@@ -10,13 +10,13 @@
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -484,7 +484,7 @@
                                         [state []])
              non-reply-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) res-fx)
              extra-fx (-> (mapv common/send-fx anchor-envs)
-                          (into (fx/normalize-effects non-reply-fx))
+                          (into (schema/normalize-effects non-reply-fx))
                           (into anchor-ptr-fx))]
          (common/hub-ok next-mux resp extra-fx))
 
@@ -499,7 +499,7 @@
                             (:anchor res) (assoc "anchor" (:anchor res)))
                           {"ok" false "error" (str (:error res))})
                         (into (mapv common/send-fx anchor-envs)
-                              (fx/normalize-effects (:effects res)))))
+                              (schema/normalize-effects (:effects res)))))
 
        :else
        (common/hub-ok state {"ok" false "error" "subnet-not-found" "subnet" sub-id})))))
@@ -529,7 +529,7 @@
              mux-st (assoc (if raw-res res-mux state) :governance gov-st)
              resp (or (common/fx-reply res-fx) {"ok" true "epoch" target-ep "unchanged" true})
              non-reply-fx (filterv #(not (and (= :fx/emit (:fx/type %)) (= :reply (:channel %)))) res-fx)
-             extra-fx (into (mapv common/send-fx anchor-envs) (fx/normalize-effects non-reply-fx))]
+             extra-fx (into (mapv common/send-fx anchor-envs) (schema/normalize-effects non-reply-fx))]
          (common/hub-ok (if explicit-ep (assoc mux-st :epoch target-ep) mux-st) resp extra-fx))
 
        (:bitecho.subnet/unified? state)
@@ -541,7 +541,7 @@
                             (:anchor res) (assoc "anchor" (:anchor res)))
                           {"ok" true "subnet" (:subnet/id (:policy state)) "unchanged" true})
                         (into (mapv common/send-fx anchor-envs)
-                              (fx/normalize-effects (:effects res)))))
+                              (schema/normalize-effects (:effects res)))))
 
        :else
        (common/hub-ok (assoc state :epoch target-ep :governance gov-st)
@@ -604,7 +604,7 @@
                          {"ok" false "error" (str (:error res))}))))))
 
 ;; =============================================================================
-;; BIP-059-S6-5f: Canonical Hub Step Reducer & `fx/mount`
+;; BIP-059-S6-5f: Canonical Hub Step Reducer & `schema/mount`
 ;; =============================================================================
 
 (defn step-airgap-hub
@@ -668,7 +668,7 @@
     (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-airgap-hub
-  "Mounted air-gap transport & subnet-anchor hub reducer at `[:durable :hub/airgap]` via `bitecho.fx/mount`."
-  (fx/mount [:durable :hub/airgap]
-            step-airgap-hub
-            {:init-fn (fn [] {})}))
+  "Mounted air-gap transport & subnet-anchor hub reducer at `[:durable :hub/airgap]` via `bitecho.schema/mount`."
+  (schema/mount [:durable :hub/airgap]
+                step-airgap-hub
+                {:init-fn (fn [] {})}))

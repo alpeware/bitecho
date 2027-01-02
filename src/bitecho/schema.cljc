@@ -191,8 +191,7 @@
 (defn err-msg
   "Extracts a human-readable error message from a JVM Throwable or JS Error/value."
   [e]
-  #?(:clj (or (when (instance? Throwable e) (.getMessage ^Throwable e)) (str e))
-     :cljs (or (when (some? e) (.-message ^js e)) (str e))))
+  (or (ex-message e) (str e)))
 
 (defn conj-bounded
   "Appends `item` to vector `v`, retaining at most `max-entries` (default 256) most recent items."
@@ -230,6 +229,33 @@
             (valid-cid64? (first x))
             (keyword? (second x))))))
 
+(defn valid-path?
+  "Returns true iff `x` is a relative Pointer path without leading `/`, `..`, or `//`."
+  [x]
+  (boolean (and (string? x) (not (re-find #"(^/|\.\.|//)" x)))))
+
+(defn valid-req-tag?
+  "Returns true iff `x` is a namespaced keyword (e.g. `:updater/manifest`) or a vector
+   tuple whose head is a namespaced keyword (e.g. `[:sync/quorum 42]`)."
+  [x]
+  (boolean (or (qualified-keyword? x)
+               (and (vector? x) (qualified-keyword? (first x))))))
+
+(def scalar-preds
+  "Declarative scalar predicate catalog for `bitecho.schema` (`BIP-082` Blueprint §3 Example 1)."
+  {:cid64     valid-cid64?
+   :principal valid-principal?
+   :path      valid-path?
+   :req-tag   valid-req-tag?
+   :nat-int   nat-int-val?
+   :pos-int   pos-int-val?
+   :keyword   keyword?
+   :query     vector?
+   :string    string?
+   :boolean   boolean?
+   :bytes     byte-buffer-like?
+   :map       map?})
+
 (def scalar-types
   "Canonical scalar predicate registry for `bitecho.schema`."
   (into {}
@@ -238,6 +264,9 @@
          [:cid64 valid-cid64? :gen/cid64]
          [:genesis-cid valid-cid64? :gen/cid64]
          [:subnet-uri non-blank-string? :gen/subnet-uri]
+         [:path valid-path? :gen/string]
+         [:req-tag valid-req-tag? :gen/keyword]
+         [:query vector? :gen/vector]
          [:nat-int nat-int-val? :gen/nat-int]
          [:pos-int pos-int-val? :gen/pos-int]
          [:asset-id valid-asset-id? :gen/asset-id]
@@ -1183,18 +1212,229 @@
          [:fx/diagnose "Counted Rule-5 diagnostic effect (never silently dropped)."
           :code :any :reason :any :severity :keyword :detail :any :scope :vector :raw :any]]))
 
+;; =============================================================================
+;; BIP-082 End-Architecture Declarative Catalogs & Folded `:fx/*` Helpers
+;; =============================================================================
+
+(def entity-catalog
+  "Self-describing on-network EDN Entity schemas (`Pointer -> Fressian EDN Blob`,
+   automatically projected into `clj-datalog` whenever a Pointer hydrates)."
+  {:circle/v1    {:id :entity/id :attrs {:circle/quorum :pos-int, :circle/members [:set :principal]} :refs #{:circle/parent}}
+   :bounty/v1    {:id :entity/id :attrs {:bounty/amount :pos-int, :bounty/status :keyword, :bounty/bip :string}}
+   :release/v1   {:id :version   :attrs {:source-tree-cid :cid64, :bundle-cid :cid64, :target :keyword}}
+   :service/v1   {:id :service/id :attrs {:service/price-ech :nat-int, :service/source-cid :cid64}}
+   :petname/v1   {:id :petname/alias :attrs {:petname/principal :principal, :petname/notes :string}}
+   :telemetry/v1 {:id :entity/id :attrs {:telemetry/node :principal, :telemetry/epoch :nat-int, :telemetry/rss-mb :nat-int}}})
+
+(def event-catalog
+  "Declarative inbound event catalog driving kernel event validation, CLI argv/`--help`,
+   MCP JSON-Schema tools & safety gate, RPC validation, and `test.check` generators."
+  {:pointer/put
+   {:doc     "Publish a signed Pointer (subnet, path, seq) -> target Blob CID (or nil tombstone)."
+    :ingress #{:cli :mcp :rpc :wire :internal}
+    :safety  :mutating
+    :req     {:subnet :string, :path :path, :seq :pos-int}
+    :opt     {:target-cid :cid64, :term :nat-int, :retention :keyword, :proof :map}
+    :cli     {:verb "put" :flags {"--subnet" :subnet "--path" :path "--cid" :target-cid "--seq" :seq}}}
+
+   :pointer/resolved
+   {:doc     "Notification that a watched Pointer advanced to a new target CID."
+    :ingress #{:wire :internal}
+    :safety  :internal
+    :req     {:subnet :string, :path :path, :seq :pos-int, :pointer :map}
+    :opt     {:target-cid :cid64}}
+
+   :epoch/advanced
+   {:doc     "Notification that finalized consensus epoch advanced."
+    :ingress #{:wire :internal}
+    :safety  :internal
+    :req     {:epoch :nat-int}
+    :opt     {:subnet :string}}
+
+   :query/datalog
+   {:doc     "Run a bounded Datalog query against hydrated Pointer->Entity datoms (replaces bespoke *-list verbs)."
+    :ingress #{:cli :mcp :rpc :internal}
+    :safety  :read-only
+    :req     {:query :query}
+    :opt     {:subnet :string, :limit :pos-int}
+    :cli     {:verb "query" :flags {"--where" :query "--subnet" :subnet "--limit" :limit}}}
+
+   :devops/sci-eval
+   {:doc     "Evaluate a read-only metered SCI diagnostic expression against node state."
+    :ingress #{:cli :mcp :rpc}
+    :safety  :privileged-devops
+    :grant   {:grant/kind :devops :op :devops/sci-eval}
+    :req     {:code :string}
+    :opt     {:max-steps :pos-int}
+    :cli     {:verb "repl" :flags {"--eval" :code "--max-steps" :max-steps}}}
+
+   :cas/loaded
+   {:doc     "Shell completion delivering verified Blob bytes from local CAS or peer fetch."
+    :ingress #{:shell}
+    :req     {:req-id :req-tag, :cid :cid64, :generation :nat-int}
+    :opt     {:bytes :bytes, :error :keyword}}
+
+   :crypto/signed
+   {:doc     "Shell completion delivering a Principal proof from IKeyProvider."
+    :ingress #{:shell}
+    :req     {:req-id :req-tag, :generation :nat-int, :proof :map}}
+
+   :timer/fired
+   {:doc     "Shell completion delivering a fired deterministic timer notification."
+    :ingress #{:shell}
+    :req     {:timer-id :req-tag, :generation :nat-int}
+    :opt     {:payload :map}}
+
+   :http/done
+   {:doc     "Shell completion delivering an HTTP pool response or transport failure."
+    :ingress #{:shell}
+    :req     {:req-id :req-tag, :generation :nat-int}
+    :opt     {:status :nat-int, :body :bytes, :headers :map, :error :keyword}}
+
+   :net/received
+   {:doc     "Shell completion delivering inbound wire bytes or decoded Envelope."
+    :ingress #{:shell :wire}
+    :req     {:req-id :req-tag, :generation :nat-int}
+    :opt     {:bytes :bytes, :envelope :map, :error :keyword}}})
+
+(def effect-catalog
+  "Exact 8-family `bitecho.shell/IShell` host effect catalog (`<= 5` ops per family; zero domain nouns).
+   `:fx/diagnose` is kernel-internal (folded into `[:diagnostics]` by `kernel/step` and never sent to `IShell`)."
+  (into {}
+        (map (fn [[k ops & reqs]] [k {:ops ops :req (apply hash-map reqs)}]))
+        [[:fx/net     #{:send :listen :open :close}]
+         [:fx/http    #{:request :respond}             :pool :keyword]
+         [:fx/cas     #{:get :put :delete :stat}       :cid :cid64]
+         [:fx/persist #{:barrier :async :prune}        :key :keyword]
+         [:fx/crypto  #{:sign :agree :prf}             :req-id :req-tag :domain :keyword]
+         [:fx/timer   #{:set :cancel}                  :timer-id :req-tag]
+         [:fx/emit    #{:event :reply :sink}           :topic :keyword]
+         [:fx/host    #{:activate-bundle :spawn :kill}]]))
+
+(defn- missing-keys [event req-spec]
+  (vec (remove #(contains? event %) (keys req-spec))))
+
+(defn- invalid-keys [event field-specs]
+  (vec (for [[k t] field-specs
+             :when (contains? event k)
+             :let [pred (get scalar-preds t)]
+             :when (and pred (not (pred (get event k))))]
+         k)))
+
+(defn- excess-keys [event field-specs]
+  (let [allowed (into #{:op :ingress :scope :generation :now-ms :epoch :from :grant :req-id}
+                      (keys field-specs))]
+    (vec (remove allowed (keys event)))))
+
+(defn conform-event
+  "Pure boundary gate (`BIP-082` Blueprint §3 Example 1): validates required keys, types,
+   ingress permission, and strict excess keys."
+  [event]
+  (if-not (map? event)
+    {:ok? false :code :unknown-event-op :op nil}
+    (let [op      (:op event)
+          ingress (:ingress event)
+          spec    (get event-catalog op)
+          fields  (merge (:req spec) (:opt spec))
+          missing (when spec (missing-keys event (:req spec)))
+          invalid (when spec (invalid-keys event fields))
+          excess  (when spec (excess-keys event fields))]
+      (cond
+        (nil? spec)
+        {:ok? false :code :unknown-event-op :op op}
+
+        (not (contains? (:ingress spec) ingress))
+        {:ok? false :code :forbidden-event-ingress :op op :ingress ingress}
+
+        (seq missing)
+        {:ok? false :code :missing-required-keys :op op :keys missing}
+
+        (seq invalid)
+        {:ok? false :code :invalid-field-types :op op :keys invalid}
+
+        (and (not= :wire ingress) (seq excess))
+        {:ok? false :code :unknown-strict-fields :op op :keys excess}
+
+        :else
+        {:ok? true :event event :spec spec}))))
+
+(defn- field-properties [field-specs]
+  (into {} (map (fn [[k t]] [(name k) {:type (name t)}])) field-specs))
+
+(defn derive-mcp-tools
+  "Mechanically derives MCP tool schemas and read-only safety hints from `event-catalog`."
+  []
+  (vec (for [[_op {:keys [doc req opt safety cli]}] event-catalog
+             :when cli]
+         {:name         (:verb cli)
+          :description  doc
+          :readOnlyHint (= :read-only safety)
+          :required     (mapv name (keys req))
+          :properties   (field-properties (merge req opt))})))
+
 (def effect-families
-  "Canonical BIP-081 CC-2 9-host-family + `:fx/diagnose` (`10` total) effect budget derived from `effect-registry`."
-  (set (keys effect-registry)))
+  "Union of `effect-registry` and `effect-catalog` `:fx/*` families."
+  (into (set (keys effect-registry)) (keys effect-catalog)))
+
+(def canonical-effect-families
+  "The 7 legacy `IShell` `:fx/*` effect families bridged during Waves 1–5."
+  #{:fx/stream
+    :fx/cas
+    :fx/persist
+    :fx/crypto
+    :fx/timer
+    :fx/emit
+    :fx/diagnose})
+
+(defn ishell-effect?
+  "Returns true iff `effect` is a map whose `:fx/type` belongs to `canonical-effect-families` or `effect-catalog`."
+  [effect]
+  (boolean (and (map? effect)
+                (or (canonical-effect-families (:fx/type effect))
+                    (contains? effect-catalog (:fx/type effect))))))
+
+(defn diagnose?
+  "Returns true iff `e` is a canonical `{:fx/type :fx/diagnose ...}` effect."
+  [e]
+  (boolean (and (map? e) (= :fx/diagnose (:fx/type e)))))
+
+(defn diag-fx
+  "Builds a canonical `{:fx/type :fx/diagnose :code code :severity severity ...}` effect map."
+  ([code detail] (diag-fx code :error detail))
+  ([code severity detail] (merge {:fx/type :fx/diagnose :code code :severity severity} detail)))
+
+(defn typed-diag-fx
+  "Builds a canonical `{:fx/type :fx/diagnose :reason reason ...}` effect map."
+  ([reason] {:fx/type :fx/diagnose :reason reason})
+  ([reason extra] (merge {:fx/type :fx/diagnose :reason reason} extra)))
+
+(defn fail-diag
+  "Builds a fail-closed `{:ok? false :error reason :diagnose {:fx/type :fx/diagnose :reason reason ...}}` result map."
+  ([reason] (fail-diag reason {}))
+  ([reason detail] {:ok? false :error reason :diagnose (typed-diag-fx reason detail)}))
+
+(defn record-diag
+  "Single canonical pure diagnostic-counter helper (`BIP-068 Wave 2B`, Rule 5).
+   Increments `[:diagnostics k]` by `delta` (default 1) and optionally merges
+   `extra-fields` into `:diagnostics`."
+  ([state k] (record-diag state k 1 nil))
+  ([state k delta] (record-diag state k delta nil))
+  ([state k delta extra-fields]
+   (assoc state :diagnostics
+          (cond-> (or (:diagnostics state) {})
+            (some? k) (update k #(+ (long0 %) (long delta)))
+            (map? extra-fields) (merge extra-fields)))))
 
 (defn conform-effect
-  "Validates a canonical `:fx/*` effect map against `effect-registry`, `topic-registry`, and `SC-4a` secret persistence guards."
+  "Validates a canonical `:fx/*` effect map against `effect-registry` / `effect-catalog`, `topic-registry`, and `SC-4a` secret persistence guards."
   [fx]
   (if-not (map? fx)
     {:ok? false :value nil :missing [:fx/type] :invalid [] :forbidden-keys []}
     (let [ft (:fx/type fx)]
-      (if-let [spec (get effect-registry ft)]
-        (let [[missing invalid0] (check-spec-fields fx (:req spec) (or (:opt spec) {}))
+      (cond
+        (contains? effect-registry ft)
+        (let [spec (get effect-registry ft)
+              [missing invalid0] (check-spec-fields fx (:req spec) (or (:opt spec) {}))
               invalid (cond-> invalid0
                         (and (= :fx/emit ft) (keyword? (:topic fx)) (not (contains? topic-registry (:topic fx))))
                         (conj {:field :topic :reason :unregistered-topic :value (:topic fx)})
@@ -1204,12 +1444,114 @@
           (cond-> {:ok? (and (empty? missing) (empty? invalid) (empty? forbidden))
                    :value fx :missing missing :invalid invalid :forbidden-keys forbidden}
             (seq forbidden) (assoc :error :secret-persist-rejected)))
+
+        (contains? effect-catalog ft)
+        (let [op-ok? (or (nil? (:op fx)) (keyword? (:op fx)))
+              forbidden (if (= :fx/persist ft) (find-forbidden-persist-keys fx) [])]
+          (cond-> {:ok? (and op-ok? (empty? forbidden))
+                   :value fx :missing []
+                   :invalid (if op-ok? [] [{:field :op :expected :keyword}])
+                   :forbidden-keys forbidden}
+            (seq forbidden) (assoc :error :secret-persist-rejected)))
+
+        :else
         {:ok? false :value fx :unknown-effect? true :missing [] :invalid [] :forbidden-keys []}))))
 
 (defn valid-effect?
-  "Returns true iff `fx` conforms to `effect-registry` (including `SC-4a` `:fx/persist` secret checks)."
+  "Returns true iff `fx` conforms to `effect-registry` or `effect-catalog` (including `SC-4a` `:fx/persist` secret checks)."
   [fx]
   (boolean (:ok? (conform-effect fx))))
+
+(defn partition-effects
+  "Partitions a sequence of effect maps into `{:valid [...] :invalid [...]}`."
+  [effects]
+  (reduce
+   #(update %1 (if (or (valid-effect? %2) (ishell-effect? %2)) :valid :invalid) conj %2)
+   {:valid [] :invalid []}
+   (or effects [])))
+
+(defprotocol IShell
+  (exec-effects! [shell effects enqueue-events!]
+    "Executes declarative effect maps from the canonical `:fx/*` families and
+     reports async completions/failures strictly as typed Event maps via
+     `(enqueue-events! [event ...])`.")
+  (write-barrier-fsync! [shell req enqueue-events!]
+    "Executes a synchronous SC-4 durable persistence barrier (`:barrier? true`).")
+  (write-async-atomic! [shell req enqueue-events!]
+    "Executes a coalesced non-barrier atomic write (`:barrier? false`, snapshots/CAS).")
+  (http-request! [shell req enqueue-events!]
+    "Executes an HTTP request on a partitioned `:pool` (`:control` vs `:bulk-replication`).")
+  (host-control! [shell fx enqueue-events!]
+    "Executes a `:fx/host` host-control operation (OS/process lifecycle only).")
+  (shell-capabilities [shell]
+    "Returns a capability map describing host support (e.g. `:durable-barrier?`, `:http-pools`)."))
+
+(defn normalize-effect
+  "Idempotently normalizes a canonical `:fx/*` effect map.
+   Non-maps and unrecognized tags never drop silently:
+   they become `{:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}`."
+  [fx]
+  (if-not (map? fx)
+    {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw fx}
+    (let [tag (:fx/type fx)]
+      (cond
+        (= :fx/diagnose tag)
+        (assoc fx :fx/type :fx/diagnose
+               :code (or (:code fx) (:reason fx) (:error fx) :unknown-diagnostic)
+               :severity (or (:severity fx) :error))
+
+        (effect-families tag) fx
+
+        :else {:fx/type :fx/diagnose :code :unknown-effect-kind :severity :error :raw-tag tag :raw fx}))))
+
+(defn normalize-effects
+  "Normalizes a sequence of canonical effects into a vector of canonical `:fx/*` maps."
+  [effects]
+  (mapv normalize-effect (or effects [])))
+
+(defn to-ishell-effects
+  "Bridges canonical `:fx/*` effects onto `canonical-effect-families`
+   so legacy `schema/IShell` implementations execute normalized effects during Waves 1–5."
+  [effects]
+  (mapv (fn [raw]
+          (let [fx (normalize-effect raw)
+                op (:op fx)]
+            (case (:fx/type fx)
+              (:fx/send :fx/net) (assoc fx :fx/type :fx/stream :op (or op :envelope))
+              :fx/http (assoc fx :fx/type :fx/emit :op (or op :request))
+              :fx/emit (assoc fx :op (or op :event))
+              :fx/diagnose (assoc fx :op (or op :diagnose))
+              :fx/host (assoc fx :fx/type :fx/emit :op (or op :spawn))
+              fx)))
+        (or effects [])))
+
+(defn normalize-step-result
+  "Validates a native `[state' fx]` reducer result and normalizes its effects.
+   Non-tuple results fail closed with a counted `:invalid-reducer-result` diagnostic."
+  [fallback-state res]
+  (if (and (vector? res) (= 2 (count res)))
+    [(first res) (normalize-effects (second res))]
+    [fallback-state [{:fx/type :fx/diagnose :code :invalid-reducer-result :severity :error :raw res}]]))
+
+(defn mount
+  "Lifts a native `[slice' fx]` slice reducer `(sub-reducer slice event)` onto `path` inside
+   a root state map, returning `(fn [root-state event] -> [root-state' canonical-effects])`."
+  ([path sub-reducer] (mount path sub-reducer {}))
+  ([path sub-reducer {:keys [init-fn]}]
+   (let [path-v (vec path)]
+     (fn [root-state event]
+       (let [cur (get-in root-state path-v)
+             s0 (if (and (nil? cur) (fn? init-fn)) (init-fn) cur)
+             [s' raw-fx] (normalize-step-result s0 (sub-reducer s0 event))]
+         [(assoc-in root-state path-v s')
+          (mapv #(if (and (= :fx/diagnose (:fx/type %)) (nil? (:scope %))) (assoc % :scope path-v) %)
+                raw-fx)])))))
+
+(defn fold-state-fx
+  "Folds any `:fx/diagnose` effects in `effs` into `state` via `record-diag`."
+  ([state effs] (fold-state-fx state effs :diagnose))
+  ([state effs default-reason]
+   (reduce #(if (diagnose? %2) (record-diag %1 (or (:reason %2) (:code %2) default-reason)) %1) state effs)))
 
 (def value-taking-cli-flags
   "Flags whose immediately following token is a string/numeric/payload value rather than another CLI flag."

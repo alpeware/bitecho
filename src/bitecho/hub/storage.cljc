@@ -2,7 +2,7 @@
   "BIP-059-S6-1: Pure Sans-IO Storage, Artifact, Capability & Readthrough Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
-   - Mounts into `bitecho.kernel` via `bitecho.fx/mount` (`step-storage-hub`, `mount-storage-hub`)
+   - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-storage-hub`, `mount-storage-hub`)
      and wires `seed-kernel-policies-from-state` (`Axiom 2885 L2`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
@@ -14,7 +14,6 @@
             [bitecho.core.subnet :as core-subnet]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.schema :as schema]
@@ -2156,7 +2155,7 @@
                        [diag])))))
 
 ;; =============================================================================
-;; BIP-059-S6-1: Canonical Hub Step Reducer, `fx/mount` & Kernel Policy Seeding
+;; BIP-059-S6-1: Canonical Hub Step Reducer, `schema/mount` & Kernel Policy Seeding
 ;; =============================================================================
 
 (defn seed-kernel-policies-from-state
@@ -2243,7 +2242,7 @@
     (common/finalize-native-hub-step st0 step-res nil op)))
 
 (def mount-storage-hub
-  "Mounted storage hub reducer at `[:durable :hub/storage]` via `bitecho.fx/mount`."
-  (fx/mount [:durable :hub/storage]
-            step-storage-hub
-            {:init-fn (fn [] {})}))
+  "Mounted storage hub reducer at `[:durable :hub/storage]` via `bitecho.schema/mount`."
+  (schema/mount [:durable :hub/storage]
+                step-storage-hub
+                {:init-fn (fn [] {})}))

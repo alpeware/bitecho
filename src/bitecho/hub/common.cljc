@@ -12,9 +12,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.correlate :as rpc-correlate]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
@@ -86,11 +85,11 @@
 
 (defn bump-diag
   "Single canonical diagnostic counter helper for pure S6 hubs (`DIAG_UPDATE_IN` ratchet).
-   Delegates to `bitecho.fx/record-diag`."
+   Delegates to `bitecho.schema/record-diag`."
   ([state k]
-   (fx/record-diag state k 1))
+   (schema/record-diag state k 1))
   ([state k delta]
-   (fx/record-diag state k delta)))
+   (schema/record-diag state k delta)))
 
 (defn effective-chain-epoch
   "Returns the best-known on-chain epoch from `:epoch` and `[:account :finalized-epoch]`."
@@ -1150,7 +1149,7 @@
                                                          ver-ok?
                                                          ops-norm
                                                          dh-ok?
-                                                         (receipt/safe-nat-int? (or (:price-ech s) 0)))
+                                                         (rollup/safe-nat-int? (or (:price-ech s) 0)))
                                                 (let [s-norm (assoc s :ops ops-norm :version (long ver))
                                                       dhash (or raw-dh
                                                                 (compute-local-service-spec-hash s-norm))]

@@ -14,6 +14,7 @@
                [bitecho.economy.escrow :as escrow]
                [bitecho.economy.puzzle]
                [bitecho.economy.puzzle-ops :as puzzle]
+               [bitecho.economy.rollup :as rollup]
                [bitecho.economy.spend-dac :as spend-dac]
                [bitecho.fressian :as fressian]
                [bitecho.hub.common :as hub-common]
@@ -22,7 +23,6 @@
                [bitecho.hub.persistence :as hub-pers]
                [bitecho.hub.sync :as hub-sync]
                [bitecho.light-node.cli :as cli]
-               [bitecho.physics.receipt :as receipt]
                [bitecho.rpc.envelope-v2 :as env2]
                [bitecho.rpc.pipeline :as pipeline]
                [bitecho.rpc.server-ctx :as server-ctx]
@@ -1867,7 +1867,7 @@
   prop-paid-rpc-25-0-split-conservation 40
   (prop/for-all [gross gen-gross-ech
                  policy gen-valid-paid-rpc-policy]
-                (let [res (receipt/split-paid-rpc-charge gross policy)
+                (let [res (rollup/split-paid-rpc-charge gross policy)
                       q (quot gross 10000)
                       r (rem gross 10000)
                       min-burn (+ (* q 2500) (quot (+ (* r 2500) 9999) 10000))
@@ -1886,10 +1886,10 @@
   (prop/for-all [gross (gen/choose 1 10000000)
                  bad-v-bps (gen/one-of [(gen/choose 1 5000) (gen/return -100)])
                  low-burn (gen/choose 0 2499)]
-                (let [res-20-5 (receipt/split-paid-rpc-charge gross {:burn-bps 2000 :validator-bps 500 :operator-bps 7500})
-                      res-v (receipt/split-paid-rpc-charge gross {:burn-bps 2500 :validator-bps bad-v-bps :operator-bps 7500})
-                      res-rollup-v (receipt/split-rollup-charge gross {:burn-bps 2500 :validator-bps bad-v-bps :operator-bps 7500 :subnet-bps 0})
-                      res-low (receipt/split-paid-rpc-charge gross {:burn-bps low-burn :validator-bps 0 :operator-bps (- 10000 low-burn)})]
+                (let [res-20-5 (rollup/split-paid-rpc-charge gross {:burn-bps 2000 :validator-bps 500 :operator-bps 7500})
+                      res-v (rollup/split-paid-rpc-charge gross {:burn-bps 2500 :validator-bps bad-v-bps :operator-bps 7500})
+                      res-rollup-v (rollup/split-rollup-charge gross {:burn-bps 2500 :validator-bps bad-v-bps :operator-bps 7500 :subnet-bps 0})
+                      res-low (rollup/split-paid-rpc-charge gross {:burn-bps low-burn :validator-bps 0 :operator-bps (- 10000 low-burn)})]
                   (and (false? (:ok? res-20-5))
                        (= :paid-rpc-validator-diversion-forbidden (:error res-20-5))
                        (some #(and (= :fx/diagnose (:fx/type %))
@@ -1928,7 +1928,7 @@
                       :settlement-mode :escrow
                       :pricing-model :flat
                       :recipient-principal prov-pk
-                      :split-policy receipt/default-paid-rpc-split-policy})]
+                      :split-policy rollup/default-paid-rpc-split-policy})]
       (is (and (nil? (get-in gw1 [:registry :services "paid-20-5"]))
                (some #(and (= :fx/diagnose (:fx/type %))
                            (= :paid-rpc-validator-diversion-forbidden (:code %)))

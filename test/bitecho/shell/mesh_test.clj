@@ -17,7 +17,6 @@
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
             [bitecho.hub.common :as hub-common]
@@ -28,6 +27,7 @@
             [bitecho.observability.core :as obs]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.http :as http-shell]
@@ -57,8 +57,7 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datachannel.api :as api]
-            [datachannel.dtls :as dtls]
-            [faucet.core :as faucet])
+            [datachannel.dtls :as dtls])
   (:import [java.io File]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files]
@@ -4868,81 +4867,6 @@
        (finally
          (env2-h/delete-dir-recursively! tmp-dir))))))
 
-(defspec ^{:doc "BIP-010 Prop 4 (P-FAUCET-1): Faucet claim processor rejects invalid PoW/challenge pre-parse, rejects software/fmt=none authenticators, enforces 1-claim-per-[aaguid credential-id] deduplication, and emits signed audit artifacts for every grant or denial."}
-  prop-faucet-claim-requires-valid-pow-challenge-and-unique-credential 50
-  (prop/for-all
-   [seed-int (gen/choose 1 100000)
-    fault-mode (gen/elements [:valid :bad-pow :bad-challenge-sig :fmt-none :software-aaguid :duplicate-credential])]
-   (let [faucet-kp (crypto/generate-keypair (str "d36-p4-faucet-" seed-int))
-         claimant-kp (crypto/generate-keypair (str "d36-p4-claimant-" seed-int))
-         other-kp (crypto/generate-keypair (str "d36-p4-other-" seed-int))
-         faucet-pk (env2-h/kp->pk-hex faucet-kp)
-         faucet-sk (env2-h/kp->sk faucet-kp)
-         claimant-pk (env2-h/kp->pk-hex claimant-kp)
-         claimant-sk (env2-h/kp->sk claimant-kp)
-         st0 (faucet/init-faucet-service-state
-              {:faucet-pubkey faucet-pk
-               :faucet-privkey faucet-sk
-               :current-epoch 100
-               :pow-difficulty-bits 8})
-         aaguid (if (= fault-mode :software-aaguid)
-                  "08987058-cadc-4b81-b6e1-30de50dcbe96"
-                  "2fc0579f-8113-47ea-b116-bb5a8db9202a")
-         cred-id (str "cred-" seed-int)
-         fmt (if (= fault-mode :fmt-none) "none" "packed")
-         base-claim (faucet/build-signed-faucet-claim
-                     {:claimant-pubkey claimant-pk
-                      :claimant-privkey (if (= fault-mode :bad-challenge-sig)
-                                          (env2-h/kp->sk other-kp)
-                                          claimant-sk)
-                      :epoch-bucket 100
-                      :pow-difficulty-bits 8
-                      :aaguid aaguid
-                      :credential-id cred-id
-                      :fmt fmt
-                      :attestation-root-id "yubico-u2f-root-ca"})
-         claim-req (if (= fault-mode :bad-pow)
-                     (assoc base-claim :pow-nonce "invalid-nonce-000")
-                     base-claim)
-         res1 (faucet/process-faucet-claim st0 claim-req)]
-     (case fault-mode
-       :valid
-       (and (true? (:ok? res1))
-            (= :spend-dac (get-in res1 [:spend-dac :type]))
-            (= 1000000 (get-in res1 [:spend-dac :cap]))
-            (= claimant-pk (get-in res1 [:spend-dac :holder]))
-            (true? (faucet/verify-faucet-audit-artifact (:audit-artifact res1) faucet-pk)))
-
-       :duplicate-credential
-       (let [claim2 (faucet/build-signed-faucet-claim
-                     {:claimant-pubkey (env2-h/kp->pk-hex other-kp)
-                      :claimant-privkey (env2-h/kp->sk other-kp)
-                      :epoch-bucket 100
-                      :pow-difficulty-bits 8
-                      :aaguid aaguid
-                      :credential-id cred-id
-                      :fmt "packed"
-                      :attestation-root-id "yubico-u2f-root-ca"})
-             res2 (faucet/process-faucet-claim (:state res1) claim2)]
-         (and (true? (:ok? res1))
-              (false? (:ok? res2))
-              (= :duplicate-hardware-credential (:error res2))
-              (some #(= :duplicate-hardware-credential (:reason %)) (:effects res2))
-              (true? (faucet/verify-faucet-audit-artifact (:audit-artifact res2) faucet-pk))))
-
-       (:bad-pow :bad-challenge-sig)
-       (and (false? (:ok? res1))
-            (= :pow-or-challenge-failed (:error res1))
-            (true? (:rejected-pre-parse? res1))
-            (some #(= :pow-or-challenge-failed (:reason %)) (:effects res1))
-            (true? (faucet/verify-faucet-audit-artifact (:audit-artifact res1) faucet-pk)))
-
-       (:fmt-none :software-aaguid)
-       (and (false? (:ok? res1))
-            (= :attestation-verification-failed (:error res1))
-            (some #(= :attestation-verification-failed (:reason %)) (:effects res1))
-            (true? (faucet/verify-faucet-audit-artifact (:audit-artifact res1) faucet-pk)))))))
-
 (defspec ^{:doc "BIP-010 Prop 5 (P-FAUCET-1, P-FAUCET-2): On-chain :spend-dac enforces cap (amount + burn-fee <= remaining cap), expiry, revocation, and holder signature, never allowing admission DACs to move money and leaving zero dust via fee-from-allowance."}
   prop-spend-dac-enforces-cap-expiry-revocation-and-holder-sig 50
   (prop/for-all
@@ -5014,84 +4938,6 @@
        (and (false? (:ok? res))
             (pos? (get-in (:state res) [:diagnostics :spend-dac-rejected] 0))
             (some #(= :fx/diagnose (:fx/type %)) (:effects res)))))))
-
-(defspec ^{:doc "BIP-010 Prop 6 (P-FAUCET-2): A2-to-A1 migration registers an outstanding A2 spend-DAC on-chain at its exact remaining cap attested by co-signed receipts, and post-migration spends validate on-chain without the faucet online."}
-  prop-a2-to-a1-spend-dac-migration-preserves-remaining-cap 50
-  (prop/for-all
-   [seed-int (gen/choose 1 100000)
-    a2-spend1 (gen/choose 10000 200000)
-    a2-fee1 (gen/choose 100 2000)
-    a1-spend2 (gen/choose 10000 200000)
-    a1-fee2 (gen/choose 100 2000)]
-   (let [faucet-kp (crypto/generate-keypair (str "d36-p6-faucet-" seed-int))
-         holder-kp (crypto/generate-keypair (str "d36-p6-holder-" seed-int))
-         recip-kp (crypto/generate-keypair (str "d36-p6-recip-" seed-int))
-         faucet-pk (env2-h/kp->pk-hex faucet-kp)
-         faucet-sk (env2-h/kp->sk faucet-kp)
-         holder-pk (env2-h/kp->pk-hex holder-kp)
-         holder-sk (env2-h/kp->sk holder-kp)
-         recip-pk (env2-h/kp->pk-hex recip-kp)
-         faucet-st0 (faucet/init-faucet-service-state
-                     {:faucet-pubkey faucet-pk
-                      :faucet-privkey faucet-sk
-                      :current-epoch 10
-                      :pow-difficulty-bits 8})
-         claim (faucet/build-signed-faucet-claim
-                {:claimant-pubkey holder-pk
-                 :claimant-privkey holder-sk
-                 :epoch-bucket 10
-                 :pow-difficulty-bits 8
-                 :aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
-                 :credential-id (str "mig-cred-" seed-int)
-                 :fmt "packed"
-                 :attestation-root-id "yubico-u2f-root-ca"})
-         claim-res (faucet/process-faucet-claim faucet-st0 claim)
-         a2-dac (:spend-dac claim-res)
-         dac-id (:dac-id a2-dac)
-         intent1 (spend-dac/sign-spend-dac-intent
-                  holder-sk
-                  {:spend-dac-id dac-id
-                   :holder holder-pk
-                   :recipient recip-pk
-                   :op :transfer
-                   :amount a2-spend1
-                   :burn-fee a2-fee1
-                   :epoch 15
-                   :nonce "a2-1"})
-         a2-exec (faucet/process-a2-spend-intent (:state claim-res) intent1)
-         receipt1 (:receipt a2-exec)
-         realized-a2 (+ a2-spend1 a2-fee1)
-         ;; Migrate A2 allowance to on-chain A1 ledger state at epoch 20
-         chain-st0 {:epoch 20
-                    :ledger {faucet-pk (account/map->AccountState {:balance (:liquid-balance-ech (:state a2-exec)) :seq 1 :deps []})
-                             recip-pk (account/map->AccountState {:balance a2-spend1 :seq 0 :deps []})}
-                    :spend-dacs {}
-                    :diagnostics {}}
-         mig-res (spend-dac/migrate-a2-allowance-to-a1 chain-st0 a2-dac [receipt1] 20)
-         chain-st1 (:state mig-res)
-         ;; Post-migration spend on-chain (faucet offline)
-         intent2 (spend-dac/sign-spend-dac-intent
-                  holder-sk
-                  {:spend-dac-id dac-id
-                   :holder holder-pk
-                   :recipient recip-pk
-                   :op :transfer
-                   :amount a1-spend2
-                   :burn-fee a1-fee2
-                   :epoch 25
-                   :nonce "a1-2"})
-         a1-res (spend-dac/validate-and-apply-spend-dac-debit (assoc chain-st1 :epoch 25) intent2)
-         chain-st2 (:state a1-res)]
-     (and (true? (:ok? claim-res))
-          (true? (:ok? a2-exec))
-          (true? (:ok? mig-res))
-          (= realized-a2 (get-in chain-st1 [:spend-dacs dac-id :spent]))
-          (= (- 1000000 realized-a2) (:remaining-cap mig-res))
-          (true? (:ok? a1-res))
-          (= (+ realized-a2 a1-spend2 a1-fee2)
-             (get-in chain-st2 [:spend-dacs dac-id :spent]))
-          (= (+ a2-spend1 a1-spend2)
-             (get-in chain-st2 [:ledger recip-pk :balance]))))))
 
 (deftest scenario-s-d36-1-yubikey-recovery-round-trip-and-bundle-freshness-test
   (testing "S-D36-1 (P-WEB-1): Redacted credential + Closure-mangled property names recover the identity to canonical 88-char SPKI matching registered identity; stale /app/ browser bundle emits counted :stale-browser-bundle :diagnose"
@@ -5259,129 +5105,6 @@
                     (true? (:ok? rev-res))
                     (false? (:ok? res-rev)))
                (= :allowance-revoked (:error res-rev)))))))
-
-(deftest scenario-s-d36-4-faucet-claim-pow-attestation-dedup-and-audit-test
-  (testing "S-D36-4 (P-FAUCET-1): Attested claim issues an allowance; duplicate credential-id claim denied; bogus attestation denied pre-parse by PoW/challenge gate; every decision appears in published audit artifacts"
-    (let [faucet-kp (crypto/generate-keypair "d36-s4-faucet")
-          alice-kp (crypto/generate-keypair "d36-s4-alice")
-          bob-kp (crypto/generate-keypair "d36-s4-bob")
-          faucet-pk (env2-h/kp->pk-hex faucet-kp)
-          faucet-sk (env2-h/kp->sk faucet-kp)
-          alice-pk (env2-h/kp->pk-hex alice-kp)
-          alice-sk (env2-h/kp->sk alice-kp)
-          bob-pk (env2-h/kp->pk-hex bob-kp)
-          bob-sk (env2-h/kp->sk bob-kp)
-          st0 (faucet/init-faucet-service-state
-               {:faucet-pubkey faucet-pk
-                :faucet-privkey faucet-sk
-                :current-epoch 200
-                :pow-difficulty-bits 8})
-          ;; 1. Valid hardware-attested claim from Alice (YubiKey 5 AAGUID)
-          claim1 (faucet/build-signed-faucet-claim
-                  {:claimant-pubkey alice-pk
-                   :claimant-privkey alice-sk
-                   :epoch-bucket 200
-                   :pow-difficulty-bits 8
-                   :aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
-                   :credential-id "yk5-cred-001"
-                   :fmt "packed"
-                   :attestation-root-id "yubico-u2f-root-ca"})
-          res1 (faucet/process-faucet-claim st0 claim1)
-          ;; 2. Duplicate credential-id claim from Bob using same hardware key -> denied
-          claim-dup (faucet/build-signed-faucet-claim
-                     {:claimant-pubkey bob-pk
-                      :claimant-privkey bob-sk
-                      :epoch-bucket 200
-                      :pow-difficulty-bits 8
-                      :aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
-                      :credential-id "yk5-cred-001"
-                      :fmt "packed"
-                      :attestation-root-id "yubico-u2f-root-ca"})
-          res-dup (faucet/process-faucet-claim (:state res1) claim-dup)
-          ;; 3. Bogus claim with invalid PoW -> denied pre-parse before CBOR/x5c
-          claim-bad-pow (assoc claim-dup
-                               :credential-id "yk5-cred-002"
-                               :pow-nonce "000-bad-pow")
-          res-bad-pow (faucet/process-faucet-claim (:state res-dup) claim-bad-pow)
-          st-final (:state res-bad-pow)]
-      (is (and (and (true? (:ok? res1))
-                    (= 1000000 (get-in res1 [:spend-dac :cap]))
-                    (= (+ 200 241920) (get-in res1 [:spend-dac :expiry-epoch])))
-               (contains? (:claimed-keys st-final) ["2fc0579f-8113-47ea-b116-bb5a8db9202a" "yk5-cred-001"])
-               (and (false? (:ok? res-dup))
-                    (= :duplicate-hardware-credential (:error res-dup))
-                    (false? (:ok? res-bad-pow))
-                    (= :pow-or-challenge-failed (:error res-bad-pow))
-                    (true? (:rejected-pre-parse? res-bad-pow)))))
-      ;; Every decision (1 grant + 2 denials = 3) appears in published signed audit trail
-      (is (= 3 (count (:audit-trail st-final))))
-      (is (every? #(faucet/verify-faucet-audit-artifact % faucet-pk) (:audit-trail st-final))))))
-
-(deftest scenario-s-d36-5-a2-to-a1-spend-dac-migration-offline-validation-test
-  (testing "S-D36-5 (P-FAUCET-1, P-FAUCET-2): An A2 allowance with partial spend registers on-chain at remaining cap with receipt-attested spent; post-migration spends validate without the faucet online"
-    (let [faucet-kp (crypto/generate-keypair "d36-s5-faucet")
-          holder-kp (crypto/generate-keypair "d36-s5-holder")
-          recip-kp (crypto/generate-keypair "d36-s5-recip")
-          faucet-pk (env2-h/kp->pk-hex faucet-kp)
-          faucet-sk (env2-h/kp->sk faucet-kp)
-          holder-pk (env2-h/kp->pk-hex holder-kp)
-          holder-sk (env2-h/kp->sk holder-kp)
-          recip-pk (env2-h/kp->pk-hex recip-kp)
-          faucet-st0 (faucet/init-faucet-service-state
-                      {:faucet-pubkey faucet-pk
-                       :faucet-privkey faucet-sk
-                       :current-epoch 300
-                       :pow-difficulty-bits 8})
-          claim (faucet/build-signed-faucet-claim
-                 {:claimant-pubkey holder-pk
-                  :claimant-privkey holder-sk
-                  :epoch-bucket 300
-                  :pow-difficulty-bits 8
-                  :aaguid "adce0002-35bc-c60a-648b-0b25f1f05503"
-                  :credential-id "apple-se-001"
-                  :fmt "packed"
-                  :attestation-root-id "apple-webauthn-root-ca"})
-          claim-res (faucet/process-faucet-claim faucet-st0 claim)
-          dac (:spend-dac claim-res)
-          dac-id (:dac-id dac)
-          ;; Execute 2 A2 co-signed spends totaling 400,200 ECH
-          s1 (spend-dac/sign-spend-dac-intent
-              holder-sk
-              {:spend-dac-id dac-id :holder holder-pk :recipient recip-pk
-               :op :transfer :amount 250000 :burn-fee 100 :epoch 305 :nonce "s1"})
-          r1 (faucet/process-a2-spend-intent (:state claim-res) s1)
-          s2 (spend-dac/sign-spend-dac-intent
-              holder-sk
-              {:spend-dac-id dac-id :holder holder-pk :recipient recip-pk
-               :op :burn-for-credit :amount 150000 :burn-fee 100 :epoch 306 :nonce "s2"})
-          r2 (faucet/process-a2-spend-intent (:state r1) s2)
-          ;; Migrate to A1 on-chain state
-          sm-st0 (-> (sm/init-state [] faucet-pk (config/devnet-6-config))
-                     (assoc :epoch 310
-                            :ledger {faucet-pk (account/map->AccountState {:balance (:liquid-balance-ech (:state r2)) :seq 2 :deps []})
-                                     recip-pk (account/map->AccountState {:balance 250000 :seq 0 :deps []})}))
-          mig (spend-dac/migrate-a2-allowance-to-a1 sm-st0 dac [(:receipt r1) (:receipt r2)] 310)
-          sm-st1 (:state mig)
-          ;; Faucet goes offline; holder executes an A1 spend of 500,000 ECH + 100 burn-fee directly against validator state
-          s3 (spend-dac/sign-spend-dac-intent
-              holder-sk
-              {:spend-dac-id dac-id :holder holder-pk :recipient recip-pk
-               :op :transfer :amount 500000 :burn-fee 100 :epoch 312 :nonce "s3"})
-          a1-ok (spend-dac/validate-and-apply-spend-dac-debit (assoc sm-st1 :epoch 312) s3)
-          ;; Try another spend of 100,000 ECH (exceeds remaining 99,700 ECH) -> rejected on-chain
-          s4 (spend-dac/sign-spend-dac-intent
-              holder-sk
-              {:spend-dac-id dac-id :holder holder-pk :recipient recip-pk
-               :op :transfer :amount 100000 :burn-fee 100 :epoch 313 :nonce "s4"})
-          a1-over (spend-dac/validate-and-apply-spend-dac-debit (:state a1-ok) s4)]
-      (is (and (true? (:ok? mig))
-               (= 400200 (get-in sm-st1 [:spend-dacs dac-id :spent]))
-               (= 599800 (:remaining-cap mig))
-               (true? (:ok? a1-ok))
-               (= 900300 (get-in (:state a1-ok) [:spend-dacs dac-id :spent]))
-               (= 750000 (get-in (:state a1-ok) [:ledger recip-pk :balance]))
-               (false? (:ok? a1-over))))
-      (is (= :allowance-cap-exceeded (:error a1-over))))))
 
 ;; Graduated from test/bitecho/d35_bip009_cluster_deployment_test.clj (Wave 9B)
 
@@ -5868,7 +5591,7 @@
                       (let [node (mesh/start-node (sm/init-state [] (str "pk-" sid)) (str (io/file dir (str "snapshot-" sid ".edn"))) {:persist? true :node-id nid :state-dir (.getAbsolutePath dir)})
                             {:keys [runtime jvm-shell]} node]
                         (try
-                          (and (some? runtime) (satisfies? fx/IShell jvm-shell) (identical? (:state-atom node) (:state-atom runtime))
+                          (and (some? runtime) (satisfies? schema/IShell jvm-shell) (identical? (:state-atom node) (:state-atom runtime))
                                (do (async/>!! (:events-in node) {:type :tick})
                                    (let [[cmd _] (async/alts!! [(:net-out node) (async/timeout 3000)])]
                                      (and (= :send-vote (or (:action cmd) (:op cmd) (:type cmd)))

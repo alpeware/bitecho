@@ -7,7 +7,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.observability.core :as obs]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -100,10 +99,10 @@
                         (assoc :in-flight? false :active-fetch-gen nil :last-advanced-ms anchor-ms
                                :stalled? stalled? :stall-started-ms stall-start
                                :stall-duration-ms frozen-ms :last-error err)
-                        (fx/record-diag :auto-sync-failed))
-              extra-diag-k (fx/record-diag extra-diag-k)
-              stalled? (-> (fx/record-diag :auto-sync-stalled)
-                           (fx/record-diag :finalized-epoch-stalled)))
+                        (schema/record-diag :auto-sync-failed))
+              extra-diag-k (schema/record-diag extra-diag-k)
+              stalled? (-> (schema/record-diag :auto-sync-stalled)
+                           (schema/record-diag :finalized-epoch-stalled)))
         diag (cond-> {:fx/type :fx/diagnose :reason reason :generation cur-gen}
                (= reason :auto-sync-failed) (assoc :error err))
         stall-diag (when stalled?
@@ -136,8 +135,8 @@
                     (< (long ev-gen) cur-gen))]
     (if stale?
       (let [st' (-> st
-                    (fx/record-diag :stale-auto-sync-callback)
-                    (fx/record-diag :ignored-stale))
+                    (schema/record-diag :stale-auto-sync-callback)
+                    (schema/record-diag :ignored-stale))
             diag {:fx/type :fx/diagnose
                   :reason :stale-auto-sync-callback
                   :event-type ev-type
@@ -167,7 +166,7 @@
             [st-vis [(sync-timer-fx st-vis cur-gen)]]
 
             (:in-flight? st-vis)
-            (let [st' (fx/record-diag st-vis :auto-sync-tick-skipped-in-flight)]
+            (let [st' (schema/record-diag st-vis :auto-sync-tick-skipped-in-flight)]
               [st' [{:fx/type :fx/diagnose :reason :auto-sync-tick-skipped-in-flight :generation cur-gen}
                     (sync-timer-fx st' cur-gen)]])
 
@@ -235,8 +234,8 @@
                                      :stall-started-ms stall-start
                                      :stall-duration-ms frozen-ms
                                      :last-error "auto-sync-stalled")
-                              (fx/record-diag :auto-sync-stalled)
-                              (fx/record-diag :finalized-epoch-stalled))
+                              (schema/record-diag :auto-sync-stalled)
+                              (schema/record-diag :finalized-epoch-stalled))
                       ev (build-auto-sync-event {:ok? false
                                                  :synced? false
                                                  :stalled? true
@@ -328,7 +327,7 @@
           [st' [{:fx/type :fx/timer :op :cancel :timer-id :auto-sync :generation next-gen}]])
 
         ;; Unknown event -> zero silent failures (Rule 5)
-        (let [st' (fx/record-diag st :ignored-stale)
+        (let [st' (schema/record-diag st :ignored-stale)
               diag {:fx/type :fx/diagnose
                     :reason :unknown-sync-event
                     :event-type ev-type
@@ -352,8 +351,8 @@
     [(update-in state [:ephemeral :quorum-sync] merge
                 {:in-flight? false :stalled? stalled? :stall-duration-ms frozen :last-error (when err-code (name err-code))})
      (cond-> []
-       err-code (conj (fx/diag-fx err-code {:finalized-epoch finalized-epoch :stall-duration-ms frozen}))
-       stalled? (conj (fx/diag-fx :finalized-epoch-stalled {:finalized-epoch finalized-epoch :stall-duration-ms frozen :threshold-ms thresh})))]))
+       err-code (conj (schema/diag-fx err-code {:finalized-epoch finalized-epoch :stall-duration-ms frozen}))
+       stalled? (conj (schema/diag-fx :finalized-epoch-stalled {:finalized-epoch finalized-epoch :stall-duration-ms frozen :threshold-ms thresh})))]))
 
 (defn step-quorum-chain-state
   "BIP-081 W6 (CC-3a): Pure Sans-IO kernel quorum chain-state reducer (`:sync/{tick,quorum-ok,failed}`)."
@@ -363,7 +362,7 @@
         now-ms (schema/long0 (:now-ms ev))
         http-fb (fn [cause]
                   [(update-in state [:ephemeral :quorum-sync] merge {:in-flight? true :transport :http})
-                   [(fx/diag-fx :chain-state-http-fallback {:cause cause})
+                   [(schema/diag-fx :chain-state-http-fallback {:cause cause})
                     {:fx/type :fx/http :op :request :pool :control :method :get
                      :url (build-http-chain-state-url (:relay-url ev) (:pubkey ev) (:nonce ev))}]])]
     (case op
@@ -371,7 +370,7 @@
       (let [peers (vec (or (:open-peers ev) []))
             relay-only? (boolean (:relay-only? ev))]
         (cond
-          (:in-flight? eph) [state [(fx/diag-fx :sync-tick-skipped-in-flight {:transport (:transport eph)})]]
+          (:in-flight? eph) [state [(schema/diag-fx :sync-tick-skipped-in-flight {:transport (:transport eph)})]]
           (and (not relay-only?) (seq peers))
           [(update-in state [:ephemeral :quorum-sync] merge {:in-flight? true :transport :wire})
            [{:fx/type :fx/send :op :envelope :to (first peers)
@@ -406,7 +405,7 @@
         (http-fb (or (:error ev) :wire-failed))
         (check-quorum-stall state now-ms (:stall-threshold-ms ev) :quorum-sync-failed))
 
-      [state [(fx/diag-fx :unknown-quorum-sync-op {:op op})]])))
+      [state [(schema/diag-fx :unknown-quorum-sync-op {:op op})]])))
 
 (defn compare-shadow-trace
   "BIP-081 W6 (CC-3a) Shadow-Trace Recorder: compares `legacy-summary` vs `kernel-summary`
@@ -416,7 +415,7 @@
   [state scope legacy-summary kernel-summary]
   (if (= legacy-summary kernel-summary)
     [state []]
-    (let [diag (fx/diag-fx :shadow-divergence {:scope scope :legacy legacy-summary :kernel kernel-summary})
+    (let [diag (schema/diag-fx :shadow-divergence {:scope scope :legacy legacy-summary :kernel kernel-summary})
           st' (-> state
                   (update-in [:diagnostics :dropped] schema/inc0)
                   (update-in [:diagnostics :causes :shadow-divergence] schema/inc0))]
@@ -428,7 +427,7 @@
               (<= (count hex-frame) 524288) (re-matches #"[0-9a-f]+" hex-frame))
        [st {:verdict :admit :ok? true} []]
        [st {:verdict :deny :ok? false :error :relay-frame-malformed}
-        [(fx/diag-fx :relay-frame-malformed {:frame-len (if (string? hex-frame) (count hex-frame) 0)})]]))
+        [(schema/diag-fx :relay-frame-malformed {:frame-len (if (string? hex-frame) (count hex-frame) 0)})]]))
    (fn [st {:keys [frame-id now-ms]}]
      (let [cap (long (or (get-in st [:durable :relay-client :seen-window-cap]) 2048))
            raw (get-in st [:durable :relay-client :seen-window])
@@ -437,7 +436,7 @@
                  (registry/create-registry {:name :relay/seen-window :max-entries cap :policy :fifo}))]
        (if (registry/contains-key? reg frame-id)
          [st {:verdict :deny :ok? false :error :relay-frame-duplicate}
-          [(fx/diag-fx :relay-frame-duplicate {:frame-id frame-id})]]
+          [(schema/diag-fx :relay-frame-duplicate {:frame-id frame-id})]]
          (let [[reg' evict-fx] (registry/put reg frame-id true (schema/long0 now-ms))]
            [(assoc-in st [:durable :relay-client :seen-window] reg')
             {:verdict :admit :ok? true} evict-fx]))))])
@@ -461,14 +460,14 @@
         (cond
           (= :secondary (:instance-role ev)) [state []]
           (and open? (not (:force-boot-catchup? ev))) [(assoc-in state [:ephemeral :relay-client :poll-gate] :webrtc) []]
-          (:in-flight? eph) [state [(fx/diag-fx :relay-poll-skipped-in-flight {:relay-url r-url})]]
+          (:in-flight? eph) [state [(schema/diag-fx :relay-poll-skipped-in-flight {:relay-url r-url})]]
           :else
           (let [ep (schema/long0 (:poll-epoch ev))
                 nonce (or (:nonce ev) (str "poll-" (schema/long0 (:now-ms ev))))
                 pk (str (:pubkey ev))]
             [(update-in state [:ephemeral :relay-client] merge {:in-flight? true :poll-gate :http :active-relay-url r-url})
              (cond-> []
-               (and (= :webrtc (:poll-gate eph)) (not open?)) (conj (fx/diag-fx :webrtc-to-http-fallback {:relay-url r-url}))
+               (and (= :webrtc (:poll-gate eph)) (not open?)) (conj (schema/diag-fx :webrtc-to-http-fallback {:relay-url r-url}))
                true (conj (assoc base-crypto :req-id (str "relay-poll-" nonce)
                                  :payload (fressian/utf8->bytes (str "relay-poll-v2|" pk "|" since-mseq "|" since-bseq "|" ep "|" nonce))
                                  :intent {:relay-op :relay-poll :relay-url r-url :pubkey pk :since-seq since-mseq
@@ -519,8 +518,8 @@
         [(update-in state [:ephemeral :relay-client] merge
                     {:in-flight? false :ack-in-flight? false :active-relay-idx (inc active-idx)
                      :last-error (str (or (:error ev) "relay-failed"))})
-         [(fx/diag-fx (if (= :ack ph) :relay-ack-failed :broadcast-poll-failed)
-                      {:relay-url (:relay-url ev) :phase ph :status-code (:status-code ev) :error (:error ev)})]])
+         [(schema/diag-fx (if (= :ack ph) :relay-ack-failed :broadcast-poll-failed)
+                          {:relay-url (:relay-url ev) :phase ph :status-code (:status-code ev) :error (:error ev)})]])
 
       [state []])))
 
@@ -551,12 +550,12 @@
       :hydration/start
       (cond
         (> d max-hydration-depth)
-        [state [(fx/diag-fx :hydration-depth-exceeded {:req-id req-id :depth d :max-depth max-hydration-depth})]]
+        [state [(schema/diag-fx :hydration-depth-exceeded {:req-id req-id :depth d :max-depth max-hydration-depth})]]
 
         (some? tree)
         (let [vres (chunk-const/validate-tree-v1 tree)]
           (if-not (:ok? vres)
-            [state [(fx/diag-fx :hydration-invalid-tree-v1 {:req-id req-id :reason (or (:reason vres) :invalid-tree-v1)})]]
+            [state [(schema/diag-fx :hydration-invalid-tree-v1 {:req-id req-id :reason (or (:reason vres) :invalid-tree-v1)})]]
             (let [norm-tree (:tree vres)
                   tcid (chunk-const/tree-v1-cid norm-tree)
                   first-cid (or (:cid (first (:leaves norm-tree))) cid tcid)
@@ -571,7 +570,7 @@
          (hydration-fetch-fx req-id cid relay-url peer)]
 
         :else
-        [state [(fx/diag-fx :hydration-invalid-tree-v1 {:req-id req-id :reason :missing-tree-or-cid})]])
+        [state [(schema/diag-fx :hydration-invalid-tree-v1 {:req-id req-id :reason :missing-tree-or-cid})]])
 
       :hydration/chunk-ok
       (let [cur (get-in state [:ephemeral :hydration :active req-id])
@@ -579,7 +578,7 @@
             next-cid (:next-delta-cid ev)]
         (if (> next-d max-hydration-depth)
           [(update-in state [:ephemeral :hydration :active] dissoc req-id)
-           [(fx/diag-fx :hydration-depth-exceeded {:req-id req-id :depth next-d :max-depth max-hydration-depth})]]
+           [(schema/diag-fx :hydration-depth-exceeded {:req-id req-id :depth next-d :max-depth max-hydration-depth})]]
           (let [put-fx (cond-> {:fx/type :fx/cas :op :put :tier :hot :cid (or cid (:cid cur) "") :req-id req-id}
                          (some? (:bytes ev)) (assoc :bytes (:bytes ev)))
                 eff-relay (or relay-url (:relay-url cur))
@@ -597,9 +596,9 @@
       [(-> state
            (update-in [:ephemeral :hydration :active] dissoc req-id)
            (assoc-in [:ephemeral :hydration :last-error] (str (or (:error ev) "hydration-failed"))))
-       [(fx/diag-fx :hydration-failed {:req-id req-id :cid cid :error (or (:error ev) "hydration-failed")})]]
+       [(schema/diag-fx :hydration-failed {:req-id req-id :cid cid :error (or (:error ev) "hydration-failed")})]]
 
-      [state [(fx/diag-fx :unknown-hydration-op {:op op})]])))
+      [state [(schema/diag-fx :unknown-hydration-op {:op op})]])))
 
 (defn redial-backoff-ms
   "Pure monotonic exponential backoff `min(max-ms, base-ms * 2^(max(1, fails) - 1))`."
@@ -620,7 +619,7 @@
         stale? (and (not= op :conn/redial-tick) (some? ev-gen) (< ev-gen cur-gen))]
     (if stale?
       [(update-in state [:ephemeral :conn :ignored-stale] schema/inc0)
-       [(fx/diag-fx :ignore-stale {:scope :conn :op op :generation ev-gen :current-generation cur-gen})]]
+       [(schema/diag-fx :ignore-stale {:scope :conn :op op :generation ev-gen :current-generation cur-gen})]]
       (case op
         :conn/redial-tick
         (let [next-gen (inc cur-gen)
@@ -649,6 +648,6 @@
                      (assoc conn :phase :failed :consecutive-failures fails
                             :next-backoff-ms delay-ms :last-error err))
            [{:fx/type :fx/timer :op :set :timer-id :conn/redial :delay-ms delay-ms :generation cur-gen}
-            (fx/diag-fx :redial-failed {:peer (or peer (:peer conn)) :attempt fails :delay-ms delay-ms :error err})]])
+            (schema/diag-fx :redial-failed {:peer (or peer (:peer conn)) :attempt fails :delay-ms delay-ms :error err})]])
 
-        [state [(fx/diag-fx :unknown-conn-redial-op {:op op})]]))))
+        [state [(schema/diag-fx :unknown-conn-redial-op {:op op})]]))))

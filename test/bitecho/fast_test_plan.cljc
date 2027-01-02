@@ -34,7 +34,6 @@
    'bitecho.shell.light-node-test :socket-or-network
    'bitecho.shell.mesh-test :socket-or-network
    'bitecho.shell.discovery-test :socket-or-network
-   'bitecho.shell.repo-fetch-test :socket-or-network
    'bitecho.shell.persistence-test :disk-or-shell-io
    'bitecho.batch3-faucet-spend-dac-test :socket-or-network
    'bitecho.bip026-cli-hardening-test :socket-or-network

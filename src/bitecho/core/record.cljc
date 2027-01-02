@@ -9,7 +9,7 @@
      paths enforce strict monotonic `new-seq > cur-seq` (`S3-D1`).
    - Rejects equal `(term, seq)` (or equal `seq` on non-`:leader`) with divergent `:target`
      (including `nil` tombstone vs live CID) fail-closed as `:remote-pointer-equivocation`.
-   - Emits strictly canonical `bitecho.fx` (`:fx/type :fx/diagnose`) effects."
+   - Emits strictly canonical `bitecho.schema` (`:fx/type :fx/diagnose`) effects."
   (:require [bitecho.schema :as schema]
             [clojure.string :as str]))
 

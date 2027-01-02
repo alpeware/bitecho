@@ -2,7 +2,7 @@
   "BIP-059-S6-2: Pure Sans-IO Messaging, E2EE Broadcast & P2P Signaling Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
-   - Mounted into `bitecho.kernel` at `[:durable :hub/messaging]` via `bitecho.fx/mount`."
+   - Mounted into `bitecho.kernel` at `[:durable :hub/messaging]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.admit :as admit]
@@ -14,7 +14,6 @@
             [bitecho.defense.core :as defense]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
@@ -2093,7 +2092,7 @@
                            :extra (:effs reduced)})))))))
 
 ;; =============================================================================
-;; BIP-059-S6-2: Canonical Hub Step Reducer & `fx/mount`
+;; BIP-059-S6-2: Canonical Hub Step Reducer & `schema/mount`
 ;; =============================================================================
 
 (defn step-messaging-hub
@@ -2164,7 +2163,7 @@
     (common/finalize-native-hub-step st0 step-res nil op)))
 
 (def mount-messaging-hub
-  "Mounted messaging hub reducer at `[:durable :hub/messaging]` via `bitecho.fx/mount`."
-  (fx/mount [:durable :hub/messaging]
-            step-messaging-hub
-            {:init-fn (fn [] {})}))
+  "Mounted messaging hub reducer at `[:durable :hub/messaging]` via `bitecho.schema/mount`."
+  (schema/mount [:durable :hub/messaging]
+                step-messaging-hub
+                {:init-fn (fn [] {})}))

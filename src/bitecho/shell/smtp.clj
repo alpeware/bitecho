@@ -12,7 +12,7 @@
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.infra :as infra]
             [clojure.string :as str])
@@ -111,7 +111,7 @@
                 new-st (:state res)
                 effects (:effects res)]
             (doseq [eff effects]
-              (when (fx/diagnose? eff)
+              (when (schema/diagnose? eff)
                 (infra/apply-shell-event! shell-atom {:type :drop :reason (:reason eff)})))
             (doseq [resp (:responses res)]
               (.write out (str resp "\r\n")))

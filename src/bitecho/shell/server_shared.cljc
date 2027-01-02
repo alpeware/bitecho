@@ -23,7 +23,6 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.sync :as hub-sync]
@@ -212,7 +211,7 @@
                            :settlement-mode (:settlement-mode pol)}
                     (= :escrow (:settlement-mode pol)) (assoc :recipient-principal prov-pk)))
             [st' reg-fx] (pipeline/register-service state (assoc spec :executor-id :exec/datalog))
-            reg-diags (filterv fx/diagnose? reg-fx)
+            reg-diags (filterv schema/diagnose? reg-fx)
             gw-st (assoc st'
                          :services (get-in st' [:registry :services])
                          :diagnostics {}
@@ -309,7 +308,7 @@
               (fn [cur]
                 (let [r (data/put-data-blob (:data cur) blob now-ms)]
                   [(assoc cur :data (:state r)) (vec (or (:effects r) []))])))
-        diag-effs (filterv fx/diagnose? effs)]
+        diag-effs (filterv schema/diagnose? effs)]
     (when shell-atom
       (doseq [eff diag-effs]
         (apply-shell-event! shell-atom eff nil on-diagnose-fn)))
@@ -683,7 +682,7 @@
   [ls-atom msg on-diagnose!]
   (let [cur-gen (:generation @ls-atom)
         effs (kernel-exec/swap-transition! ls-atom #(core-mesh/transition-ledger-sync % {:type :response :generation cur-gen :response msg}))]
-    (when on-diagnose! (doseq [ef effs :when (fx/diagnose? ef)] (on-diagnose! ef)))
+    (when on-diagnose! (doseq [ef effs :when (schema/diagnose? ef)] (on-diagnose! ef)))
     effs))
 
 (defn open-peer-conns-for-query
@@ -2242,7 +2241,7 @@
             (if-not (:ok? res)
               (fail! res)
               (let [st (:state res)
-                    _ (run! #(when (fx/diagnose? %) (emit! (fmt %))) (:effects res))
+                    _ (run! #(when (schema/diagnose? %) (emit! (fmt %))) (:effects res))
                     out-bytes (core-mesh/encode-snapshot-bytes (sanitize-fn st))
                     rt (core-mesh/decode-snapshot-bytes out-bytes)]
                 (if (and (map? rt) (= (count (:cells st)) (count (:cells rt))))
@@ -2879,7 +2878,7 @@
           (if (contains? env2/v2-generic-agent-event-types (:type inner-ev))
             (dispatch-ev! (assoc (dissoc inner-ev :network-generation)
                                  :sender (or (:sender inner-ev) (:agent-pubkey env) default-sender fallback-pk)))
-            (when on-diag! (on-diag! (fx/diag-fx :disallowed-agent-event {:event-type (:type inner-ev)}))))))
+            (when on-diag! (on-diag! (schema/diag-fx :disallowed-agent-event {:event-type (:type inner-ev)}))))))
 
       :else
       (when on-unrecognized! (on-unrecognized!)))))

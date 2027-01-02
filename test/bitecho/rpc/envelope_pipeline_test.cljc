@@ -12,14 +12,12 @@
             [bitecho.core.record :as record]
             [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as core-storage]
-            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
@@ -85,23 +83,23 @@
       {:kind :unknown-legacy-kind :bar 2}
       :not-a-map])]))
 
-(defspec ^{:doc "BIP-060 W2-B / BIP-065 W1: fx/normalize-effect is strictly closed over canonical 10-family :fx/*, idempotent, and fails closed on unknown tags."}
+(defspec ^{:doc "BIP-060 W2-B / BIP-065 W1: schema/normalize-effect is strictly closed over canonical 10-family :fx/*, idempotent, and fails closed on unknown tags."}
   prop-fx-normalize-idempotent-and-total-test 120
   (prop/for-all [raw-fx (gen/vector gen-canonical-or-unknown-effect 0 25)]
-                (let [norm1 (fx/normalize-effects raw-fx)
-                      norm2 (fx/normalize-effects norm1)
-                      ishell-fx (fx/to-ishell-effects norm1)
+                (let [norm1 (schema/normalize-effects raw-fx)
+                      norm2 (schema/normalize-effects norm1)
+                      ishell-fx (schema/to-ishell-effects norm1)
                       [k-st folded] (kernel/fold-diagnostics (kernel/init-kernel-state) norm1)
                       diag (:diagnostics k-st)]
                   (and (= (count raw-fx) (count norm1))
                        (every? schema/valid-effect? norm1)
                        (= norm1 norm2)
-                       (every? fx/ishell-effect? ishell-fx)
+                       (every? schema/ishell-effect? ishell-fx)
                        (= (count norm1) (count folded))
                        (= (long (:dropped diag))
                           (reduce + 0 (vals (:causes diag))))))))
 
-(defspec ^{:doc "BIP-060 W2-B: schema/effect-registry validates all 10 :fx/* families, rejects SC-4a persist secrets, and fx/diagnose? recognizes canonical :fx/diagnose."}
+(defspec ^{:doc "BIP-060 W2-B: schema/effect-registry validates all 10 :fx/* families, rejects SC-4a persist secrets, and schema/diagnose? recognizes canonical :fx/diagnose."}
   prop-schema-effect-registry-and-diagnose-pred 50
   (prop/for-all [fam (gen/elements (vec schema/effect-families))
                  code (gen/elements [:bad-sig :stale-gen :rate-limited :invalid-input])
@@ -115,35 +113,35 @@
                        (false? (:ok? bad-conf))
                        (= :secret-persist-rejected (:error bad-conf))
                        (false? (schema/valid-effect? bad-persist))
-                       (true? (fx/diagnose? {:fx/type :fx/diagnose :code code}))
-                       (false? (fx/diagnose? {:effect :diagnose :reason code}))
-                       (= (= fam :fx/diagnose) (fx/diagnose? eff))))))
+                       (true? (schema/diagnose? {:fx/type :fx/diagnose :code code}))
+                       (false? (schema/diagnose? {:effect :diagnose :reason code}))
+                       (= (= fam :fx/diagnose) (schema/diagnose? eff))))))
 
 (deftest schema-effect-registry-single-source-test
-  (testing "BIP-060 W2-A: schema/effect-registry defines all 10 canonical :fx/* families with :doc/:req/:opt and matches fx/effect-families"
+  (testing "BIP-060 W2-A: schema/effect-registry defines all 10 canonical :fx/* families with :doc/:req/:opt and matches schema/effect-families"
     (is (= #{:fx/send :fx/stream :fx/http :fx/cas :fx/persist :fx/crypto
              :fx/timer :fx/host :fx/emit :fx/diagnose}
            (set (keys schema/effect-registry))))
-    (is (= schema/effect-families fx/effect-families))
+    (is (= schema/effect-families schema/effect-families))
     (doseq [[k spec] schema/effect-registry]
       (is (and (string? (:doc spec)) (map? (:req spec)) (map? (:opt spec))) k))
     (is (not-any? schema/valid-effect? [{:fx/type :fx/unknown} :not-a-map]))
-    (is (not-any? fx/diagnose? [nil {:fx/type :fx/emit}])))
-  (testing "BIP-060 W2-B / BIP-065 W1: IShell lives in bitecho.fx and normalize-effect is strictly closed over schema/effect-families"
-    (is (and (some? fx/IShell) (fn? fx/exec-effects!) (set? fx/canonical-effect-families)))
+    (is (not-any? schema/diagnose? [nil {:fx/type :fx/emit}])))
+  (testing "BIP-060 W2-B / BIP-065 W1: IShell lives in bitecho.schema and normalize-effect is strictly closed over schema/effect-families"
+    (is (and (some? schema/IShell) (fn? schema/exec-effects!) (set? schema/canonical-effect-families)))
     (doseq [raw [{:effect :send-envelope :to "p1"}
                  {:effect :wal-append-fsync :seq 1}
                  {:kind :audit :error :acl-denied}
                  {:effect :bogus-op :x 42}
                  "raw-string"]]
-      (let [u (fx/normalize-effect raw)]
+      (let [u (schema/normalize-effect raw)]
         (is (= [:fx/diagnose :unknown-effect-kind] [(:fx/type u) (:code u)]))))))
 
 (deftest prop-lift-adapters-and-mount-lens-laws-test
   (testing "Wave 3D: mount fails closed with :invalid-reducer-result on non-[state fx] returns and normalizes native [state fx] tuples directly"
-    (let [bad-mounted (fx/mount [:durable :bad-slice]
-                                (fn [_slice ev] (:raw-return ev))
-                                {:init-fn (constantly {:n 0})})
+    (let [bad-mounted (schema/mount [:durable :bad-slice]
+                                    (fn [_slice ev] (:raw-return ev))
+                                    {:init-fn (constantly {:n 0})})
           res (tc/quick-check
                80
                (prop/for-all [counter (gen/choose 0 500)
@@ -163,7 +161,7 @@
                           [slice [{:fx/type :fx/diagnose :code :sub-failed :severity :error}]]
                           [(update slice :n (fnil inc 0))
                            [{:fx/type :fx/emit :op :event :channel :stdout :event {:n (inc (or (:n slice) 0))}}]]))
-          mounted (fx/mount [:durable :counter-slice] sub-reducer {:init-fn (constantly {:n 0})})
+          mounted (schema/mount [:durable :counter-slice] sub-reducer {:init-fn (constantly {:n 0})})
           res (tc/quick-check
                80
                (prop/for-all [sibling-v (gen/choose 1 1000)
@@ -177,7 +175,7 @@
                                            ops)
                                    inc-count (count (filter #(= :inc %) ops))
                                    fail-count (count (filter #(= :fail %) ops))
-                                   diag-fx (filter fx/diagnose? all-fx)]
+                                   diag-fx (filter schema/diagnose? all-fx)]
                                (and (= sibling-v (get-in root' [:durable :other]))
                                     (= {:keep true} (:ephemeral root'))
                                     (= inc-count (get-in root' [:durable :counter-slice :n] 0))
@@ -213,7 +211,7 @@
                                             (if (:ok? r)
                                               (= sq next-hwm)
                                               (and (= prev-hwm next-hwm)
-                                                   (some fx/diagnose? (:effects r))))
+                                                   (some schema/diagnose? (:effects r))))
                                             (<= (ureg/entry-count (:streams w')) max-streams))
                                      (recur w' (rest rem-cmds))
                                      false)))))
@@ -320,7 +318,7 @@
                                        b' (:buckets r)]
                                    (if (and (<= (ureg/entry-count (:leases b')) max-k)
                                             (or (:ok? r)
-                                                (some fx/diagnose? (:effects r))))
+                                                (some schema/diagnose? (:effects r))))
                                      (recur b' (rest rem-ops))
                                      false)))))
                :seed 20261227)]
@@ -397,7 +395,7 @@
                                             (if (> sz max-b)
                                               (boolean (some #(= :registry-entry-too-large (:code %)) fx))
                                               (ureg/contains-key? r' k))
-                                            (every? fx/diagnose? fx))})))
+                                            (every? schema/diagnose? fx))})))
                            {:reg (ureg/create-registry {:max-entries 16 :max-bytes max-b :ttl-ms ttl :policy :lru :name :test/bytes})
                             :now 0 :ok? true}
                            steps)]
@@ -419,7 +417,7 @@
                                  {:m m'
                                   :ok? (and (<= tot max-g)
                                             (<= pk-cnt max-p)
-                                            (or adm? (and (boolean (some fx/diagnose? fx))
+                                            (or adm? (and (boolean (some schema/diagnose? fx))
                                                           (contains? #{:registry-per-group-cap-exceeded
                                                                        :registry-global-cap-exceeded}
                                                                      (:code (first fx))))))})))
@@ -437,11 +435,11 @@
                       rel-fx {:fx/type :fx/persist :op :async :seq c-seq :committed-seq c-seq :sends []}
                       cancel-fx {:fx/type :fx/host :op :kill :action :cancel-datalog-session :session-id sid :generation gen-n}
                       canonical-batch [emit-fx diag-fx rel-fx cancel-fx]
-                      ishell-batch (fx/to-ishell-effects canonical-batch)
-                      tel-norm (fx/normalize-effect {:fx/type :fx/telemetry :op :emit-event :event {:x 1}})]
+                      ishell-batch (schema/to-ishell-effects canonical-batch)
+                      tel-norm (schema/normalize-effect {:fx/type :fx/telemetry :op :emit-event :event {:x 1}})]
                   (and (every? schema/valid-effect? canonical-batch)
                        (every? #(contains? schema/effect-families (:fx/type %)) ishell-batch)
-                       (every? fx/ishell-effect? ishell-batch)
+                       (every? schema/ishell-effect? ishell-batch)
                        (= :fx/diagnose (:fx/type tel-norm))
                        (= :unknown-effect-kind (:code tel-norm))))))
 
@@ -1698,42 +1696,33 @@
       extra))))
 
 (deftest protocol-skew-policy-and-type-table-test
-  (testing "All 17 canonical skew policy entries match exact legacy numeric values"
+  (testing "BIP-082 W1 R3: All 10 pure consensus-epoch skew policy entries match exact numeric values (0 *-ms keys)"
     (let [pol crypto/protocol-skew-policy
           expected {:tracker/max-chain-epoch-skew           64
                     :wire/max-offer-epoch-skew              120
                     :relay/max-poll-skew-epochs             120
                     :storage/transport-skew-epochs          60
-                    :pointer/default-skew-ms                300000
-                    :pointer/acme-skew-ms                   60000
-                    :http-blob-auth/max-skew-ms             300000
                     :http-blob-auth/max-skew-epochs         180
-                    :http-read-auth/max-skew-ms             300000
                     :http-read-auth/max-skew-epochs         180
-                    :transport-disco/skew-tolerance-ms      120000
                     :peer-rpc/max-epoch-skew                30
-                    :relay/max-skew-ms                      300000
                     :wire/default-max-epoch-skew            15
-                    :datalog/max-advisory-clock-skew-ms     600000
                     :grant/legacy-max-future-skew-epochs    2
                     :validator-quorum/inband-max-epoch-skew 2}]
-      (is (and (= 17 (count pol)) (= expected pol) (map? pol)))
+      (is (and (= 10 (count pol)) (= expected pol) (map? pol)))
       (doseq [[e a] [[64 tracker/default-max-chain-epoch-skew] [120 hub-pers/default-max-offer-epoch-skew]
                      [120 relay/default-max-poll-skew-epochs] [60 core-storage/default-transport-skew-epochs]
-                     [300000 data/default-pointer-skew-ms] [60000 data/acme-pointer-skew-ms]
-                     [300000 core-infra/http-blob-auth-max-skew-ms] [180 core-infra/http-blob-auth-max-skew-epochs]
-                     [300000 core-infra/http-read-auth-max-skew-ms] [180 core-infra/http-read-auth-max-skew-epochs]
-                     [120000 disco/default-skew-tolerance-ms] [30 peer-rpc/default-max-epoch-skew]
+                     [180 core-infra/http-blob-auth-max-skew-epochs] [180 core-infra/http-read-auth-max-skew-epochs]
+                     [30 peer-rpc/default-max-epoch-skew]
                      [600000 (:max-advisory-clock-skew-ms cap-datalog/default-datalog-limits)]]]
         (is (= e a)))))
 
-  (testing "envelope-v2-type-table exposes all 6 policy fields for all 8 envelope families"
+  (testing "envelope-v2-type-table exposes all 5 pure policy fields for all 8 envelope families (0 :max-skew-ms)"
     (is (= 8 (count env2/envelope-v2-type-table)))
     (doseq [[fam spec] env2/envelope-v2-type-table]
-      (is (and (pos-int? (:max-skew-epochs spec)) (pos-int? (:max-skew-ms spec))
+      (is (and (pos-int? (:max-skew-epochs spec)) (not (contains? spec :max-skew-ms))
                (map? (:window spec)) (map? (:rate spec))
                (keyword? (:admission spec)) (pos-int? (:max-hops spec)))
-          (str fam " missing policy fields")))))
+          (str fam " missing or unexpected policy fields")))))
 
 (deftest advance-hop-and-validation-test
   (testing "N-1 wire compat: default envelopes do NOT carry :hop or :max-hops"
@@ -2413,7 +2402,7 @@
                                (if (and (:ok? r) (:ok? df) (= (inc h) (get-in df [:envelope :hop]))) (recur (inc h) fbs) false))
                              (and (not (:ok? r)) (= :env2-hop-limit-exceeded (:error r)) (boolean (some #(= :env2-hop-limit-exceeded (:reason %)) (:effects r))) (= 1 (get-in r [:state :diagnostics :env2-hop-limit-exceeded]))))))))))
 
-(defspec ^{:doc "BIP-075A: admit-wire-frame behaviorally enforces all 6 type-table policy fields (:wire-strip-keys, :max-skew-epochs, :max-skew-ms, :admission, :window, :rate) with counted :fx/diagnose."}
+(defspec ^{:doc "BIP-075A / BIP-082-W1 R3: admit-wire-frame behaviorally enforces all 5 pure epoch/policy type-table fields (:wire-strip-keys, :max-skew-epochs, :admission, :window, :rate) with counted :fx/diagnose while ignoring arbitrary +-10_000_000ms wall-clock drift."}
   prop-bip075a-type-table-policy-enforcement-and-diag 10
   (prop/for-all [ep (gen/choose 100 500) now-ms (gen/choose 1000000 5000000) n (gen/choose 1 5000)]
                 (let [m (make-mldsa-id (str "p75-" n)) sg (:signer m) pid (:principal-id m)
@@ -2423,7 +2412,7 @@
                       call (fn [id e t] (mk :rpc/call {:id id :epoch e :ts-ms t :body {:id id :op :ping :payload {}}}))
                       ok-c (call (str "c-" n) ep now-ms)
                       bad-ep (call (str "ce-" n) (+ ep (:max-skew-epochs cs) 1) now-ms)
-                      bad-ms (call (str "cm-" n) ep (+ now-ms (:max-skew-ms cs) 1))
+                      drift-c (call (str "cm-" n) ep (+ now-ms 10000000))
                       uns (merge (env2/sample-envelope-v2 :rpc/call) {:net env2/default-net-uri :id (str "cu-" n) :epoch ep :ts-ms now-ms :body {:id (str "cu-" n) :op :ping :payload {}}})
                       gp {:id (str "g-" n)} gcid (env2/canonical-gossip-content-id gp)
                       g-env (mk :gossip/msg {:id gcid :subnet "bad-sub" :epoch ep :ts-ms now-ms :body {:subnet "bad-sub" :msg-id gcid :seq 1 :body gp}})
@@ -2433,6 +2422,7 @@
                       base {:current-epoch ep :now-ms now-ms :enforce-admission? true}
                       ad #(env2-h/admit-wire %1 (eb %2) %3)
                       r-ok (ad {} ok-c base)
+                      r-drift (ad {} drift-c base)
                       r-ad4 (ad {} con (assoc base :verify? false :dtls-attestation att))
                       r-tx1 (ad {} (tx (str "t1-" n) 5) base)
                       r-lim (reduce (fn [st i] (:ingress-state (ad st (call (str "rl-" n "-" i) ep now-ms) base)))
@@ -2440,10 +2430,9 @@
                       over-e (call (str "ro-" n) ep now-ms)
                       r-nx (ad r-lim over-e (assoc base :now-ms (+ now-ms 60000)))
                       diag? (fn [r c] (and (not (:ok? r)) (= c (:error r)) (boolean (some #(= c (:code %)) (:effects r)))))]
-                  (and (:ok? r-ok) (:ok? r-ad4) (:ok? r-tx1) (:ok? r-nx)
+                  (and (:ok? r-ok) (:ok? r-drift) (:ok? r-ad4) (:ok? r-tx1) (:ok? r-nx)
                        (not (contains? (env2/strip-wire-only-fields (env2/attach-dtls-attestation con att)) :dtls-attestation))
                        (diag? (ad {} bad-ep base) :env2-epoch-skew-exceeded)
-                       (diag? (ad {} bad-ms base) :env2-ts-skew-exceeded)
                        (diag? (ad {} uns (assoc base :verify? false)) :env2-admission-denied)
                        (diag? (ad {} g-env (assoc base :admitted-subnets #{"ok-sub"})) :env2-admission-denied)
                        (diag? (ad {} con (assoc base :verify? false)) :env2-admission-denied)

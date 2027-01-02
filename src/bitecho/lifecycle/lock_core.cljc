@@ -8,7 +8,7 @@
    2. Two-phase Browser `navigator.locks` + `BroadcastChannel` multi-tab leader election
       and automatic leader handoff."
   (:require [bitecho.errors.core :as errors]
-            [bitecho.fx :as fx]))
+            [bitecho.schema :as schema]))
 
 (def default-max-reclaim-retries
   "Maximum bounded stale-lock reclaim retries to prevent livelock under concurrent startup races."
@@ -72,7 +72,7 @@
                 (assoc :role :rejected
                        :holder-pid existing-pid
                        :last-error "duplicate-instance")
-                (fx/record-diag :duplicate-serve-instance-rejected))]
+                (schema/record-diag :duplicate-serve-instance-rejected))]
     [st' [diag {:fx/type :fx/emit :op :event :topic :stdout :kind :reject-duplicate :error err}]]))
 
 (defn transition-lock
@@ -87,8 +87,8 @@
         stale? (and (some? ev-gen) (< (long ev-gen) cur-gen))]
     (if stale?
       (let [st' (-> st
-                    (fx/record-diag :stale-lock-callback)
-                    (fx/record-diag :ignored-stale))
+                    (schema/record-diag :stale-lock-callback)
+                    (schema/record-diag :ignored-stale))
             diag {:fx/type :fx/diagnose
                   :reason :stale-lock-callback
                   :event-type ev-type
@@ -145,7 +145,7 @@
                              :stale-pid stale-pid
                              :last-error nil
                              :reclaim-retries 0)
-                      (fx/record-diag :stale-serve-lock-reclaimed))
+                      (schema/record-diag :stale-serve-lock-reclaimed))
               diag {:fx/type :fx/diagnose
                     :reason :stale-serve-lock-reclaimed
                     :stale-pid stale-pid
@@ -155,7 +155,7 @@
         :stale-reclaim-race
         (let [retries (long (or (:reclaim-retries st) 0))
               max-r (long (or (:max-reclaim-retries st) default-max-reclaim-retries))
-              st-counted (fx/record-diag st :stale-serve-lock-race)]
+              st-counted (schema/record-diag st :stale-serve-lock-race)]
           (if (< retries max-r)
             (let [next-retry (inc retries)
                   st' (assoc st-counted :reclaim-retries next-retry)
@@ -183,13 +183,13 @@
         (let [handoff? (boolean (or (:handoff? event) (= :secondary (:role st))))
               next-gen (if handoff? (inc cur-gen) cur-gen)
               st' (cond-> (assoc st :role :leader :generation next-gen :leader-tab-id (:self-id st) :last-error nil)
-                    handoff? (fx/record-diag :browser-tab-leader-handoff))]
+                    handoff? (schema/record-diag :browser-tab-leader-handoff))]
           [st' (cond-> []
                  handoff? (conj {:fx/type :fx/diagnose :reason :browser-tab-leader-handoff :tab-id (:self-id st') :generation next-gen})
                  true (conj (leader-fx next-gen) (bcast-fx st' "leader-elected" next-gen)))])
 
         :web-lock-unavailable
-        (let [st' (-> st (assoc :role :single :leader-tab-id (:self-id st) :last-error nil) (fx/record-diag :web-locks-unavailable))]
+        (let [st' (-> st (assoc :role :single :leader-tab-id (:self-id st) :last-error nil) (schema/record-diag :web-locks-unavailable))]
           [st' [{:fx/type :fx/diagnose :reason :web-locks-unavailable :lock-id (:lock-id st')} (leader-fx cur-gen)]])
 
         :broadcast-leader-heartbeat
@@ -208,7 +208,7 @@
             [st' []]))
 
         ;; Unknown event -> zero silent failures (Rule 5)
-        (let [st' (fx/record-diag st :ignored-stale)
+        (let [st' (schema/record-diag st :ignored-stale)
               diag {:fx/type :fx/diagnose
                     :reason :unknown-lock-event
                     :event-type ev-type

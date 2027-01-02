@@ -3,7 +3,7 @@
    Outbox Retransmission & Wire Session Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
-   - Mounted into `bitecho.kernel` at `[:durable :hub/session]` via `bitecho.fx/mount`."
+   - Mounted into `bitecho.kernel` at `[:durable :hub/session]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.grant :as grant]
@@ -14,11 +14,11 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -2411,4 +2411,4 @@
 (def mount-session-hub
   "Kernel-mounted pure Session, Rendezvous, P2P Offer/Answer, Outbox & Wire Session Hub lens
    over `[:durable :hub/session]`."
-  (fx/mount [:durable :hub/session] dispatch-session-hub))
+  (schema/mount [:durable :hub/session] dispatch-session-hub))

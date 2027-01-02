@@ -6,15 +6,10 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
-            [bitecho.memento.memory-chain :as memory-chain]
-            [bitecho.memento.rolodex :as rolodex]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.identity :as identity]
@@ -1153,7 +1148,7 @@
                                            (merge % (select-keys prev-root [:durable :ephemeral :diagnostics])))]
                                    (update-in r [:durable :chain]
                                               (fn [c] (-> c (update :persist-errors-count schema/inc0) (assoc :last-persist-error err)
-                                                          (fx/record-diag :persist-failed 1 {:last-error err})))))))))
+                                                          (schema/record-diag :persist-failed 1 {:last-error err})))))))))
                    _ (kernel-exec/step-and-exec!
                       state-atom #(kernel/step-validator-root %1 %2 {:from-network? from-net? :persist? persist?}) val handlers
                       {:max-depth 32 :persist-barrier-fn (when persist? run-barrier!)
@@ -1289,99 +1284,3 @@
                             :agent-listener (mk-l false)
                             :agent-tcp-listener (mk-l true)})]
        (assoc node-map :stop! #(stop-mesh-node! node-map))))))
-
-;; =============================================================================
-;; Memento Agent Continuity Crypto (Merged from bitecho.shell.memento-crypto in BIP-060 W8-B)
-;; =============================================================================
-
-;; =============================================================================
-;; Key Extraction Helpers (SPKI 44B / PKCS#8 48B -> Raw 32B)
-;; =============================================================================
-
-(defn- extract-ed25519-key32
-  ^bytes [k der-len off label]
-  (let [bs (if (string? k) (fressian/hex->bytes k) k)
-        n (fressian/count-bytes bs)]
-    (cond
-      (= n 32) bs
-      (= n der-len) (fressian/slice-bytes-len bs off 32)
-      :else (throw (ex-info (str "Unsupported Ed25519 " label " key length") {:length n})))))
-
-(defn extract-ed25519-seed32
-  "Extracts the raw 32-byte Ed25519 seed from a 48-byte PKCS#8 DER private key
-   (or returns a 32-byte raw seed directly)."
-  ^bytes [priv-bytes]
-  (extract-ed25519-key32 priv-bytes 48 16 "private"))
-
-(defn extract-ed25519-pub32
-  "Extracts the raw 32-byte Ed25519 public key from a 44-byte X.509 SPKI DER public key
-   (or returns a 32-byte raw public key directly)."
-  ^bytes [pub-bytes]
-  (extract-ed25519-key32 pub-bytes 44 12 "public"))
-
-;; =============================================================================
-;; BIP-A Rolodex Signing & Verification
-;; =============================================================================
-
-(defn sign-rolodex-entry
-  "Signs a Rolodex entry under domain tag \"bitecho/rolodex/v1\", returning hex signature."
-  [ed25519-priv entry]
-  (:sig (principal/prove ed25519-priv (rolodex/entry-signing-bytes entry))))
-
-(defn verify-rolodex-entry
-  "Verifies a Rolodex entry's Ed25519 signature under domain tag \"bitecho/rolodex/v1\"."
-  [ed25519-pub entry sig-hex-or-bytes]
-  (true? (:ok? (principal/verify ed25519-pub (rolodex/entry-signing-bytes entry) sig-hex-or-bytes))))
-
-;; =============================================================================
-;; BIP-C Genesis Signature & HKDF-SHA-256 + AES-256-GCM Memory Chain
-;; =============================================================================
-
-(defn sign-genesis-memory
-  "Produces the 64-byte RFC 8032 Ed25519 signature over
-   \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
-  ^bytes [ed25519-priv ed25519-pub]
-  (:sig-bytes (principal/prove ed25519-priv (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub)))))
-
-(defn verify-genesis-memory
-  "Verifies the 64-byte RFC 8032 Ed25519 genesis signature over
-   \"bitecho/memento/genesis/v1\" || raw32(pubkey)."
-  [ed25519-pub sig-bytes]
-  (when-let [sig (principal/coerce-sig-bytes sig-bytes)]
-    (and (= 64 (fressian/count-bytes sig))
-         (true? (:ok? (principal/verify ed25519-pub (memory-chain/genesis-message-bytes (extract-ed25519-pub32 ed25519-pub)) sig))))))
-
-(defn derive-aead-key
-  "Derives 32-byte AES-256-GCM key via HKDF-SHA-256 over Ed25519 seed
-   with info = \"bitecho/memento/aead/v1\"."
-  ^bytes [ed25519-priv-or-seed]
-  (sealed/hkdf-sha256 (extract-ed25519-seed32 ed25519-priv-or-seed) nil (memory-chain/aead-key-info) 32))
-
-(defn derive-nonce
-  "Derives 12-byte AES-256-GCM nonce via HKDF-SHA-256 over Ed25519 seed
-   with info = \"bitecho/memento/nonce/v1\" || be64(seq)."
-  ^bytes [ed25519-priv-or-seed seq-num]
-  (sealed/hkdf-sha256 (extract-ed25519-seed32 ed25519-priv-or-seed) nil (memory-chain/nonce-info seq-num) 12))
-
-(defn seal-memory-frame
-  "Encrypts plaintext-bytes with AES-256-GCM using HKDF-derived key & nonce and canonical AAD,
-   frames as be64(seq) || raw32(prev-cid) || be32(len) || ciphertext, and computes CID.
-   Never returns key or seed bytes."
-  [ed25519-priv seq-num prev-cid-hex plaintext-bytes]
-  (let [ct (sealed/aes-gcm-seal (derive-aead-key ed25519-priv) (derive-nonce ed25519-priv seq-num)
-                                plaintext-bytes (memory-chain/aad-bytes seq-num prev-cid-hex))
-        frame (memory-chain/encode-frame seq-num prev-cid-hex ct)]
-    {:seq seq-num :prev-cid prev-cid-hex :cid (memory-chain/frame-cid frame)
-     :frame-bytes frame :ciphertext-len (fressian/count-bytes ct)}))
-
-(defn open-memory-frame
-  "Decodes canonical frame (enforcing 256 KiB pre-decode ceiling) and decrypts with AES-256-GCM.
-   Returns {:ok? true :seq :prev-cid :cid :plaintext} or {:ok? false :code ...}."
-  [ed25519-priv frame-bytes]
-  (let [{:keys [ok? seq prev-cid cid ciphertext] :as decoded} (memory-chain/decode-frame frame-bytes)]
-    (if-not ok?
-      decoded
-      (if-let [pt (sealed/aes-gcm-open (derive-aead-key ed25519-priv) (derive-nonce ed25519-priv seq)
-                                       ciphertext (memory-chain/aad-bytes seq prev-cid))]
-        {:ok? true :seq seq :prev-cid prev-cid :cid cid :plaintext pt}
-        {:ok? false :code :aead-tag-failure :cid cid}))))

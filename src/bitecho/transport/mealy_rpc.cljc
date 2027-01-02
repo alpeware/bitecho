@@ -15,7 +15,7 @@
      bounded secret-redacted traces, and generation-tagged lifecycle with counted
      `:diagnose` effects."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [clojure.walk :as walk]))
@@ -288,8 +288,8 @@
 (defn- deny
   [st req-id op reason diag-key & [detail]]
   (let [st2 (-> st
-                (fx/record-diag :denied)
-                (cond-> diag-key (fx/record-diag diag-key))
+                (schema/record-diag :denied)
+                (cond-> diag-key (schema/record-diag diag-key))
                 (assoc-in [:diagnostics :last-error] reason))]
     [st2 [(cond-> {:fx/type :fx/diagnose :reason reason :req-id req-id :op op}
             detail (assoc :detail detail))
@@ -361,7 +361,7 @@
             st2 (-> st
                     (assoc :generation gen)
                     (assoc-in [:sessions sid] sess)
-                    (fx/record-diag :allowed))]
+                    (schema/record-diag :allowed))]
         [st2 [(reply-effect req-id :mealy/launch true
                             {:session-id sid
                              :harness (:harness sess)
@@ -397,7 +397,7 @@
                     (assoc-in [:sessions sid :turn-seq] next-seq)
                     (assoc-in [:sessions sid :in-flight-turn-id] turn-id)
                     (assoc-in [:sessions sid :in-flight-req-id] req-id)
-                    (fx/record-diag :allowed))]
+                    (schema/record-diag :allowed))]
         [st2 [{:fx/type :fx/host
                :op :spawn
                :action :execute-mealy-turn
@@ -430,7 +430,7 @@
                           vec)
             st2 (-> st
                     (assoc-in [:sessions sid :last-active-ms] now-ms)
-                    (fx/record-diag :allowed))]
+                    (schema/record-diag :allowed))]
         [st2 [(reply-effect req-id :mealy/traces true
                             {:session-id sid
                              :traces filtered
@@ -447,7 +447,7 @@
       :else
       (let [st2 (-> st
                     (update :sessions dissoc sid)
-                    (fx/record-diag :allowed))]
+                    (schema/record-diag :allowed))]
         [st2 [{:fx/type :fx/host :op :kill :action :kill-mealy-process :session-id sid :generation (:generation sess)}
               (reply-effect req-id :mealy/stop true {:session-id sid :stopped? true})]]))))
 
@@ -463,7 +463,7 @@
                            :phase (:phase s)
                            :turn-count (:turn-seq s)
                            :expires-at-ms (:expires-at-ms s)})))
-        st2 (fx/record-diag st :allowed)]
+        st2 (schema/record-diag st :allowed)]
     [st2 [(reply-effect req-id :mealy/list true {:sessions mine})]]))
 
 (defn- handle-turn-completed
@@ -473,7 +473,7 @@
             (not= generation (:generation sess))
             (not= turn-id (:in-flight-turn-id sess)))
       [(-> st
-           (fx/record-diag :ignored-stale)
+           (schema/record-diag :ignored-stale)
            (assoc-in [:diagnostics :last-error] :mealy-stale-turn-callback))
        [{:fx/type :fx/diagnose :reason :mealy-stale-turn-callback
          :session-id session-id :generation generation :turn-id turn-id}]]

@@ -5,12 +5,7 @@
    generation-tagged anti-rollback floor persistence (never liveness), cold-boot
    >= 2 agreeing bootstrap seed quorum, and browser transport filtering."
   (:require [bitecho.core.storage :as storage]
-            [bitecho.crypto :as crypto]
             [clojure.string :as str]))
-
-(def default-skew-tolerance-ms
-  "Default clock-skew tolerance for transport descriptor expiry (`120000 ms`)."
-  (:transport-disco/skew-tolerance-ms crypto/protocol-skew-policy))
 
 (def browser-allowed-transports
   "Allowed transport kinds for browser runtimes (never `:tcp` or `:udp`)."
@@ -162,7 +157,7 @@
 (defn ingest-capability-pointer-response
   "Constructs the pure Rule-4 `conn.cljc` `:disco/descriptor-received` event from a
    fetched capability pointer + blob pair."
-  [{:keys [peer-pk pointer blob current-epoch skew-epochs now-ms seed-id skew-tolerance-ms expected-path]}]
+  [{:keys [peer-pk pointer blob current-epoch skew-epochs now-ms seed-id expected-path]}]
   (cond-> {:type :disco/descriptor-received
            :peer-pk peer-pk
            :pointer pointer
@@ -171,7 +166,6 @@
            :seed-id seed-id}
     (some? current-epoch) (assoc :current-epoch current-epoch)
     (some? skew-epochs) (assoc :skew-epochs skew-epochs)
-    skew-tolerance-ms (assoc :skew-tolerance-ms skew-tolerance-ms)
     expected-path (assoc :expected-path expected-path)))
 
 (defn transition-disco
@@ -221,14 +215,13 @@
            [(mk-diag :floor-snapshot-invalid {:generation gen})]]))
 
       :descriptor-received
-      (let [{:keys [peer-pk blob pointer current-epoch skew-epochs now-ms seed-id skew-tolerance-ms]} event
+      (let [{:keys [peer-pk blob pointer current-epoch skew-epochs seed-id]} event
             expected-path (or (:expected-path event) (str "capability/" peer-pk "/transport"))
             existing (get-in disco [:hwm peer-pk])
             min-seq (if existing (long (:seq existing 0)) 0)
             unpacked (storage/unpack-capability-descriptor
                       (cond-> {:blob blob :pointer pointer :min-expected-seq min-seq
-                               :expected-path expected-path :hwm-entry existing
-                               :now-ms now-ms :skew-tolerance-ms (or skew-tolerance-ms default-skew-tolerance-ms)}
+                               :expected-path expected-path :hwm-entry existing}
                         (some? current-epoch) (assoc :current-epoch current-epoch)
                         (some? skew-epochs) (assoc :skew-epochs skew-epochs)))]
         (if-not (:ok? unpacked)
@@ -240,15 +233,12 @@
                 transports (vec (or (get-in cap [:capability/metadata :transports]) []))
                 next-tick (inc (long (:tick disco 0)))
                 need-quorum? (and (:cold-boot? disco) (nil? existing) (not (:single-seed-lab-override? disco)))
-                wc-fb-fx (if (true? (:wallclock-fallback? unpacked))
-                           [(mk-diag :transport-expiry-wallclock-fallback {:peer-pk peer-pk})]
-                           [])
                 commit-fn (fn [d]
                             (let [hwm' (-> (:hwm d)
                                            (assoc peer-pk {:seq seq-num :cid cid :transports transports :last-used next-tick})
                                            (evict-lru-if-needed (:seeds d) (:max-entries d)))]
                               [(-> d (assoc :hwm hwm' :tick next-tick) (update :pending-cold dissoc peer-pk))
-                               wc-fb-fx]))]
+                               []]))]
             (if-not need-quorum?
               (commit-fn disco)
               (let [sid (or seed-id :unknown-seed)

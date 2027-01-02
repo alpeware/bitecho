@@ -2,7 +2,7 @@
   "BIP-059-CELL-SHADOW: Pure Sans-IO Read-Only Shadow Cell Ledger & Genesis Lift Engine.
    Conforms strictly to AGENTS.md Rules 1, 2, 4, 5 & BIP-059 §2/§4/§7:
    - `0` atoms, `0` wall-clock calls, `0` I/O, `0` `pr-str` hashing, `0` direct `:diagnostics` updates.
-   - Emits canonical `bitecho.fx` (`:fx/type :fx/diagnose`) effects exclusively (`DIAG_SITES +0`).
+   - Emits canonical `bitecho.schema` (`:fx/type :fx/diagnose`) effects exclusively (`DIAG_SITES +0`).
    - Requires `bitecho.economy.puzzle-ops` ONLY (NEVER `economy.puzzle`, `sci.core`, or `edamame.core`)
      so `dist/bitecho-browser.js` remains 100% SCI-free (`FEAT-BROWSER-BUNDLE-SCI-SPLIT`).
    - Mirrors all 5 legacy locked-value ledgers (`:escrow`, `:bounty-escrow`, `:vault`, `:htlc`,
@@ -15,7 +15,6 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -241,7 +240,7 @@
   [sh code detail]
   (let [ck (get diag-counter-keys code)
         sh' (cond-> (assoc sh :healthy? false) ck (update ck schema/inc0))]
-    [sh' [(fx/diag-fx code detail)]]))
+    [sh' [(schema/diag-fx code detail)]]))
 
 (defn- active-count-for-owner
   [sh owner]
@@ -298,7 +297,7 @@
                 (if (< (count pruned) max-nf)
                   [pruned []]
                   (let [[nf' vs] (evict-oldest pruned max-nf (fn [[k e]] [(long e) (str k)]))]
-                    [nf' (if (seq vs) [(fx/diag-fx :cell-nullifier-evicted :warn {:evicted-count (count vs) :max-nullifiers max-nf :epoch ep})] [])])))
+                    [nf' (if (seq vs) [(schema/diag-fx :cell-nullifier-evicted :warn {:evicted-count (count vs) :max-nullifiers max-nf :epoch ep})] [])])))
               [nf-map []])
             consumed (assoc old-cell :status (get {:release :released :refund :refunded :claim :claimed :sunset-burn :sunset-burned} spend-kind :spent)
                             :nullifier nf :spent-epoch ep)
@@ -308,8 +307,8 @@
               [(assoc sc-map cid consumed) []]
               (let [[sc' vs] (evict-oldest sc-map max-sc (fn [[id c]] [(sh-long c :spent-epoch 0) (str id)]))]
                 [(if (pos? max-sc) (assoc sc' cid consumed) sc')
-                 [(fx/diag-fx :cell-settled-history-evicted :warn
-                              {:evicted-cell-id (first vs) :evicted-count (count vs) :settled-count (count sc-map) :max-settled-cells max-sc})]]))
+                 [(schema/diag-fx :cell-settled-history-evicted :warn
+                                  {:evicted-cell-id (first vs) :evicted-count (count vs) :settled-count (count sc-map) :max-settled-cells max-sc})]]))
             sh1 (-> sh (update :cells dissoc cid) (update :by-origin dissoc [(:origin-kind old-cell) (:origin-id old-cell)])
                     (add-cell-totals old-cell (- (long (:amount old-cell))))
                     (assoc :nullifiers (if (<= max-nf 0) nf-base (assoc nf-base nf ep)) :settled-cells sc-next))]
@@ -445,7 +444,7 @@
 (defn apply-shadow-op
   "Pure O(1) Cell-Shadow transition observer with total error containment (never throws).
    Supported `:op` values: `:lock`, `:consume`, `:relock`.
-   Returns `[shadow-st' fx-vec]` where every effect is a canonical `bitecho.fx` map."
+   Returns `[shadow-st' fx-vec]` where every effect is a canonical `bitecho.schema` map."
   [sh op-map]
   (try
     (case (:op op-map)
@@ -523,7 +522,7 @@
         n-gen (str/lower-case (str network-genesis-cid))
         rebase? (integer? pre-reset-epoch)
         pre-ep (when rebase? (long pre-reset-epoch))
-        fail (fn [err detail] {:ok? false :error err :effects [(fx/diag-fx err detail)]})]
+        fail (fn [err detail] {:ok? false :error err :effects [(schema/diag-fx err detail)]})]
     (cond
       (not (true? (:healthy? sh)))
       (fail :cell-cutover-lift-aborted {:reason :shadow-unhealthy})
@@ -850,7 +849,7 @@
   (cond-> (assoc st :cells (:cells sh') :cell-nullifiers (:nullifiers sh') :rev-by-origin (:rev-by-origin sh'))
     (map? (:cell-shadow st)) (assoc :cell-shadow (dissoc sh' :cells))))
 
-(defn- fail-cell [code detail] {:ok? false :error code :effects [(fx/diag-fx code detail)]})
+(defn- fail-cell [code detail] {:ok? false :error code :effects [(schema/diag-fx code detail)]})
 
 (defn direct-lock-cell
   "Pure G-C2b-2 direct Cell lock reducer: inserts a `:live` Cell into `[:cells]` and bumps `[:rev-by-origin]`."
@@ -917,7 +916,7 @@
         err-fx (some #(when (= :error (:severity %)) %) fx)]
     (if err-fx
       {:ok? false :error (or (:code err-fx) :cell-consume-failed) :state st :burned 0
-       :effects (conj (vec fx) (fx/diag-fx :cell-consume-failed {:stage :bootstrap-sunset :error (:code err-fx)}))}
+       :effects (conj (vec fx) (schema/diag-fx :cell-consume-failed {:stage :bootstrap-sunset :error (:code err-fx)}))}
       {:ok? true :state (commit-sh st sh')
        :burned (- (long (get-in sh' [:burn-totals :sunset-burn] 0)) (long (get-in sh0 [:burn-totals :sunset-burn] 0)))
        :effects (vec fx)})))

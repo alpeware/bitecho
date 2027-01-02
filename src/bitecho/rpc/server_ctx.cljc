@@ -20,7 +20,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.index.datalog :as read-index]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
@@ -94,7 +93,7 @@
   (let [st (ensure-pipeline-st ledger-st)
         amt (if (schema/nat-int-val? charge-amount) (long charge-amount) -1)
         fail (fn [code detail extra]
-               [st (merge {:ok? false :error code :diagnose (fx/diag-fx code detail)} extra)])]
+               [st (merge {:ok? false :error code :diagnose (schema/diag-fx code detail)} extra)])]
     (if (neg? amt)
       (fail :invalid-charge-amount {:op op :charge-amount charge-amount} nil)
       (let [vchk (verify-cross-stack-voucher-balance
@@ -230,7 +229,7 @@
           :else
           [pgw'
            {:ok? false :error (or (:code dfx) :rpc-payment-rejected)
-            :diagnose (or dfx (fx/diag-fx :rpc-payment-rejected {})) :effects fx}]))
+            :diagnose (or dfx (schema/diag-fx :rpc-payment-rejected {})) :effects fx}]))
 
       :complete-wal-write
       (let [[pgw' fx] (pipeline/complete-wal-write l0 req)
@@ -241,7 +240,7 @@
          (cond-> {:ok? ok? :effects fx}
            send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
            (not ok?) (assoc :error (or (:error send-fx) (:code dfx) :wal-write-failed)
-                            :diagnose (or dfx (fx/diag-fx :wal-write-failed {:kind (:kind req)}))))])
+                            :diagnose (or dfx (schema/diag-fx :wal-write-failed {:kind (:kind req)}))))])
 
       :complete-gateway
       (let [lid (:lease-id req)
@@ -264,9 +263,9 @@
            (cond-> {:ok? (boolean (or commit-pending? (:ok? send-fx))) :wal-commit-pending? commit-pending? :effects fx}
              send-fx (assoc :result (:result send-fx) :settlement-receipt (:settlement-receipt send-fx))
              (and (not commit-pending?) (not (:ok? send-fx)))
-             (assoc :error (or (:error send-fx) (:code dfx) :datalog-query-failed) :diagnose (or dfx (fx/diag-fx :datalog-query-failed {}))))]))
+             (assoc :error (or (:error send-fx) (:code dfx) :datalog-query-failed) :diagnose (or dfx (schema/diag-fx :datalog-query-failed {}))))]))
 
-      [l0 {:ok? false :error :unknown-payment-ledger-op :diagnose (fx/diag-fx :unknown-payment-ledger-op {:op op})}])))
+      [l0 {:ok? false :error :unknown-payment-ledger-op :diagnose (schema/diag-fx :unknown-payment-ledger-op {:op op})}])))
 
 ;; =============================================================================
 ;; 2. Shared Pure Helpers for Server Context Handlers
@@ -397,7 +396,7 @@
                                                    :now-ms (now-fn)}
                                              :opts v-opts})]
                                      (if (and (map? r) (not (:ok? r)))
-                                       (assoc r :diagnose (or (:diagnose r) (fx/diag-fx :voucher-commit-failed {:op op :error (:error r)})))
+                                       (assoc r :diagnose (or (:diagnose r) (schema/diag-fx :voucher-commit-failed {:op op :error (:error r)})))
                                        r))))
         has-gw? (and unified-pl?
                      (some? (registry/lookup-service (:registry (read-pl)) service-gw/native-datalog-service-id)))
@@ -488,7 +487,7 @@
                   len-valid? (or (nil? raw-len) (schema/nat-int-val? raw-len))]
               (if-not (and off-valid? len-valid?)
                 {:ok? false :error :invalid-chunk-range
-                 :diagnose (fx/diag-fx :invalid-chunk-range {:offset raw-off :length raw-len})}
+                 :diagnose (schema/diag-fx :invalid-chunk-range {:offset raw-off :length raw-len})}
                 (let [offset (if (some? raw-off) (long raw-off) 0)
                       length (if (some? raw-len) (long raw-len) transport-rpc/max-blob-chunk-bytes)
                       resolved (when (and (fn? resolve-cid-blob-fn) cid) (resolve-cid-blob-fn cid))
@@ -655,7 +654,7 @@
                                    (if (and (:ok? wr) (or (nil? kind) (:ok? cwr)))
                                      (or cwr {:ok? true})
                                      {:ok? false :error :rpc-wal-write-failed
-                                      :diagnose (or (:diagnose cwr) (fx/diag-fx :rpc-wal-write-failed {:phase kind :lease-id lid :detail (:error wr)}))})))
+                                      :diagnose (or (:diagnose cwr) (schema/diag-fx :rpc-wal-write-failed {:phase kind :lease-id lid :detail (:error wr)}))})))
                   gw-adm (when (and has-gw? (or gw-payment gw-grant))
                            (let [norm-pm (when gw-payment (pipeline/normalize-wire-payment gw-payment))
                                  ar (step-ledger!

@@ -3,7 +3,7 @@
    Telemetry, VCS & Peer-RPC Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
-   - Mounts into `bitecho.kernel` via `bitecho.fx/mount` (`step-ops-hub`, `mount-ops-hub`) with
+   - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-ops-hub`, `mount-ops-hub`) with
      subtracted `diag-delta-effects` (`M1`) and shared `common/strip-secret-keys` (`Lumen 464 L1`)."
   (:require [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
@@ -16,7 +16,6 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
@@ -682,7 +681,7 @@
                            (:mode-b-verify-opts cmd-map)
                            {})
                 r (apply-mode-b-query-result state (:q parsed-raw) mode-b-resp v-opts)]
-            (common/hub-ok (:state r) (:response r) (fx/normalize-effects (:effects r))))))
+            (common/hub-ok (:state r) (:response r) (schema/normalize-effects (:effects r))))))
 
       (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
         (common/hub-ok (common/bump-diag state :missing-datalog-query)
@@ -1205,7 +1204,7 @@
                                       state
                                       (:write-intent prep)
                                       {:ok? true :uploaded-count 0}))]
-                             [(:state r) (fx/normalize-effects (:effects r))])))))))))
+                             [(:state r) (schema/normalize-effects (:effects r))])))))))))
 
            :vcs/import
            (fail! :vcs-shell-io-required {:op "import"})
@@ -1514,7 +1513,7 @@
                  [(-> state (assoc :peer-rpc-state rpc-st') (update :peer-rpc-devops-inflight dissoc inflight-k))
                   (mapv (fn [d] {"event" "diagnostic" "reason" (if (keyword? (:reason d)) (name (:reason d)) (str (:reason d)))
                                  "session_id" session-id "req_id" req-id})
-                        (filter fx/diagnose? rec-fx))])
+                        (filter schema/diagnose? rec-fx))])
                [state []])]
          (if-not wire-bytes
            (peer-rpc-res state1 {"ok" false "error" "peer-rpc-response-too-large"} (mapv common/stdout-fx devops-diag-evts))
@@ -1703,7 +1702,7 @@
              state1 (assoc state :peer-rpc-state rpc-st')
              exec-fx (some #(when (= :execute-peer-rpc (:kind %)) %) fx)
              cached-fx (some #(when (= :return-cached-devops-response (:kind %)) %) fx)
-             diag-fx (first (filter fx/diagnose? fx))
+             diag-fx (first (filter schema/diagnose? fx))
              base-ev {"session_id" session-id "from" sender "req_id" (:req-id frame)}
              respond (fn [m]
                        (let [[st-r fx-r] (exec-peer-rpc-respond state1 (merge {"session_id" session-id "req_id" (:req-id frame) "now_ms" now-ms} m) crypto-mode opts)]
@@ -1946,7 +1945,7 @@
 
           :hub.ops/commit-vcs-write
           (let [r (commit-vcs-write-outcome st0 (:write-intent event) (:outcome event))]
-            [(:state r) (fx/normalize-effects (:effects r))])
+            [(:state r) (schema/normalize-effects (:effects r))])
 
           :hub.ops/exec-peer-rpc-send
           (exec-peer-rpc-send st0 cmd :defer-crypto eff-opts)
@@ -1979,7 +1978,7 @@
 
 (def mount-ops-hub
   "Mounted ops/status/wait/protocols/puzzle/datalog/telemetry/vcs/peer-rpc hub reducer
-   at `[:durable :hub/ops]` via `bitecho.fx/mount`."
-  (fx/mount [:durable :hub/ops]
-            step-ops-hub
-            {:init-fn (fn [] {})}))
+   at `[:durable :hub/ops]` via `bitecho.schema/mount`."
+  (schema/mount [:durable :hub/ops]
+                step-ops-hub
+                {:init-fn (fn [] {})}))

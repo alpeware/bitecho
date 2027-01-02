@@ -25,10 +25,8 @@
             [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.murmur.core :as murmur]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
@@ -251,7 +249,7 @@
       :settled-escrow-ids #{}
       :settled-escrow-order []
       ;; BIP-049 Wave 2A: Physics receipt policy & O(1) HWM rollup ledger
-      :physics-receipt-policy (receipt/init-physics-receipt-policy (or (:physics-receipt-policy cfg) {}))
+      :physics-receipt-policy (rollup/init-physics-receipt-policy (or (:physics-receipt-policy cfg) {}))
       :rollup-ledger (rollup/init-rollup-ledger)
       ;; Subnet & Economy configuration (Milestone 12 / D23)
       :subnet-id (str (or (:subnet-id cfg) "global"))
@@ -457,7 +455,7 @@
                          (when (map? (:diagnose res)) (:diagnose res)))]
          (assoc res
                 :diagnose diag
-                :state (fx/record-diag state :principal-rotation-rejected)))
+                :state (schema/record-diag state :principal-rotation-rejected)))
        (let [next-state (-> state
                             (assoc :rotation-registry (:registry res))
                             (migrate-rotated-ledger-accounts))]
@@ -1458,7 +1456,7 @@
                         (assoc-in [:config :validators] new-vals)
                         (assoc-in [:config :peers-map] merged-peers)
                         (assoc-in [:config :mesh-nodes] new-mesh)
-                        (fx/record-diag :validator-set-promoted))
+                        (schema/record-diag :validator-set-promoted))
                 diag {:fx/type :fx/diagnose
                       :reason :validator-set-promoted
                       :epoch ep
@@ -1998,15 +1996,15 @@
                                               payload
                                               (transfer-validation-opts state)))))]
     (if replay?
-      {:state (fx/record-diag state :network-replay-rejected)
+      {:state (schema/record-diag state :network-replay-rejected)
        :commands [{:fx/type :fx/diagnose
                    :reason :network-replay-rejected
                    :expected-network-uri (state-network-uri state)}]}
       (if expired-gossip?
-        {:state (fx/record-diag state :expired-gossip-dropped)
+        {:state (schema/record-diag state :expired-gossip-dropped)
          :commands []}
         (if invalid-transfer-gossip?
-          {:state (fx/record-diag state :invalid-transfer-gossip-rejected)
+          {:state (schema/record-diag state :invalid-transfer-gossip-rejected)
            :commands [{:fx/type :fx/diagnose
                        :reason :invalid-transfer-gossip-rejected
                        :message-id msg-id}]}
@@ -2645,7 +2643,7 @@
 (defn- diag-reject
   ([state reason] (diag-reject state reason nil))
   ([state reason extra]
-   {:state (fx/record-diag state reason)
+   {:state (schema/record-diag state reason)
     :commands [(diag-cmd reason extra)]}))
 
 (defn check-cell-conservation
@@ -2664,7 +2662,7 @@
 
 (defn- fail-rcpt
   ([s] (update s :failed-receipts-count schema/inc0))
-  ([s dk] (-> s (update :failed-receipts-count schema/inc0) (fx/record-diag dk))))
+  ([s dk] (-> s (update :failed-receipts-count schema/inc0) (schema/record-diag dk))))
 
 (defn- apply-rcpt-res
   [res]
@@ -2859,7 +2857,7 @@
      (fn [st b]
        (let [st (if (:gap-jumped? b)
                   (-> st
-                      (fx/record-diag :finalized-ancestor-gap-recovered)
+                      (schema/record-diag :finalized-ancestor-gap-recovered)
                       (assoc :needs-ledger-reconcile? true))
                   st)
              b-hash (:hash b)
@@ -2915,11 +2913,11 @@
 
                                        :bounty-create
                                        (let [br (apply-bounty-create-state s r closing-ep)]
-                                         (fx/fold-state-fx (if (:ok? br) (:state br) (fail-rcpt s :invalid-bounty-create)) (:effects br)))
+                                         (schema/fold-state-fx (if (:ok? br) (:state br) (fail-rcpt s :invalid-bounty-create)) (:effects br)))
 
                                        :bounty-settle
                                        (let [br (apply-bounty-settle-state s r closing-ep true)]
-                                         (fx/fold-state-fx (if (:ok? br) (:state br) (fail-rcpt s)) (:effects br)))
+                                         (schema/fold-state-fx (if (:ok? br) (:state br) (fail-rcpt s)) (:effects br)))
 
                                        :settle-intent
                                        (let [payer (:payer r)
@@ -2978,7 +2976,7 @@
                                                  (eval-escrow-release-auth s escrow escrow-id r closing-ep :block nil)]
                                              (if (or payer-auth? preimage-auth? puzzle-auth?)
                                                (let [rel (apply-escrow-release-state s escrow escrow-id amount eff-take-bps closing-ep max-tracked puzzle-auth? puzzle-res)]
-                                                 (fx/fold-state-fx (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))) (:effects rel)))
+                                                 (schema/fold-state-fx (if (:ok? rel) (:state rel) (fail-rcpt s (:error rel))) (:effects rel)))
                                                (cond-> (fail-rcpt s)
                                                  (and puzzle-res (not (:valid? puzzle-res)))
                                                  (update-in [:diagnostics (or (:error puzzle-res) :invalid-puzzle-conditions)] schema/inc0))))
@@ -3009,7 +3007,7 @@
                                                    receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id))]
                                                (if (or timeout? receiver-voluntary?)
                                                  (let [rr (apply-escrow-refund-state s escrow-id payer amount closing-ep max-tracked)]
-                                                   (fx/fold-state-fx (if (:ok? rr) (:state rr) (fail-rcpt s (or (:diag-code rr) :cell-consume-failed))) (:effects rr)))
+                                                   (schema/fold-state-fx (if (:ok? rr) (:state rr) (fail-rcpt s (or (:diag-code rr) :cell-consume-failed))) (:effects rr)))
                                                  (fail-rcpt s)))
                                              (fail-rcpt s))))
 
@@ -3179,7 +3177,7 @@
                                                       s (:bundle r)
                                                       (assoc (block-circle-ctx s state)
                                                              :root-owner-multisig (or (:root-owner-multisig s) (:root-owner-multisig (:config s)) (:root-owner-multisig (:config state)))))]
-                                         (fx/fold-state-fx (if (:ok? rec-res) (:state rec-res) (fail-rcpt s (or (:error rec-res) :invalid-cold-root-recovery))) (:effects rec-res)))
+                                         (schema/fold-state-fx (if (:ok? rec-res) (:state rec-res) (fail-rcpt s (or (:error rec-res) :invalid-cold-root-recovery))) (:effects rec-res)))
 
                                        :reconfigure-membership
                                        (if (and (verify-reconfigure-membership? s r)
@@ -3190,12 +3188,12 @@
                                                                                    (set/union (set new-vals) (set (keys new-mesh))))]
                                            (-> (apply-membership-maps s new-vals new-mesh next-peers)
                                                (merge-validator-keys (:validator-keys r))
-                                               (fx/record-diag :membership-reconfigured)))
+                                               (schema/record-diag :membership-reconfigured)))
                                          (fail-rcpt s))
 
                                        :principal-rotate
                                        (let [rot-res (apply-principal-rotation s (:record r))]
-                                         (fx/fold-state-fx (apply-rcpt-res rot-res) (:effects rot-res)))
+                                         (schema/fold-state-fx (apply-rcpt-res rot-res) (:effects rot-res)))
 
                                        :config-pointer-stage
                                        (apply-rcpt-res (deploy/stage-config-pointer s (:pointer r) {:bft? true :block-epoch b-epoch}))
@@ -3373,7 +3371,7 @@
                                                       :amount (:amount transfer)
                                                       :payload-bytes (mapv long payload-bytes)})))
             state-staged (cond
-                           replay? (fx/record-diag state :network-replay-rejected)
+                           replay? (schema/record-diag state :network-replay-rejected)
                            (and staged-transfer (:ok? staged-transfer)) (:state staged-transfer)
                            :else state)
             gossip-cmds (if staged-transfer
@@ -3387,7 +3385,7 @@
       (let [sender-authorized? (or (nil? event-sender)
                                    (= (:sender transfer-map) event-sender))
             state-with-applied-ledger (cond
-                                        replay? (fx/record-diag state :network-replay-rejected)
+                                        replay? (schema/record-diag state :network-replay-rejected)
                                         sender-authorized? (apply-payload-to-ledger state payload-bytes)
                                         :else state)]
         {:state state-with-applied-ledger
@@ -3961,7 +3959,7 @@
         (reject-retired-or-noop state payer-hex :lock-intent)
         (cond
           (not (:ok? bounty-opts))
-          {:state (fx/record-diag state :invalid-bounty-escrow-lock)
+          {:state (schema/record-diag state :invalid-bounty-escrow-lock)
            :commands [{:fx/type :fx/diagnose :reason :invalid-bounty-escrow-lock :error (:error bounty-opts)}]}
 
           (or (nil? payer-hex) (nil? receiver-hex) (= payer-hex receiver-hex)
@@ -4003,7 +4001,7 @@
               (let [lr (apply-escrow-lock-state state escrow-id payer-hex receiver-hex amount effective-d-hash puzzle-hash created-epoch expires-epoch bounty-opts)]
                 (if (:ok? lr)
                   {:state (:state lr) :commands []}
-                  {:state (fx/record-diag state :cell-cutover-rejected)
+                  {:state (schema/record-diag state :cell-cutover-rejected)
                    :commands (mapv #(assoc % :fx/type :fx/diagnose) (:effects lr))}))
               {:state state :commands []})))))))
 
@@ -4021,23 +4019,23 @@
                                 (:epoch state)
                                 (or (:epoch event) (:epoch state) 0)))]
       (if-not (and escrow (= :locked (:status escrow)))
-        {:state (fx/record-diag state :release-intent-escrow-not-found)
+        {:state (schema/record-diag state :release-intent-escrow-not-found)
          :commands [{:fx/type :fx/diagnose :reason :release-intent-escrow-not-found :escrow-id escrow-id}]}
         (let [{:keys [amount tb-res replay-ok? eff-take-bps puzzle-res puzzle-auth? payer-auth? preimage-auth? solution sender-hex]}
               (eval-escrow-release-auth state escrow escrow-id event current-epoch :event
                                         #(payer-write-authorized? state event %1 %2))]
           (cond
             (not replay-ok?)
-            {:state (fx/record-diag state :bounty-escrow-replay-rejected)
+            {:state (schema/record-diag state :bounty-escrow-replay-rejected)
              :commands [{:fx/type :fx/diagnose :reason :bounty-escrow-replay-rejected :escrow-id escrow-id}]}
 
             (or (not (:ok? tb-res)) (not (pos? amount)))
-            {:state (fx/record-diag state :rejected-release-intents)
+            {:state (schema/record-diag state :rejected-release-intents)
              :commands [{:fx/type :fx/diagnose :reason (or (:error tb-res) :invalid-escrow-amount) :escrow-id escrow-id}]}
 
             (not (or payer-auth? preimage-auth? puzzle-auth?))
             {:state (-> state
-                        (fx/record-diag :rejected-release-intents)
+                        (schema/record-diag :rejected-release-intents)
                         (cond-> (and puzzle-res (not (:valid? puzzle-res)))
                           (assoc-in [:diagnostics :last-puzzle-error] (:error puzzle-res))))
              :commands []}
@@ -4047,7 +4045,7 @@
                   conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "refund:" escrow-id))
                                    (some (fn [r] (and (= (:type r) :refund-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
               (if conflicting?
-                {:state (fx/record-diag state :conflicting-escrow-intent)
+                {:state (schema/record-diag state :conflicting-escrow-intent)
                  :commands []}
                 (let [rid (or (:receipt-id event) (str "release:" escrow-id))
                       pproof (schema/kget event :principal-proof "principal_proof")
@@ -4113,7 +4111,7 @@
                     conflicting? (or (contains? (or (:known-receipt-ids state) #{}) (str "release:" escrow-id))
                                      (some (fn [r] (and (= (:type r) :release-intent) (= (:escrow-id r) escrow-id))) pending-receipts))]
                 (if conflicting?
-                  {:state (fx/record-diag state :conflicting-escrow-intent)
+                  {:state (schema/record-diag state :conflicting-escrow-intent)
                    :commands []}
                   (let [rid (or (:receipt-id event) (str "refund:" escrow-id))
                         pproof (schema/kget event :principal-proof "principal_proof")
@@ -4847,7 +4845,7 @@
                                    :epoch (max (schema/long0 (:epoch state)) fin-epoch)
                                    :pending-receipts []
                                    :mempool [])
-                            (fx/record-diag :checkpoints-applied))
+                            (schema/record-diag :checkpoints-applied))
                   (= 2 snap-ver)
                   (-> (dissoc :fee-scale-bps :treasury)
                       (merge (extract-v2-checkpoint-fields snapshot))
@@ -5080,7 +5078,7 @@
                                          :last-executed-finalized-epoch new-fin
                                          :needs-ledger-reconcile? false)
                                   (assoc-in [:ledger-sync :phase] :idle)
-                                  (fx/record-diag :ledger-quorum-reconciled))]
+                                  (schema/record-diag :ledger-quorum-reconciled))]
                 [new-state [(diag-cmd :ledger-quorum-reconciled
                                       {:before-hash local-hash :after-hash top-hash :quorum-count (count agreeing)
                                        :dropped-local-accounts dropped-local-cnt :finalized-epoch new-fin})]]))))))))
@@ -5188,7 +5186,7 @@
 (defn- apply-rollup-subnet-charges
   [state event]
   (let [vouchers (vec (or (:vouchers event) (when-let [v (:voucher event)] [v]) []))
-        split-policy (or (get-in state [:config :default-split-policy]) receipt/default-split-policy)
+        split-policy (or (get-in state [:config :default-split-policy]) rollup/default-split-policy)
         min-amt (or (get-in state [:config :min-rollup-amt]) 1)
         closeout? (boolean (:closeout? event))
         cur-ep (schema/long0 (:epoch state))]
@@ -5240,14 +5238,14 @@
 
 (defn- apply-transition-physics-receipt-policy
   [state event]
-  (let [pol (or (:physics-receipt-policy state) (receipt/init-physics-receipt-policy))
+  (let [pol (or (:physics-receipt-policy state) (rollup/init-physics-receipt-policy))
         p-ev (assoc (or (:policy-event event) event)
                     :current-epoch (schema/long0 (:epoch state)))
         ctx {:w4-ms-members (or (get-in state [:config :w4-ms-members]) [])
              :threshold (or (get-in state [:config :w4-ms-threshold]) 2)}
-        [pol' fx] (receipt/transition-physics-receipt-policy pol p-ev ctx)
+        [pol' fx] (rollup/transition-physics-receipt-policy pol p-ev ctx)
         st' (reduce (fn [s f]
-                      (if (fx/diagnose? f)
+                      (if (schema/diagnose? f)
                         (update-in s [:diagnostics (or (:reason f) :physics-policy-diagnose)] schema/inc0)
                         s))
                     (assoc state :physics-receipt-policy pol')
@@ -5383,7 +5381,7 @@
                 err? (or (not (true? (:healthy? sh')))
                          (boolean (some #(= :error (:severity %)) fx)))]
             (if err?
-              {:state (fx/record-diag prev-state :invalid-checkpoint-rejected)
+              {:state (schema/record-diag prev-state :invalid-checkpoint-rejected)
                :commands (into (vec (:commands res0)) (mapv #(assoc % :fx/type :fx/diagnose) fx))}
               (let [chk (check-cell-conservation (assoc next-st' :cell-shadow sh'))]
                 (cond-> (assoc res0 :state (:state chk))
@@ -5420,7 +5418,7 @@
       (let [br (apply-fn state rcpt (:epoch state 0))]
         (if (:ok? br)
           {:state (:state br) :commands (vec (:effects br))}
-          {:state (fx/record-diag state diag-k) :commands (vec (:effects br))})))))
+          {:state (schema/record-diag state diag-k) :commands (vec (:effects br))})))))
 
 (defn handle-event
   "Pure root reducer. Takes the current state and an event,
@@ -5576,7 +5574,7 @@
 
 (defn- chain-command->fx
   "Gap3 C2: Maps canonical `state_machine` command maps onto canonical `:fx/*` effects
-   so `fx/normalize-effects` never misclassifies consensus commands as `:unknown-effect-kind`."
+   so `schema/normalize-effects` never misclassifies consensus commands as `:unknown-effect-kind`."
   [cmd]
   (if-not (map? cmd)
     cmd
@@ -5592,12 +5590,12 @@
 
 (def mount-chain
   "Slice P1-A / Gap3 C2: Mounts `handle-event` at `[:durable :chain]` via
-   `bitecho.fx/mount`, lifting valid chain commands to canonical `:fx/*` effects."
-  (fx/mount [:durable :chain]
-            (fn [chain-st event]
-              (let [{:keys [state commands]} (handle-event chain-st (:sm-event event))]
-                [state (fx/normalize-effects (mapv chain-command->fx commands))]))
-            {:init-fn (fn [] (init-state [] ""))}))
+   `bitecho.schema/mount`, lifting valid chain commands to canonical `:fx/*` effects."
+  (schema/mount [:durable :chain]
+                (fn [chain-st event]
+                  (let [{:keys [state commands]} (handle-event chain-st (:sm-event event))]
+                    [state (schema/normalize-effects (mapv chain-command->fx commands))]))
+                {:init-fn (fn [] (init-state [] ""))}))
 
 (defn- apply-chain-event
   ([state event sm-event]

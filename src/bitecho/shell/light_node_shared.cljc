@@ -24,7 +24,6 @@
             [bitecho.defense.core :as defense]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
@@ -247,7 +246,7 @@
 
       stale?
       (-> st
-          (fx/record-diag :config-pointer-env2-stale-seq)
+          (schema/record-diag :config-pointer-env2-stale-seq)
           (assoc-in [:diagnostics :last-config-pointer-env2-stale]
                     {:prev-seq (long prev-seq)
                      :seen-seq (when (number? new-seq) (long new-seq))}))
@@ -543,7 +542,7 @@
                                                      (conn-core/build-p2p-channel-state-cmd
                                                       p2p-sid false {:error err-str})
                                                      privkey-bytes)]
-                                        (fx/fold-state-fx (:state cmd-res) (:effects cmd-res)))))))]
+                                        (schema/fold-state-fx (:state cmd-res) (:effects cmd-res)))))))]
         (if direct-send
           (let [direct-ok? (try
                              (let [r (direct-send env)]
@@ -1133,7 +1132,7 @@
       (when (and state-file save-state!)
         (try-nil #(save-state! state-file (:state cmd-res))))
       (when emit-event!
-        (let [evs (concat (hub-common/fx-stdout-events cmd-res) (filter fx/diagnose? (:effects cmd-res)))]
+        (let [evs (concat (hub-common/fx-stdout-events cmd-res) (filter schema/diagnose? (:effects cmd-res)))]
           (doseq [ev evs] (emit-event! ev))))
       cmd-res)))
 
@@ -1151,7 +1150,7 @@
               {:transport-ip transport-ip :now-ms (now-ms)})]
        (merge-res-delta! state-atom st0 r)
        (when emit-event!
-         (let [evs (concat (hub-common/fx-stdout-events r) (filter fx/diagnose? (:effects r)))]
+         (let [evs (concat (hub-common/fx-stdout-events r) (filter schema/diagnose? (:effects r)))]
            (doseq [ev evs] (emit-event! ev))))
        (when (and send-routed! (seq (hub-common/fx-envelopes r)))
          (let [envs (if (map? (:identity env2-ctx))
@@ -2013,7 +2012,7 @@
                  (if-let [acct (:account resp)]
                    (let [cmd {"cmd" "sync-account" "balance" (:balance acct 0) "spendable" (:spendable resp)
                               "seq" (:seq acct 0) "deps" (vec (:deps acct [])) "finalized_epoch" (:finalized-epoch resp 0)}]
-                     (step-light-state! state-atom #(let [res (handle-cmd-now % cmd privkey-bytes)] (fx/fold-state-fx (:state res) (:effects res))))
+                     (step-light-state! state-atom #(let [res (handle-cmd-now % cmd privkey-bytes)] (schema/fold-state-fx (:state res) (:effects res))))
                      (on-done {:ok? true :state @state-atom :accountz resp}))
                    (on-done {:ok? false :error "no-account-in-accountz"}))
                  (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
@@ -2958,7 +2957,7 @@
                   (when state-atom
                     (let [st @state-atom
                           _ (when (and (not v2-ok?) (keyword? (:error admitted)))
-                              (step-light-state! state-atom #(-> % (fx/record-diag :env2-rejected-count) (fx/record-diag (:error admitted)))))
+                              (step-light-state! state-atom #(-> % (schema/record-diag :env2-rejected-count) (schema/record-diag (:error admitted)))))
                           st1 @state-atom
                           rej-cnt #(+ (schema/long0 (get-in % [:diagnostics :p2p-signaling-rejected])) (schema/long0 (get-in % [:diagnostics :broadcast-rejected])))
                           res (if v2-ok?
@@ -3128,7 +3127,7 @@
              (not= (:connect? opts) false))
     (let [auto-relay (or (schema/kget opts :relay-url :relay_url) (:relay-url bootstrap) (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))
           mark! (fn [reason detail]
-                  (step-light-state! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?) (fx/record-diag reason)))
+                  (step-light-state! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?) (schema/record-diag reason)))
                   ((:emit-stderr-diagnose! io) {:reason reason :detail detail}))]
       (if (str/blank? (str auto-relay))
         (do (mark! :local-state-corrupt-auto-restore-failed "no-relay-url")
@@ -3324,7 +3323,7 @@
   (when state-atom
     (step-light-state! state-atom (fn [st]
                                     (-> st
-                                        (fx/record-diag tag)
+                                        (schema/record-diag tag)
                                         (assoc-in [:diagnostics :last-diagnostic]
                                                   {:fx/type :fx/diagnose :tag tag :info info}))))))
 
@@ -3374,7 +3373,7 @@
          [ring effs] (status-core/record-latency-sample
                       (:ctl-ms tm) (max 0 (schema/long0 ctl-ms))
                       {:max-samples status-core/default-latency-ring-max :warn-ms warn-ms :diag-reason :ctl-latency-high})
-         upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (fx/record-diag :ctl-latency-high))]
+         upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (schema/record-diag :ctl-latency-high))]
      (if nested? (swap! runtime-atom update :telemetry upd) (swap! runtime-atom upd))
      (when (and state-atom (seq effs)) (inc-diag! state-atom :ctl-latency-high))
      effs)))
@@ -3513,7 +3512,7 @@
                        (mapv #(if (= [:fx/stream :open] [(:fx/type %) (:op %)]) (assoc % :generation ng) %) f1)]))
         lds (filter fx-diag? lfx)
         fc (reduce conn-core/push-diagnostic (assoc nc :shell-lifecycle nlc) lds)]
-    [(if (and (seq lds) (some fx/diagnose? cfx))
+    [(if (and (seq lds) (some schema/diagnose? cfx))
        (assoc fc :last-diagnostic (:last-diagnostic nc))
        fc)
      [cfx lfx]]))
@@ -3606,7 +3605,7 @@
     (let [upd #(let [[t-st effs] (status-core/evaluate-os-thresholds (:os-threshold-state %) os-fd)
                      fp? (boolean (some (fn [e] (= :fd-pressure-high (:reason e))) effs))]
                  (cond-> (assoc % :os-threshold-state t-st :last-fd-pressure-fire? fp?)
-                   fp? (fx/record-diag :fd-pressure-high)))
+                   fp? (schema/record-diag :fd-pressure-high)))
           updated (if (seq telemetry-path)
                     (get-in (swap! telemetry-atom update-in telemetry-path upd) telemetry-path)
                     (swap! telemetry-atom upd))]
@@ -3671,8 +3670,8 @@
         (when state-atom
           (step-light-state! state-atom (fn [st]
                                           (-> st
-                                              (fx/record-diag :events-out-write-failed)
-                                              (fx/record-diag :dropped)))))
+                                              (schema/record-diag :events-out-write-failed)
+                                              (schema/record-diag :dropped)))))
         (when warn-fn! (try-nil #(warn-fn! err)))))))
 
 (defn cleanup-partial-serve-startup!
@@ -4485,11 +4484,11 @@
     (if (or (not (map? decoded)) (contains? decoded ::corrupt-error))
       (do
         (when on-corrupt!
-          (on-corrupt! (fx/diag-fx :local-state-corrupt-fallback
-                                   {:reason :local-state-corrupt-fallback
-                                    :error "local-state-corrupt-fallback"
-                                    :state-file sf
-                                    :detail (if (map? decoded) (::corrupt-error decoded) "non-map-fressian-root")})))
+          (on-corrupt! (schema/diag-fx :local-state-corrupt-fallback
+                                       {:reason :local-state-corrupt-fallback
+                                        :error "local-state-corrupt-fallback"
+                                        :state-file sf
+                                        :detail (if (map? decoded) (::corrupt-error decoded) "non-map-fressian-root")})))
         nil)
       (do
         (when (and backup-v0238! (not (or (get-in decoded [:durable :records]) (some decoded [:record-table :pointers])))
@@ -4501,7 +4500,7 @@
             (dissoc (:state mig-res) :migration-deferred?)
             (-> (:state mig-res)
                 (assoc :migration-deferred? true)
-                (fx/record-diag :migration-insufficient-disk-space))))))))
+                (schema/record-diag :migration-insufficient-disk-space))))))))
 
 (defn read-new-cmd-file-lines!
   "Reads newly appended complete UTF-8 lines or balanced JSON objects from `cmd-file-path`
@@ -4653,7 +4652,7 @@
                                             on-ptr-done!
                                             (fn [{:keys [ok? transport status detail]}]
                                               (if ok?
-                                                (let [st' (step-light-state! state-atom #(let [r (core-record/apply-pointer-record % ptr)] (fx/fold-state-fx (:state r) (:effects r))))]
+                                                (let [st' (step-light-state! state-atom #(let [r (core-record/apply-pointer-record % ptr)] (schema/fold-state-fx (:state r) (:effects r))))]
                                                   (when-not (core-record/state-resolve-pointer st' sub-str clean-path)
                                                     (diag! :chunked-put-pointer-not-applied {:cid blob-cid :path clean-path :seq seq-num}))
                                                   (diag! :chunked-put-ok {:cid blob-cid :manifest-cid manifest-cid :path clean-path :seq seq-num :transport transport})
@@ -5024,7 +5023,7 @@
             maybe-submit! (fn [rot-res state-cur err-resp-fn done-sub!]
                             (if-not (:ok? rot-res)
                               (do (when (and on-diagnostics! (:diagnose rot-res)) (on-diagnostics! [(:diagnose rot-res)]))
-                                  (emit! false (fx/record-diag state-cur :env2-sign-failed) (err-resp-fn (or (:error rot-res) :env2-sign-failed))))
+                                  (emit! false (schema/record-diag state-cur :env2-sign-failed) (err-resp-fn (or (:error rot-res) :env2-sign-failed))))
                               (if (schema/non-blank-str? relay-url) (submit-envelope! relay-url (:envelope rot-res) done-sub!) (done-sub! false))))
             reset-live! #(when-let [la (:live-mldsa65-atom id-map)]
                            (reset! la {:principal-id (:principal-id %) :sig-alg (:sig-alg %) :mldsa65-pk-hex (:pk-hex %) :mldsa65-privkey-bytes (:private-key %)}))
@@ -5066,7 +5065,7 @@
                   (emit! false st (if jvm-cmd-format? {"ok" false "cmd" "rotate-principal" "error" "keystore-rotation-verify-failed"} (format-error "rotation-verify-failed")))
                   (let [salg (if jvm-cmd-format? (:sig-alg bundle) "mldsa65")
                         st' (cond-> (assoc st :keystore-security-tier :encrypted-keystore-0600 :principal-id (:principal-id bundle) :sig-alg salg)
-                              (not jvm-cmd-format?) (fx/record-diag :principal-rotated))]
+                              (not jvm-cmd-format?) (schema/record-diag :principal-rotated))]
                     (maybe-submit!
                      (hub-dispatch/build-principal-rotate-envelope ed-pub ed-priv (or (:subnet-id st') "devnet.bitecho.org") (:record bundle)
                                                                    {:mldsa65-signer (conn-core/mldsa-rec->signer verify-mldsa)})
@@ -5227,7 +5226,7 @@
             fail-publish! (fn [stage status rpc-err err-detail]
                             (let [diag {:fx/type :fx/diagnose :reason :backup-publish-failed :stage stage :status (or status 0) :error (or rpc-err err-detail)}
                                   err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
-                                  st' (-> (errors/record-error-diagnostic state err) (fx/record-diag :backup-publish-failed))]
+                                  st' (-> (errors/record-error-diagnostic state err) (schema/record-diag :backup-publish-failed))]
                               (on-done (cond-> {:ok? false :error :storage-publish-failed :canonical-error err
                                                 :stage stage :status status :state st' :effects [diag (errors/diagnose-effect err)]}
                                          rpc-err (assoc :rpc-error rpc-err)))))
@@ -5825,7 +5824,7 @@
   (let [parsed (cap-dl/parse-datalog-rpc-query (schema/kget-some cmd-map "datalog" "query" :datalog :query))
         pqc-opts (identity->pqc-cmd-opts identity)
         fail-mode-b! (fn [diag-k err-str & [extra-resp extra-diag]]
-                       (let [st' (swap! state-atom fx/record-diag diag-k)]
+                       (let [st' (swap! state-atom schema/record-diag diag-k)]
                          (on-done (hub-common/fx-res st' {:reply (merge {"ok" false "mode" "mode-b" "error" err-str} extra-resp)
                                                           :extra [(merge {:fx/type :fx/diagnose :reason diag-k} extra-diag)]}))))]
     (if-not (:ok? parsed)

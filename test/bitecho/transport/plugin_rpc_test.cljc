@@ -11,11 +11,11 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
             [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.schema :as schema]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -198,7 +198,7 @@
                                                  :now-ms t})
                                  [st' fx-out] (prpc/transition-plugin-registry state ev)]
                              {:state st'
-                              :diag-emitted (+ diag-emitted (count (filter fx/diagnose? fx-out)))
+                              :diag-emitted (+ diag-emitted (count (filter schema/diagnose? fx-out)))
                               :t (+ t 10)}))
                          {:state s0 :diag-emitted 0 :t 2000}
                          cmds)
@@ -428,8 +428,8 @@
           [s3c fx-same] (prpc/transition-plugin-registry
                          s3b {:type :admit-invoke :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"}
                               :op :plugin.echo-calc/set :req-id "req-1" :payload {:n 10} :now-ms 1011})
-          _ (is (= :plugin-idempotency-payload-mismatch (:reason (first (filter fx/diagnose? fx-diff)))))
-          _ (is (= :plugin-invoke-already-in-flight (:reason (first (filter fx/diagnose? fx-same)))))
+          _ (is (= :plugin-idempotency-payload-mismatch (:reason (first (filter schema/diagnose? fx-diff)))))
+          _ (is (= :plugin-invoke-already-in-flight (:reason (first (filter schema/diagnose? fx-same)))))
           _ (is (empty? (get-in s3c [:plugins "echo-calc" :queue])))
           ;; Complete req-1 committing :kv-state {:counter 1}
           [s4 fx4] (prpc/transition-plugin-registry
@@ -477,12 +477,12 @@
                         s10 {:type :admit-invoke :sender pk-caller-1 :member-subnets #{"bitecho.org/dev"}
                              :op :plugin.echo-calc/eval :req-id "flight-3" :payload {:n 3} :now-ms 1053})]
       (is (and (= {:saved 10} (:result cached-fx))
-               (= :rpc-idempotency-payload-mismatch (:code (first (filter fx/diagnose? pfx-mis))))
+               (= :rpc-idempotency-payload-mismatch (:code (first (filter schema/diagnose? pfx-mis))))
                (= :execute-plugin-invoke (:action (first fx5)))
                (= pk-caller-2 (:sender (first fx5)))
-               (= :stale-generation-ignored (:reason (first (filter fx/diagnose? fx6))))
+               (= :stale-generation-ignored (:reason (first (filter schema/diagnose? fx6))))
                (= 1 (get-in s6 [:diagnostics :stale-generation-ignored]))
-               (= :plugin-output-too-large (:reason (first (filter fx/diagnose? fx-big))))
+               (= :plugin-output-too-large (:reason (first (filter schema/diagnose? fx-big))))
                (= {:counter 1} (get-in s7 [:plugins "echo-calc" :kv-state]))
                (nil? (get-in s9 [:plugins "echo-calc" :in-flight]))
                (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis)))
@@ -509,10 +509,10 @@
           [s-v2 _] (prpc/transition-plugin-registry s-fail (install-event b2 op-pol 3000))
           [_ fx-down] (prpc/transition-plugin-registry s-v2 (install-event b1 op-pol 3005))
           [s-rb _] (prpc/transition-plugin-registry s-v2 {:type :rollback-plugin :service-id "echo-calc" :now-ms 3010})]
-      (is (and (= :plugin-service-busy (:reason (first (filter fx/diagnose? fx-ov))))
+      (is (and (= :plugin-service-busy (:reason (first (filter schema/diagnose? fx-ov))))
                (nil? (get-in s-fail [:plugins "echo-calc" :kv-state]))
                (= 2 (get-in s-v2 [:plugins "echo-calc" :active :manifest :version]))
-               (= :plugin-version-downgrade-rejected (:reason (first (filter fx/diagnose? fx-down))))))
+               (= :plugin-version-downgrade-rejected (:reason (first (filter schema/diagnose? fx-down))))))
       (is (= 1 (get-in s-rb [:plugins "echo-calc" :active :manifest :version])))))
 
   (testing "reload-durable-pins restores verified plugins, fails closed on tampered blobs, and prune-cancelled-reply-routes"
@@ -610,7 +610,7 @@
                              pol {:sender pk-caller-1 :member-subnets #{} :service-id "echo-calc" :op :plugin.echo-calc/eval
                                   :dac {:verified? true :subject pk-caller-1 :ops #{:capability-invoke}
                                         :plugin-scopes #{[:plugin "echo-calc"]}}})))
-               (and (= :plugin-describe-disabled (:reason (first (filter fx/diagnose? fx-desc-off))))
+               (and (= :plugin-describe-disabled (:reason (first (filter schema/diagnose? fx-desc-off))))
                     (true? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id :rotation-registry rot-reg})))
                     (true? (:ok? (prpc/authorize-plugin-caller pol-v1 {:sender v0-hex :rotation-registry rot-reg})))
                     (false? (:ok? (prpc/authorize-plugin-caller pol-v0 {:sender v1-id})))
@@ -642,7 +642,7 @@
                (= :plugin-pointer-target-mismatch (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr "0000000000000000000000000000000000000000000000000000000000000000")))
                (= :plugin-pointer-signature-invalid (:error (prpc/verify-signed-pointer-for-plugin-install (assoc ed-ptr :pointer/sig "0000") (:manifest-cid b1))))
                (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-epoch 50}) [:detail :detail]))
-               (= :pointer-expired (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-ms 99999999}) [:detail :detail]))
+               (true? (:ok? (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:now-ms 99999999})))
                (= :pqc-identity-required (get-in (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:require-pqc? true :now-epoch 10}) [:detail :detail]))
                (= :plugin-pointer-authority-rotated (:error (prpc/verify-signed-pointer-for-plugin-install ed-ptr (:manifest-cid b1) "bitecho.org/dev" "plugins/echo-calc.edn" {:rotation-registry rot-reg :now-epoch 10})))))
       (let [r-pqc (prpc/verify-signed-pointer-for-plugin-install
@@ -739,7 +739,7 @@
                (= {:count 1} (get-in r4 [:plugins "echo-calc" :kv-state]))
                (= 2 (get-in r5 [:plugins "echo-calc" :active :manifest :version]))
                (= 1 (get-in r6 [:plugins "echo-calc" :active :manifest :version]))))
-      (is (= :plugin-disabled (:reason (first (filter fx/diagnose? fx8)))))))
+      (is (= :plugin-disabled (:reason (first (filter schema/diagnose? fx8)))))))
 
   (testing "Rule 6 flags, CLI parsing, /statusz wire keys, peer-rpc gating, plugin-op replay bypass & PQC grant authZ"
     (let [reg-by-flag (into {} (map (juxt :flag identity)) flags/flag-registry)
@@ -804,9 +804,9 @@
                     (true? (get-in sz-on [:security_flags "plugin_rpc_enabled"])) (true? (get-in sz-on [:security_flags "plugin_allow_describe"])))
                (and (false? (get-in st-off [:peer-rpc-state :policy :enable-plugin-rpc?]))
                     (true? (get-in st-desc [:peer-rpc-state :policy :plugin-allow-describe?])))
-               (and (= :plugin-rpc-disabled (:reason (first (filter fx/diagnose? fx-deny))))
+               (and (= :plugin-rpc-disabled (:reason (first (filter schema/diagnose? fx-deny))))
                     (= 1 (get-in st-deny [:diagnostics :denied]))
-                    (= :peer-rpc-op-denied (:reason (first (filter fx/diagnose? fx-unauth))))
+                    (= :peer-rpc-op-denied (:reason (first (filter schema/diagnose? fx-unauth))))
                     (= 1 (get-in st-unauth [:diagnostics :denied])))
                (= [:execute-peer-rpc :execute-peer-rpc :execute-peer-rpc]
                   (mapv #(:kind (first %)) [fx-a1 fx-a2 fx-b1]))

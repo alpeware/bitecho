@@ -25,7 +25,6 @@
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.federation :as hub-fed]
@@ -579,7 +578,7 @@
                                          :diag-reason :event-loop-lag-high})]
                   (swap! light-runtime-telemetry-atom
                          #(cond-> (assoc % :event-loop-lag-ms next-ring :loop-expected-ms (+ now 1000))
-                            (seq effs) (fx/record-diag :event-loop-lag-high)))))
+                            (seq effs) (schema/record-diag :event-loop-lag-high)))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -783,7 +782,7 @@
                                                    tel @light-runtime-telemetry-atom
                                                    wm (schema/long0 (get-in tel [:warn-thresholds :state-save-ms]) (:state-save-ms status-core/default-latency-thresholds))
                                                    [nr sf] (status-core/record-latency-sample (:state-save-ms tel) ms {:max-samples status-core/default-latency-ring-max :warn-ms wm :diag-reason :state-save-slow})]
-                                               (swap! light-runtime-telemetry-atom #(cond-> (assoc % :state-save-ms nr :state-bytes elen) (seq sf) (fx/record-diag :state-save-slow)))
+                                               (swap! light-runtime-telemetry-atom #(cond-> (assoc % :state-save-ms nr :state-bytes elen) (seq sf) (schema/record-diag :state-save-slow)))
                                                (run! (step! {:type :write-succeeded :generation generation :epoch epoch})))))
                                     (.catch fail!)))
                               (catch :default e (fail! e)))))))}))]
@@ -847,7 +846,7 @@
   (let [ld @last-load-diagnostics-atom
         _ (reset! last-load-diagnostics-atom [])
         all (into (vec (or (:diagnostics identity) [])) ld)
-        st1 (reduce #(if-let [r (:reason %2)] (fx/record-diag %1 r) %1)
+        st1 (reduce #(if-let [r (:reason %2)] (schema/record-diag %1 r) %1)
                     (assoc state :keystore-security-tier (or (:keystore-security-tier identity) (:keystore-security-tier state) :ephemeral-memory))
                     all)]
     (run! emit-stderr-diagnose! all)
@@ -949,12 +948,12 @@
              disk (ln-shared/read-verified-disk-cache-blob sd cid node-sync-cache-io)]
          (if (:ok? disk)
            (let [idx1 (cache/record-hit (or (:cache-index @light-runtime-telemetry-atom) (cache/init-cache-index)) (:cid disk))]
-             (swap! light-runtime-telemetry-atom #(-> % (assoc :cache-index idx1) (fx/record-diag :cache-hydrate)))
+             (swap! light-runtime-telemetry-atom #(-> % (assoc :cache-index idx1) (schema/record-diag :cache-hydrate)))
              (if (true? (:sync? opts)) (try (nm-save-cache-index! sd idx1) (catch :default _ nil)) (save-cache-index-async! sd idx1))
-             {:hit? true :source :disk :bytes (:bytes disk) :state (fx/record-diag state :cache-hydrate)})
+             {:hit? true :source :disk :bytes (:bytes disk) :state (schema/record-diag state :cache-hydrate)})
            (do (ln-shared/inc-diag! light-runtime-telemetry-atom :cache-miss)
                {:hit? false :reason :cache-miss
-                :state (fx/record-diag state :cache-miss)})))))))
+                :state (schema/record-diag state :cache-miss)})))))))
 
 (def nm-maybe-hydrate-state-for-read!
   "BIP-025 F7 + BIP-035: Production read-through hydration wrapper for `storage-get` / `artifact-get`."
@@ -1396,7 +1395,7 @@
                                                     :passphrase passphrase :created-ms (.now js/Date) :metadata (base-meta)} true)]
             (if-not (:ok? v)
               (emit! false @state-atom (ks-err "migration-verify-failed"))
-              (let [st' (-> @state-atom (assoc :keystore-security-tier :encrypted-keystore-0600) (fx/record-diag :keystore-migrated-to-encrypted))]
+              (let [st' (-> @state-atom (assoc :keystore-security-tier :encrypted-keystore-0600) (schema/record-diag :keystore-migrated-to-encrypted))]
                 (emit-stderr-diagnose! {:reason :keystore-migrated-to-encrypted :path enc-file})
                 (reset! state-atom st') (save! st')
                 (emit! true st' {"ok" true "migrated" true "keystore_security_tier" "encrypted-keystore-0600" "path" enc-file}))))))
@@ -1784,7 +1783,7 @@
            (ln-shared/build-outbound-env2-opts sa ident opts opts))]
     (when-not (:ok? r)
       (let [d (or (:diagnose r) {:fx/type :fx/diagnose :reason (or (:error r) :env2-sign-failed)})]
-        (when sa (swap! sa fx/record-diag :env2-sign-failed))
+        (when sa (swap! sa schema/record-diag :env2-sign-failed))
         (if-let [od! (:on-diagnose! opts)]
           (od! d)
           (kernel-exec/node-err-json! d))))
@@ -3228,7 +3227,7 @@
                 (let [wres (append-gateway-wal-fsync! state-dir (:record gf))]
                   (when-not (:ok? wres)
                     (when runtime-atom
-                      (swap! runtime-atom update :service-gateway #(fx/record-diag % :rpc-wal-write-failed)))
+                      (swap! runtime-atom update :service-gateway #(schema/record-diag % :rpc-wal-write-failed)))
                     {:follow-up-events [wres]})))})]
     (or (first (:follow-up-events res)) {:ok? true})))
 
@@ -3249,7 +3248,7 @@
         (catch :default _
           (-> (pipeline/init-pipeline-state init-opts)
               (assoc :paid-admission-halted? true)
-              (fx/record-diag :rpc-receipts-load-failed)))))))
+              (schema/record-diag :rpc-receipts-load-failed)))))))
 
 (defn- load-plugin-pins-node!
   "Reloads durable `plugins-pins.edn` + content-addressed plugin blobs on boot (`Lumen M1`).
@@ -3278,7 +3277,7 @@
             :path pfile
             :error (peer-rpc/sanitize-error-detail (or (when e (.-message e)) (str e)))})
           {:registry (-> (plugin-rpc/init-plugin-registry init-opts)
-                         (fx/record-diag :plugin-pins-reload-failed)
+                         (schema/record-diag :plugin-pins-reload-failed)
                          (assoc-in [:diagnostics :last-error] :plugin-pins-reload-failed))
            :sources {}
            :reply-routes {}})))))
@@ -3310,7 +3309,7 @@
 
 (defn- err-fx?
   [e]
-  (and (fx/diagnose? e) (not= :info (:severity e))))
+  (and (schema/diagnose? e) (not= :info (:severity e))))
 
 (defn- first-fx
   [fxs eff]
@@ -3580,7 +3579,7 @@
                              :revocation-ids revoked-ids :rotation-registry rot-reg :require-pqc-identity? (core-pqc-req? core-st)
                              :network-uri (or (:network-uri core-st) (get-in core-st [:bootstrap :network-uri]) (:subnet-id core-st) "devnet.bitecho.org")
                              :genesis-cid (:network-genesis-cid core-st) :op op-kw :return-result? true})
-                           reg-pre (if diagnose (-> reg (fx/record-diag (:reason diagnose)) (assoc-in [:diagnostics :last-error] (:reason diagnose))) reg)
+                           reg-pre (if diagnose (-> reg (schema/record-diag (:reason diagnose)) (assoc-in [:diagnostics :last-error] (:reason diagnose))) reg)
                            [reg' fx] (plugin-rpc/transition-plugin-registry
                                       reg-pre {:type :admit-invoke :sender sender :member-subnets member-subs :rotation-registry rot-reg
                                                :revocation-ids revoked-ids :dac dac :op op-kw :req-id req-id :payload raw-payload :now-ms now-ms})]
@@ -3826,7 +3825,7 @@
                                             (try (.unlinkSync nm-fs fp) (+ acc sz) (catch :default _ acc))))
                                         0 orphans)]
                   (when (seq orphans)
-                    (swap! light-runtime-telemetry-atom fx/record-diag :state-orphan-tmp-cleaned (count orphans))
+                    (swap! light-runtime-telemetry-atom schema/record-diag :state-orphan-tmp-cleaned (count orphans))
                     (emit-json-line! {"event" "diagnose" "reason" "state-orphan-tmp-cleaned" "count" (count orphans) "reclaimed_bytes" reclaimed} events-out))))
             cmd-file (:cmd-file opts)
             identity (nm-load-or-create-light-identity! state-dir opts)]

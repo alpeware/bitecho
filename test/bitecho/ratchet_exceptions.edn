@@ -1,28 +1,8 @@
 ;; BIP-073 / BIP-076 / BIP-081 §4.3 Ratchet v3.2 Expiring Ceiling Monotonicity Exceptions Registry.
-;;
-;; Schema:
-;;   {:v2 {<metric-kw> {:from N :to M :bip "BIP-NNN" :expires-bip "BIP-NNN-WN" :reason "Non-blank justification"}}
-;;    :v3 {<metric-kw> {:from N :to M :bip "BIP-NNN" :expires-bip "BIP-NNN-WN" :reason "Non-blank justification"}}}
-;;
-;; Rules enforced by `bitecho.architecture-invariants-test`:
-;;   1. Any `:max-*` ceiling increase (or `:min-*` floor decrease) relative to
-;;      `git merge-base HEAD origin/main` MUST have an entry here.
-;;   2. Each entry MUST pin exact `:from N` and `:to M` matching `prev` -> `curr`.
-;;   3. Each entry MUST carry a non-expired `:expires-bip` (`> current-bip-wave`);
-;;      any expired or malformed entry fails CI unconditionally.
-{:v2 {:max-namespaces
-      {:from 161 :to 163 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
-       :reason "BIP-081 W7 (CC-6a + browser-ui split): added 2 intentional pure leaf/projection namespaces (bitecho.util.platform driving :core-host-interop-count 0 & :core-io-calls-count 728->0, and bitecho.browser-ui extracting pure browser UI projections so :shell-browser-sexprs drops 22454->21892)."}
-      :max-reachable-browser
-      {:from 98 :to 100 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
-       :reason "BIP-081 W7: browser target now requires pure leaf bitecho.util.platform (CC-6a) and pure projection layer bitecho.browser-ui."}
-      :max-reachable-node-light
-      {:from 96 :to 97 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
-       :reason "BIP-081 W7 (CC-6a): node-light target now requires portable leaf bitecho.util.platform."}
-      :max-reachable-node-full
-      {:from 111 :to 112 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
-       :reason "BIP-081 W7 (CC-6a): node-full target now requires portable leaf bitecho.util.platform."}
-      :max-reachable-jvm-light
-      {:from 94 :to 95 :bip "BIP-081-W7" :expires-bip "BIP-081-W8"
-       :reason "BIP-081 W7 (CC-6a): jvm-light target now requires portable leaf bitecho.util.platform."}}
- :v3 {}}
+{:v2 {}
+ :v3 {:min-type-table-field-readers
+      {:from 6 :to 5 :bip "BIP-082-W1" :expires-bip "BIP-082-W6"
+       :reason "BIP-082-W1 R3: retired :max-skew-ms wall-clock skew field from envelope-v2-type-table so protocol admission relies 100% on consensus-epoch skew (6 -> 5 policy fields)."}
+      :min-reachable-callers-prove
+      {:from 71 :to 69 :bip "BIP-082-W1" :expires-bip "BIP-082-W6"
+       :reason "BIP-082-W1 dead-strata burn: deleted 2 dead memento principal/prove callers (sign-rolodex-entry and sign-genesis-memory) from src/bitecho/shell/mesh.clj (71 -> 69)."}}}

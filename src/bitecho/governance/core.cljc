@@ -14,7 +14,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def dev-subnet-id
@@ -103,7 +103,7 @@
             (not (contains? #{:permissionless :dac-attested :stake-gated} gate))
             (neg? take-bps))
       (let [diag {:fx/type :fx/diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
-            st' (fx/record-diag state :invalid-lab-subnet-rejected)]
+            st' (schema/record-diag state :invalid-lab-subnet-rejected)]
         {:ok? false :error :invalid-lab-subnet :state st' :effects [diag]})
       (let [desc {:subnet-id subnet-id
                   :min-signaling-burn min-burn
@@ -124,7 +124,7 @@
   [state subnet-id epoch state-leaves]
   (if-not (contains? (:lab-subnets state) subnet-id)
     (let [diag {:fx/type :fx/diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
-          st' (fx/record-diag state :invalid-lab-subnet-rejected)]
+          st' (schema/record-diag state :invalid-lab-subnet-rejected)]
       {:ok? false :error :unknown-lab-subnet :state st' :effects [diag]})
     (let [root (compute-rfc6962-merkle-root state-leaves)
           anchor {:subnet-id subnet-id
@@ -186,7 +186,7 @@
                   :reason :bip-admission-rejected
                   :bip-id bip-id
                   :missing-gates (:missing-gates gate-res)}
-            st' (fx/record-diag state :bip-admission-rejected)]
+            st' (schema/record-diag state :bip-admission-rejected)]
         {:ok? false
          :error :bip-admission-rejected
          :missing-gates (:missing-gates gate-res)
@@ -417,17 +417,17 @@
      (cond
        (or (nil? bounty) (not= :locked (:status bounty)))
        (let [diag {:fx/type :fx/diagnose :reason :bounty-quorum-invalid :subnet-id sub-id :bounty-id bounty-id}
-             st' (fx/record-diag state :bounty-quorum-invalid)]
+             st' (schema/record-diag state :bounty-quorum-invalid)]
          {:ok? false :error :bounty-not-locked :state st' :effects [diag]})
 
        (not distinct-signers?)
        (let [diag {:fx/type :fx/diagnose :reason :sybil-bounty-claim-rejected :subnet-id sub-id :bounty-id bounty-id}
-             st' (fx/record-diag state :sybil-bounty-claim-rejected)]
+             st' (schema/record-diag state :sybil-bounty-claim-rejected)]
          {:ok? false :error :sybil-bounty-claim-rejected :state st' :effects [diag]})
 
        (not (and auditor-checks? sigs-valid?))
        (let [diag {:fx/type :fx/diagnose :reason :bounty-quorum-invalid :subnet-id sub-id :bounty-id bounty-id}
-             st' (fx/record-diag state :bounty-quorum-invalid)]
+             st' (schema/record-diag state :bounty-quorum-invalid)]
          {:ok? false :error :bounty-quorum-invalid :state st' :effects [diag]})
 
        :else
@@ -553,7 +553,7 @@
                    :subnet-id sub-id
                    :circle circle-id
                    :pubkey member-pubkey}
-             st' (fx/record-diag state :unauthorized-circle-member)]
+             st' (schema/record-diag state :unauthorized-circle-member)]
          {:ok? false :error :unauthorized-circle-member :state st' :effects [diag]})
        (let [stance (:stance response)]
          (if (= stance :paramount-objection)
@@ -579,7 +579,7 @@
                                (assoc-in [:circle-responses bip-id circle-id member-pubkey] rec))
                              (update-in [:subnet-regression-vectors sub-id] (fnil conj []) reg-vec)
                              (update :regression-vectors conj reg-vec)
-                             (fx/record-diag :paramount-objection-recorded))]
+                             (schema/record-diag :paramount-objection-recorded))]
                  {:ok? true
                   :subnet-id sub-id
                   :recorded-stance :paramount-objection
@@ -600,7 +600,7 @@
                              (assoc-in [:circle-responses [sub-id bip-id] circle-id member-pubkey] rec)
                              (cond-> (= sub-id dev-subnet-id)
                                (assoc-in [:circle-responses bip-id circle-id member-pubkey] rec))
-                             (fx/record-diag :unsubstantiated-objection-ignored))]
+                             (schema/record-diag :unsubstantiated-objection-ignored))]
                  {:ok? true :subnet-id sub-id :recorded-stance :consent :ignored-objection? true :state st' :effects [diag]})))
            (let [rec {:stance :consent :weight weight}
                  st' (-> state

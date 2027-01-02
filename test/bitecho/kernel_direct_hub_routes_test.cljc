@@ -32,7 +32,6 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
@@ -56,7 +55,6 @@
             [bitecho.light-node.conn :as conn-core]
             #?(:clj [bitecho.main :as main])
             [bitecho.observability.core :as obs]
-            [bitecho.physics.storage :as phys-storage]
             [bitecho.rpc.correlate :as correlate]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.pipeline :as pipeline]
@@ -99,6 +97,13 @@
 
 (def ^:private test-genesis-cid
   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+(defn- step-v1 [state events]
+  (reduce (fn [{:keys [state effects]} ev]
+            (let [[s' fx] (kernel/step-one state ev)]
+              {:state s' :effects (into effects fx)}))
+          {:state state :effects []}
+          events))
 
 (defn- diag-conserved? [d]
   (= (long (:dropped d 0)) (reduce + 0 (vals (:causes d)))))
@@ -398,10 +403,10 @@
                       now-ms (+ 1000 dt)
                       opts {:stall-threshold-ms thresh}
                       hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts)
-                      k-res (kernel/step (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
-                                         [{:op :hub.sync/exec :genesis-cid test-genesis-cid
-                                           :action :evaluate-auto-sync-stall :now-ms now-ms
-                                           :opts (assoc opts :finalized-epoch fin)}])
+                      k-res (step-v1 (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
+                                     [{:op :hub.sync/exec :genesis-cid test-genesis-cid
+                                       :action :evaluate-auto-sync-stall :now-ms now-ms
+                                       :opts (assoc opts :finalized-epoch fin)}])
                       k-diag (get-in k-res [:state :diagnostics])
                       k-stalled (get-in k-res [:state :durable :hub/sync :diagnostics :finalized-epoch-stalled] 0)]
                   (and (= hub-res (hub-sync/evaluate-auto-sync-stall st0 fin now-ms opts))
@@ -414,10 +419,10 @@
           legacy-res (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
           hub-res (hub-sync/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
-          k-res (kernel/step k0 [{:op :hub.sync/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :prepare-faucet-claim
-                                  :cmd {"cmd" "faucet-claim"}}])
+          k-res (step-v1 k0 [{:op :hub.sync/exec
+                              :genesis-cid test-genesis-cid
+                              :action :prepare-faucet-claim
+                              :cmd {"cmd" "faucet-claim"}}])
           d (get-in k-res [:state :diagnostics])]
       (is (and (= (hub-common/fx-reply legacy-res "error") (hub-common/fx-reply hub-res "error"))
                (= 1 (get-in d [:causes :faucet-claim-invalid-request]))
@@ -426,11 +431,11 @@
   (testing "commit-faucet-claim failure emits exactly 1 :faucet-claim-failed diagnostic"
     (let [st0 (make-sync-light-state "s6-3-faucet-fail")
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/sync] st0)
-          k-res (kernel/step k0 [{:op :hub.sync/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :commit-faucet-claim
-                                  :prep {:faucet-url "https://bitecho.org" :invite-code "test"}
-                                  :outcome {:ok? false :status 503 :body "down"}}])
+          k-res (step-v1 k0 [{:op :hub.sync/exec
+                              :genesis-cid test-genesis-cid
+                              :action :commit-faucet-claim
+                              :prep {:faucet-url "https://bitecho.org" :invite-code "test"}
+                              :outcome {:ok? false :status 503 :body "down"}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :faucet-claim-failed])))
       (is (diag-conserved? d)))))
@@ -447,14 +452,14 @@
       (let [ev (cond-> {:op op :ingress bad-ing :genesis-cid test-genesis-cid :action action}
                  cmd (assoc :cmd cmd)
                  (= :wire bad-ing) (assoc :schema-version 1))
-            r (kernel/step k0 [ev])
+            r (step-v1 k0 [ev])
             d (get-in r [:state :diagnostics])]
         (is (and (nil? (get-in (:state r) [:durable hub-key]))
                  (= 1 (get-in d [:causes untrusted-cause]))
                  (diag-conserved? d)))
         (when check-no-secrets? (is (false? (contains-secret-key? (:effects r)))))))
     (when unknown-cause
-      (let [r-unk (kernel/step k0 [{:op op :genesis-cid test-genesis-cid :action :nonexistent-hub-action}])
+      (let [r-unk (step-v1 k0 [{:op op :genesis-cid test-genesis-cid :action :nonexistent-hub-action}])
             d (get-in r-unk [:state :diagnostics])]
         (is (= 1 (get-in d [:causes unknown-cause])))
         (is (diag-conserved? d))
@@ -481,7 +486,7 @@
                    (some? bad-gen) (assoc :generation bad-gen)
                    (= op :persist-ack) (assoc :req-id "req-1"))
               [st1 fx] (kernel-exec/transition-shell-lifecycle st0 ev)
-              diag (first (filter fx/diagnose? fx))]
+              diag (first (filter schema/diagnose? fx))]
           (is (and (= (:phase st0) (:phase st1)) (str "phase must not change for " op " bad-gen=" (pr-str bad-gen))
                    (= (:pending-persist st0) (:pending-persist st1))
                    (= (inc (:ignored-stale st0)) (:ignored-stale st1))
@@ -498,7 +503,7 @@
           [st2 _] (kernel-exec/transition-shell-lifecycle st1 {:op :persist-start :req-id "req-expected"})
           [st-mismatch fx-mismatch] (kernel-exec/transition-shell-lifecycle
                                      st2 {:op :persist-ack :generation (:generation st2) :req-id "req-other"})
-          diag (first (filter fx/diagnose? fx-mismatch))]
+          diag (first (filter schema/diagnose? fx-mismatch))]
       (is (and (= {:req-id "req-expected" :generation 1} (:pending-persist st-mismatch))
                (= (inc (:dropped st2)) (:dropped st-mismatch))
                (= :persist-ack-req-id-mismatch (:code diag))
@@ -513,7 +518,7 @@
         ;; Second ack with nil :pending-persist MUST also fail closed
         (let [[st-dup fx-dup] (kernel-exec/transition-shell-lifecycle
                                st-ok {:op :persist-ack :generation (:generation st-ok) :req-id "req-expected"})
-              diag-dup (first (filter fx/diagnose? fx-dup))]
+              diag-dup (first (filter schema/diagnose? fx-dup))]
           (is (and (= (inc (:dropped st-ok)) (:dropped st-dup))
                    (= :persist-ack-req-id-mismatch (:code diag-dup))
                    (not (some #(= :persist-committed (:op %)) fx-dup)))))))))
@@ -561,7 +566,7 @@
             (and (= (:phase st) (:phase st'))
                  (= (inc (:ignored-stale st)) (:ignored-stale st'))
                  (= (inc (:dropped st)) (:dropped st'))
-                 (some fx/diagnose? fx))
+                 (some schema/diagnose? fx))
             true)
                      ;; Strict :persist-ack req-id binding
           (if req-mismatch?
@@ -599,7 +604,7 @@
                         :ingress bad-ingress
                         :light-state state
                         :cmd-map {"cmd" "identity"}})
-              diag (first (filter fx/diagnose? fx))]
+              diag (first (filter schema/diagnose? fx))]
           (is (= (:durable k0) (:durable k1)) "durable kernel state unchanged on untrusted ingress")
           (is (and (= :light-command-untrusted-ingress (:code diag))
                    (= bad-ingress (:ingress diag))
@@ -691,10 +696,10 @@
                       legacy-res (hub-dispatch/handle-command st0 (assoc cmd "cmd" "petname-set") priv)
                       [hub-st hub-fx] (hub-identity/exec-petname-set st0 cmd)
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/identity] st0)
-                      k-res (kernel/step k0 [{:op :hub.identity/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :exec-petname-set
-                                              :cmd cmd}])
+                      k-res (step-v1 k0 [{:op :hub.identity/exec
+                                          :genesis-cid test-genesis-cid
+                                          :action :exec-petname-set
+                                          :cmd cmd}])
                       k-state (get-in k-res [:state :durable :hub/identity])
                       k-diag (get-in k-res [:state :diagnostics])
                       k-lookup (hub-identity/exec-petname-resolve k-state {"name" alias-name})]
@@ -721,10 +726,10 @@
   (testing "exec-import-state malformed export emits exactly 1 :state-import-rejected diagnostic (no double-counting)"
     (let [{st0 :state} (make-id-light-state)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/identity] st0)
-          k-res (kernel/step k0 [{:op :hub.identity/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :exec-import-state
-                                  :cmd {"state_hex" "not-valid-hex" "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}}])
+          k-res (step-v1 k0 [{:op :hub.identity/exec
+                              :genesis-cid test-genesis-cid
+                              :action :exec-import-state
+                              :cmd {"state_hex" "not-valid-hex" "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :state-import-rejected])))
       (is (diag-conserved? d))))
@@ -762,12 +767,12 @@
   (testing "Axiom 2895 L1: :privkey-bytes never leaks into emitted responses, effects, or diagnostics"
     (let [{st0 :state _priv :privkey-bytes} (make-id-light-state)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/identity] st0)
-          k-res (kernel/step k0 [{:op :hub.identity/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :exec-directory-register
+          k-res (step-v1 k0 [{:op :hub.identity/exec
+                              :genesis-cid test-genesis-cid
+                              :action :exec-directory-register
 
-                                  :cmd {"name" "alice"
-                                        "directory_pubkey" "1111111111111111111111111111111111111111111111111111111111111111"}}])]
+                              :cmd {"name" "alice"
+                                    "directory_pubkey" "1111111111111111111111111111111111111111111111111111111111111111"}}])]
       (is (false? (contains-secret-key? (:effects k-res))))
       (is (false? (contains-secret-key? (get-in k-res [:state :diagnostics])))))))
 
@@ -992,10 +997,10 @@
     (let [{st0 :state} (make-airgap-light-state)
           bad-line "L01 [4c sha=deadbeef]: abcd"
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/airgap] st0)
-          k-res (kernel/step k0 [{:op :hub.airgap/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :exec-import
-                                  :cmd {"text" bad-line}}])
+          k-res (step-v1 k0 [{:op :hub.airgap/exec
+                              :genesis-cid test-genesis-cid
+                              :action :exec-import
+                              :cmd {"text" bad-line}}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :chunk-checksum-mismatch])))
       (is (diag-conserved? d))))
@@ -1003,11 +1008,11 @@
   (testing "exec-export-poll returns signed poll_request via mounted kernel/step"
     (let [{st0 :state priv :privkey-bytes} (make-airgap-light-state)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/airgap] st0)
-          k-res (kernel/step k0 [{:op :hub.airgap/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :exec-export-poll
+          k-res (step-v1 k0 [{:op :hub.airgap/exec
+                              :genesis-cid test-genesis-cid
+                              :action :exec-export-poll
 
-                                  :cmd {"since_seq" 12 "now_ms" 42000}}])
+                              :cmd {"since_seq" 12 "now_ms" 42000}}])
           reply (env2/fulfill-deferred-value
                  priv
                  (some #(when (and (= :fx/emit (:fx/type %))
@@ -1116,19 +1121,19 @@
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
                       k-put (env2/fulfill-deferred-value
                              (:privkey ident)
-                             (kernel/step k0 [{:op :hub.storage/exec
-                                               :genesis-cid test-genesis-cid
-                                               :action :exec-artifact-put
-                                               :cmd cmd
-                                               :subnet-uri "bitecho.org/dev"
-                                               :now-ms ts}]))
-                      k-get (kernel/step (:state k-put) [{:op :hub.storage/exec
-                                                          :genesis-cid test-genesis-cid
-                                                          :action :exec-artifact-get
-                                                          :cmd {"cmd" "artifact-get"
-                                                                "subnet_id" "bitecho.org/dev"
-                                                                "path" path}
-                                                          :subnet-uri "bitecho.org/dev"}])
+                             (step-v1 k0 [{:op :hub.storage/exec
+                                           :genesis-cid test-genesis-cid
+                                           :action :exec-artifact-put
+                                           :cmd cmd
+                                           :subnet-uri "bitecho.org/dev"
+                                           :now-ms ts}]))
+                      k-get (step-v1 (:state k-put) [{:op :hub.storage/exec
+                                                      :genesis-cid test-genesis-cid
+                                                      :action :exec-artifact-get
+                                                      :cmd {"cmd" "artifact-get"
+                                                            "subnet_id" "bitecho.org/dev"
+                                                            "path" path}
+                                                      :subnet-uri "bitecho.org/dev"}])
                       put-reply (find-reply (:effects k-put))
                       get-reply (find-reply (:effects k-get))
                       k-diag (get-in k-get [:state :diagnostics])]
@@ -1154,11 +1159,11 @@
           prep-hub (hub-common/fx-res (hub-storage/prepare-artifact-put st0 cmd (:privkey ident) "bitecho.org/dev"))
           fail-legacy (hub-storage/commit-artifact-put-outcome st0 prep-legacy {:confirmed-replicas []})
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
-          k-fail (kernel/step k0 [{:op :hub.storage/exec
-                                   :genesis-cid test-genesis-cid
-                                   :action :commit-artifact-put
-                                   :prep prep-hub
-                                   :outcome {:confirmed-replicas []}}])
+          k-fail (step-v1 k0 [{:op :hub.storage/exec
+                               :genesis-cid test-genesis-cid
+                               :action :commit-artifact-put
+                               :prep prep-hub
+                               :outcome {:confirmed-replicas []}}])
           k-diag (get-in k-fail [:state :diagnostics])]
       (is (and (true? (:ok? prep-legacy))
                (= (:cid prep-legacy) (:cid prep-hub))
@@ -1192,22 +1197,22 @@
                   :bytes bs
                   :pointer ptr}
           k0 (kernel/init-kernel-state)
-          r-unseeded (kernel/step k0 [put-ev])
+          r-unseeded (step-v1 k0 [put-ev])
           ;; Now seed from source-state containing verified :subnet-policies
           src-st {:subnet-policies {sub {:path-acl [{:pattern "patches/*"
                                                      :principal {:type :pubkey :pubkey (:pubkey-hex ident)}}]
                                          :retention-policy :retention/latest}}}
-          r-seeded (kernel/step k0 [{:op :hub.storage/seed-policies
-                                     :ingress :boot
-                                     :genesis-cid test-genesis-cid
-                                     :source-state src-st}
-                                    put-ev])
+          r-seeded (step-v1 k0 [{:op :hub.storage/seed-policies
+                                 :ingress :boot
+                                 :genesis-cid test-genesis-cid
+                                 :source-state src-st}
+                                put-ev])
           d0 (get-in r-unseeded [:state :diagnostics])
           d1 (get-in r-seeded [:state :diagnostics])]
       (is (and (= 1 (get-in d0 [:causes :missing-subnet-policy]))
                (diag-conserved? d0)
                (zero? (:dropped d1))))
-      (is (= cid (get-in (:state r-seeded) [:durable :physics/storage :record-table :records [sub path] :cid])))))
+      (is (= cid (get-in (:state r-seeded) [:durable :records :records [sub path] :cid])))))
 
   (testing "Vector 1535 H1: untrusted ingress (:wire/:rpc/:mcp/:cli/nil) is rejected fail-closed on :hub.storage/seed-policies and :wire/:rpc on :hub.storage/exec"
     (let [ident (env2-h/make-spki-identity "s6-1-h1-attacker")
@@ -1221,7 +1226,7 @@
                           :policies attacker-pol}
                    (some? bad-ing) (assoc :ingress bad-ing)
                    (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
+              r (step-v1 k0 [ev])
               d (get-in r [:state :diagnostics])]
           (is (nil? (get-in (:state r) [:durable :subnet-policies sub]))
               (str "Must reject policy seed on ingress=" bad-ing))
@@ -1234,7 +1239,7 @@
                           :action :exec-artifact-put
                           :cmd {"cmd" "artifact-put" "path" "patches/x.txt" "data" "evil"}}
                    (= :wire bad-ing) (assoc :schema-version 1))
-              r (kernel/step k0 [ev])
+              r (step-v1 k0 [ev])
               d (get-in r [:state :diagnostics])]
           (is (and (nil? (get-in (:state r) [:durable :hub/storage]))
                    (= 1 (get-in d [:causes :hub-storage-untrusted-ingress]))
@@ -1244,11 +1249,11 @@
     (let [ident (env2-h/make-spki-identity "s6-1-l1-prep")
           st0 (make-storage-light-state ident)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
-          r (kernel/step k0 [{:op :hub.storage/exec
-                              :genesis-cid test-genesis-cid
-                              :action :prepare-storage-put
+          r (step-v1 k0 [{:op :hub.storage/exec
+                          :genesis-cid test-genesis-cid
+                          :action :prepare-storage-put
 
-                              :cmd {"cmd" "storage-put" "slot_id" "s1" "now_ms" 1797916000000}}])
+                          :cmd {"cmd" "storage-put" "slot_id" "s1" "now_ms" 1797916000000}}])
           d (get-in r [:state :diagnostics])
           diag-fx (filter #(= :fx/diagnose (:fx/type %)) (:effects r))]
       (is (and (some #(= :missing-payload (get-in % [:detail :failure-type])) diag-fx)
@@ -1266,11 +1271,11 @@
           prep (hub-common/fx-res (hub-storage/prepare-storage-put st0 cmd (:privkey ident) "bitecho.org/dev"))
           _ (is (:ok? prep))
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
-          r (kernel/step k0 [{:op :hub.storage/exec
-                              :genesis-cid test-genesis-cid
-                              :action :commit-storage-put
-                              :prep prep
-                              :outcome {:ok? false :status 403 :error "forbidden"}}])
+          r (step-v1 k0 [{:op :hub.storage/exec
+                          :genesis-cid test-genesis-cid
+                          :action :commit-storage-put
+                          :prep prep
+                          :outcome {:ok? false :status 403 :error "forbidden"}}])
           d (get-in r [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :storage-publish-failed])))
       (is (diag-conserved? d)))))
@@ -1280,9 +1285,9 @@
     (is (contains? schema/verb-registry :hub.storage/exec))
     (is (contains? schema/verb-registry :hub.storage/seed-policies))
     (let [k0 (kernel/init-kernel-state)
-          res (kernel/step k0 [{:op :hub.storage/exec
-                                :genesis-cid test-genesis-cid
-                                :action :nonexistent-action}])
+          res (step-v1 k0 [{:op :hub.storage/exec
+                            :genesis-cid test-genesis-cid
+                            :action :nonexistent-action}])
           diag (get-in res [:state :diagnostics])]
       (is (= 1 (get-in diag [:causes :unknown-storage-hub-op])))
       (is (diag-conserved? diag)))))
@@ -1313,10 +1318,10 @@
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
                       k-prep (env2/fulfill-deferred-value
                               (:privkey alice)
-                              (kernel/step k0 [{:op :hub.msg/exec
-                                                :genesis-cid test-genesis-cid
-                                                :action :prepare-broadcast
-                                                :cmd cmd}]))
+                              (step-v1 k0 [{:op :hub.msg/exec
+                                            :genesis-cid test-genesis-cid
+                                            :action :prepare-broadcast
+                                            :cmd cmd}]))
                       prep-reply (find-reply (:effects k-prep))
                       wire-msg (let [env (first (hub-common/fx-envelopes hub-prep))
                                      pbytes (get-in env [:event :message :payload])]
@@ -1324,14 +1329,14 @@
                       [rx1-st rx1-fx] (hub-msg/handle-wire-broadcast b-st wire-msg)
                       [_ rx2-fx] (hub-msg/handle-wire-broadcast rx1-st wire-msg)
                       kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] b-st)
-                      k-rx (kernel/step kb0 [{:op :hub.msg/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :handle-wire-broadcast
-                                              :msg wire-msg}
-                                             {:op :hub.msg/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :handle-wire-broadcast
-                                              :msg wire-msg}])
+                      k-rx (step-v1 kb0 [{:op :hub.msg/exec
+                                          :genesis-cid test-genesis-cid
+                                          :action :handle-wire-broadcast
+                                          :msg wire-msg}
+                                         {:op :hub.msg/exec
+                                          :genesis-cid test-genesis-cid
+                                          :action :handle-wire-broadcast
+                                          :msg wire-msg}])
                       k-diag (get-in k-rx [:state :diagnostics])]
                   (and (= "prepared" (hub-common/fx-reply hub-prep "status"))
                        (true? (hub-common/fx-reply hub-prep "pending"))
@@ -1359,7 +1364,7 @@
                       inv-hub (hub-msg/invalidate-stale-p2p-sessions st0)
                       fail-st (hub-msg/handle-p2p-connection-failure st0 sid-hub "ice-failed")
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] st0)
-                      k-inv (kernel/step k0 [{:op :hub.msg/exec :genesis-cid test-genesis-cid :action :invalidate-stale-p2p-sessions}])]
+                      k-inv (step-v1 k0 [{:op :hub.msg/exec :genesis-cid test-genesis-cid :action :invalidate-stale-p2p-sessions}])]
                   (and (= "udp" (:scheme parsed-hub))
                        (= port (:port parsed-hub))
                        (= inv-hub (get-in (:state k-inv) [:durable :hub/messaging]))
@@ -1393,17 +1398,17 @@
           ;; Missing keybox on encrypted subnet MUST fail closed with exact 1:1 diag count (no double-count)
           no-kb-st (dissoc a-st :keybox-keyring)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] no-kb-st)
-          k-rej (kernel/step k0 [{:op :hub.msg/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :prepare-broadcast
-                                  :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" 0}}])
+          k-rej (step-v1 k0 [{:op :hub.msg/exec
+                              :genesis-cid test-genesis-cid
+                              :action :prepare-broadcast
+                              :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" 0}}])
           diag-rej (get-in k-rej [:state :diagnostics])
           ;; Now verify invalid-burn exact 1:1 count (no double-count)
-          k-bad-burn (kernel/step (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
-                                  [{:op :hub.msg/exec
-                                    :genesis-cid test-genesis-cid
-                                    :action :prepare-broadcast
-                                    :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" -5}}])
+          k-bad-burn (step-v1 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
+                              [{:op :hub.msg/exec
+                                :genesis-cid test-genesis-cid
+                                :action :prepare-broadcast
+                                :cmd {"cmd" "broadcast" "subnet_id" sub "text" "hello" "burn" -5}}])
           diag-burn (get-in k-bad-burn [:state :diagnostics])]
       (is (and (= 1 (get-in diag-rej [:causes :encrypted-broadcast-missing-key]))
                (diag-conserved? diag-rej)
@@ -1418,19 +1423,19 @@
           st0 (make-msg-light-state alice)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] st0)]
       (doseq [bad-ing [:wire :rpc :mcp]]
-        (let [res (kernel/step k0 [(cond-> {:op :hub.msg/exec
-                                            :ingress bad-ing
-                                            :genesis-cid test-genesis-cid
-                                            :action :invalidate-stale-p2p-sessions}
-                                     (= :wire bad-ing) (assoc :schema-version 1))])
+        (let [res (step-v1 k0 [(cond-> {:op :hub.msg/exec
+                                        :ingress bad-ing
+                                        :genesis-cid test-genesis-cid
+                                        :action :invalidate-stale-p2p-sessions}
+                                 (= :wire bad-ing) (assoc :schema-version 1))])
               d (get-in res [:state :diagnostics])]
           (is (= 1 (get-in d [:causes :hub-msg-untrusted-ingress])) (str "Expected fail-closed for " bad-ing))
           (is (= st0 (get-in res [:state :durable :hub/messaging])))
           (is (diag-conserved? d)))))
     (let [k0 (kernel/init-kernel-state)
-          res (kernel/step k0 [{:op :hub.msg/exec
-                                :genesis-cid test-genesis-cid
-                                :action :nonexistent-msg-action}])
+          res (step-v1 k0 [{:op :hub.msg/exec
+                            :genesis-cid test-genesis-cid
+                            :action :nonexistent-msg-action}])
           d (get-in res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :unknown-messaging-hub-op])))
       (is (diag-conserved? d)))))
@@ -1470,14 +1475,14 @@
                                 :revoked-epoch 55})
                       st0 (make-econ-light-state agent {:epoch 50})
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] st0)
-                      k1 (kernel/step k0 [{:op :hub.economy/exec
-                                           :genesis-cid test-genesis-cid
-                                           :action :exec-dac-attach
-                                           :cmd {"cmd" "dac-attach" "dac" dac-hub}}
-                                          {:op :hub.economy/exec
-                                           :genesis-cid test-genesis-cid
-                                           :action :exec-dac-revoke
-                                           :cmd {"cmd" "dac-revoke" "revocation" rev-hub}}])
+                      k1 (step-v1 k0 [{:op :hub.economy/exec
+                                       :genesis-cid test-genesis-cid
+                                       :action :exec-dac-attach
+                                       :cmd {"cmd" "dac-attach" "dac" dac-hub}}
+                                      {:op :hub.economy/exec
+                                       :genesis-cid test-genesis-cid
+                                       :action :exec-dac-revoke
+                                       :cmd {"cmd" "dac-revoke" "revocation" rev-hub}}])
                       d (get-in k1 [:state :diagnostics])]
                   (and (>= (- g-hub take-g) net-needed)
                        (or (zero? net-needed) (< prev-net net-needed))
@@ -1500,23 +1505,23 @@
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] a-st)
                       k-tx (env2/fulfill-deferred-value
                             (:privkey alice)
-                            (kernel/step k0 [{:op :hub.economy/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :exec-transfer
-                                              :cmd cmd}]))
+                            (step-v1 k0 [{:op :hub.economy/exec
+                                          :genesis-cid test-genesis-cid
+                                          :action :exec-transfer
+                                          :cmd cmd}]))
                       tx-reply (find-reply (:effects k-tx))
                       env (first (hub-common/fx-envelopes hub-tx))
                       wire-msg (fressian/decode-wire (get-in env [:event :message :payload]))
                       bad-wire-msg (assoc-in wire-msg [:transfer :network-uri] "mainnet.bitecho.org")
                       kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] b-st)
-                      k-rx (kernel/step kb0 [{:op :hub.economy/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :handle-wire-transfer
-                                              :msg wire-msg}
-                                             {:op :hub.economy/exec
-                                              :genesis-cid test-genesis-cid
-                                              :action :handle-wire-transfer
-                                              :msg bad-wire-msg}])
+                      k-rx (step-v1 kb0 [{:op :hub.economy/exec
+                                          :genesis-cid test-genesis-cid
+                                          :action :handle-wire-transfer
+                                          :msg wire-msg}
+                                         {:op :hub.economy/exec
+                                          :genesis-cid test-genesis-cid
+                                          :action :handle-wire-transfer
+                                          :msg bad-wire-msg}])
                       kb-diag (get-in k-rx [:state :diagnostics])]
                   (and (true? (hub-common/fx-reply hub-tx "ok"))
                        (= (hub-common/fx-reply hub-tx) (:payload tx-reply))
@@ -1530,10 +1535,10 @@
           bob (env2-h/make-spki-identity "s6-5b-locked-b")
           st0 (assoc (make-econ-light-state alice) :keystore-security-tier :webauthn-locked)
           k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] st0)
-          k-res (kernel/step k0 [{:op :hub.economy/exec
-                                  :genesis-cid test-genesis-cid
-                                  :action :exec-transfer
-                                  :cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" 100}}])
+          k-res (step-v1 k0 [{:op :hub.economy/exec
+                              :genesis-cid test-genesis-cid
+                              :action :exec-transfer
+                              :cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" 100}}])
           reply (find-reply (:effects k-res))
           d (get-in k-res [:state :diagnostics])]
       (is (and (false? (get-in reply [:payload "ok"]))
@@ -1616,11 +1621,11 @@
                       [b2-st _] (hub-sess/handle-wire-sealed-msg acc-st send-msg (:privkey bob))
                       ib-res (hub-sess/exec-inbox b2-st {"cmd" "inbox" "session_id" sid})
                       ka0 (assoc-in (kernel/init-kernel-state) [:durable :hub/session] send-st)
-                      ka-close (kernel/step ka0 [{:op :hub.session/exec
-                                                  :genesis-cid test-genesis-cid
-                                                  :action :exec-close
+                      ka-close (step-v1 ka0 [{:op :hub.session/exec
+                                              :genesis-cid test-genesis-cid
+                                              :action :exec-close
 
-                                                  :cmd {"cmd" "close" "session_id" sid}}])
+                                              :cmd {"cmd" "close" "session_id" sid}}])
                       d (get-in ka-close [:state :diagnostics])]
                   (and (true? (hub-common/fx-reply off-fx "ok"))
                        (string? sid)
@@ -1641,10 +1646,10 @@
           off-res (hub-sess/exec-offer a0 {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500} (:privkey alice))
           off-msg (extract-gossip-msg (hub-common/fx-envelopes off-res))
           kb0 (assoc-in (kernel/init-kernel-state) [:durable :hub/session] b0)
-          k-res (kernel/step kb0 [{:op :hub.session/exec
-                                   :genesis-cid test-genesis-cid
-                                   :action :handle-wire-offer
-                                   :msg off-msg}])
+          k-res (step-v1 kb0 [{:op :hub.session/exec
+                               :genesis-cid test-genesis-cid
+                               :action :handle-wire-offer
+                               :msg off-msg}])
           d (get-in k-res [:state :diagnostics])]
       (is (= 1 (get-in d [:causes :network-replay-rejected])))
       (is (diag-conserved? d))))
@@ -2097,7 +2102,7 @@
                                                :healthy? true)))
           chk (sm/check-cell-conservation c-bad)
           st-lifted (:state chk)
-          fx-lifted (fx/normalize-effects (:commands chk))
+          fx-lifted (schema/normalize-effects (:commands chk))
           [k-folded fx-folded] (kernel/fold-diagnostics
                                 (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid :chain st-lifted})
                                 fx-lifted)]
@@ -2106,11 +2111,11 @@
       (is (some #(= :cell-conservation-mismatch (:reason %)) (:commands chk))
           "Precondition: check-cell-conservation emits :cell-conservation-mismatch")
       (is (= (:state chk) st-lifted)
-          "fx/normalize-effects MUST preserve exact state_machine state")
+          "schema/normalize-effects MUST preserve exact state_machine state")
       (is (some #(and (= :fx/diagnose (:fx/type %))
                       (= :cell-conservation-mismatch (:code %)))
                 fx-folded)
-          "fx/normalize-effects MUST forward conservation diagnostic without dropping it")
+          "schema/normalize-effects MUST forward conservation diagnostic without dropping it")
       (is (pos? (get-in k-folded [:diagnostics :causes :cell-conservation-mismatch] 0)))
       (is (= (get-in k-folded [:diagnostics :dropped])
              (reduce + 0 (vals (get-in k-folded [:diagnostics :causes]))))))))
@@ -2365,7 +2370,7 @@
                                         :op :send-vote
                                         :vote {:epoch epoch :block-hash (str "blk-" i)}
                                         :peers ["p1"]}))
-                      lifted-fx (fx/normalize-effects vote-cmds)
+                      lifted-fx (schema/normalize-effects vote-cmds)
                       res (kernel-exec/exec-effects!
                            lifted-fx
                            {:fx/send (fn [eff]
@@ -3367,24 +3372,25 @@
           chunk0-bytes (fressian/utf8->bytes "chunk-0-payload")
           chunk0-cid (crypto/sha256-hex chunk0-bytes)
           ext-with-chunk0 (conj external-pins chunk0-cid)
-          s0 (-> (phys-storage/init-storage-state {:retention-policy :retention/latest})
-                 (assoc-in [:blobs chunk0-cid] {:cid chunk0-cid :bytes chunk0-bytes :size-bytes (fressian/count-bytes chunk0-bytes)}))
-          r1 (phys-storage/apply-put s0 {:subnet "bitecho.org/infra" :path "dist/bitecho-light-node.cjs"
-                                         :mode :chunk-manifest :leader-term 1 :seq 1 :cid c1 :bytes b1
-                                         :current-epoch 100
-                                         :external-pinned-cids ext-with-chunk0})
+          rt0 (record/init-record-table {:retention-policy :retention/latest})
+          blobs0 {chunk0-cid {:cid chunk0-cid :bytes chunk0-bytes :size-bytes (fressian/count-bytes chunk0-bytes)}}
+          put-rec (fn [[rt blobs] seq-n cid bs ep]
+                    (let [r (record/apply-record rt {:subnet "bitecho.org/infra" :path "dist/bitecho-light-node.cjs"
+                                                     :mode :chunk-manifest :leader-term 1 :seq seq-n
+                                                     :cid cid :target cid :size-bytes (fressian/count-bytes bs)}
+                                                 {:retention-policy :retention/latest :current-epoch ep})
+                          rt' (:table r)
+                          pins (record/pinned-cids rt' {:external-pinned-cids ext-with-chunk0 :current-epoch ep})
+                          blobs' (-> (assoc blobs cid {:cid cid :bytes bs :size-bytes (fressian/count-bytes bs)})
+                                     (select-keys pins))]
+                      [rt' blobs']))
+          r1 (put-rec [rt0 blobs0] 1 c1 b1 100)
           ;; Overwrite pointer at epoch 101 -> c1 is within min-grace-epochs (4) AND chunk0-cid is externally pinned!
-          r2 (phys-storage/apply-put (:state r1) {:subnet "bitecho.org/infra" :path "dist/bitecho-light-node.cjs"
-                                                  :mode :chunk-manifest :leader-term 1 :seq 2 :cid c2 :bytes b2
-                                                  :current-epoch 101
-                                                  :external-pinned-cids ext-with-chunk0})
+          [_ blobs2] (put-rec r1 2 c2 b2 101)
           ;; Advance to epoch 106 (>= 101 + 4 grace) -> c1 may now be unpinned, chunk0-cid STILL preserved!
           b3 (fressian/utf8->bytes "head-3")
           c3 (crypto/sha256-hex b3)
-          r3 (phys-storage/apply-put (:state r2) {:subnet "bitecho.org/infra" :path "dist/bitecho-light-node.cjs"
-                                                  :mode :chunk-manifest :leader-term 1 :seq 3 :cid c3 :bytes b3
-                                                  :current-epoch 106
-                                                  :external-pinned-cids ext-with-chunk0})
+          [_ blobs3] (put-rec [(first (put-rec r1 2 c2 b2 101)) blobs2] 3 c3 b3 106)
           ;; collect-state-pinned-cids covers :pointers, :capabilities, :pinned-checkpoint-cids, :active-release, :lkg-release, and external pins
           collected (record/collect-state-pinned-cids
                      {:pointers {["bitecho.org/infra" "dist/a"] {:pointer/target c3}}
@@ -3396,10 +3402,10 @@
                       :lkg-release {:assets {"bitecho-browser.js" {:cid (first lkg-assets)}
                                              "index.html" {:cid (second lkg-assets)}}}}
                      (set chunk-cids))]
-      (is (contains? (get-in (:state r2) [:blobs]) chunk0-cid))
-      (is (contains? (get-in (:state r2) [:blobs]) c1) "c1 preserved during min-grace-epochs (101 - 101 < 4)")
-      (is (contains? (get-in (:state r3) [:blobs]) chunk0-cid) "active chunk0-cid preserved past grace")
-      (is (not (contains? (get-in (:state r3) [:blobs]) c1)) "unreferenced c1 collected after grace expires")
+      (is (contains? blobs2 chunk0-cid))
+      (is (contains? blobs2 c1) "c1 preserved during min-grace-epochs (101 - 101 < 4)")
+      (is (contains? blobs3 chunk0-cid) "active chunk0-cid preserved past grace")
+      (is (not (contains? blobs3 c1)) "unreferenced c1 collected after grace expires")
       (is (and (every? #(contains? collected %) chunk-cids)
                (every? #(contains? collected %) release-assets)
                (every? #(contains? collected %) lkg-assets)
@@ -3471,9 +3477,9 @@
                                                      :subnet-uri sub :path "plans/delta-m1" :cid cid2 :bytes bs2
                                                      :seq 2 :leader-term 1 :pointer delta-ptr})]
       (is (and (some #(= :missing-subnet-policy (:code %)) fx-unseeded)
-               (nil? (get-in s-unseeded [:durable :physics/storage :record-table :records [sub "plans/ok"]]))
+               (nil? (get-in s-unseeded [:durable :records :records [sub "plans/ok"]]))
                (every? (fn [[st fx]]
-                         (and (nil? (get-in st [:durable :physics/storage]))
+                         (and (empty? (get-in st [:durable :records :records]))
                               (some #(= :fx/diagnose (:fx/type %)) fx)))
                        priv-results)
                (and (every? #(and (false? (:ok? %)) (= :invalid-pointer-path (:error %))) smug-results)
@@ -3482,18 +3488,18 @@
                     (= s-pol s-bn1)
                     (= s-pol s-bn2))))
       ;; Durable :retention/archive preserved c1 even though untrusted event passed :retention/latest!
-      (is (contains? (get-in s-p2 [:durable :physics/storage :pinned-cids]) cid))
-      (is (contains? (get-in s-p2 [:durable :physics/storage :pinned-cids]) cid2))
+      (is (contains? (get-in s-p2 [:durable :pinned-cids]) cid))
+      (is (contains? (get-in s-p2 [:durable :pinned-cids]) cid2))
       ;; Corrupt chunk-only fallback fails closed with :cid-mismatch-rejected & strict conservation
       (is (some #(= :cid-mismatch-rejected (:code %)) fx-bad-chunk))
       (is (= (get-in s-bad-chunk [:diagnostics :dropped])
              (reduce + 0 (vals (get-in s-bad-chunk [:diagnostics :causes])))))
       ;; Vector S3 M1 assertions
       (is (and (some #(= :storage-put-pointer-mismatch (:code %)) fx-forged-mode)
-               (= (get-in s-d0 [:durable :physics/storage]) (get-in s-forged-mode [:durable :physics/storage]))
-               (= 2 (count (get-in s-derived-delta [:durable :physics/storage :record-table :chains [sub "plans/delta-m1"]])))
-               (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid)))
-      (is (contains? (get-in s-derived-delta [:durable :physics/storage :pinned-cids]) cid2)))))
+               (= (get-in s-d0 [:durable :records]) (get-in s-forged-mode [:durable :records]))
+               (= 2 (count (get-in s-derived-delta [:durable :records :chains [sub "plans/delta-m1"]])))
+               (contains? (get-in s-derived-delta [:durable :pinned-cids]) cid)))
+      (is (contains? (get-in s-derived-delta [:durable :pinned-cids]) cid2)))))
 
 (deftest prop-tracker-mixed-era-permutation-confluence
   (testing "Rule 1 + S3-D2 + Axiom M2 + Prism 139: mixed Era-0 / signed Era-1 fold is byte-identical across all permutations, respects :chain-epoch over :marker-epoch & :event-seq, and forwards 100% of diagnostics in tracker_dashboard"
@@ -4479,11 +4485,11 @@
                            (recur st' (rest rem-cmds))))))))
 
 (deftest ishell-platform-adapter-failure-injection-and-zero-silent-drops-test
-  (testing "kernel-exec/exec-effects! + fx/partition-effects executes all 6 canonical :fx/* families, catches injected failures, and diagnoses invalid/unhandled effects"
+  (testing "kernel-exec/exec-effects! + schema/partition-effects executes all 6 canonical :fx/* families, catches injected failures, and diagnoses invalid/unhandled effects"
     (let [seen (atom [])
           diags (atom [])
           {:keys [valid invalid]}
-          (fx/partition-effects
+          (schema/partition-effects
            [{:fx/type :fx/stream :op :send}
             {:fx/type :fx/stream :op :send :fail? true}
             {:fx/type :fx/cas :op :get :cid "abc"}
@@ -4764,10 +4770,10 @@
                    :genesis-cid sample-genesis-cid
                    :cid sample-cid
                    :future-optional-field "v2-ext"}
-          r-cli (kernel/step st0 [cli-ev])
-          r-rpc (kernel/step st0 [rpc-ev])
-          r-miss (kernel/step st0 [missing-ingress-ev])
-          r-wire (kernel/step st0 [wire-ev])
+          r-cli (step-v1 st0 [cli-ev])
+          r-rpc (step-v1 st0 [rpc-ev])
+          r-miss (step-v1 st0 [missing-ingress-ev])
+          r-wire (step-v1 st0 [wire-ev])
           diag-cli (first (:effects r-cli))
           diag-wire (first (filter #(= :unknown-wire-keys (:code %)) (:effects r-wire)))]
       (is (and (= :fx/diagnose (:fx/type diag-cli))
@@ -4808,8 +4814,8 @@
                           :scope :conn
                           :req-id "sig-1"
                           :result {:ok? true}}
-          r-stale (kernel/step st0 [stale-ev])
-          r-miss (kernel/step st0 [missing-gen-ev])]
+          r-stale (step-v1 st0 [stale-ev])
+          r-miss (step-v1 st0 [missing-gen-ev])]
       (is (and (= :stale-generation-ignored (:code (first (:effects r-stale))))
                (= 1 (get-in r-stale [:state :diagnostics :dropped]))
                (= 1 (get-in r-stale [:state :diagnostics :causes :stale-generation-ignored]))
@@ -4868,11 +4874,11 @@
                        :generation 1
                        :req-id "req-2"
                        :error :hardware-locked}
-          r-bad (kernel/step st0 [bad-persist])
-          r-nested (kernel/step st0 [bad-nested])
-          r-ok (kernel/step st0 [ok-persist])
-          r-cok (kernel/step st0 [sign-1 crypto-ok])
-          r-cfail (kernel/step st0 [sign-2 crypto-fail])]
+          r-bad (step-v1 st0 [bad-persist])
+          r-nested (step-v1 st0 [bad-nested])
+          r-ok (step-v1 st0 [ok-persist])
+          r-cok (step-v1 st0 [sign-1 crypto-ok])
+          r-cfail (step-v1 st0 [sign-2 crypto-fail])]
       (is (and (= :secret-persist-rejected (:code (first (:effects r-bad))))
                (= 1 (get-in r-bad [:state :diagnostics :dropped]))
                (= :secret-persist-rejected (:code (first (:effects r-nested))))
@@ -4900,7 +4906,7 @@
                (prop/for-all [evs (gen/vector ev-gen 1 20)]
                              (let [st0 (-> (kernel/init-kernel-state)
                                            (assoc-in [:ephemeral :kernel/generations [sample-genesis-cid :conn]] 5))
-                                   {:keys [state]} (kernel/step st0 evs)
+                                   {:keys [state]} (step-v1 st0 evs)
                                    diag (:diagnostics state)
                                    dropped (schema/long0 (:dropped diag))
                                    causes-sum (reduce + 0 (vals (:causes diag)))]
@@ -5320,11 +5326,11 @@
 (deftest ishell-six-canonical-effect-families-test
   (testing "SC-1/Wave 2: canonical-effect-families defines exactly the 6 BIP-048 :fx/* families and rejects unknown families fail-closed"
     (is (= #{:fx/stream :fx/cas :fx/persist :fx/crypto :fx/timer :fx/emit :fx/diagnose}
-           fx/canonical-effect-families))
-    (is (and (true? (fx/ishell-effect? {:fx/type :fx/persist :op :save-root :seq 1 :durable {}}))
-             (true? (fx/ishell-effect? {:fx/type :fx/stream :op :send :stream-id "s1" :payload {}}))
-             (false? (fx/ishell-effect? {:fx/type :fx/unknown-verb :op :bogus}))))
-    (let [{:keys [valid invalid]} (fx/partition-effects
+           schema/canonical-effect-families))
+    (is (and (true? (schema/ishell-effect? {:fx/type :fx/persist :op :save-root :seq 1 :durable {}}))
+             (true? (schema/ishell-effect? {:fx/type :fx/stream :op :send :stream-id "s1" :payload {}}))
+             (false? (schema/ishell-effect? {:fx/type :fx/unknown-verb :op :bogus}))))
+    (let [{:keys [valid invalid]} (schema/partition-effects
                                    [{:fx/type :fx/timer :op :schedule :id "t1" :delay-ms 10}
                                     {:fx/type :fx/bogus :op :bad}])]
       (is (= 1 (count valid)))
@@ -5446,7 +5452,7 @@
     (let [sh (sim/create-sim-shell {:persist-mode :auto})
           rt (kernel-exec/create-driver {:epoch 1 :voted-epochs #{}} sh)
           enq-events (atom [])]
-      (fx/exec-effects!
+      (schema/exec-effects!
        sh
        (save-root-fx {:epoch 2 :privkey "TOP-SECRET" :ephemeral {:leak true}})
        #(swap! enq-events into %))
@@ -5493,7 +5499,7 @@
     (let [sh (sim/create-sim-shell {:persist-mode :auto})
           enq (atom [])]
       ;; Unencodable function value inside durable triggers fressian encode error
-      (fx/exec-effects!
+      (schema/exec-effects!
        sh
        [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:bad-fn (fn [] nil)}}]
        #(swap! enq into %))
@@ -5519,7 +5525,7 @@
        ;; M1: nil :state-file MUST fail closed with :missing-state-file (never silent :persist/saved)
        (let [nil-sh (jvm-shell/create-jvm-shell {})
              nil-enq (atom [])]
-         (fx/exec-effects!
+         (schema/exec-effects!
           nil-sh
           (save-root-fx {:epoch 1 :voted-epochs #{1}})
           #(swap! nil-enq into %))
@@ -5533,7 +5539,7 @@
            ;; L3: forbidden secret key fails closed without creating disk file
            (let [sec-sh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath secret-file)})
                  sec-enq (atom [])]
-             (fx/exec-effects!
+             (schema/exec-effects!
               sec-sh
               (save-root-fx {:epoch 1 :privkey "SECRET"})
               #(swap! sec-enq into %))
@@ -5543,7 +5549,7 @@
            ;; L3: unwritable target directory fails closed with :persist-io-failed
            (let [bad-sh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath tmp-dir)})
                  bad-enq (atom [])]
-             (fx/exec-effects!
+             (schema/exec-effects!
               bad-sh
               (save-root-fx {:epoch 1})
               #(swap! bad-enq into %))
@@ -5584,7 +5590,7 @@
            ;; Nil :state-file fails closed
            (let [nil-sh (node-shell/create-node-shell {})
                  nil-enq (atom [])]
-             (fx/exec-effects!
+             (schema/exec-effects!
               nil-sh
               (save-root-fx {:epoch 1 :voted-epochs #{1}})
               #(swap! nil-enq into %))
@@ -5594,7 +5600,7 @@
            ;; Secret key rejected fail-closed without writing file
            (let [sec-sh (node-shell/create-node-shell {:state-file secret-file})
                  sec-enq (atom [])]
-             (fx/exec-effects!
+             (schema/exec-effects!
               sec-sh
               (save-root-fx {:epoch 1 :privkey "SECRET"})
               #(swap! sec-enq into %))
@@ -5604,7 +5610,7 @@
            ;; Allow-memory-only opt-in succeeds without :state-file
            (let [mem-sh (node-shell/create-node-shell {:allow-memory-only? true})
                  mem-enq (atom [])]
-             (fx/exec-effects!
+             (schema/exec-effects!
               mem-sh
               (save-root-fx {:epoch 1 :voted-epochs #{1}})
               #(swap! mem-enq into %))
@@ -5612,7 +5618,7 @@
            ;; Unwritable target directory fails closed with :persist-io-failed
            (let [bad-sh (node-shell/create-node-shell {:state-file tmp-dir})
                  bad-enq (atom [])]
-             (fx/exec-effects!
+             (schema/exec-effects!
               bad-sh
               (save-root-fx {:epoch 1})
               #(swap! bad-enq into %))
@@ -5653,7 +5659,7 @@
        ;; Nil :storage-key fails closed
        (let [nil-sh (browser-shell/create-browser-shell {})
              nil-enq (atom [])]
-         (fx/exec-effects!
+         (schema/exec-effects!
           nil-sh
           (save-root-fx {:epoch 1 :voted-epochs #{1}})
           #(swap! nil-enq into %))
@@ -5666,7 +5672,7 @@
              sec-sh (browser-shell/create-browser-shell {:storage-key "bitecho-browser-state-v1"
                                                          :persist-adapter adapter})
              sec-enq (atom [])]
-         (fx/exec-effects!
+         (schema/exec-effects!
           sec-sh
           (save-root-fx {:epoch 1 :privkey "SECRET"})
           #(swap! sec-enq into %))
@@ -5678,7 +5684,7 @@
                                                          :persist-adapter {:save! (fn [_ _] (throw (js/Error. "quota-exceeded")))
                                                                            :load (fn [_] nil)}})
              bad-enq (atom [])]
-         (fx/exec-effects!
+         (schema/exec-effects!
           bad-sh
           (save-root-fx {:epoch 1})
           #(swap! bad-enq into %))
@@ -5697,7 +5703,7 @@
                   (= #{699} (set (get-in @(:state-atom rt) [:durable :voted-epochs])))
                   (= 1 (get-in @(:state-atom rt) [:diagnostics :causes :persist-barrier-failed]))))
          (let [enq (atom [])]
-           (fx/exec-effects! bsh (save-root-fx {:epoch 701 :voted-epochs #{699 701}}) #(swap! enq into %))
+           (schema/exec-effects! bsh (save-root-fx {:epoch 701 :voted-epochs #{699 701}}) #(swap! enq into %))
            (is (= :persist/saved (:op (first @enq))))
            (let [restored (browser-shell/load-durable-state bsh)]
              (is (= #{699 701} (set (:voted-epochs restored))))
@@ -5709,7 +5715,7 @@
                               :load (fn [_] nil)}
                bsh (browser-shell/create-browser-shell {:storage-key "bitecho.test.async"
                                                         :persist-adapter async-adapter})]
-           (fx/exec-effects!
+           (schema/exec-effects!
             bsh
             [{:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 10 :voted-epochs #{10}}}]
             (fn [evs] (swap! events into evs)))
@@ -5729,7 +5735,7 @@
                events (atom [])]
            (is (= "bitecho.sc4.durable.echp1testprincipal" (:storage-key @(:state-atom bsh))))
            (is (= #{100 101} (:voted-epochs-floor @(:state-atom bsh))))
-           (fx/exec-effects!
+           (schema/exec-effects!
             bsh
             [{:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 102 :voted-epochs #{102}}}]
             (fn [evs] (swap! events into evs)))
@@ -5737,7 +5743,7 @@
            (let [loaded (browser-shell/load-durable-state bsh)]
              (is (= #{100 101 102} (:voted-epochs loaded))))
            (let [huge (set (range 1 1200))]
-             (fx/exec-effects!
+             (schema/exec-effects!
               bsh
               [{:fx/type :fx/persist :gen 1 :seq 2 :durable {:epoch 1199 :voted-epochs huge}}]
               (fn [_] nil))
@@ -5752,7 +5758,7 @@
                     {:allow-memory-only? true
                      :on-stream-send (fn [_] (throw (js/Error. "stream-hook-boom")))
                      :on-telemetry (fn [_] (throw (js/Error. "telemetry-hook-boom")))})]
-           (fx/exec-effects!
+           (schema/exec-effects!
             bsh
             [{:fx/type :fx/stream :stream-id "s1" :payload {:a 1}}
              {:fx/type :fx/emit :level :info :cause :probe}
@@ -5787,7 +5793,7 @@
            (is (= 2 (count (filter #(= :browser-shell-load-durable-failed (:cause %))
                                    (:telemetry @(:state-atom bsh-rep)))))))
          (let [bsh-cas (browser-shell/create-browser-shell {:allow-memory-only? true})]
-           (fx/exec-effects!
+           (schema/exec-effects!
             bsh-cas
             (mapv (fn [i] {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" i) :bytes [i]})
                   (range 258))
@@ -7535,21 +7541,21 @@
                                                             :bytes bs
                                                             :seq seq-n
                                                             :pointer valid-ptr})]
-                               (and (nil? (get-in s-unsig [:durable :physics/storage]))
+                               (and (empty? (get-in s-unsig [:durable :records :records]))
                                     (some #(= :storage-put-unsigned (:code %)) fx-unsig)
-                                    (nil? (get-in s-forged [:durable :physics/storage]))
+                                    (empty? (get-in s-forged [:durable :records :records]))
                                     (seq fx-forged)
-                                    (nil? (get-in s-mis [:durable :physics/storage]))
+                                    (empty? (get-in s-mis [:durable :records :records]))
                                     (some #(= :storage-put-pointer-mismatch (:code %)) fx-mis)
-                                    (nil? (get-in s-unauth [:durable :physics/storage]))
+                                    (empty? (get-in s-unauth [:durable :records :records]))
                                     (seq fx-unauth)
-                                    (nil? (get-in s-spoof-pol [:durable :physics/storage]))
+                                    (empty? (get-in s-spoof-pol [:durable :records :records]))
                                     (seq fx-spoof-pol)
-                                    (nil? (get-in s-spoof-direct [:durable :physics/storage]))
+                                    (empty? (get-in s-spoof-direct [:durable :records :records]))
                                     (some #(= :unauthorized-pointer-authority (:code %)) fx-spoof-direct)
-                                    (nil? (get-in s-spoof-term [:durable :physics/storage]))
+                                    (empty? (get-in s-spoof-term [:durable :records :records]))
                                     (some #(= :storage-put-pointer-mismatch (:code %)) fx-spoof-term)
-                                    (contains? (get-in s-ok [:durable :physics/storage :pinned-cids]) cid)
+                                    (contains? (get-in s-ok [:durable :pinned-cids]) cid)
                                     (some #(= :fx/cas (:fx/type %)) fx-ok))))
                :seed 20261221)]
       (is (:pass? res) (pr-str res)))))
@@ -8492,7 +8498,7 @@
 (defn- run-fx-crypto-on-shell
   [shell fx]
   (let [captured (volatile! [])]
-    (fx/exec-effects! shell [fx] #(vswap! captured into %))
+    (schema/exec-effects! shell [fx] #(vswap! captured into %))
     (first @captured)))
 
 (defspec ^{:doc "BIP-061 Wave 2B: Differential proof that SimShell + JvmShell (CLJ) / NodeShell + BrowserShell (CLJS) executing {:fx/type :fx/crypto :op :sign-envelope-v2 ...} produce byte-identical canonical-envelope-v2-bytes to direct env2/sign-envelope-v2 and env2/wrap-agent-event-detailed."}
@@ -8565,7 +8571,7 @@
                       crypto-fxs (filterv #(= :fx/crypto (:fx/type %)) fx1)
                       dsa-sim-shell (sim/create-sim-shell {:key-provider dsa-signer :dsa-provider det-dsa})
                       done-evs (mapv #(run-fx-crypto-on-shell dsa-sim-shell %) crypto-fxs)
-                      {:keys [state effects]} (kernel/step root1 done-evs)
+                      {:keys [state effects]} (step-v1 root1 done-evs)
                       root2 state
                       send-fxs (filterv #(= :fx/send (:fx/type %)) effects)
                       ;; BIP-075B: production hub-dispatch/handle-command with nil privkey + :defer-crypto? true
@@ -8777,7 +8783,7 @@
                   (and (not (contains? res :commands))
                        #?(:clj (nil? (resolve 'bitecho.kernel/chain-fx->command))
                           :cljs true)
-                       (every? #(contains? fx/effect-families (:fx/type %)) effs)
+                       (every? #(contains? schema/effect-families (:fx/type %)) effs)
                        (not-any? #(and (= :fx/diagnose (:fx/type %)) (= :unknown-effect-kind (:code %))) effs)
                        (not-any? #(= :diagnose (:type %)) effs)
                        (zero? (long (get-in res [:kernel :diagnostics :causes :unknown-effect-kind] 0)))
@@ -8794,7 +8800,7 @@
 (defn- native-state-fx?
   [r]
   (and (vector? r) (= 2 (count r)) (map? (first r)) (vector? (second r))
-       (every? #(and (contains? fx/effect-families (:fx/type %))
+       (every? #(and (contains? schema/effect-families (:fx/type %))
                      (not= :unknown-effect-kind (:code %)))
                (second r))))
 
@@ -8845,7 +8851,7 @@
                         true)]
                   (and (some? reply-fx)
                        (not (contains? (:payload reply-fx) :extra))
-                       (every? #(and (contains? fx/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
+                       (every? #(and (contains? schema/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
                        expected-fx?
                        (every? native-state-fx?
                                [(hub-econ/exec-vault-status state {}) (hub-identity/exec-identity state)
@@ -8877,13 +8883,13 @@
                 (let [{:keys [state privkey]} (fresh-light-state)
                       [k1 kfx] (kernel-light-cmd (kernel/init-kernel-state {:genesis-cid p1a-genesis-cid}) state hub-cmd privkey {})
                       reply-p (:payload (find-reply kfx))]
-                  (and #?(:clj (not-any? resolve '[bitecho.fx/lift-result bitecho.fx/lift-light-result
-                                                   bitecho.fx/lift-commands-result bitecho.fx/lift-effects-result
+                  (and #?(:clj (not-any? resolve '[bitecho.schema/lift-result bitecho.schema/lift-light-result
+                                                   bitecho.schema/lift-commands-result bitecho.schema/lift-effects-result
                                                    bitecho.kernel/mounted-fx->raw-res bitecho.kernel/unwrap-mounted-effect])
                           :cljs true)
                        (map? (get-in k1 [:durable :light]))
                        (map? reply-p)
-                       (every? #(and (fx/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
+                       (every? #(and (schema/effect-families (:fx/type %)) (not= :unknown-effect-kind (:code %))) kfx)
                        (= [:enqueue {:type :submit-transcript :tx 1}]
                           (core-mesh/classify-validator-fx {:fx/type :fx/emit :op :event :kind :submit-transcript :tx 1}))
                        (= :unhandled
@@ -8965,8 +8971,8 @@
                 :bytes #?(:clj (byte-array [1]) :cljs (js/Uint8Array. #js [1]))}
         sign-ok? (verify-crypto-sign-cutover sh req-suffix gen-n)
         noop (constantly nil)
-        cas-res (if exec-cas-fn (exec-cas-fn sh cas-fx) (do (fx/exec-effects! sh [cas-fx] noop) :cas-ok))
-        _ (fx/exec-effects!
+        cas-res (if exec-cas-fn (exec-cas-fn sh cas-fx) (do (schema/exec-effects! sh [cas-fx] noop) :cas-ok))
+        _ (schema/exec-effects!
            sh
            (into [{:fx/type :fx/persist :op :save :gen gen-n :seq 1 :durable {:genesis-cid p1a-genesis-cid}}
                   {:fx/type :fx/timer :op :set :id (str "t-" req-suffix) :delay-ms 10}
@@ -9029,8 +9035,8 @@
                                   (let [seen (atom [])
                                         sh-h (make-sh {:allow-memory-only? true :on-cas #(do (swap! seen conj (:cid %)) :ok)})
                                         sh-m (make-sh {:allow-memory-only? true})]
-                                    (fx/exec-effects! sh-h [cas-fx] noop)
-                                    (fx/exec-effects! sh-m [cas-fx] noop)
+                                    (schema/exec-effects! sh-h [cas-fx] noop)
+                                    (schema/exec-effects! sh-m [cas-fx] noop)
                                     (and (= [cid] @seen) (nil? (get-in @(:state-atom sh-h) [:cas cid]))
                                          (some? (get-in @(:state-atom sh-m) [:cas cid])))))
                       diags (atom [])
@@ -9158,7 +9164,7 @@
                                 (let [r (env2-h/admit-wire st bf {:mode :agent-event :cur-gen cur-gen :network-generation net-gen :dsa-provider det-dsa})]
                                   [(:ingress-state r)
                                    (and ok? (false? (:ok? r)) (keyword? (:error r))
-                                        (some fx/diagnose? (:effects r))
+                                        (some schema/diagnose? (:effects r))
                                         (diag-conserved? (:diagnostics r)) (= 1 (:dropped (:diagnostics r))))]))
                               [(:ingress-state r-cons) true] bad-frames)
                       fenced? #(and (= :wire (:ingress %)) (= cur-gen (:generation %)) (= net-gen (:network-generation %)))]
@@ -9202,13 +9208,13 @@
                       r-backref-wire (fressian/decode-wire-bounded backref-bs fressian/default-bounded-decode-opts)]
                   (and (false? (:ok? r-deep))
                        (keyword? (:error r-deep))
-                       (some fx/diagnose? (:effects r-deep))
+                       (some schema/diagnose? (:effects r-deep))
                        (false? (:ok? r-wide))
                        (keyword? (:error r-wide))
-                       (some fx/diagnose? (:effects r-wide))
+                       (some schema/diagnose? (:effects r-wide))
                        (false? (:ok? r-big))
                        (= :wire-size-exceeded (:error r-big))
-                       (some fx/diagnose? (:effects r-big))
+                       (some schema/diagnose? (:effects r-big))
                        (= [true snap true snap true snap]
                           [(:ok? r-snap-std) (:value r-snap-std) (:ok? r-snap-lg) (:value r-snap-lg) (:ok? r-snap-lp) (:value r-snap-lp)])
                        (= 33554432 (:max-decompressed-bytes fressian/local-persistence-bounded-decode-opts))
@@ -9370,7 +9376,7 @@
                           [_ ffx-dup] (env2-h/admit-call fp2 free-req)
                           fsend-dup (first (filter #(= :fx/send (:fx/type %)) ffx-dup))
                           [_ ffx-tamper] (env2-h/admit-call fp2 (assoc free-req :payload {:x (inc val-n)}))
-                          fdiag-tamper (first (filter fx/diagnose? ffx-tamper))]
+                          fdiag-tamper (first (filter schema/diagnose? ffx-tamper))]
                       (and ok?
                            replay-hwm-ok?
                            paid-dedup-ok?
@@ -9691,17 +9697,17 @@
                   (and (true? (:ok? res))
                        (contains? (get-in (record/unified-record-table (:state res)) [:by-target cid]) [sub p-path])))))
 
-(defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): fx/record-diag deterministically increments [:diagnostics k] by delta, merges optional extra fields, and preserves unrelated state."}
+(defspec ^{:doc "BIP-068 Wave 2B (Rule 1/5): schema/record-diag deterministically increments [:diagnostics k] by delta, merges optional extra fields, and preserves unrelated state."}
   prop-bip068-w2b-fx-record-diag-invariants 50
   (prop/for-all [k (gen/elements [:dropped :stale-generation :invalid-frame :retry-exhausted])
                  init-v (gen/choose 0 50)
                  delta (gen/choose 1 10)
                  err-str (gen/elements ["timeout" "eof" "bad-sig"])]
                 (let [st0 {:other :keep :diagnostics {k init-v :untouched 7}}
-                      st1 (fx/record-diag st0 k)
-                      st2 (fx/record-diag st0 k delta)
-                      st3 (fx/record-diag st0 k delta {:last-error err-str})
-                      st-nil (fx/record-diag {} k)]
+                      st1 (schema/record-diag st0 k)
+                      st2 (schema/record-diag st0 k delta)
+                      st3 (schema/record-diag st0 k delta {:last-error err-str})
+                      st-nil (schema/record-diag {} k)]
                   (= [(inc init-v) (+ init-v delta) (+ init-v delta) err-str 7 :keep 1]
                      [(get-in st1 [:diagnostics k]) (get-in st2 [:diagnostics k])
                       (get-in st3 [:diagnostics k]) (get-in st3 [:diagnostics :last-error])
@@ -9957,14 +9963,14 @@
                 (let [sh #?(:clj (sim/create-sim-shell {:profile :browser})
                             :cljs (browser-shell/create-browser-shell {:allow-memory-only? true}))
                       evs (atom [])]
-                  (fx/write-barrier-fsync! sh {:fx/type :fx/persist :op :save-root :barrier? true :gen gen-n :seq seq-n :durable {:epoch 1}} #(swap! evs into %))
-                  (fx/http-request! sh {:url "https://ns1.bitecho.org/statusz" :pool pool} (fn [_] nil))
+                  (schema/write-barrier-fsync! sh {:fx/type :fx/persist :op :save-root :barrier? true :gen gen-n :seq seq-n :durable {:epoch 1}} #(swap! evs into %))
+                  (schema/http-request! sh {:url "https://ns1.bitecho.org/statusz" :pool pool} (fn [_] nil))
                   (let [st @(:state-atom sh)
                         req0 (first (:http-requests st))
                         ev0 (first @evs)]
                     (and (boolean (some #(= :durable-barrier-unsupported (or (:code %) (:cause %))) (:telemetry st)))
                          (= [false :persist/failed :durable-barrier-unsupported pool (if (= :bulk-replication pool) 2 #?(:clj 16 :cljs 6))]
-                            [(:durable-barrier? (fx/shell-capabilities sh)) (:op ev0) (:error ev0) (:pool req0) (:max-sockets req0)]))))))
+                            [(:durable-barrier? (schema/shell-capabilities sh)) (:op ev0) (:error ev0) (:pool req0) (:max-sockets req0)]))))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W1 (Lumen 1162): driver/shell-http-request! strips :body Buffer and :on-response/:on-error callback closures from [:http-requests] log entries while passing the full entry to :on-http-request."}
@@ -10064,7 +10070,7 @@
         bs (fressian/utf8->bytes payload-str)
         sh-ok (make-shell {:allow-memory-only? true :key-provider kp1})
         sh-lk (make-shell {:allow-memory-only? true :key-provider nil})
-        run (fn [sh fx] (let [o (atom [])] (fx/exec-effects! sh [fx] #(swap! o into %)) (first @o)))
+        run (fn [sh fx] (let [o (atom [])] (schema/exec-effects! sh [fx] #(swap! o into %)) (first @o)))
         b {:fx/type :fx/crypto :genesis-cid p1a-genesis-cid :scope :crypto :generation 1}
         rs (run sh-ok (assoc b :op :sign :req-id "s" :payload bs))
         ra (run sh-ok (assoc b :op :agree :req-id "a" :peer-pubkey-bytes (kp/public-key-bytes (mem-kp))))

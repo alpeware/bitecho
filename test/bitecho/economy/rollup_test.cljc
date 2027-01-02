@@ -9,9 +9,6 @@
             [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
-            [bitecho.physics.receipt :as receipt]
-            [bitecho.physics.storage :as phys-storage]
-            [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.subnet.manifest :as manifest]
@@ -96,7 +93,7 @@
    [delta-amt gen-safe-delta
     split-policy gen-valid-split-policy
     asset-id (gen/elements [:ECHO [cid-a :TOKEN]])]
-   (let [res (receipt/split-rollup-charge delta-amt split-policy {:asset-id asset-id})]
+   (let [res (rollup/split-rollup-charge delta-amt split-policy {:asset-id asset-id})]
      (and (:ok? res)
           (= asset-id (:asset-id res))
           (= delta-amt (+ (:burned res) (:operator-credit res) (:subnet-credit res)))
@@ -127,54 +124,7 @@
          expected-ok? (and valid-split? (>= sub-floor carrier-floor) (or (zero? sub-bps) has-treasury?))]
      (= expected-ok? (boolean (:ok? res))))))
 
-(defspec ^{:doc "Physics storage command sequence preserves chunk bounds, archive caps, and loud eviction counts."}
-  prop-physics-storage-command-sequence 50
-  (prop/for-all
-   [policy (gen/elements [:retention/latest :retention/archive])
-    max-entries (gen/choose 1 4)
-    ops (gen/vector (gen/tuple (gen/elements [:full :delta]) (gen/fmap #(str "blob-" %) (gen/choose 1 500))) 1 12)]
-   (let [s0 (phys-storage/init-storage-state {:retention-policy policy :max-archive-entries max-entries})
-         res (reduce (fn [{:keys [state seq-n prev-cid ok?]} [mode txt]]
-                       (let [bs (fressian/utf8->bytes (str txt "-" seq-n))
-                             cid (crypto/sha256-hex bs)
-                             r (phys-storage/apply-put state {:subnet "s" :path "p" :mode mode :leader-term 1
-                                                              :seq seq-n :cid cid :prev-cid prev-cid :bytes bs})]
-                         {:state (:state r) :seq-n (inc seq-n) :prev-cid cid :ok? (and ok? (:ok? r))}))
-                     {:state s0 :seq-n 1 :prev-cid nil :ok? true}
-                     ops)
-         arch (vec (mapcat :entries (get-in (:state res) [:record-table :archives ["s" "p"]] [])))]
-     (and (:ok? res)
-          (if (= policy :retention/archive) (<= (count arch) max-entries) (empty? arch))))))
-
-(defspec ^{:doc "Physics stream same-bucket plaintexts meter identically and stale/future/nil generations always drop with 0 charge."}
-  prop-physics-stream-padding-and-generation-fence 60
-  (prop/for-all
-   [len-a (gen/choose 1 250)
-    len-b (gen/choose 1 250)
-    transport (gen/elements [:wire :relay])
-    reopens (gen/choose 1 4)
-    bad-offset (gen/elements [-2 -1 1 2 5 nil])]
-   (let [s-open (reduce (fn [st _]
-                          (:state (phys-stream/transition-stream st {:type :open :genesis-cid cid-a :stream-id "s-prop" :transport transport})))
-                        (phys-stream/init-stream-state)
-                        (range reopens))
-         cur-gen reopens
-         ra (phys-stream/transition-stream s-open {:type :send :genesis-cid cid-a :stream-id "s-prop" :generation cur-gen :plaintext-bytes (fressian/utf8->bytes (apply str (repeat len-a "a")))})
-         rb (phys-stream/transition-stream s-open {:type :send :genesis-cid cid-a :stream-id "s-prop" :generation cur-gen :plaintext-bytes (fressian/utf8->bytes (apply str (repeat len-b "b")))})
-         ev-gen (when (some? bad-offset) (+ cur-gen bad-offset))
-         r-bad-send (phys-stream/transition-stream s-open {:type :send :genesis-cid cid-a :stream-id "s-prop" :generation ev-gen :plaintext-bytes (fressian/utf8->bytes "bad")})
-         r-bad-close (phys-stream/transition-stream s-open {:type :close :genesis-cid cid-a :stream-id "s-prop" :generation ev-gen})]
-     (and (:ok? ra)
-          (:ok? rb)
-          (= (:padded-wire-bytes ra) (:padded-wire-bytes rb))
-          (false? (:ok? r-bad-send))
-          (= :stale-generation-ignored (:error r-bad-send))
-          (= 0 (:padded-wire-bytes r-bad-send))
-          (= 1 (get-in (:state r-bad-send) [:diagnostics :stale-generation-ignored]))
-          (false? (:ok? r-bad-close))
-          (= :stale-generation-ignored (:error r-bad-close))))))
-
-(defspec ^{:doc "rpc/compute-storage-rpc-cost matches receipt/meter-padded-wire-bytes and reduce-storage-rpc-metering preserves exact conservation."}
+(defspec ^{:doc "rpc/compute-storage-rpc-cost matches rollup/meter-padded-wire-bytes and reduce-storage-rpc-metering preserves exact conservation."}
   prop-rpc-cost-and-receipt-split-parity 60
   (prop/for-all
    [n-bytes (gen/choose 0 500000)
@@ -182,7 +132,7 @@
     op (gen/elements [:blob-put-chunk :blob-put :blob-get-chunk])]
    (let [split-policy {:burn-bps 5000 :operator-bps 4000 :subnet-bps 1000 :treasury-principal p-treasury}
          rpc-cost (rpc/compute-storage-rpc-cost op n-bytes {:write-ech-per-kib rate :read-ech-per-kib rate})
-         phys-cost (receipt/meter-padded-wire-bytes n-bytes {:rate-per-kib rate})
+         phys-cost (rollup/meter-padded-wire-bytes n-bytes {:rate-per-kib rate})
          [_ res] (rpc/reduce-storage-rpc-metering
                   (rpc/init-storage-metering-state)
                   {:op op :sender "aa" :cid "bb" :bytes-count n-bytes
@@ -202,30 +152,30 @@
 (deftest rollup-conservation-quorum-ratchet-and-escrow-lifecycle-test
   (testing "Exact 2^53-1 boundary split, fail-closed rejections, and padded wire metering"
     (let [max-safe 9007199254740991
-          res (receipt/split-rollup-charge max-safe {:burn-bps 2500 :operator-bps 6000 :subnet-bps 1500 :treasury-principal p-treasury} {:asset-id :ECHO})]
+          res (rollup/split-rollup-charge max-safe {:burn-bps 2500 :operator-bps 6000 :subnet-bps 1500 :treasury-principal p-treasury} {:asset-id :ECHO})]
       (is (and (:ok? res)
                (= max-safe (+ (:burned res) (:operator-credit res) (:subnet-credit res)))
                (= 5404319552844594 (:operator-credit res))
                (= 1351079888211148 (:subnet-credit res))))
       (is (= 2251799813685249 (:burned res))))
-    (is (and (= :rollup-amount-exceeds-safe-int (:error (receipt/split-rollup-charge 9007199254740992 {:burn-bps 5000 :operator-bps 4000 :subnet-bps 1000})))
-             (= :invalid-burn-floor-bps (:error (receipt/split-rollup-charge 1000 {:burn-bps 2499 :operator-bps 6501 :subnet-bps 1000})))
-             (= :invalid-split-bps-sum (:error (receipt/split-rollup-charge 1000 {:burn-bps 5000 :operator-bps 4000 :subnet-bps 500})))))
-    (is (= (receipt/meter-padded-wire-bytes 256 {:rate-per-kib 10 :min-charge 1})
-           (receipt/meter-padded-wire-bytes 256 {:rate-per-kib 10 :min-charge 1}))))
+    (is (and (= :rollup-amount-exceeds-safe-int (:error (rollup/split-rollup-charge 9007199254740992 {:burn-bps 5000 :operator-bps 4000 :subnet-bps 1000})))
+             (= :invalid-burn-floor-bps (:error (rollup/split-rollup-charge 1000 {:burn-bps 2499 :operator-bps 6501 :subnet-bps 1000})))
+             (= :invalid-split-bps-sum (:error (rollup/split-rollup-charge 1000 {:burn-bps 5000 :operator-bps 4000 :subnet-bps 500})))))
+    (is (= (rollup/meter-padded-wire-bytes 256 {:rate-per-kib 10 :min-charge 1})
+           (rollup/meter-padded-wire-bytes 256 {:rate-per-kib 10 :min-charge 1}))))
 
   (testing "2-of-3 W4_MS quorum ratchet, >=2 floor, anti-downgrade, pre-activation delay rejection, emergency freeze & ledger admission"
-    (let [p0 (receipt/init-physics-receipt-policy)
-          [p-u1 fx-u1] (receipt/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 100 :current-epoch 90 :verified-signers #{w4-s1}} w4-ctx)
-          [_ fx-u2] (receipt/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 20 :current-epoch 10 :verified-signers [w4-s1]} {:w4-ms-members [w4-s1 w4-s2 w4-s3] :threshold 1})
-          [_ fx-u3] (receipt/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 20 :current-epoch 10 :verified-signers []} {:w4-ms-members [w4-s1 w4-s2 w4-s3] :threshold 0})
-          [p1 fx1] (receipt/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 100 :current-epoch 90 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
-          [p-delay fx-delay] (receipt/transition-physics-receipt-policy p1 {:type :arm-enforce :activation-epoch 150 :current-epoch 95 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
-          [p-down fx-down] (receipt/transition-physics-receipt-policy p1 {:type :set-shadow :current-epoch 105 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
-          [p-late fx-late] (receipt/transition-physics-receipt-policy p1 {:type :emergency-freeze :current-epoch 165 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
-          [p-frz fx-frz] (receipt/transition-physics-receipt-policy p1 {:type :emergency-freeze :current-epoch 110 :verified-signers #{w4-s1 w4-s3}} w4-ctx)
-          [p-early fx-early] (receipt/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 141 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
-          [p-rearm _] (receipt/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 142 :verified-signers #{w4-s1 w4-s2}} w4-ctx)]
+    (let [p0 (rollup/init-physics-receipt-policy)
+          [p-u1 fx-u1] (rollup/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 100 :current-epoch 90 :verified-signers #{w4-s1}} w4-ctx)
+          [_ fx-u2] (rollup/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 20 :current-epoch 10 :verified-signers [w4-s1]} {:w4-ms-members [w4-s1 w4-s2 w4-s3] :threshold 1})
+          [_ fx-u3] (rollup/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 20 :current-epoch 10 :verified-signers []} {:w4-ms-members [w4-s1 w4-s2 w4-s3] :threshold 0})
+          [p1 fx1] (rollup/transition-physics-receipt-policy p0 {:type :arm-enforce :activation-epoch 100 :current-epoch 90 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
+          [p-delay fx-delay] (rollup/transition-physics-receipt-policy p1 {:type :arm-enforce :activation-epoch 150 :current-epoch 95 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
+          [p-down fx-down] (rollup/transition-physics-receipt-policy p1 {:type :set-shadow :current-epoch 105 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
+          [p-late fx-late] (rollup/transition-physics-receipt-policy p1 {:type :emergency-freeze :current-epoch 165 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
+          [p-frz fx-frz] (rollup/transition-physics-receipt-policy p1 {:type :emergency-freeze :current-epoch 110 :verified-signers #{w4-s1 w4-s3}} w4-ctx)
+          [p-early fx-early] (rollup/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 141 :verified-signers #{w4-s1 w4-s2}} w4-ctx)
+          [p-rearm _] (rollup/transition-physics-receipt-policy p-frz {:type :arm-enforce :activation-epoch 150 :current-epoch 142 :verified-signers #{w4-s1 w4-s2}} w4-ctx)]
       (is (and (= {:mode :shadow :activation-grace-epochs 64 :min-cooldown-epochs 32}
                   (select-keys p0 [:mode :activation-grace-epochs :min-cooldown-epochs]))
                (= [p0 p1 p1 p1 p-frz] [p-u1 p-delay p-down p-late p-early])
@@ -241,11 +191,11 @@
                [p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:burn 100}} :error :missing-physics-receipt]
                [p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 100 :event {:voucher {:entity/type :economy/voucher :asset-id :ECHO :delta-amt 100}}} :telemetry :physics-receipt-admitted]
                [p-frz {:subnet-mode :overlay :burn-floor 100 :current-epoch 115 :event {:burn 100}} :telemetry :legacy-receipt-shimmed]]]
-        (is (= exp (get (receipt/evaluate-subnet-payment-admission pol req) k))))
+        (is (= exp (get (rollup/evaluate-subnet-payment-admission pol req) k))))
       ;; Ledger-backed voucher admission rejects unknown escrow & replay
       (let [l0 (:ledger (rollup/lock-dac-escrow (rollup/init-rollup-ledger) {:dac-id "dac-1" :payer p-payer :operator p-op :subnet-id "s/paid" :genesis-cid cid-a :asset-id :ECHO :cap 500 :expiry-epoch 100}))
             valid {:entity/type :economy/voucher :dac-id "dac-1" :payer p-payer :operator p-op :subnet-id "s/paid" :genesis-cid cid-a :asset-id :ECHO :service :storage :seq 1 :cumulative-amt 200}
-            admit #(receipt/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 102 :rollup-ledger %1 :split-policy default-split :event {:voucher %2}})
+            admit #(rollup/evaluate-subnet-payment-admission p1 {:subnet-mode :overlay :burn-floor 100 :current-epoch 102 :rollup-ledger %1 :split-policy default-split :event {:voucher %2}})
             ok-res (admit l0 valid)]
         (is (= [:rollup-unknown-escrow true :physics-receipt-admitted 200 :rollup-voucher-stale]
                [(:error (admit l0 (assoc valid :dac-id "dac-fake")))
@@ -271,7 +221,7 @@
           s2 (rollup/settle-rollup-voucher l2 next-v (assoc s-opts :current-epoch 102))
           early-ref (rollup/refund-expired-escrow (:ledger s2) "dac-001" 503)
           ok-ref (rollup/refund-expired-escrow (:ledger s2) "dac-001" 504)]
-      (doseq [[did cap err] [["d0" 0 :invalid-escrow-cap] ["d1" -5 :invalid-escrow-cap] ["d2" (inc receipt/max-safe-integer) :rollup-amount-exceeds-safe-int]]]
+      (doseq [[did cap err] [["d0" 0 :invalid-escrow-cap] ["d1" -5 :invalid-escrow-cap] ["d2" (inc rollup/max-safe-integer) :rollup-amount-exceeds-safe-int]]]
         (is (= err (:error (rollup/lock-dac-escrow l0 {:dac-id did :payer p-payer :operator p-op :subnet-id "s/1" :genesis-cid cid-a :asset-id :ECHO :cap cap :expiry-epoch 100})))))
       (doseq [[patch err] [[{:seq 5 :cumulative-amt 1500 :asset-id [cid-a :TOKEN]} :rollup-asset-mismatch]
                            [{:seq 5 :cumulative-amt 1500 :subnet-id "other/sub"} :rollup-subnet-mismatch]
@@ -323,58 +273,7 @@
                (= :invalid-bft-admission (:error (manifest/validate-manifest (rehash (assoc-in m-tok [:admission :kind] :open)) nil)))
                (= :invalid-consensus-mode (:error (manifest/validate-manifest (assoc upper-tok :consensus :unknown-bft))))
                (= :incomplete-carrier-policy (:error (manifest/validate-manifest upper-tok {:genesis-cid cid-a})))))
-      (is (true? (:ok? (manifest/validate-manifest upper-tok {:genesis-cid cid-a :asset-id [cid-a :TOKEN] :burn-floor 100}))))))
-
-  (testing "Physics storage retention/archive vs latest, blob GC, enum validation, idempotent delta, equivocation & eviction diagnostics"
-    (let [c1 (make-chunk "snap-1")
-          c2 (make-chunk "delta-2")
-          c3 (make-chunk "snap-3")
-          k ["bitecho.org/obs" "telemetry/ns1"]
-          run-seq (fn [policy]
-                    (let [s0 (phys-storage/init-storage-state {:retention-policy policy})
-                          r1 (phys-storage/apply-put s0 {:subnet "bitecho.org/obs" :path "telemetry/ns1" :mode :full :leader-term 1 :seq 1 :cid (:cid c1) :bytes (:bytes c1)})
-                          r2 (phys-storage/apply-put (:state r1) {:subnet "bitecho.org/obs" :path "telemetry/ns1" :mode :delta :leader-term 1 :seq 2 :cid (:cid c2) :prev-cid (:cid c1) :bytes (:bytes c2)})
-                          r2-dup (phys-storage/apply-put (:state r2) {:subnet "bitecho.org/obs" :path "telemetry/ns1" :mode :delta :leader-term 1 :seq 2 :cid (:cid c2) :prev-cid (:cid c1) :bytes (:bytes c2)})
-                          r3 (phys-storage/apply-put (:state r2-dup) {:subnet "bitecho.org/obs" :path "telemetry/ns1" :mode :full :leader-term 1 :seq 3 :cid (:cid c3) :prev-cid (:cid c2) :bytes (:bytes c3)})]
-                      [r2-dup r3]))
-          [_ r3-arch] (run-seq :retention/archive)
-          [r2-dup r3-lat] (run-seq :retention/latest)
-          s0 (phys-storage/init-storage-state {:retention-policy :retention/archive})
-          r-eq1 (phys-storage/apply-put s0 {:subnet "bitecho.org/dev" :path "plans/x" :mode :full :leader-term 2 :seq 5 :cid (:cid c1) :bytes (:bytes c1)})
-          r-eq2 (phys-storage/apply-put (:state r-eq1) {:subnet "bitecho.org/dev" :path "plans/x" :mode :full :leader-term 2 :seq 5 :cid (:cid c2) :bytes (:bytes c2)})
-          evict-final (reduce (fn [{:keys [state diags]} i]
-                                (let [ch (make-chunk (str "ev-" i))
-                                      r (phys-storage/apply-put state {:subnet "bitecho.org/obs" :path "telemetry/ns1" :mode :full :leader-term 1 :seq i :cid (:cid ch) :bytes (:bytes ch)})]
-                                  {:state (:state r) :diags (into diags (filter #(= :fx/diagnose (:fx/type %)) (:effects r)))}))
-                              {:state (phys-storage/init-storage-state {:retention-policy :retention/archive :max-archive-entries 2}) :diags []}
-                              (range 1 5))]
-      (is (and (= :invalid-storage-mode (:error (phys-storage/apply-put s0 {:subnet "s/1" :path "p" :mode :bogus :seq 1 :cid (:cid c1) :bytes (:bytes c1)})))
-               (= :invalid-retention-policy (:error (phys-storage/apply-put s0 {:subnet "s/1" :path "p" :mode :full :retention-policy :retention/bogus :seq 1 :cid (:cid c1) :bytes (:bytes c1)})))
-               (= 2 (count (get-in (:state r2-dup) [:record-table :chains k])))
-               (= #{(:cid c1) (:cid c2) (:cid c3)} (:pinned-cids (:state r3-arch)))
-               (= [(:cid c1) (:cid c2)] (mapv :cid (mapcat :entries (get-in (:state r3-arch) [:record-table :archives k]))))
-               (= #{(:cid c3)} (:pinned-cids (:state r3-lat)))
-               (= #{(:cid c3)} (set (keys (:blobs (:state r3-lat)))))
-               (empty? (get-in (:state r3-lat) [:record-table :archives k]))
-               (= :remote-pointer-equivocation (:error r-eq2))
-               (some #(= :remote-pointer-equivocation (:reason %)) (:effects r-eq2))
-               (= 2 (count (mapcat :entries (get-in (:state evict-final) [:record-table :archives k]))))
-               (pos? (count (filter #(= :archive-entry-evicted (:reason %)) (:diags evict-final))))))
-      (is (pos? (get-in (:state evict-final) [:diagnostics :archive-entry-evicted] 0)))))
-
-  (testing "Physics stream L1-G5 256B bucket padding and stale-gen drop counter"
-    (let [s1 (:state (phys-stream/transition-stream (phys-stream/init-stream-state) {:type :open :genesis-cid cid-a :stream-id "s1" :transport :wire}))
-          r5 (phys-stream/transition-stream s1 {:type :send :genesis-cid cid-a :stream-id "s1" :generation 1 :plaintext-bytes (fressian/utf8->bytes "12345")})
-          r180 (phys-stream/transition-stream s1 {:type :send :genesis-cid cid-a :stream-id "s1" :generation 1 :plaintext-bytes (fressian/utf8->bytes (apply str (repeat 180 "x")))})
-          s2 (:state (phys-stream/transition-stream s1 {:type :open :genesis-cid cid-a :stream-id "s1" :transport :relay}))
-          r-stale (phys-stream/transition-stream s2 {:type :recv :genesis-cid cid-a :stream-id "s1" :generation 1 :plaintext-bytes (fressian/utf8->bytes "stale")})]
-      (is (and (= 256 (:padded-bucket-bytes r5))
-               (= (:padded-wire-bytes r5) (:padded-wire-bytes r180))
-               (pos? (:padded-wire-bytes r5))
-               (= :stale-generation-ignored (:error r-stale))
-               (= 0 (:padded-wire-bytes r-stale))
-               (= 1 (get-in (:state r-stale) [:diagnostics :dropped]))))
-      (is (= 1 (get-in (:state r-stale) [:diagnostics :stale-generation-ignored]))))))
+      (is (true? (:ok? (manifest/validate-manifest upper-tok {:genesis-cid cid-a :asset-id [cid-a :TOKEN] :burn-floor 100})))))))
 
 ;; =============================================================================
 ;; 4. State-Machine, Subnet & Kernel/RPC Live Wiring
@@ -420,7 +319,7 @@
           c2 (make-chunk "blob-enforce-raw")
           c3 (make-chunk "blob-enforce-voucher")
           r-shadow (subnet/reduce-subnet inst0 {:type :put-blob :burn 100 :epoch 10 :now-ms 1000 :blob {:blob/cid (:cid c1) :blob/bytes (:bytes c1) :blob/media-type "application/octet-stream"}})
-          p-enf (first (receipt/transition-physics-receipt-policy (receipt/init-physics-receipt-policy) {:type :arm-enforce :current-epoch 20 :activation-epoch 20 :verified-signers [w4-s1 w4-s2]} w4-ctx))
+          p-enf (first (rollup/transition-physics-receipt-policy (rollup/init-physics-receipt-policy) {:type :arm-enforce :current-epoch 20 :activation-epoch 20 :verified-signers [w4-s1 w4-s2]} w4-ctx))
           l0 (:ledger (rollup/lock-dac-escrow (rollup/init-rollup-ledger) {:dac-id "dac-sub-1" :payer p-payer :operator p-op :subnet-id "s/paid" :genesis-cid cid-a :asset-id :ECHO :cap 500 :expiry-epoch 100}))
           inst-enf (assoc (:state r-shadow) :physics-receipt-policy p-enf :rollup-ledger l0)
           r-raw-rej (subnet/reduce-subnet inst-enf {:type :put-blob :burn 100 :epoch 20 :now-ms 2000 :blob {:blob/cid (:cid c2) :blob/bytes (:bytes c2) :blob/media-type "application/octet-stream"}})
@@ -457,20 +356,18 @@
           [_ fx-get] (kernel/step-one s2 {:op :storage/get :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1"})
           [_ fx-list] (kernel/step-one s2 {:op :storage/list :genesis-cid cid-b :subnet-uri "bitecho.org/obs"})
           [s-eq fx-eq] (kernel/step-one s2 {:op :storage/put :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1" :cid (:cid c1) :bytes (:bytes c1) :mode :full :leader-term 1 :seq 2 :pointer (mk-ptr (:cid c1) 2) :retention-policy :retention/archive})
-          [_ fx-missing] (kernel/step-one (assoc-in s2 [:durable :physics/storage :blobs] {}) {:op :storage/get :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1"})
+          [_ fx-missing] (kernel/step-one (assoc-in s2 [:durable :blobs] {}) {:op :storage/get :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1"})
           [_ fx-mismatch] (kernel/step-one s2 {:op :storage/get :genesis-cid cid-b :subnet-uri "bitecho.org/obs" :path "telemetry/ns1" :cid other-cid})
           [st-o1 fx-o1] (kernel/step-one (kernel/init-kernel-state) {:op :stream/open :genesis-cid cid-b :stream-id "s1" :transport :wire})
-          [st-o2 _] (kernel/step-one st-o1 {:op :stream/open :genesis-cid cid-b :stream-id "s1" :transport :wire})
-          [st-s fx-s] (kernel/step-one st-o2 {:op :stream/send :genesis-cid cid-b :stream-id "s1" :generation 2 :payload (fressian/utf8->bytes "hello")})
-          [st-stale fx-stale] (kernel/step-one st-s {:op :stream/send :genesis-cid cid-b :stream-id "s1" :generation 1 :payload (fressian/utf8->bytes "stale")})
-          [st-cl fx-cl] (kernel/step-one st-stale {:op :stream/close :genesis-cid cid-b :stream-id "s1" :generation 2})
+          [st-s fx-s] (kernel/step-one st-o1 {:op :stream/send :genesis-cid cid-b :stream-id "s1" :payload (fressian/utf8->bytes "hello")})
+          [_ fx-cl] (kernel/step-one st-s {:op :stream/close :genesis-cid cid-b :stream-id "s1"})
           [st-bad res-bad] (rpc/reduce-storage-rpc-metering (rpc/init-storage-metering-state)
                                                             {:op :blob-put-chunk :sender "aa" :cid (:cid c1) :bytes-count 1024 :voucher-balance 100 :voucher-present? true :voucher-verified? true}
                                                             {:metering-mode :enforce :write-ech-per-kib 1 :asset-id :ECHO :split-policy {:burn-bps 100 :operator-bps 9900 :subnet-bps 0}})]
       (is (and (some #(= :fx/cas (:fx/type %)) fx1)
                (some #(= :fx/persist (:fx/type %)) fx2)
-               (contains? (get-in s2 [:durable :physics/storage :pinned-cids]) (:cid c1))
-               (contains? (get-in s2 [:durable :physics/storage :pinned-cids]) (:cid c2))
+               (contains? (get-in s2 [:durable :pinned-cids]) (:cid c1))
+               (contains? (get-in s2 [:durable :pinned-cids]) (:cid c2))
                (= (:cid c2) (get-in (first fx-get) [:payload :cid]))
                (= 1 (count (get-in (first fx-list) [:payload :pointers])))
                (some #(= :remote-pointer-equivocation (:code %)) fx-eq)
@@ -478,10 +375,7 @@
                (= [:fx/cas :get] [(:fx/type (first fx-missing)) (:op (first fx-missing))])
                (= [:fx/cas other-cid] [(:fx/type (first fx-mismatch)) (:cid (first fx-mismatch))])
                (some #(= :fx/stream (:fx/type %)) fx-o1)
-               (= 296 (:padded-wire-bytes (first fx-s)))
-               (some #(= :stale-generation-ignored (:code %)) fx-stale)
-               (= (get-in st-stale [:diagnostics :dropped]) (reduce + 0 (vals (get-in st-stale [:diagnostics :causes]))))
+               (some #(= :fx/send (:fx/type %)) fx-s)
                (some #(= :close (:op %)) fx-cl)
-               (= :closed (get-in st-cl [:ephemeral :physics/streams :streams [cid-b "s1"] :phase]))
                (false? (get-in res-bad [:receipt-split :ok?]))))
       (is (= 1 (get-in st-bad [:diagnostics :invalid-receipt-split-policy]))))))

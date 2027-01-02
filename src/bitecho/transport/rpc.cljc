@@ -17,10 +17,9 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
-            [bitecho.physics.receipt :as phys-receipt]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -840,14 +839,14 @@
       (let [{:keys [req-id op route now-ms timeout-ms]} event
             rid (str req-id)]
         (if (contains? (:pending st) rid)
-          [(fx/record-diag st :duplicate-req-id) [(diag :duplicate-rpc-req-id {:req-id rid :op op})]]
+          [(schema/record-diag st :duplicate-req-id) [(diag :duplicate-rpc-req-id {:req-id rid :op op})]]
           (let [now (schema/long0 now-ms)
                 tout (long (or timeout-ms 15000))
                 st' (-> st
                         (assoc-in [:pending rid] {:req-id rid :op op :route (or route :wire) :gen cur-gen
                                                   :sent-ms now :deadline-ms (+ now tout)})
-                        (fx/record-diag :sent)
-                        (fx/record-diag (if (= route :http) :http-routed :wire-routed)))]
+                        (schema/record-diag :sent)
+                        (schema/record-diag (if (= route :http) :http-routed :wire-routed)))]
             [st' [{:fx/type :fx/send :op :envelope :action :transmit-rpc :route (or route :wire) :gen cur-gen :req-id rid :rpc-op op}]])))
 
       :recv-res
@@ -856,14 +855,14 @@
             rid (str (:req-id res))]
         (cond
           (nil? raw-gen)
-          [(fx/record-diag st :dropped) [(diag :missing-rpc-gen {:req-id rid})]]
+          [(schema/record-diag st :dropped) [(diag :missing-rpc-gen {:req-id rid})]]
           (< (long raw-gen) cur-gen)
-          [(fx/record-diag st :stale-ignored) [(diag :stale-rpc-response {:req-id rid :event-gen (long raw-gen) :current-gen cur-gen})]]
+          [(schema/record-diag st :stale-ignored) [(diag :stale-rpc-response {:req-id rid :event-gen (long raw-gen) :current-gen cur-gen})]]
           (not (contains? (:pending st) rid))
-          [(fx/record-diag st :dropped) [(diag :unknown-rpc-req-id {:req-id rid :gen (long raw-gen)})]]
+          [(schema/record-diag st :dropped) [(diag :unknown-rpc-req-id {:req-id rid :gen (long raw-gen)})]]
           :else
           (let [entry (get-in st [:pending rid])]
-            [(-> st (update :pending dissoc rid) (fx/record-diag :completed))
+            [(-> st (update :pending dissoc rid) (schema/record-diag :completed))
              [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry) :gen cur-gen :res res}]])))
 
       :tick-timeout
@@ -871,7 +870,7 @@
             expired (filter (fn [[_ v]] (>= now (long (:deadline-ms v)))) (:pending st))]
         (if (empty? expired)
           [st []]
-          [(-> (reduce (fn [s [rid _]] (update s :pending dissoc rid)) st expired) (fx/record-diag :timed-out (count expired)))
+          [(-> (reduce (fn [s [rid _]] (update s :pending dissoc rid)) st expired) (schema/record-diag :timed-out (count expired)))
            (vec (mapcat (fn [[rid entry]]
                           [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry)
                             :gen (:gen entry) :res (make-rpc-res rid false {} :rpc-timeout)}
@@ -882,14 +881,14 @@
       (let [reason (or (:reason event) :transport-reset)
             pending-entries (vec (:pending st))
             next-gen (inc cur-gen)]
-        [(-> st (assoc :generation next-gen :pending {}) (fx/record-diag :reset-failed (count pending-entries)))
+        [(-> st (assoc :generation next-gen :pending {}) (schema/record-diag :reset-failed (count pending-entries)))
          (vec (mapcat (fn [[rid entry]]
                         [{:fx/type :fx/emit :op :reply :kind :complete-rpc :req-id rid :rpc-op (:op entry)
                           :gen cur-gen :res (make-rpc-res rid false {} reason)}
                          (diag :rpc-transport-reset {:req-id rid :op (:op entry) :old-gen cur-gen :new-gen next-gen})])
                       pending-entries))])
 
-      [(fx/record-diag st :dropped) [(diag :unknown-rpc-client-event {:event-type (:type event)})]])))
+      [(schema/record-diag st :dropped) [(diag :unknown-rpc-client-event {:event-type (:type event)})]])))
 
 ;; =============================================================================
 ;; 6. Multisig Pointer Sender Authorization & Idempotent Storage Metering (Phase 2)
@@ -1448,7 +1447,7 @@
 
 (defn compute-storage-rpc-cost
   "BIP-049 Wave 2B + BIP-UNIFIED-STORAGE-RPC-PHASE2: Pure byte/op cost calculation for
-   storage RPC ops delegating byte-metered ops to `bitecho.physics.receipt/meter-padded-wire-bytes`
+   storage RPC ops delegating byte-metered ops to `bitecho.economy.rollup/meter-padded-wire-bytes`
    (0 for zero-burn subnets or public-web allowlisted reads)."
   [op bytes-count {:keys [write-ech-per-kib read-ech-per-kib pointer-write-ech pointer-read-ech
                           zero-burn-subnets subnet public-web-allowlisted?]}]
@@ -1458,12 +1457,12 @@
       in-zero-subnet? 0
 
       (or (= op :blob-put-chunk) (= op :blob-put))
-      (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (schema/long0 write-ech-per-kib)})
+      (rollup/meter-padded-wire-bytes bytes-count {:rate-per-kib (schema/long0 write-ech-per-kib)})
 
       (= op :blob-get-chunk)
       (if (true? public-web-allowlisted?)
         0
-        (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (schema/long0 read-ech-per-kib)}))
+        (rollup/meter-padded-wire-bytes bytes-count {:rate-per-kib (schema/long0 read-ech-per-kib)}))
 
       (= op :pointer-put)
       (long (max 0 (schema/long0 pointer-write-ech)))
@@ -1647,7 +1646,7 @@
         max-entries (:max-dedupe-entries policy)]
     (cond
       idempotent-hit?
-      [(if commit? (fx/record-diag st :idempotent-hits) st)
+      [(if commit? (schema/record-diag st :idempotent-hits) st)
        {:ok? true :mode mode :idempotent-hit? true :charged-ech 0 :would-charge-ech 0}]
 
       (= mode :shadow)
@@ -1657,29 +1656,29 @@
                   :would-charge-ech would-charge :voucher-verified? v-ok? :idempotent-hit? false}
             st' (if commit?
                   (cond-> (record-dedupe-key st dedupe-key max-entries)
-                    v-ok? (fx/record-diag :voucher-auth-ok)
-                    v-failed? (fx/record-diag :voucher-auth-failed)
-                    covered-by-voucher? (fx/record-diag :shadow-covered)
-                    (not covered-by-voucher?) (-> (fx/record-diag :shadow-logged) (fx/record-diag :total-would-charge-ech raw-cost)))
+                    v-ok? (schema/record-diag :voucher-auth-ok)
+                    v-failed? (schema/record-diag :voucher-auth-failed)
+                    covered-by-voucher? (schema/record-diag :shadow-covered)
+                    (not covered-by-voucher?) (-> (schema/record-diag :shadow-logged) (schema/record-diag :total-would-charge-ech raw-cost)))
                   st)]
         [st' {:ok? true :mode :shadow :idempotent-hit? false :charged-ech 0
               :would-charge-ech would-charge :voucher-verified? v-ok? :diagnose diag}])
 
       :else
       (if (or v-failed? (< bal raw-cost))
-        [(cond-> (fx/record-diag st :rejected-insufficient) v-failed? (fx/record-diag :voucher-auth-failed))
+        [(cond-> (schema/record-diag st :rejected-insufficient) v-failed? (schema/record-diag :voucher-auth-failed))
          (fail-diagnose :storage-voucher-insufficient
                         {:op op :sender-prefix (sender-prefix norm-sender) :cid norm-cid
                          :required-ech raw-cost :balance-ech bal :voucher-failed? v-failed?})]
         (let [split-res (when (map? (:split-policy policy))
-                          (phys-receipt/split-rollup-charge raw-cost (:split-policy policy) {:asset-id (or (:asset-id policy) :ECHO)}))
+                          (rollup/split-rollup-charge raw-cost (:split-policy policy) {:asset-id (or (:asset-id policy) :ECHO)}))
               split-invalid? (and (map? split-res) (false? (:ok? split-res)))]
           [(if commit?
              (cond-> (-> (record-dedupe-key st dedupe-key max-entries)
-                         (fx/record-diag :charged) (fx/record-diag :total-charged-ech raw-cost) (fx/record-diag :total-would-charge-ech raw-cost))
-               v-ok? (fx/record-diag :voucher-auth-ok)
-               split-invalid? (fx/record-diag :invalid-receipt-split-policy))
-             (cond-> st split-invalid? (fx/record-diag :invalid-receipt-split-policy)))
+                         (schema/record-diag :charged) (schema/record-diag :total-charged-ech raw-cost) (schema/record-diag :total-would-charge-ech raw-cost))
+               v-ok? (schema/record-diag :voucher-auth-ok)
+               split-invalid? (schema/record-diag :invalid-receipt-split-policy))
+             (cond-> st split-invalid? (schema/record-diag :invalid-receipt-split-policy)))
            (cond-> {:ok? true :mode :enforce :idempotent-hit? false
                     :charged-ech raw-cost :would-charge-ech raw-cost :voucher-verified? v-ok?}
              (some? split-res)

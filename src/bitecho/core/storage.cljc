@@ -635,30 +635,27 @@
   (:storage/transport-skew-epochs crypto/protocol-skew-policy))
 
 (defn transport-entry-expired?
-  "Pure Sans-IO transport entry expiry check (Wave 10C):
-   - When `:expires-epoch` is a safe integer AND `current-epoch` is a positive integer,
-     validates strictly by consensus epoch (`current-epoch > expires-epoch + skew-epochs`)
-     with ZERO wall-clock dependency.
-   - Otherwise falls back (N-1 dual-accept) to legacy `:expires` ms timestamp."
-  [t current-epoch skew-epochs now-ms skew-tolerance-ms]
-  (let [exp-ep (:expires-epoch t)]
-    (if (and (integer? exp-ep)
-             (integer? current-epoch)
-             (pos? (long current-epoch)))
-      (> (long current-epoch) (+ (long exp-ep) (max 0 (long (or skew-epochs default-transport-skew-epochs)))))
-      (let [exp (:expires t)]
-        (and (integer? now-ms)
-             (integer? exp)
-             (> (long now-ms) (+ (long exp) (long skew-tolerance-ms))))))))
+  "Pure Sans-IO transport entry expiry check (`BIP-082` W1 R3):
+   Validates strictly by consensus epoch (`current-epoch > expires-epoch + skew-epochs`)
+   when `:expires-epoch` and positive `current-epoch` are provided; never rejects on wall-clock `now-ms`."
+  ([t current-epoch skew-epochs]
+   (let [exp-ep (:expires-epoch t)]
+     (boolean
+      (and (integer? exp-ep)
+           (integer? current-epoch)
+           (pos? (long current-epoch))
+           (> (long current-epoch)
+              (+ (long exp-ep) (max 0 (long (or skew-epochs default-transport-skew-epochs)))))))))
+  ([t current-epoch skew-epochs _now-ms _skew-tolerance-ms]
+   (transport-entry-expired? t current-epoch skew-epochs)))
 
 (defn unpack-capability-descriptor
   "Verifies Blob and Pointer, checks size cap (`<= 192 KiB`), anti-rollback, active `supported-capability-types`,
    3-way authority/path/provider binding (`expected-path`), same-seq equivocation (`hwm-entry`),
-   and transport expiry (`:expires-epoch` primary with `default-transport-skew-epochs` = 60,
-   N-1 fallback to `:expires` + `120000 ms` clock-skew tolerance)."
-  [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs now-ms skew-tolerance-ms]
-    :or {skew-epochs default-transport-skew-epochs
-         skew-tolerance-ms (:transport-disco/skew-tolerance-ms crypto/protocol-skew-policy)}}]
+   and pure consensus-epoch transport expiry (`:expires-epoch` with `default-transport-skew-epochs` = 60;
+   never rejects on wall-clock `now-ms`)."
+  [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs]
+    :or {skew-epochs default-transport-skew-epochs}}]
   (let [fail (fn ([err] {:ok? false :error err :diagnose {:fx/type :fx/diagnose :reason err}})
                ([err extra] {:ok? false :error err :diagnose (merge {:fx/type :fx/diagnose :reason err} extra)}))]
     (cond
@@ -691,12 +688,8 @@
             transports (get-in decoded [:capability/metadata :transports])
             expired-transport? (and (= :network/transport cap-type)
                                     (seq transports)
-                                    (every? #(transport-entry-expired? % current-epoch skew-epochs now-ms skew-tolerance-ms)
-                                            transports))
-            ep-ok? (and (integer? current-epoch) (pos? (long current-epoch)))
-            wc-fallback? (and (= :network/transport cap-type) (integer? now-ms)
-                              (some #(and (integer? (:expires %)) (not (and ep-ok? (integer? (:expires-epoch %)))))
-                                    transports))]
+                                    (every? #(transport-entry-expired? % current-epoch skew-epochs)
+                                            transports))]
         (cond
           (not (contains? supported-capability-types cap-type))
           (fail :unsupported-capability-type {:capability-type cap-type})
@@ -720,12 +713,10 @@
 
           expired-transport?
           (fail :expired-transport-descriptor
-                {:path ptr-path :current-epoch current-epoch :skew-epochs skew-epochs
-                 :now-ms now-ms :skew-tolerance-ms skew-tolerance-ms})
+                {:path ptr-path :current-epoch current-epoch :skew-epochs skew-epochs})
 
           :else
-          (cond-> {:ok? true
-                   :capability decoded
-                   :cid (:blob/cid blob)
-                   :seq (:pointer/seq pointer)}
-            wc-fallback? (assoc :wallclock-fallback? true)))))))
+          {:ok? true
+           :capability decoded
+           :cid (:blob/cid blob)
+           :seq (:pointer/seq pointer)})))))

@@ -1,14 +1,16 @@
 (ns bitecho.kernel
-  "BIP-048 Wave 1: Pure Sans-IO `.cljc` kernel stepper, central generation fence,
-   canonical diagnostic conservation fold, and `SC-4b` pure persist reducer.
+  "Pure Sans-IO `.cljc` Mealy State Machine (`(step state events) -> [state' effects]`),
+   multi-capability `[op tag-ns]` completion dispatch, deterministic sorted `defobserver`
+   fanout, central generation fence, and diagnostic conservation fold.
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (`SC-1`).
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
+  #?(:cljs (:require-macros [bitecho.kernel]))
   (:require [bitecho.core.data :as data]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.principal :as principal]
-            [bitecho.fx :as fx]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
@@ -19,9 +21,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.observability.core :as obs]
-            [bitecho.physics.receipt :as receipt]
-            [bitecho.physics.storage :as phys-storage]
-            [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
@@ -55,7 +54,7 @@
   [cur delta]
   (and (integer? cur) (integer? delta)
        (>= cur 0) (>= delta 0)
-       (<= cur (- receipt/max-safe-integer delta))))
+       (<= cur (- rollup/max-safe-integer delta))))
 
 (defn convert-amount
   "Overflow-safe integer conversion `floor((in-amt * rate-num) / rate-den)`:
@@ -74,17 +73,17 @@
     (or (not (integer? in-amt)) (< in-amt 1))
     {:ok? false :error :fx-invalid-amount :in-amt in-amt}
 
-    (> in-amt receipt/max-safe-integer)
+    (> in-amt rollup/max-safe-integer)
     {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt}
 
     :else
     (let [q (quot in-amt rate-den)
           r (rem in-amt rate-den)]
-      (if (> q (quot receipt/max-safe-integer rate-num))
+      (if (> q (quot rollup/max-safe-integer rate-num))
         {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt :rate-num rate-num :rate-den rate-den}
         (let [a (* q rate-num)
               b (quot (* r rate-num) rate-den)]
-          (if (> a (- receipt/max-safe-integer b))
+          (if (> a (- rollup/max-safe-integer b))
             {:ok? false :error :fx-amount-exceeds-safe-int :in-amt in-amt :rate-num rate-num :rate-den rate-den}
             (let [out (+ a b)]
               (if (< out 1)
@@ -93,13 +92,13 @@
 
 (defn compute-fee-split
   "Computes optional paid `:overlay` relay fee (`0 <= fee-bps <= 1000`) and delegates
-   fee conservation directly to `bitecho.physics.receipt/split-rollup-charge` (`burn-bps >= 2500`)."
+   fee conservation directly to `bitecho.economy.rollup/split-rollup-charge` (`burn-bps >= 2500`)."
   [gross-amt fee-bps split-policy asset-id]
   (cond
     (or (not (integer? fee-bps)) (< fee-bps 0) (> fee-bps max-fee-bps))
     {:ok? false :error :fx-invalid-fee-bps :fee-bps fee-bps}
 
-    (or (not (integer? gross-amt)) (< gross-amt 1) (> gross-amt receipt/max-safe-integer))
+    (or (not (integer? gross-amt)) (< gross-amt 1) (> gross-amt rollup/max-safe-integer))
     {:ok? false :error :fx-invalid-amount :gross-amt gross-amt}
 
     (zero? fee-bps)
@@ -118,7 +117,7 @@
           net-amt (- gross-amt fee-amt)]
       (if (< net-amt 1)
         {:ok? false :error :fx-zero-output-rejected :gross-amt gross-amt :fee-amt fee-amt}
-        (let [sp (receipt/split-rollup-charge fee-amt (or split-policy receipt/default-split-policy) {:asset-id asset-id})]
+        (let [sp (rollup/split-rollup-charge fee-amt (or split-policy rollup/default-split-policy) {:asset-id asset-id})]
           (if-not (:ok? sp)
             sp
             (assoc sp :fee-amt fee-amt :net-amt net-amt)))))))
@@ -203,7 +202,7 @@
       (fx-fail :fx-invalid-fee-bps generation {:fee-bps eff-fee-bps})
 
       (or (not (integer? min-amt)) (not (integer? max-amt))
-          (< min-amt 1) (< max-amt min-amt) (> max-amt receipt/max-safe-integer))
+          (< min-amt 1) (< max-amt min-amt) (> max-amt rollup/max-safe-integer))
       (fx-fail :fx-invalid-quote-bounds generation {:min-amt min-amt :max-amt max-amt})
 
       (or (not (integer? current-epoch)) (< current-epoch 0)
@@ -215,7 +214,7 @@
       (fx-fail :fx-quote-ttl-exceeded generation
                {:ttl (- expiry-epoch current-epoch) :max-quote-ttl-epochs eff-max-ttl})
 
-      (or (not (integer? min-out-amt)) (< min-out-amt 1) (> min-out-amt receipt/max-safe-integer))
+      (or (not (integer? min-out-amt)) (< min-out-amt 1) (> min-out-amt rollup/max-safe-integer))
       (fx-fail :fx-invalid-min-out-amt generation {:min-out-amt min-out-amt})
 
       (or (not (string? maker)) (not (schema/valid-principal? maker))
@@ -259,7 +258,7 @@
      (let [k [(schema/normalize-hex p) (schema/normalize-asset-id a)]
            cur (long (get acc k 0))
            amt (schema/long0 v)]
-       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
+       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) rollup/max-safe-integer))))
    {}
    (or m {})))
 
@@ -309,7 +308,7 @@
       (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
       {:ok? false :error :fx-invalid-asset}
 
-      (or (not (integer? amount)) (< amount 1) (> amount receipt/max-safe-integer))
+      (or (not (integer? amount)) (< amount 1) (> amount rollup/max-safe-integer))
       {:ok? false :error :fx-invalid-amount}
 
       (< bal amount)
@@ -338,7 +337,7 @@
       (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
       {:ok? false :error :fx-invalid-asset}
 
-      (or (not (integer? amount)) (< amount 1) (> amount receipt/max-safe-integer))
+      (or (not (integer? amount)) (< amount 1) (> amount rollup/max-safe-integer))
       {:ok? false :error :fx-invalid-amount}
 
       (< esc amount)
@@ -468,9 +467,13 @@
    (init-kernel-state {}))
   ([durable-init]
    (let [d0 (if (map? durable-init) durable-init {})
-         d1 (if (contains? d0 :records) d0 (assoc d0 :records (record/init-record-table)))]
-     {:durable d1
-      :ephemeral {:kernel/generations {}
+         d1 (-> (if (contains? d0 :records) d0 (assoc d0 :records (record/init-record-table)))
+                (cond-> (not (contains? d0 :cells)) (assoc :cells {})))]
+     {:config d0
+      :durable d1
+      :ephemeral {:generations {}
+                  :kernel/generations {}
+                  :entity-db nil
                   :conns {}
                   :pending-sends []
                   :crypto-pending {}
@@ -567,20 +570,16 @@
            :payload {:durable-keys (vec (sort (keys (:durable state))))
                      :diagnostics (:diagnostics state)}}]])
 
-(defn- normalize-physics-effects
-  [effects]
-  (fx/normalize-effects effects))
-
 (defmethod apply-verb :storage/get
   [state event]
-  (let [ps (get-in state [:durable :physics/storage])
+  (let [rt (get-in state [:durable :records])
         sub (:subnet-uri event)
         path (:path event)
         cid (:cid event)
-        ptr (when (and ps sub path) (get-in ps [:record-table :records [sub path]]))
+        ptr (when (and rt sub path) (get-in rt [:records [sub path]]))
         cid-matches-ptr? (or (nil? cid) (nil? ptr) (= cid (:cid ptr)))
         lookup-cid (when cid-matches-ptr? (or cid (:cid ptr)))
-        blob (when (and ps lookup-cid) (get-in ps [:blobs lookup-cid]))]
+        blob (when lookup-cid (get-in state [:durable :blobs lookup-cid]))]
     (if (and blob cid-matches-ptr?)
       [state [{:fx/type :fx/emit
                :op :reply
@@ -619,8 +618,6 @@
           bs (:bytes event)
           ptr (:pointer event)
           actual-cid (crypto/sha256-hex bs)
-          ;; BIP-059 S0 (Axiom M1) + S3-D4: policy, retention, epoch, and PQC enforcement MUST come
-          ;; strictly from durable kernel state, NEVER from the untrusted event map.
           policy (get-in state [:durable :subnet-policies sub])
           allow-pin-only? (true? (get-in state [:durable :allow-replication-pin-only?]))
           cur-ep (or (get-in state [:durable :current-epoch])
@@ -656,7 +653,6 @@
             (and (some? (:seq event)) (not= (long (:seq event)) (long (:pointer/seq ptr))))
             (and (some? (:leader-term event))
                  (not= (long (:leader-term event)) (schema/long0 (:pointer/leader-term ptr))))
-            ;; Vector S3 M1: outer event :mode / :prev-cid MUST NOT disagree with signed pointer
             (let [ptr-mode (or (:pointer/mode ptr) :full)
                   ev-mode (:mode event)]
               (or (and (= :delta ptr-mode) (some? ev-mode) (not= :delta ev-mode))
@@ -667,20 +663,24 @@
                                                  :pointer-target (:pointer/target ptr)})
 
         :else
-        (let [v-ctx (cond-> (if (map? policy)
+        (let [chk (data/validate-chunk actual-cid bs)
+              v-ctx (cond-> (if (map? policy)
                               (assoc policy :subnet sub)
                               {:subnet sub :replication-pin-only? true})
                       (some? cur-ep) (assoc :current-epoch cur-ep)
                       (some? req-pqc?) (assoc :require-pqc-identity? req-pqc?))
-              vres (data/verify-pointer ptr v-ctx)]
-          (if-not (:ok? vres)
+              vres (when (:ok? chk) (data/verify-pointer ptr v-ctx))]
+          (cond
+            (not (:ok? chk))
+            (fail-put (:error chk) {})
+
+            (not (:ok? vres))
             (fail-put (or (:error vres) :storage-put-invalid-signature)
                       {:verify-error (:error vres)})
-            (let [durable-ret (or (:retention-policy policy)
-                                  (get-in state [:durable :physics/storage :retention-policy])
-                                  :retention/latest)
-                  ps (or (get-in state [:durable :physics/storage])
-                         (phys-storage/init-storage-state {:retention-policy durable-ret}))
+
+            :else
+            (let [durable-ret (or (:retention-policy policy) :retention/latest)
+                  rt0 (record/mount-record-table state {:retention-policy durable-ret})
                   ext-pins (get-in state [:durable :external-pinned-cids])
                   signed-ptr (:pointer vres)
                   eff-mode (if (= :delta (:pointer/mode signed-ptr))
@@ -689,27 +689,47 @@
                   eff-prev-cid (if (= :delta eff-mode)
                                  (:pointer/prev-cid signed-ptr)
                                  (:prev-cid event))
-                  res (phys-storage/apply-put
-                       ps
-                       (cond-> {:subnet sub
-                                :path path
-                                :cid actual-cid
-                                :bytes bs
-                                :seq (:pointer/seq signed-ptr)
-                                :leader-term (schema/long0 (:pointer/leader-term signed-ptr))
-                                :authority (:pointer/authority signed-ptr)
-                                :principal-type (:principal-type vres)
-                                :mode eff-mode
-                                :retention-policy durable-ret}
-                         (some? eff-prev-cid) (assoc :prev-cid eff-prev-cid)
-                         (:pointer/anchor-cid signed-ptr) (assoc :anchor-cid (:pointer/anchor-cid signed-ptr))
-                         (:pointer/chain-depth signed-ptr) (assoc :chain-depth (:pointer/chain-depth signed-ptr))
-                         (some? cur-ep) (assoc :current-epoch cur-ep)
-                         (seq ext-pins) (assoc :external-pinned-cids ext-pins)))]
-              [(assoc-in state [:durable :physics/storage] (:state res))
-               (normalize-physics-effects (:effects res))])))))
-    ;; Chunk-only fallback validates bounds & SHA-256 == :cid fail-closed (`S3-D4`)
-    (let [chk (phys-storage/validate-chunk (:cid event) (:bytes event))]
+                  sz (:size-bytes chk)
+                  rec-res (record/apply-record
+                           rt0
+                           (cond-> {:subnet sub
+                                    :path path
+                                    :target actual-cid
+                                    :cid actual-cid
+                                    :prev-cid eff-prev-cid
+                                    :mode eff-mode
+                                    :leader-term (schema/long0 (:pointer/leader-term signed-ptr))
+                                    :seq (:pointer/seq signed-ptr)
+                                    :size-bytes sz
+                                    :authority (:pointer/authority signed-ptr)}
+                             (:pointer/anchor-cid signed-ptr) (assoc :anchor-cid (:pointer/anchor-cid signed-ptr))
+                             (:pointer/chain-depth signed-ptr) (assoc :chain-depth (:pointer/chain-depth signed-ptr)))
+                           (cond-> {:retention-policy durable-ret
+                                    :strict-delta? (boolean (or (:pointer/anchor-cid signed-ptr) (:pointer/chain-depth signed-ptr)))}
+                             (:principal-type vres) (assoc :principal-type (:principal-type vres))
+                             (some? cur-ep) (assoc :current-epoch cur-ep)))]
+              (cond
+                (not (:ok? rec-res))
+                [state (schema/normalize-effects (:effects rec-res))]
+
+                (:idempotent? rec-res)
+                [state []]
+
+                :else
+                (let [rt1 (:table rec-res)
+                      pinned (record/pinned-cids rt1 {:external-pinned-cids ext-pins
+                                                      :current-epoch cur-ep})
+                      blobs' (-> (or (get-in state [:durable :blobs]) {})
+                                 (assoc actual-cid {:cid actual-cid :bytes bs :size-bytes sz})
+                                 (select-keys pinned))
+                      base-fx [{:fx/type :fx/cas :op :put :cid actual-cid :size-bytes sz}
+                               {:fx/type :fx/persist :op :async :kind :pointer :subnet sub :path path :cid actual-cid}]]
+                  [(-> state
+                       (assoc-in [:durable :records] rt1)
+                       (assoc-in [:durable :pinned-cids] pinned)
+                       (assoc-in [:durable :blobs] blobs'))
+                   (into base-fx (schema/normalize-effects (:effects rec-res)))])))))))
+    (let [chk (data/validate-chunk (:cid event) (:bytes event))]
       (if (:ok? chk)
         [state [{:fx/type :fx/cas
                  :op :put
@@ -722,10 +742,10 @@
 
 (defmethod apply-verb :storage/list
   [state event]
-  (let [ps (get-in state [:durable :physics/storage])
+  (let [rt (get-in state [:durable :records])
         sub (:subnet-uri event)
         prefix (:prefix event)
-        ptrs (->> (get-in ps [:record-table :records])
+        ptrs (->> (:records rt)
                   (filter (fn [[[s p] _]]
                             (and (or (nil? sub) (= s sub))
                                  (or (nil? prefix) (str/starts-with? (str p) (str prefix))))))
@@ -734,59 +754,30 @@
              :op :reply
              :channel :reply
              :payload {:pointers ptrs
-                       :pinned-count (count (:pinned-cids ps))}}]]))
+                       :pinned-count (count (get-in state [:durable :pinned-cids]))}}]]))
 
 (defmethod apply-verb :stream/open
   [state event]
-  (let [ss (or (get-in state [:ephemeral :physics/streams])
-               (phys-stream/init-stream-state))
-        res (phys-stream/transition-stream
-             ss
-             {:type :open
-              :genesis-cid (:genesis-cid event)
-              :stream-id (:stream-id event)
-              :transport (:transport event)})]
-    [(assoc-in state [:ephemeral :physics/streams] (:state res))
-     (normalize-physics-effects (:effects res))]))
+  [state [{:fx/type :fx/stream
+           :op :open
+           :genesis-cid (:genesis-cid event)
+           :stream-id (:stream-id event)
+           :transport (:transport event)}]])
 
 (defmethod apply-verb :stream/send
   [state event]
-  (let [ss (get-in state [:ephemeral :physics/streams])
-        sid (:stream-id event)
-        gcid (:genesis-cid event)
-        payload (:payload event)]
-    (if (and ss sid (contains? (:streams ss) [gcid sid]) (schema/byte-buffer-like? payload))
-      (let [res (phys-stream/transition-stream
-                 ss
-                 {:type :send
-                  :genesis-cid gcid
-                  :stream-id sid
-                  :generation (or (:generation event)
-                                  (get-in ss [:streams [gcid sid] :generation]))
-                  :plaintext-bytes payload})]
-        [(assoc-in state [:ephemeral :physics/streams] (:state res))
-         (normalize-physics-effects (:effects res))])
-      [state [{:fx/type :fx/send
-               :op :envelope
-               :stream-id sid
-               :topic (:topic event)
-               :payload payload}]])))
+  [state [{:fx/type :fx/send
+           :op :envelope
+           :stream-id (:stream-id event)
+           :topic (:topic event)
+           :payload (:payload event)}]])
 
 (defmethod apply-verb :stream/close
   [state event]
-  (let [ss (or (get-in state [:ephemeral :physics/streams])
-               (phys-stream/init-stream-state))
-        sid (:stream-id event)
-        gcid (:genesis-cid event)
-        res (phys-stream/transition-stream
-             ss
-             {:type :close
-              :genesis-cid gcid
-              :stream-id sid
-              :generation (or (:generation event)
-                              (get-in ss [:streams [gcid sid] :generation]))})]
-    [(assoc-in state [:ephemeral :physics/streams] (:state res))
-     (normalize-physics-effects (:effects res))]))
+  [state [{:fx/type :fx/stream
+           :op :close
+           :genesis-cid (:genesis-cid event)
+           :stream-id (:stream-id event)}]])
 
 (defmethod apply-verb :cap/invoke
   [state event]
@@ -1176,7 +1167,7 @@
               (dispatch-mounted-hub-light-command
                route light-st cmd-map
                (:subnet-id event) eff-opts (:now-ms event))
-              [(fx/record-diag light-st :protocol-mismatch)
+              [(schema/record-diag light-st :protocol-mismatch)
                [(hub-common/reply-fx {"ok" false "error" "unknown-command" "failure_type" "protocol-mismatch" "cmd" cmd-name})
                 {:fx/type :fx/diagnose :code :protocol-mismatch :reason :protocol-mismatch :cmd cmd-name}]])
             new-light-st (dissoc (or raw-light-st light-st) :kernel)
@@ -1545,17 +1536,172 @@
                                  :keys (vec (sort (keys excess)))}))]
                 (fold-diagnostics state2 fx' ev-now)))))))))
 
+;; =============================================================================
+;; BIP-082 End-Architecture Mealy Machine (`init-state`, `handle-event`, `defobserver`, `step`)
+;; =============================================================================
+
+(def ^:private empty-event-queue
+  #?(:clj clojure.lang.PersistentQueue/EMPTY
+     :cljs #queue []))
+
+(def ^:const max-internal-event-fuel
+  "Hard upper bound on internal follow-up events drained per `step` batch."
+  256)
+
+(def shell-completion-ops
+  "Shell completion ops routed via `[(:op event) tag-ns-kw]` (`BIP-082` R1)."
+  #{:cas/loaded :crypto/signed :timer/fired :http/done :net/received})
+
+(def broadcast-topic-ops
+  "Internal/wire broadcast notification ops fanned out across sorted `defobserver` registrations (`BIP-082` R1)."
+  #{:pointer/resolved :epoch/advanced})
+
+(defn diag
+  "Builds a kernel-internal `:fx/diagnose` effect map."
+  ([code] {:fx/type :fx/diagnose :code code :severity :error})
+  ([code detail] (assoc (diag code) :detail detail)))
+
+(defn extract-completion-tag-ns
+  "Extracts the capability namespace keyword from a shell completion event's `:req-id` or `:timer-id`
+   (unwrapping vector tuples `[:sync/quorum 42]`). Returns `nil` when missing or unqualified."
+  [event]
+  (let [tag (or (:req-id event) (:timer-id event))
+        kw  (if (vector? tag) (first tag) tag)]
+    (when (qualified-keyword? kw)
+      (keyword (namespace kw)))))
+
+(defmulti handle-event
+  "Open extension point (`BIP-082` R1):
+   - Shell completion events (`#{:cas/loaded :crypto/signed :timer/fired :http/done :net/received}`)
+     dispatch on `[(:op event) tag-ns-kw]`, failing closed via `:kernel/unqualified-completion-tag`
+     when tag is missing or unqualified (`nil` namespace).
+   - Direct commands/queries dispatch on `(:op event)`.
+   Returns `[state' effects]` or `[state' effects next-internal-events]`."
+  (fn [_state event]
+    (let [op (:op event)]
+      (if (contains? shell-completion-ops op)
+        (if-let [tag-ns (extract-completion-tag-ns event)]
+          [op tag-ns]
+          :kernel/unqualified-completion-tag)
+        op))))
+
+(defmethod handle-event :kernel/unqualified-completion-tag
+  [state event]
+  [state [(diag :unqualified-completion-tag
+                {:op (:op event) :tag (or (:req-id event) (:timer-id event))})]])
+
+(defmethod handle-event :default
+  [state event]
+  [state [(diag :unmounted-capability-op {:op (:op event)})]])
+
+(defmulti topic-observer
+  "Open deterministic broadcast notification registry (`BIP-082` R1).
+   Observers register on `[topic-kw observer-id-kw]` via `defobserver`."
+  (fn [topic-kw observer-id-kw _state _event] [topic-kw observer-id-kw]))
+
+(defmacro defobserver
+  "Registers a pure observer `(fn [state event] -> [state' fx] | [state' fx next-evs])`
+   on `topic-kw` under deterministic sort key `observer-id-kw` (`BIP-082` R1)."
+  [topic-kw observer-id-kw handler-fn]
+  `(let [f# ~handler-fn]
+     (defmethod topic-observer [~topic-kw ~observer-id-kw]
+       [_topic# _id# state# event#]
+       (f# state# event#))))
+
+(defn- step-topic-observers
+  [state event]
+  (let [op (:op event)
+        entries (->> (methods topic-observer)
+                     (keep (fn [[k f]]
+                             (when (and (vector? k) (= op (first k)))
+                               [(second k) f])))
+                     (sort-by first))]
+    (reduce
+     (fn [[st fx-acc ev-acc] [obs-id obs-fn]]
+       (let [[st' fx' next-evs] (obs-fn op obs-id st event)]
+         [st' (into fx-acc fx') (into ev-acc next-evs)]))
+     [state [] []]
+     entries)))
+
+(defn- valid-host-fx?
+  [fx]
+  (and (map? fx)
+       (when-let [spec (get schema/effect-catalog (:fx/type fx))]
+         (and (contains? (:ops spec) (:op fx))
+              (or (not= :fx/persist (:fx/type fx))
+                  (empty? (schema/find-forbidden-persist-keys fx)))))))
+
+(defn- fold-effects
+  "Validates outbound effects against the 8-family `schema/effect-catalog` and folds
+   kernel-internal `:fx/diagnose` maps into `[:diagnostics]` (`:dropped == sum(vals(:causes))`),
+   returning ONLY valid host effects for `bitecho.shell/IShell`."
+  [state raw-effects now-ms]
+  (reduce
+   (fn [[st out] fx]
+     (cond
+       (= :fx/diagnose (:fx/type fx)) [(first (fold-diagnostics st [fx] now-ms)) out]
+       (valid-host-fx? fx)            [st (conj out fx)]
+       :else                          [(first (fold-diagnostics st [(diag :invalid-outbound-effect)] now-ms)) out]))
+   [state []]
+   raw-effects))
+
+(defn- stale-generation?
+  [state {:keys [ingress scope generation]}]
+  (let [cur-gen (schema/long0 (get-in state [:ephemeral :generations (or scope :global)]))]
+    (and (= :shell ingress)
+         (or (not (integer? generation)) (< (long generation) cur-gen)))))
+
+(defn- step-event
+  "Transitions a single event, returning `[state' host-fx next-internal-events]`."
+  [state ev]
+  (let [now-ms (when (map? ev) (:now-ms ev))
+        op     (when (map? ev) (:op ev))]
+    (cond
+      (contains-fn? ev)
+      [(first (fold-diagnostics state [(diag :impure-event-fn-rejected {:op op})] now-ms)) [] nil]
+
+      (contains-secret-key? ev)
+      [(first (fold-diagnostics state [(diag :secret-event-rejected {:op op})] now-ms)) [] nil]
+
+      (stale-generation? state ev)
+      [(first (fold-diagnostics state [(diag :stale-generation-ignored {:op op})] now-ms)) [] nil]
+
+      (and (contains? shell-completion-ops op)
+           (nil? (extract-completion-tag-ns ev)))
+      [(first (fold-diagnostics state [(diag :unqualified-completion-tag
+                                             {:op op :tag (or (:req-id ev) (:timer-id ev))})] now-ms))
+       [] nil]
+
+      :else
+      (let [conf (schema/conform-event ev)]
+        (if-not (:ok? conf)
+          [(first (fold-diagnostics state [(diag (:code conf) (dissoc conf :ok?))] now-ms)) [] nil]
+          (let [cev (:event conf)
+                [st1 raw-fx next-evs] (if (contains? broadcast-topic-ops op)
+                                        (step-topic-observers state cev)
+                                        (handle-event state cev))
+                [st2 host-fx] (fold-effects st1 raw-fx now-ms)]
+            [st2 host-fx (when (seq next-evs) (mapv #(assoc % :ingress :internal) next-evs))]))))))
+
 (defn step
-  "Batch Sans-IO transition: `(step state events) -> {:state state' :effects effects'}`."
-  [state events]
-  (let [[state' raw-fx]
-        (reduce (fn [[st acc] ev]
-                  (let [[st' fx] (step-one st ev)]
-                    [st' (into acc fx)]))
-                [state []]
-                events)]
-    {:state state'
-     :effects raw-fx}))
+  "Pure batch Mealy transition `(step state events) -> [state' effects]` (`BIP-082` Blueprint §3 Example 2 & R1).
+   Drains pure internal follow-up events (`next-events`) boundedly inside the kernel (`fuel 256`)
+   using a portable `.cljc` FIFO queue."
+  [initial-state inbound-events]
+  (loop [state   initial-state
+         queue   (into empty-event-queue inbound-events)
+         effects []
+         fuel    max-internal-event-fuel]
+    (cond
+      (empty? queue)
+      [state effects]
+
+      (zero? fuel)
+      [(first (fold-diagnostics state [(diag :internal-event-fuel-exhausted)])) effects]
+
+      :else
+      (let [[st' fx' next-evs] (step-event state (peek queue))]
+        (recur st' (into (pop queue) next-evs) (into effects fx') (dec fuel))))))
 
 (defn resolve-kernel-root
   "Reuses persistent `raw-k` if valid, else initializes `{:genesis-cid gcid}`, and computes

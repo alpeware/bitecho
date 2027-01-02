@@ -2,7 +2,7 @@
   "BIP-059-S6-3: Pure Sans-IO Sync, Chain-State Quorum, Faucet, Governance & Bounty Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
-   - Mounts into `bitecho.kernel` via `bitecho.fx/mount` (`step-sync-hub`, `mount-sync-hub`) matching
+   - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-sync-hub`, `mount-sync-hub`) matching
      the locked S6-1 r2 template (ingress guard + subtracted `diag-delta-effects` conservation)."
   (:require [bitecho.core.data :as data]
             [bitecho.core.grant :as grant]
@@ -14,7 +14,6 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.hub.storage :as hub-storage]
@@ -1706,7 +1705,7 @@
          (common/hub-ok state {"ok" true "count" (count bounties-out) "bounties" bounties-out}))))))
 
 ;; =============================================================================
-;; BIP-059-S6-3: Canonical Hub Step Reducer & `fx/mount`
+;; BIP-059-S6-3: Canonical Hub Step Reducer & `schema/mount`
 ;; =============================================================================
 
 (defn exec-sync-account
@@ -1789,23 +1788,23 @@
                 r (common/strip-secret-keys (evaluate-auto-sync-stall st0 fin now (or opts {})))
                 st1 (or (:state r) st0)
                 resp (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))]
-            (common/hub-ok st1 resp (fx/normalize-effects (:effects r))))
+            (common/hub-ok st1 resp (schema/normalize-effects (:effects r))))
 
           :hub.sync/apply-chain-state-snapshot
           (let [r (apply-verified-chain-state-snapshot st0 (:snapshot event))]
             (if (map? r)
               (common/hub-ok (or (:state r) st0)
                              (or (:response r) (dissoc r :state :effects :net-envelopes :stdout-events))
-                             (fx/normalize-effects (:effects r)))
+                             (schema/normalize-effects (:effects r)))
               (common/hub-ok st0 r)))
 
           :hub.sync/prepare-faucet-claim
           (let [r (common/strip-secret-keys (prepare-faucet-claim st0 cmd-with-ts))]
-            [(or (:state r) st0) (fx/normalize-effects (:effects r))])
+            [(or (:state r) st0) (schema/normalize-effects (:effects r))])
 
           :hub.sync/commit-faucet-claim
           (let [r (commit-faucet-claim-outcome st0 (:prep event) (:outcome event))]
-            [(:state r) (fx/normalize-effects (:effects r))])
+            [(:state r) (schema/normalize-effects (:effects r))])
 
           :hub.sync/exec-bip-submit
           (exec-bip-submit st0 cmd-with-ts crypto-mode sub-id)
@@ -1844,7 +1843,7 @@
 
           :hub.sync/exec-faucet-claim
           (let [r (prepare-faucet-claim st0 cmd-with-ts)]
-            (common/hub-ok (:state r) (:response r) (fx/normalize-effects (:effects r))))
+            (common/hub-ok (:state r) (:response r) (schema/normalize-effects (:effects r))))
 
           [st0 [{:fx/type :fx/diagnose
                  :code :unknown-sync-hub-op
@@ -1852,7 +1851,7 @@
     (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-sync-hub
-  "Mounted sync/faucet/governance/bounty hub reducer at `[:durable :hub/sync]` via `bitecho.fx/mount`."
-  (fx/mount [:durable :hub/sync]
-            step-sync-hub
-            {:init-fn (fn [] {})}))
+  "Mounted sync/faucet/governance/bounty hub reducer at `[:durable :hub/sync]` via `bitecho.schema/mount`."
+  (schema/mount [:durable :hub/sync]
+                step-sync-hub
+                {:init-fn (fn [] {})}))

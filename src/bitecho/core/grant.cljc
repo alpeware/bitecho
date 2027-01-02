@@ -17,7 +17,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]
@@ -43,7 +42,7 @@
   ([code] (fail-grant code nil {}))
   ([code legacy-err] (fail-grant code legacy-err {}))
   ([code legacy-err detail]
-   {:ok? false :error code :legacy-error (or legacy-err code) :effects [(fx/diag-fx code (assoc detail :reason code))]}))
+   {:ok? false :error code :legacy-error (or legacy-err code) :effects [(schema/diag-fx code (assoc detail :reason code))]}))
 
 (defn- strict-int?
   [x]

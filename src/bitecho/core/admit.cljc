@@ -7,7 +7,7 @@
    - Profiles remain composable stage vectors — never merged into one monolith."
   (:require [bitecho.core.grant :as grant]
             [bitecho.core.record :as record]
-            [bitecho.fx :as fx]))
+            [bitecho.schema :as schema]))
 
 (defn run-stages
   "Folds a vector of pure stage fns `(fn [state req] -> [state' verdict fx])`,
@@ -93,4 +93,4 @@
        (let [code (if (contains? known-profiles profile) :admit-missing-stages :admit-unknown-profile)]
          [state
           {:verdict :deny :ok? false :error code :profile profile}
-          [(fx/diag-fx code {:profile profile})]])))))
+          [(schema/diag-fx code {:profile profile})]])))))

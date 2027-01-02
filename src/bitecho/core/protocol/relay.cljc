@@ -19,7 +19,6 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
@@ -27,7 +26,7 @@
             [clojure.string :as str]))
 
 (defn- bump-relay-diag
-  ([st k] (fx/record-diag st k))
+  ([st k] (schema/record-diag st k))
   ([st k n] (update-in st [:diagnostics k] (fnil + 0) n)))
 (def ^:private v0-pubkey-hex-pattern
   (re-pattern (str "^(?:" principal/ed25519-spki-prefix-hex ")?[0-9a-f]{64}$")))
@@ -268,7 +267,6 @@
       :known-p2p-senders (set (or (:known-p2p-senders opts) #{}))
       :unsolicited-p2p-counts {}
       :unsolicited-p2p-order []
-      :max-skew-ms (long (or (:max-skew-ms opts) (:relay/max-skew-ms crypto/protocol-skew-policy)))
       :max-skew-epochs (long (or (:max-skew-epochs opts) (:relay/max-poll-skew-epochs crypto/protocol-skew-policy)))
       :max-nonces (schema/long0 (:max-nonces opts) 2048)
       :inboxes {}
@@ -1891,7 +1889,7 @@
                                denied-bcast-count
                                (count explicit-denied-subs))
                 watermark-reset? (or reset-seq? reset-bseq?)
-                new-st (cond-> (fx/record-diag state-with-nonce :polled)
+                new-st (cond-> (schema/record-diag state-with-nonce :polled)
                          watermark-reset?
                          (bump-relay-diag :watermark-reset)
                          (pos? denied-count)
@@ -2190,15 +2188,11 @@
           nonce-str (str (or (:nonce poll-req) (get poll-req "nonce") ""))
           sig (schema/kget poll-req :signature "signature")
           since-seq (or (:since-seq poll-req) (:since_seq poll-req) (get poll-req "since-seq") (get poll-req "since_seq") 0)
-          now (long (or (:now-ms poll-req) (:now_ms poll-req) 0))
-          ts (long (or (:timestamp-ms poll-req) (:timestamp_ms poll-req) 0))
-          max-skew-ms (long (get relay-state :max-skew-ms (:relay/max-skew-ms crypto/protocol-skew-policy)))
-          ts-ok? (or (<= now 0) (and (pos? ts) (<= (Math/abs (- now ts)) max-skew-ms)))
           skew-ok? (or (= :poll-epoch-unsynced (:error v))
                        (<= (schema/long0 (:skew-epochs v) 999999) 1000))
           used-v2 (let [un (get relay-state :used-poll-nonces-v2 {})] (if (map? un) un {}))
           pair-v2 [norm-pk :poll-v2 (str (or (:relay-id relay-state) "relay-default")) nonce-str]]
-      (when (and norm-pk poll-ep ts-ok? skew-ok?
+      (when (and norm-pk poll-ep skew-ok?
                  (not (str/blank? nonce-str)) (not (str/blank? (str sig)))
                  (not (contains? used-v2 pair-v2)))
         (let [canon-payload {:pubkey norm-pk :since-seq (schema/long0 since-seq) :poll-epoch (long poll-ep) :nonce nonce-str}]

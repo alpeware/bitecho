@@ -3,7 +3,6 @@
    Verifies Storage-RPC migration and HTTP 402 fail-closed parity for `ctl backup-put`
    (JVM + Node contract) and status preservation in `execute-storage-rpc-wire-first!`."
   (:require #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:clj [bitecho.core.data :as data])
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
             #?(:clj [bitecho.hub.dispatch :as hub-dispatch])
@@ -11,7 +10,6 @@
             [bitecho.light-node.conn :as conn-core]
             #?(:clj [bitecho.shell.light-node :as shell-light])
             [bitecho.shell.light-node-shared :as ln-shared]
-            #?(:clj [bitecho.shell.repo-fetch :as repo-fetch])
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.edn :as edn])
             #?(:clj [clojure.java.io :as io])
@@ -410,101 +408,6 @@
                   (.finally (fn []
                               (restore!)
                               (done))))))))
-
-#?(:clj
-   (deftest repo-fetch-blob-storage-rpc-and-402-fail-closed-test
-     (testing "FIX-RAW-HTTP-BLOB-LEGACY-CALLERS: repo-fetch/fetch-blob-bytes! uses signed Storage RPC first, halts multi-relay on 402, and requires signing creds"
-       (let [payload (.getBytes "hello-repo-fetch-storage-rpc" "UTF-8")
-             cid (data/compute-cid payload)
-             st-ok (atom {:diagnostics {}})
-             rpc-calls (atom 0)
-             res-ok (with-redefs [ln-shared/storage-rpc-get-blob!
-                                  (fn [_sa _req _opts _io on-done]
-                                    (swap! rpc-calls inc)
-                                    (on-done {:ok? true :bytes payload :media-type "application/octet-stream"}))]
-                      (repo-fetch/fetch-blob-bytes!
-                       {:cid cid
-                        :relay-urls ["https://ns1.bitecho.org"]
-                        :pubkey-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                        :privkey-bytes (byte-array 32)
-                        :state-atom st-ok}))
-             ;; Multi-relay 402 MUST halt immediately on relay #1 without probing relay #2
-             st-402 (atom {:diagnostics {}})
-             rpc-402-calls (atom 0)
-             res-402 (with-redefs [ln-shared/storage-rpc-get-blob!
-                                   (fn [_sa _req _opts _io on-done]
-                                     (swap! rpc-402-calls inc)
-                                     (on-done {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))]
-                       (repo-fetch/fetch-blob-bytes!
-                        {:cid cid
-                         :relay-urls ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
-                         :pubkey-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                         :privkey-bytes (byte-array 32)
-                         :state-atom st-402}))
-             ;; Missing signing creds MUST NOT invoke storage-rpc-get-blob! even when :send-http-rpc! is supplied
-             st-nocreds (atom {:diagnostics {}})
-             nocreds-rpc-calls (atom 0)
-             _ (with-redefs [ln-shared/storage-rpc-get-blob!
-                             (fn [_sa _req _opts _io on-done]
-                               (swap! nocreds-rpc-calls inc)
-                               (on-done {:ok? false :error :should-not-run}))]
-                 (repo-fetch/fetch-blob-bytes!
-                  {:cid cid
-                   :relay-urls ["http://127.0.0.1:1"]
-                   :timeout-ms 50
-                   :send-http-rpc! (fn [& _] nil)
-                   :state-atom st-nocreds}))]
-         (is (and (= 1 @rpc-calls)
-                  (java.util.Arrays/equals payload ^bytes res-ok)
-                  (nil? (get-in @st-ok [:diagnostics :repo-fetch-legacy-http-blob-fallback]))))
-         (is (nil? res-402) "HTTP 402 must fail closed without raw HTTP fallback")
-         (is (= 1 @rpc-402-calls) "Multi-relay loop must halt immediately on first HTTP 402")
-         (is (= 1 (get-in @st-402 [:diagnostics :repo-fetch-storage-rpc-payment-required])))
-         (is (nil? (get-in @st-402 [:diagnostics :repo-fetch-legacy-http-blob-fallback])))
-         (is (= 0 @nocreds-rpc-calls) "Missing signing creds must skip Storage RPC rather than sending unsigned")
-         (is (= 1 (get-in @st-nocreds [:diagnostics :repo-fetch-legacy-http-blob-fallback])))))
-     (testing "M1 closure: fetch-repo! and run-cli fetch forward Storage-RPC credentials, voucher, spend-dac-id, and state-atom"
-       (let [tip-cid "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-             pk "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-             sk (byte-array 32)
-             captured-req (atom nil)
-             captured-opts (atom nil)
-             st-atom (atom {:diagnostics {}})
-             fetch-res (with-redefs [ln-shared/storage-rpc-get-blob!
-                                     (fn [_sa req opts _io on-done]
-                                       (reset! captured-req req)
-                                       (reset! captured-opts opts)
-                                       (on-done {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))]
-                         (repo-fetch/fetch-repo!
-                          {:manifest-cid tip-cid
-                           :relay-urls ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
-                           :subnet-id "bitecho.org/dev"
-                           :pubkey-hex pk
-                           :privkey-bytes sk
-                           :voucher "vdac-v1"
-                           :spend-dac-id "dac-fetch-1"
-                           :state-atom st-atom}))
-             cli-captured (atom nil)
-             _ (with-redefs [repo-fetch/fetch-repo! (fn [m] (reset! cli-captured m) {:ok? true})]
-                 (repo-fetch/run-cli ["fetch"
-                                      "--manifest-cid" tip-cid
-                                      "--relay-urls" "https://ns1.bitecho.org"
-                                      "--subnet-id" "bitecho.org/dev"
-                                      "--pubkey-hex" pk
-                                      "--privkey-hex" "0000000000000000000000000000000000000000000000000000000000000000"
-                                      "--voucher" "vdac-cli-1"
-                                      "--spend-dac-id" "dac-cli-1"]))]
-         (is (and (false? (:ok? fetch-res))
-                  (= tip-cid (:cid @captured-req))
-                  (= "bitecho.org/dev" (:subnet @captured-req))
-                  (= "vdac-v1" (:voucher @captured-req))
-                  (= "dac-fetch-1" (:spend-dac-id @captured-req))
-                  (= pk (:pubkey-hex @captured-opts))
-                  (= 1 (get-in @st-atom [:diagnostics :repo-fetch-storage-rpc-payment-required]))
-                  (= pk (:pubkey-hex @cli-captured))
-                  (= 32 (alength ^bytes (:privkey-bytes @cli-captured)))
-                  (= "vdac-cli-1" (:voucher @cli-captured))))
-         (is (= "dac-cli-1" (:spend-dac-id @cli-captured)))))))
 
 #?(:cljs
    (deftest browser-backup-restore-storage-rpc-and-402-fail-closed-test

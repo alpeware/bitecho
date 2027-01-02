@@ -16,7 +16,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
@@ -127,7 +126,7 @@
                           diag (or (:diagnose w-res)
                                    {:fx/type :fx/diagnose :reason err})]
                       (when-let [sa (:state-atom eff)]
-                        (swap! sa fx/record-diag :env2-sign-failed))
+                        (swap! sa schema/record-diag :env2-sign-failed))
                       (if-let [od! (:on-diagnose! eff)]
                         (od! diag)
                         (err-json! diag))
@@ -255,7 +254,7 @@
             update :telemetry
             (fn [m]
               (cond-> (assoc m :state-save-ms next-ring :state-bytes (schema/long0 state-bytes))
-                (seq effs) (fx/record-diag :state-save-slow))))
+                (seq effs) (schema/record-diag :state-save-slow))))
      (when (and state-atom (seq effs))
        (ln-shared/inc-diag! state-atom :state-save-slow))
      effs)))
@@ -477,7 +476,7 @@
   (fn [state-file state]
     (ln-shared/save-light-state-sync!
      state-file state
-     {:on-deferred! #(swap! jvm-light-runtime-atom update :telemetry fx/record-diag :state-save-deferred-pending-migration)
+     {:on-deferred! #(swap! jvm-light-runtime-atom update :telemetry schema/record-diag :state-save-deferred-pending-migration)
       :write-atomic! (fn [sf ^bytes encoded]
                        (locking light-state-save-lock
                          (let [t0 (System/currentTimeMillis)]
@@ -973,7 +972,7 @@
             migrated? (boolean (some #(= :keystore-migrated-to-encrypted (:reason %)) (:diagnostics mig)))]
         (if (and (not= false (:ok? mig)) (= :encrypted-keystore-0600 (:keystore-security-tier mig)))
           (mk (cond-> (assoc state :keystore-security-tier :encrypted-keystore-0600)
-                migrated? (fx/record-diag :keystore-migrated-to-encrypted))
+                migrated? (schema/record-diag :keystore-migrated-to-encrypted))
               {"ok" true "cmd" "identity-migrate" "migrated" migrated?
                "pubkey" (or (:pubkey-hex mig) (kp/public-key (:key-provider mig)))
                "keystore_path" ks-path "keystore_security_tier" "encrypted-keystore-0600"})
@@ -2823,7 +2822,7 @@
             initial-state (:state (ln-shared/reconcile-archival-startup! (:state floor-rec) identity {}))
             _ (when (or (:needs-save? hyd) (not= (:state floor-rec) initial-state))
                 (try (save-light-state! state-file initial-state) (catch Exception _)))
-            rec-diag! #(swap! jvm-light-runtime-atom update :telemetry fx/record-diag %)
+            rec-diag! #(swap! jvm-light-runtime-atom update :telemetry schema/record-diag %)
             jsh (create-serve-jvm-shell state-dir state-file identity state-atom rec-diag!)
             drv (driver/create-driver initial-state jsh {:state-atom jvm-light-runtime-atom})
             step-runtime! #(driver/dispatch-driver-event! drv %)

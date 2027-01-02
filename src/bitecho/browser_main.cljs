@@ -24,7 +24,6 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
@@ -132,8 +131,8 @@
                                 (when-let [f (:handler fx)] (f fx enq!)))
              :on-telemetry (fn [fx]
                              (when-let [na @active-node-atom]
-                               (when (fx/diagnose? fx)
-                                 (swap! na update :light-state fx/record-diag (or (:cause fx) (:reason fx) (:code fx) :browser-shell-diag)))))})]
+                               (when (schema/diagnose? fx)
+                                 (swap! na update :light-state schema/record-diag (or (:cause fx) (:reason fx) (:code fx) :browser-shell-diag)))))})]
     (kernel-exec/create-driver
      {} sh (fn [st ev] [st (or (:effects ev) [])])
      {:state-atom browser-runtime-atom})))
@@ -306,7 +305,7 @@
 
 (defn- inc-ls-diag!
   [a k]
-  (when a (swap! a update :light-state fx/record-diag k)))
+  (when a (swap! a update :light-state schema/record-diag k)))
 
 (def default-bootstrap-descriptor
   "Default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`."
@@ -353,7 +352,7 @@
                    (swap! node-atom
                           (fn [curr]
                             (-> curr
-                                (update :conn fx/record-diag :event-listener-errors)
+                                (update :conn schema/record-diag :event-listener-errors)
                                 (assoc-in [:conn :diagnostics :last-error] (str "event-listener-error:" emsg))))))
                  (conj errs emsg)))))
          []
@@ -1387,7 +1386,7 @@
         (doseq [eff effs]
           (effect-handler-fn eff)))
       (doseq [eff effs]
-        (when (fx/diagnose? eff)
+        (when (schema/diagnose? eff)
           (emit-browser-event! node-atom
                                {:type "diagnose"
                                 :kind (:kind eff)
@@ -1405,7 +1404,7 @@
                                 :text (name (:type event))
                                 :timestamp-ms (or (:timestamp-ms event) (.now js/Date))})))
       (when (or (contains? #{:open :close :dial-failed :ice-state-change :connection-state-change} (:type event))
-                (some fx/diagnose? effs))
+                (some schema/diagnose? effs))
         (notify-ui-listeners!))
       effs)))
 
@@ -1642,7 +1641,7 @@
                   (swap! node-atom
                          (fn [st]
                            (reduce (fn [acc eff]
-                                     (fx/record-diag acc (or (:reason eff) :disco-diagnose)))
+                                     (schema/record-diag acc (or (:reason eff) :disco-diagnose)))
                                    st
                                    (:effects disco-plan)))))
               candidates (if (and disco-plan (seq (:targets disco-plan)))
@@ -2037,7 +2036,7 @@
                                ev)]
                   [(assoc st :redial-state r1) fx])))]
     (doseq [eff effs]
-      (if (fx/diagnose? eff)
+      (if (schema/diagnose? eff)
         (emit-diagnose-event! node-atom eff)
         (case (:type eff)
           :start-dial
@@ -2119,7 +2118,7 @@
   [err-diag cause]
   (let [cause-str (if (keyword? cause) (name cause) (if (some? cause) (str cause) (name err-diag)))]
     (when-let [na @active-node-atom]
-      (swap! na #(-> % (update :light-state fx/record-diag err-diag)
+      (swap! na #(-> % (update :light-state schema/record-diag err-diag)
                      (assoc-in [:light-state :diagnostics :last-error]
                                (if (= err-diag :untrusted-bootstrap-descriptor) (str "untrusted-bootstrap-descriptor:" cause-str) cause-str))))
       (notify-ui-listeners!))
@@ -2172,7 +2171,7 @@
                           (-> (dissoc :trusted-directory-pubkey :trusted-authority-pubkeys)
                               (update :light-state dissoc :trusted-directory-pubkey :trusted-authority-pubkeys)
                               (assoc-in [:light-state :bootstrap] (:descriptor boot-sel))
-                              (update :light-state fx/record-diag :stale-persisted-bootstrap-replaced))))
+                              (update :light-state schema/record-diag :stale-persisted-bootstrap-replaced))))
              redial-timer-gen (get-in st [:redial-state :timer-generation])
              _ (start-browser-auto-sync! node-atom)
              _ (when-not (:relay-poll-timer st)
@@ -2504,7 +2503,7 @@
              (let [ls' (cond-> (assoc (or (:light-state n) {})
                                       :auto-sync-stall-tracker (select-keys sync-st' [:last-finalized-epoch :last-advanced-ms :stalled? :stall-started-ms :stall-duration-ms])
                                       :auto-sync-last-error (:last-error sync-st'))
-                         (:stalled? sync-st') (-> (fx/record-diag :auto-sync-stalled) (fx/record-diag :finalized-epoch-stalled)))]
+                         (:stalled? sync-st') (-> (schema/record-diag :auto-sync-stalled) (schema/record-diag :finalized-epoch-stalled)))]
                (assoc n :auto-sync sync-st' :light-state ls'))))))
 
 (defn- step-browser-auto-sync!
@@ -2524,8 +2523,8 @@
   {:diagnose
    (fn [{:keys [reason alias-reason]}]
      (when (deref-safe node-atom)
-       (swap! node-atom #(cond-> (update % :light-state fx/record-diag (or reason :auto-sync-diagnostic))
-                           alias-reason (update :light-state fx/record-diag alias-reason)))))
+       (swap! node-atom #(cond-> (update % :light-state schema/record-diag (or reason :auto-sync-diagnostic))
+                           alias-reason (update :light-state schema/record-diag alias-reason)))))
    :event (fn [_] (when (deref-safe node-atom) (notify-ui-listeners!)))
    :cancel (fn [_]
              (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
@@ -2976,7 +2975,7 @@
                    suite (or (:suite session) sealed/suite-v2-x25519-mlkem768-aes256gcm)]
                (if (and require-pqc? (not (sealed/hybrid-suite? suite)))
                  (do
-                   (swap! na fx/record-diag :pqc-suite-required-rejected)
+                   (swap! na schema/record-diag :pqc-suite-required-rejected)
                    (clj->js {:ok false :sent false :error "pqc-suite-required" :suite suite}))
                  (let [sealed-frame (sealed/seal-message session-keys seq-num plaintext nil suite {:require-pqc? require-pqc?})
                        env {:type :sealed-message
@@ -3095,7 +3094,7 @@
       (let [err-str (or (get-in cur-node [:light-state :last-live-mldsa65-error])
                         "missing-mldsa65-keypair")
             updated-st (swap! na (fn [n]
-                                   (cond-> (update n :light-state fx/record-diag :broadcast-missing-mldsa65-keypair)
+                                   (cond-> (update n :light-state schema/record-diag :broadcast-missing-mldsa65-keypair)
                                      (not (get-in n [:light-state :last-live-mldsa65-error]))
                                      (assoc-in [:light-state :last-live-mldsa65-error] err-str))))]
         (persist-node-state! updated-st)
@@ -3402,7 +3401,7 @@
                        (swap! na #(-> %
                                       (assoc-in [:light-state :principal-id] (:principal-id bundle))
                                       (assoc-in [:light-state :sig-alg] "mldsa65")
-                                      (update :light-state fx/record-diag :principal-rotated)
+                                      (update :light-state schema/record-diag :principal-rotated)
                                       (assoc :live-mldsa65 {:principal-id (:principal-id bundle) :sig-alg "mldsa65"
                                                             :mldsa65-pk-hex (:mldsa65-pk-hex bundle) :mldsa65-privkey-bytes (:private-key bundle)})))
                        (persist-na! na)
@@ -4134,7 +4133,7 @@
         upd! (fn [f & args] (apply swap! browser-runtime-atom update :updater f args))
         bump-upd-err! (fn [s ek dropped?]
                         (cond-> (-> s (assoc :last-error ek) (update-in [:diagnostics :causes ek] schema/inc0))
-                          dropped? (fx/record-diag :dropped)))
+                          dropped? (schema/record-diag :dropped)))
         st0 (if (:ok? boot-tr)
               (assoc (app-rel/init-light-updater-state opt-cfg)
                      :active-trusted-root (:manifest boot-tr) :verified-trust-root-digest (:digest boot-tr)
@@ -4343,7 +4342,7 @@
                                    st (if na @na {:diagnostics {}})
                                    res (browser/check-browser-bundle-freshness st config/version remote-ver)]
                                (when (and na (not (:fresh? res)))
-                                 (swap! na update :conn fx/record-diag :stale-browser-bundle))
+                                 (swap! na update :conn schema/record-diag :stale-browser-bundle))
                                (clj->js res)))
     "startAutoUpdater" start-browser-auto-updater!
     "getAutoUpdaterStatus" (fn [] (clj->js (or (:updater @browser-runtime-atom) {})))
@@ -5552,7 +5551,7 @@
                                    (dispatch-ev! {:type :chunk-http-error :generation g :index idx :mirror m :status st :reason rsn}))
                                  (run-effects! [effs]
                                    (doseq [eff effs :let [cur (get-fetch)] :when (and cur (not (:done? cur)))]
-                                     (if (fx/diagnose? eff)
+                                     (if (schema/diagnose? eff)
                                        (emit-diag! eff)
                                        (case (:type eff)
                                          :emit
@@ -5605,7 +5604,7 @@
   [na reason detail]
   (when na
     (inc-ls-diag! na reason)
-    (swap! na fx/record-diag reason))
+    (swap! na schema/record-diag reason))
   {:fx/type :fx/diagnose :reason reason :detail detail})
 
 (defn hydrate-browser-kem-member-keys!
@@ -5892,7 +5891,7 @@
             merged (backup/merge-restored-state st (:payload unpacked) obs-hwm)
             next-node (swap! na assoc :light-state (:state merged))]
         (persist-node-state! next-node)
-        (doseq [e (:effects merged) :when (fx/diagnose? e)]
+        (doseq [e (:effects merged) :when (schema/diagnose? e)]
           (record-browser-backup-diag! na (:reason e) e))
         (clj->js (browser-ui/format-backup-restore-success unpacked merged))))))
 

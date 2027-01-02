@@ -2,7 +2,7 @@
   "BIP-059-S6-5c: Pure Sans-IO Identity, Petnames, Directory, Rolodex, Backup & State Export/Import Hub (`.cljc`).
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
-   - Mounts into `bitecho.kernel` via `bitecho.fx/mount` (`step-identity-hub`, `mount-identity-hub`) matching
+   - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-identity-hub`, `mount-identity-hub`) matching
      the locked S6-1 r2 / S6-2 r1 / S6-3 r2 template (ingress guard + subtracted `diag-delta-effects` +
      `:privkey-bytes` stripping per `Axiom 2895 L1`)."
   (:require [bitecho.backup.core :as backup]
@@ -16,11 +16,11 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -1123,7 +1123,7 @@
                         "petnames" (count (:petnames new-state))
                         "subnets" (count (:subscribed-subnets new-state))
                         "quarantined_sessions" (get-in merged [:summary :quarantined-sessions] 0)}
-                       (fx/normalize-effects (:effects merged)))))))
+                       (schema/normalize-effects (:effects merged)))))))
 
 (defn exec-backup-status
   "Reports local backup status."
@@ -1213,7 +1213,7 @@
                             (:effects fold-res)))))))))
 
 ;; =============================================================================
-;; BIP-059-S6-5c: Canonical Hub Step Reducer & `fx/mount`
+;; BIP-059-S6-5c: Canonical Hub Step Reducer & `schema/mount`
 ;; =============================================================================
 
 (defn exec-identity
@@ -1299,7 +1299,7 @@
     (common/finalize-native-hub-step st0 res nil op)))
 
 (def mount-identity-hub
-  "Mounted identity/petnames/directory/rolodex/backup hub reducer at `[:durable :hub/identity]` via `bitecho.fx/mount`."
-  (fx/mount [:durable :hub/identity]
-            step-identity-hub
-            {:init-fn (fn [] {})}))
+  "Mounted identity/petnames/directory/rolodex/backup hub reducer at `[:durable :hub/identity]` via `bitecho.schema/mount`."
+  (schema/mount [:durable :hub/identity]
+                step-identity-hub
+                {:init-fn (fn [] {})}))

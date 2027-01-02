@@ -17,7 +17,6 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
             [clojure.string :as str]))
@@ -511,7 +510,7 @@
                   :current-generation cur-gen}
             st' (-> host-state
                     (update :dropped schema/inc0)
-                    (fx/record-diag :stale-generation-callback))]
+                    (schema/record-diag :stale-generation-callback))]
         [st' [diag]])
       (case (:type event)
         :take-rootfs-snapshot
@@ -549,7 +548,7 @@
                              :last-error reason)
                       (dissoc :pending-packages-cid)
                       (update :generation inc)
-                      (fx/record-diag :host-update-rolled-back))]
+                      (schema/record-diag :host-update-rolled-back))]
           [st' [(host-fx :snapshot-fs :restore-rootfs-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})
                 diag
                 (host-audit-fx audit-res)]])
@@ -576,7 +575,7 @@
                              :active-rootfs-snapshot snap-id
                              :last-error reason)
                       (update :generation inc)
-                      (fx/record-diag :stage3-pivot-aborted-rollback))]
+                      (schema/record-diag :stage3-pivot-aborted-rollback))]
           [st' [(host-fx :snapshot-fs :restore-pre-migration-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})
                 diag
                 (host-audit-fx audit-res)]])
@@ -663,9 +662,9 @@
                              :last-error (if tripped?
                                            :kexec-consecutive-failures-gate-tripped
                                            :kexec-fallback-cold-reboot))
-                      (fx/record-diag :kexec-fallback-cold-reboot)
+                      (schema/record-diag :kexec-fallback-cold-reboot)
                       (cond-> tripped?
-                        (fx/record-diag :kexec-consecutive-failures-gate-tripped)))]
+                        (schema/record-diag :kexec-consecutive-failures-gate-tripped)))]
           [st' (cond-> [(host-fx :kill :cold-reboot {:kernel-version kernel-version})
                         fallback-diag]
                  gate-diag (conj gate-diag)
@@ -777,7 +776,7 @@
                        :pending-rollout nil
                        :last-error cause)
                 (update :generation inc)
-                (fx/record-diag :unified-rollout-combined-rollback))
+                (schema/record-diag :unified-rollout-combined-rollback))
         effs (cond-> [(host-fx :spawn :revert-config-pointer {:pointer (:pointer lkg)})
                       (host-fx :snapshot-fs :restore-rootfs-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})]
                restore-node-bundle?
@@ -804,7 +803,7 @@
                   :current-generation cur-gen}
             st' (-> watcher-state
                     (update :dropped schema/inc0)
-                    (fx/record-diag :stale-generation-callback))]
+                    (schema/record-diag :stale-generation-callback))]
         [st' [diag]])
       (case (:type event)
         :pointer-advance
@@ -827,7 +826,7 @@
                                         :cause (:cause v)}})
                   st' (-> (:state audit-res)
                           (assoc :last-error (:cause v))
-                          (fx/record-diag :unified-pointer-verification-failed))]
+                          (schema/record-diag :unified-pointer-verification-failed))]
               [st' [diag (host-audit-fx audit-res)]])
             (let [snap-id (str "rootfs-pre-seq-" (:seq (:pointer v)))
                   lkg (assoc (:last-known-good watcher-state) :rootfs-snapshot snap-id)

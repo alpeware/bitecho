@@ -22,6 +22,7 @@
                [bitecho.economy.escrow :as escrow]
                [bitecho.economy.puzzle :as puzzle]
                [bitecho.economy.puzzle-ops :as puzzle-ops]
+               [bitecho.economy.rollup :as rollup]
                [bitecho.economy.treasury :as treasury]
                [bitecho.fressian :as fressian]
                [bitecho.hub.common :as hub-common]
@@ -32,8 +33,6 @@
                [bitecho.kernel :as kernel]
                [bitecho.light-node.args :as light-args]
                [bitecho.light-node.cli :as cli]
-               [bitecho.physics.receipt :as receipt]
-               [bitecho.physics.storage :as phys-storage]
                [bitecho.rpc.envelope-v2 :as env2]
                [bitecho.schema :as schema]
                [bitecho.shell.server-shared :as server-shared]
@@ -314,7 +313,7 @@
                    (fn [[sh spent acc-b ok?] [idx d]]
                      (if (or (not ok?) (> (+ spent d) vc-cap))
                        [sh spent acc-b ok?]
-                       (let [sp (receipt/split-rollup-charge d {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0})
+                       (let [sp (rollup/split-rollup-charge d {:burn-bps 2500 :operator-bps 7500 :subnet-bps 0})
                              b-amt (:burned sp)
                              rem' (- vc-cap (+ spent d))
                              [sh' fx'] (cell/apply-shadow-op sh {:op :relock
@@ -1891,7 +1890,7 @@
   [label]
   (basalt/bytes->hex (crypto/sha256 (str->bytes (str "p5b-cid-" label)))))
 
-(defspec ^{:doc "Rule 1: physics/storage never materializes :pointers, :pointer-chains, or :pointer-archives; kernel :storage/get and :storage/list read [:record-table :records]"}
+(defspec ^{:doc "Rule 1: durable record table never materializes :pointers, :pointer-chains, or :pointer-archives; kernel :storage/get and :storage/list read [:durable :records]"}
   prop-physics-storage-zero-mirrors
   30
   (let [ident (make-identity "storage-writer")
@@ -1902,7 +1901,7 @@
         prop-fn (prop/for-all
                  [policy (gen/elements [:retention/latest :retention/archive])
                   ops (gen/vector op-gen 1 10)]
-                 (let [s0 (phys-storage/init-storage-state {:retention-policy policy})
+                 (let [s0 (record/init-record-table {:retention-policy policy})
                        init-clean? (and (not (contains? s0 :pointers))
                                         (not (contains? s0 :pointer-chains))
                                         (not (contains? s0 :pointer-archives)))
@@ -1913,7 +1912,7 @@
                                     eff-mode (if (and (= :delta mode) (nil? prev-cid)) :full mode)
                                     bs (str->bytes (str txt "-" path "-" seq-n))
                                     cid (crypto/sha256-hex bs)
-                                    r (phys-storage/apply-put
+                                    r (record/apply-record
                                        st
                                        (cond-> {:subnet sub
                                                 :path path
@@ -1921,9 +1920,11 @@
                                                 :leader-term 1
                                                 :seq seq-n
                                                 :cid cid
-                                                :bytes bs}
-                                         (and (= :delta eff-mode) prev-cid) (assoc :prev-cid prev-cid)))
-                                    st' (:state r)
+                                                :target cid
+                                                :size-bytes (fressian/count-bytes bs)}
+                                         (and (= :delta eff-mode) prev-cid) (assoc :prev-cid prev-cid))
+                                       {:retention-policy policy :strict-delta? false})
+                                    st' (:table r)
                                     no-mirrors? (and (not (contains? st' :pointers))
                                                      (not (contains? st' :pointer-chains))
                                                      (not (contains? st' :pointer-archives)))]
@@ -1933,7 +1934,6 @@
                                  :ok? (and ok? (:ok? r) no-mirrors?)}))
                             {:st s0 :seqs {} :last-cids {} :ok? init-clean?}
                             ops)
-                 ;; Also verify kernel/step :storage/put -> :storage/get -> :storage/list
                        k0 (kernel/seed-subnet-policies
                            (kernel/init-kernel-state)
                            {sub {:path-acl [{:pattern "docs/*"
@@ -1959,7 +1959,7 @@
                                                    :seq 1
                                                    :leader-term 1
                                                    :pointer ptr-k})
-                       ps1 (get-in k1 [:durable :physics/storage])
+                       rt1 (get-in k1 [:durable :records])
                        [_ fx-get] (kernel/step-one k1 {:op :storage/get
                                                        :genesis-cid sample-genesis
                                                        :subnet-uri sub
@@ -1971,10 +1971,8 @@
                        get-payload (some #(when (= :reply (:op %)) (:payload %)) fx-get)
                        list-payload (some #(when (= :reply (:op %)) (:payload %)) fx-list)]
                    (and (:ok? run)
-                        (not (contains? ps1 :pointers))
-                        (not (contains? ps1 :pointer-chains))
-                        (not (contains? ps1 :pointer-archives))
-                        (= cid-k (get-in ps1 [:record-table :records [sub "docs/k"] :cid]))
+                        (not (contains? (:durable k1) :physics/storage))
+                        (= cid-k (get-in rt1 [:records [sub "docs/k"] :cid]))
                         (= cid-k (:cid get-payload))
                         (= 1 (count (:pointers list-payload)))
                         (= cid-k (:cid (first (:pointers list-payload)))))))]

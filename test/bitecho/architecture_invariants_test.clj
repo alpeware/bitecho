@@ -25,8 +25,8 @@
      by `snapshot/core.cljc` verified against JVM (`shell/mesh.clj`) and Node.js
      (`shell/kernel_exec.cljc` + `full_node_main.cljs`).
    - Rule 1 `clojure.test.check` `defspec`s proving scanner anti-gaming invariants."
-  (:require [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.homoiconic-compression-ratchet-test :as ratchet]
             [bitecho.kernel :as kernel]
             [bitecho.rpc.correlate :as correlate]
@@ -65,9 +65,9 @@
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 146
-   :max-re-export-aliases 20
-   :max-diag-writes 453
+   :max-dup-names-ge2 145
+   :max-re-export-aliases 19
+   :max-diag-writes 451
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -94,7 +94,7 @@
    ;; BIP-073 / BIP-074B / BIP-075A / BIP-075B Ratchet v3.1 ceilings (exact GREEN-at-HEAD, zero slack)
    :max-duplicate-shell-state-roots 0
    :max-core-io-calls 0
-   :min-type-table-field-readers 6
+   :min-type-table-field-readers 5
    :max-admission-stacks 0
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 1
@@ -102,7 +102,7 @@
    :max-distinct-domain-tags 181
    :max-unregistered-verb-calls 0
    ;; BIP-081 W1/W5/W6/W7/W8 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 201100
+   :max-relocation-neutral-p4-sexprs 199019
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
@@ -114,7 +114,7 @@
    :min-reachable-callers-admit 17
    :min-reachable-callers-authorized 3
    :min-reachable-callers-verify-threshold 23
-   :min-reachable-callers-prove 71
+   :min-reachable-callers-prove 69
    :min-reachable-callers-correlate 3
    :min-reachable-callers-registry 28
    ;; BIP-081 W3 (CC-7): Hub custody & deferred :fx/crypto only
@@ -158,7 +158,7 @@
    :core-shell-requires-count :max-core-shell-requires :<= 0
    :duplicate-shell-state-roots-count :max-duplicate-shell-state-roots :<= 0
    :core-io-calls-count :max-core-io-calls :<= 0
-   :type-table-field-readers-count :min-type-table-field-readers :>= 6
+   :type-table-field-readers-count :min-type-table-field-readers :>= 5
    :admission-stacks-count :max-admission-stacks :<= 1
    :quorum-counters-outside-verify-threshold-count :max-quorum-counters-outside-verify-threshold :<= 0
    :record-table-instances-count :max-record-table-instances :<= 1
@@ -210,7 +210,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-081-W2")
+  "BIP-082-W1")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -344,12 +344,13 @@
    "src/bitecho/streamlet/"
    "src/bitecho/storage/"
    "src/bitecho/sieve/"
-   "src/bitecho/physics/"])
+   "src/bitecho/primitive/"
+   "src/bitecho/codec/"
+   "src/bitecho/sci/"])
 
 (def ^:private extended-kernel-exact
   #{"src/bitecho/state_machine.cljc"
     "src/bitecho/kernel.cljc"
-    "src/bitecho/fx.cljc"
     "src/bitecho/schema.cljc"})
 
 (defn extended-kernel-pure-file?
@@ -425,7 +426,7 @@
   #"^(?:transition|step|apply-|reduce-|admit-|handle-)")
 
 (def ^:private type-table-policy-fields
-  #{:window :rate :admission :max-skew-ms :max-skew-epochs :wire-strip-keys})
+  #{:window :rate :admission :max-skew-epochs :wire-strip-keys})
 
 ;; =============================================================================
 ;; Pure AST Helpers (Single-Pass, Unquoted Code Walk)
@@ -631,7 +632,7 @@
    value structs (protocol descriptors, policy ASTs, WAL records, HTTP route/gate results,
    query plans, tracker items) that legitimately use `:kind <kw>` without `:fx/type`.
    - Any `:kind <kw>` outside this closed per-file set (and without a canonical `:fx/type`
-     in `fx/effect-families`) is counted as `:legacy-kind-maps`.
+     in `schema/effect-families`) is counted as `:legacy-kind-maps`.
    - Any map with `:type \"diagnose\"` or `:type :diagnose` without `:fx/type :fx/diagnose`
      is ALWAYS counted (even in allowlisted files).
    - Any map using a disguised alias key in `legacy-kind-alias-keys` without canonical
@@ -663,7 +664,7 @@
 
 (defn- canonical-fx-type?
   [v]
-  (and (keyword? v) (contains? fx/effect-families v)))
+  (and (keyword? v) (contains? schema/effect-families v)))
 
 (defn legacy-kind-map?
   "Vector 2356 anti-gaming classifier returning true iff map literal `m` in `path`
@@ -818,10 +819,11 @@
 
 (defn core-non-shell-file?
   "Returns true iff `path` is a production source file under `src/bitecho/`
-   outside the shell layer (`src/bitecho/shell/*`, `src/bitecho/*_main.cljs`,
-   `src/bitecho/main.clj`)."
+   outside the shell layer (`src/bitecho/shell.cljc`, `src/bitecho/shell/*`,
+   `src/bitecho/*_main.cljs`, `src/bitecho/main.clj`)."
   [path]
   (and (str/starts-with? path "src/bitecho/")
+       (not= path "src/bitecho/shell.cljc")
        (not (str/starts-with? path "src/bitecho/shell/"))
        (not= path "src/bitecho/main.clj")
        (not (re-matches #"src/bitecho/[^/]+_main\.cljs" path))))
@@ -898,7 +900,11 @@
   #{"step!" "step-runtime!" "step" "step-one" "enqueue-events!" "step-and-exec!"})
 
 (def ^:private registered-kernel-ops
-  (into (set (keys schema/verb-registry)) kernel/async-completion-ops))
+  (-> (set (keys schema/verb-registry))
+      (into (keys schema/event-catalog))
+      (into kernel/async-completion-ops)
+      (into kernel/shell-completion-ops)
+      (into kernel/broadcast-topic-ops)))
 
 (defn scan-unregistered-verb-calls
   "BIP-073 Report #3 invariant: catches kernel dispatch calls passing a literal event map
@@ -1172,7 +1178,7 @@
          form
          (fn [x]
            (when (keyword? x)
-             (when (and (= "fx" (namespace x)) (not= :fx/type x) (not (contains? fx/effect-families x)))
+             (when (and (= "fx" (namespace x)) (not= :fx/type x) (not (contains? schema/effect-families x)))
                (vswap! fx-unreg conj x))
              (when (and (re-matches #"(?:revoked-.*|grant-revocations)" (name x))
                         (not (contains? non-store-revocation-keywords x)))
@@ -1409,7 +1415,8 @@
 ;; =============================================================================
 
 (def ^:private fx-shell-dispatcher-paths
-  #{"src/bitecho/shell/driver.cljc"
+  #{"src/bitecho/shell.cljc"
+    "src/bitecho/shell/driver.cljc"
     "src/bitecho/shell/jvm.clj"
     "src/bitecho/shell/node.cljs"
     "src/bitecho/shell/browser_shell.cljs"
@@ -1423,12 +1430,12 @@
 
 (defn compute-full-fx-emitter-consumer-coverage
   "BIP-067 Wave 1 (Vector 2356): Verifies every emitted `(:fx/type, :op)` pair across
-   `emitted-pairs` has a registered `:fx/type` in `fx/effect-families`, and classifies
+   `emitted-pairs` has a registered `:fx/type` in `schema/effect-families`, and classifies
    non-`:fx/diagnose` pairs whose `:op` is absent from shell dispatcher `shell-kws`."
   [emitted-pairs shell-kws]
   (let [unregistered (into #{}
                            (keep (fn [[ft _]]
-                                   (when-not (contains? fx/effect-families ft) ft)))
+                                   (when-not (contains? schema/effect-families ft) ft)))
                            emitted-pairs)
         unhandled (into #{}
                         (filter (fn [[ft op]]
@@ -1970,9 +1977,94 @@
             :admission-stacks :quorum-counters-outside-verify-threshold :record-table-instances
             :unverified-order-calls :distinct-domain-tags :unregistered-verb-calls]))))
 
-;; =============================================================================
-;; Rule 1: Generative Anti-Gaming Invariants (clojure.test.check)
-;; =============================================================================
+(defn audit-zero-wallclock-skew-policy
+  "BIP-082-W1 R4(1): Returns sorted vector of keys in `policy-map` ending in `\"-ms\"`."
+  [policy-map]
+  (->> (keys policy-map)
+       (filter #(and (keyword? %) (str/ends-with? (name %) "-ms")))
+       sort vec))
+
+(defn audit-shell-cljc-contract
+  "BIP-082-W1 R4(2): Verifies `src/bitecho/shell.cljc` obeys Blueprint §5.1:
+   `bitecho.*` requires strictly within `#{bitecho.kernel bitecho.schema}`, `<= 1` `atom`, `0` `volatile!`."
+  [forms]
+  (let [[_ reqs] (ratchet/extract-ns-requires forms)
+        bitecho-reqs (->> reqs (filter #(str/starts-with? (name %) "bitecho.")) set)
+        bad-reqs (vec (sort (set/difference bitecho-reqs #{'bitecho.kernel 'bitecho.schema})))
+        mut (scan-mutable-cells forms)
+        atoms (:atom mut 0)
+        vols (:volatile mut 0)]
+    {:ok? (and (empty? bad-reqs) (<= atoms 1) (zero? vols))
+     :bad-requires bad-reqs
+     :atoms atoms
+     :volatiles vols}))
+
+(defn- allowed-strata-bitecho-require?
+  [stratum sym]
+  (let [nm (name sym)]
+    (or (not (str/starts-with? nm "bitecho."))
+        (case stratum
+          :primitive (or (= nm "bitecho.schema") (= nm "bitecho.crypto") (= nm "bitecho.fressian")
+                         (= nm "bitecho.bech32m") (= nm "bitecho.basalt.core")
+                         (str/starts-with? nm "bitecho.primitive.")
+                         (str/starts-with? nm "bitecho.crypto.")
+                         (str/starts-with? nm "bitecho.util."))
+          :codec (or (= nm "bitecho.schema") (= nm "bitecho.crypto") (= nm "bitecho.fressian")
+                     (= nm "bitecho.bech32m") (= nm "bitecho.basalt.core")
+                     (str/starts-with? nm "bitecho.primitive.")
+                     (str/starts-with? nm "bitecho.codec.")
+                     (str/starts-with? nm "bitecho.crypto.")
+                     (str/starts-with? nm "bitecho.util."))
+          :sci (or (= nm "bitecho.schema")
+                   (str/starts-with? nm "bitecho.primitive.")
+                   (str/starts-with? nm "bitecho.codec.")
+                   (str/starts-with? nm "bitecho.sci.")
+                   (str/starts-with? nm "bitecho.util."))
+          true))))
+
+(defn audit-end-arch-strata-file
+  "BIP-082-W1 R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` strictly obeys
+   Blueprint §5.1 downward requires and `0` atoms/volatiles/wall-clock/RNG/IO."
+  [path forms]
+  (let [stratum (cond
+                  (str/starts-with? path "src/bitecho/primitive/") :primitive
+                  (str/starts-with? path "src/bitecho/codec/") :codec
+                  (str/starts-with? path "src/bitecho/sci/") :sci
+                  :else nil)]
+    (if-not stratum
+      {:ok? true :stratum nil}
+      (let [[_ reqs] (ratchet/extract-ns-requires forms)
+            bad-reqs (->> reqs (remove #(allowed-strata-bitecho-require? stratum %)) sort vec)
+            mut (:total (scan-mutable-cells forms) 0)
+            clk (count (scan-kernel-clock-rng path forms))
+            io-hits (count (scan-core-io-calls path forms))]
+        {:ok? (and (empty? bad-reqs) (zero? mut) (zero? clk) (zero? io-hits))
+         :stratum stratum
+         :bad-requires bad-reqs
+         :mutable-cells mut
+         :clock-rng clk
+         :io-calls io-hits}))))
+
+(defn audit-repo-end-architecture-w1
+  "Runs all 3 BIP-082-W1 R4 invariants over the live repository."
+  []
+  (let [ms-keys (audit-zero-wallclock-skew-policy crypto/protocol-skew-policy)
+        shell-res (audit-shell-cljc-contract (ratchet/read-parsed-forms "src/bitecho/shell.cljc"))
+        src-paths (ratchet/list-source-paths ["src"])
+        prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
+        strata-paths (filterv #(or (str/starts-with? % "src/bitecho/primitive/")
+                                   (str/starts-with? % "src/bitecho/codec/")
+                                   (str/starts-with? % "src/bitecho/sci/"))
+                              src-paths)
+        strata-violations (->> strata-paths
+                               (map #(assoc (audit-end-arch-strata-file % (ratchet/read-parsed-forms %)) :path %))
+                               (remove :ok?)
+                               vec)]
+    {:ok? (and (empty? ms-keys) (:ok? shell-res) (<= (count prim-paths) 5) (empty? strata-violations))
+     :skew-ms-keys ms-keys
+     :shell-contract shell-res
+     :primitive-file-count (count prim-paths)
+     :strata-violations strata-violations}))
 
 (defn- parse-src [s] (e/parse-string-all s ratchet/parse-opts))
 
@@ -2264,8 +2356,8 @@
                 (let [sh (jvm-shell/create-jvm-shell {:allow-memory-only? true})
                       before @(:state-atom sh)
                       enq (atom [])
-                      norm (fx/normalize-effects [eff])]
-                  (fx/exec-effects! sh norm #(swap! enq into %))
+                      norm (schema/normalize-effects [eff])]
+                  (schema/exec-effects! sh norm #(swap! enq into %))
                   (or (not= before @(:state-atom sh))
                       (seq @enq)))))
 
@@ -2371,7 +2463,7 @@
       (let [rd #(with-open [r (io/reader %)] (str/join "\n" (line-seq r)))
             nm (rd "src/bitecho/node_main.cljs")]
         (is (and (str/includes? (rd "test/bitecho/test_runner.clj") "bitecho.shell.mesh-test")
-                 (= 7 (count fx/canonical-effect-families))
+                 (= 7 (count schema/canonical-effect-families))
                  (str/includes? nm ":fetch-relay-chain-state!")
                  (not (str/includes? nm ":node-fetch-chain-state!"))))))
 
@@ -2388,7 +2480,45 @@
                (not (contains? schema/effect-registry :fx/exec))
                (contains? schema/effect-registry :fx/http)
                (<= (count driver/canonical-op-handlers) 30)
-               (not-any? driver/canonical-op-handlers [:light/command-result :execute-peer-rpc :reconcile-ledger :run-auto-sync]))))))
+               (not-any? driver/canonical-op-handlers [:light/command-result :execute-peer-rpc :reconcile-ledger :run-auto-sync]))))
+
+    (testing "BIP-082-W1 R4: Zero *-ms skew keys, shell.cljc single-atom DAG contract, and primitive/codec/sci purity"
+      (let [r4 (audit-repo-end-architecture-w1)]
+        (is (:ok? r4) (pr-str r4))))))
+
+(defspec ^{:fast true
+           :doc "BIP-082-W1 R4: End-Architecture Layer-DAG & Zero Wall-Clock Skew Gate verifies live repo invariants and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, and upward/impure primitive/codec/sci code."}
+  prop-bip082-w1-end-architecture-dag-and-zero-wallclock-skew 40
+  (prop/for-all [bad-ms-k (gen/elements [:pointer/default-skew-ms :relay/max-skew-ms :http-read-auth/max-skew-ms])
+                 bad-shell-req (gen/elements ["bitecho.hub.common" "bitecho.shell.jvm" "bitecho.rpc.pipeline"])
+                 stratum-dir (gen/elements ["primitive" "codec" "sci"])
+                 upward-req (gen/elements ["bitecho.kernel" "bitecho.shell" "bitecho.hub.storage" "bitecho.rpc.pipeline"])]
+                (let [live (audit-repo-end-architecture-w1)
+                      bad-pol (audit-zero-wallclock-skew-policy (assoc crypto/protocol-skew-policy bad-ms-k 60000))
+                      bad-sh-req (audit-shell-cljc-contract
+                                  (parse-src (str "(ns bitecho.shell (:require [bitecho.kernel :as k] [" bad-shell-req " :as x]))")))
+                      bad-sh-vol (audit-shell-cljc-contract
+                                  (parse-src "(ns bitecho.shell (:require [bitecho.kernel :as k])) (defn f [] (volatile! 0))"))
+                      bad-sh-atoms (audit-shell-cljc-contract
+                                    (parse-src "(ns bitecho.shell (:require [bitecho.kernel :as k])) (defn f [] [(atom 1) (atom 2)])"))
+                      strata-path (str "src/bitecho/" stratum-dir "/demo.cljc")
+                      clean-strata (audit-end-arch-strata-file
+                                    strata-path
+                                    (parse-src "(ns bitecho.demo (:require [bitecho.schema :as schema])) (defn pure-f [x] (inc x))"))
+                      bad-strata-req (audit-end-arch-strata-file
+                                      strata-path
+                                      (parse-src (str "(ns bitecho.demo (:require [" upward-req " :as u])) (defn f [x] x)")))
+                      bad-strata-impure (audit-end-arch-strata-file
+                                         strata-path
+                                         (parse-src "(ns bitecho.demo) (defn f [] [(atom 0) (System/currentTimeMillis)])"))]
+                  (and (:ok? live)
+                       (= [bad-ms-k] bad-pol)
+                       (not (:ok? bad-sh-req))
+                       (not (:ok? bad-sh-vol))
+                       (not (:ok? bad-sh-atoms))
+                       (:ok? clean-strata)
+                       (not (:ok? bad-strata-req))
+                       (not (:ok? bad-strata-impure))))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W4 (CC-2): :fx/exec is deleted; :fx/http is canonical; P7 Call + :fx/emit :reply preserve wire bytes & :durable state."}
@@ -2396,8 +2526,8 @@
   (prop/for-all [op (gen/elements [:execute-peer-rpc :reconcile-ledger :run-auto-sync])
                  rpc-op (gen/elements [:fetch-pointer :fetch-crl :ledger-sync :quorum-sync])
                  now-ms (gen/choose 1000 9999999)]
-                (let [bad (fx/normalize-effect {:fx/type :fx/exec :op op})
-                      good (fx/normalize-effect {:fx/type :fx/http :op :request :pool :control :url "https://ns1.bitecho.org/statusz"})
+                (let [bad (schema/normalize-effect {:fx/type :fx/exec :op op})
+                      good (schema/normalize-effect {:fx/type :fx/http :op :request :pool :control :url "https://ns1.bitecho.org/statusz"})
                       [t1 sfx] (correlate/transition (correlate/init-correlate-state {:max-pending 8}) {:type :call/send :peer-key "p1" :req-id "r1" :op rpc-op :now-ms now-ms})
                       [t2 mfx] (correlate/transition t1 {:type :call/reply :peer-key "p1" :req-id "r1" :generation (:generation (first sfx)) :ok? true})
                       env {:type :p7-call :req-id "r1" :call-op rpc-op}
@@ -2406,7 +2536,7 @@
                   (and (= [:fx/diagnose :unknown-effect-kind :fx/http :request rpc-op true (:durable k0)]
                           [(:fx/type bad) (:code bad) (:fx/type good) (:op good) (:op (first mfx)) (empty? (:pending t2)) (:durable k1)])
                        (java.util.Arrays/equals ^bytes (fressian/encode-canonical env)
-                                                ^bytes (fressian/encode-canonical (:envelope (fx/normalize-effect {:fx/type :fx/send :op :envelope :envelope env}))))
+                                                ^bytes (fressian/encode-canonical (:envelope (schema/normalize-effect {:fx/type :fx/send :op :envelope :envelope env}))))
                        (some #(= :reply (:op %)) kfx)
                        (not-any? #(= :light/command-result (:op %)) kfx)))))
 

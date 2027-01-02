@@ -164,13 +164,12 @@
       (is (nil? (get-in st' [:peer-rpc-state :diagnostics :peer-rpc-wallclock-fallback]))))))
 
 (deftest data-pointer-resolve-and-apply-epoch-freshness-test
-  (testing "resolve-pointer and apply-pointer are epoch-primary (immune to +600s wall-clock skew) and count wall-clock fallback"
+  (testing "BIP-082 W1 R3: resolve-pointer and apply-pointer validate strictly by epoch (immune to +-10_000_000 ms wall-clock drift) and never reject legacy :pointer/expires-only pointers on wall-clock now-ms"
     (let [kp (crypto/generate-keypair)
           pk-hex (fressian/bytes->hex (:public kp))
           priv (:private kp)
           now-ms 1798400000000
           blob (data/make-blob (fressian/utf8->bytes "epoch-fresh-payload"))
-          ;; Pointer with BOTH :pointer/expires (in the past by 600s) and :pointer/expires-epoch (future: 1000)
           ptr-ep (data/sign-pointer
                   priv
                   {:pointer/authority pk-hex
@@ -178,7 +177,7 @@
                    :pointer/path "doc/a"
                    :pointer/seq 1
                    :pointer/target (:blob/cid blob)
-                   :pointer/expires (- now-ms 600000)
+                   :pointer/expires (- now-ms 10000000)
                    :pointer/expires-epoch 1000})
           st0 (data/init-data-state)
           ctx-ep {:subnet "sub-s2"
@@ -187,13 +186,10 @@
                   :now-ms now-ms}
           app-ep (data/apply-pointer st0 ptr-ep ctx-ep)]
       (is (and (true? (:ok? app-ep))
-               (true? (:applied? app-ep))
-               (not-any? #(= :pointer-wallclock-fallback (:reason %)) (:effects app-ep))))
-      ;; resolve-pointer with anchor-epoch 950 and skewed +600s now-ms MUST return pointer
-      (is (some? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 950 :now-ms (+ now-ms 600000)})))
-      ;; resolve-pointer with anchor-epoch 1000 (>= expires-epoch) MUST return nil
-      (is (nil? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 1000 :now-ms (- now-ms 600000)})))
-      ;; Legacy wall-clock-only pointer (no :pointer/expires-epoch) emits counted :pointer-wallclock-fallback
+               (true? (:applied? app-ep))))
+      (is (some? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 950 :now-ms (+ now-ms 10000000)})))
+      (is (nil? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 1000 :now-ms (- now-ms 10000000)})))
+      ;; Mixed-version rolling safety: legacy :pointer/expires-only pointer (even 10_000_000 ms in the past) is NOT rejected on wall-clock now-ms
       (let [ptr-legacy (data/sign-pointer
                         priv
                         {:pointer/authority pk-hex
@@ -201,11 +197,9 @@
                          :pointer/path "doc/legacy"
                          :pointer/seq 1
                          :pointer/target (:blob/cid blob)
-                         :pointer/expires (+ now-ms 600000)})
+                         :pointer/expires (- now-ms 10000000)})
             app-leg (data/apply-pointer (:state app-ep) ptr-legacy ctx-ep)]
-        (is (and (true? (:ok? app-leg))
-                 (some #(= :pointer-wallclock-fallback (:reason %)) (:effects app-leg))
-                 (= 1 (get-in app-leg [:state :diagnostics :pointer-wallclock-fallback]))))))))
+        (is (true? (:ok? app-leg)))))))
 
 (deftest infra-normalize-artifact-pointer-preserves-epoch-fields-test
   (testing "normalize-artifact-pointer preserves :pointer/expires-epoch and :pointer/issued-epoch from EDN and JSON keys"
@@ -233,7 +227,7 @@
       (is (= 4100 (:pointer/issued-epoch p-edn))))))
 
 (deftest transport-disco-and-storage-epoch-freshness-and-fallback-diag-test
-  (testing "ingest-capability-pointer-response forwards :current-epoch/:skew-epochs and transition-disco emits :transport-expiry-wallclock-fallback on legacy descriptors"
+  (testing "BIP-082 W1 R3: ingest-capability-pointer-response & transition-disco validate strictly by epoch and ignore wall-clock :expires drift"
     (let [kp (crypto/generate-keypair)
           pk-hex (fressian/bytes->hex (:public kp))
           priv (:private kp)
@@ -242,10 +236,9 @@
               {:peer-pk pk-hex :pointer {} :blob {} :current-epoch 500 :skew-epochs 30 :now-ms now-ms :seed-id "s1"})]
       (is (= 500 (:current-epoch ev)))
       (is (= 30 (:skew-epochs ev)))
-      ;; Epoch-anchored transport descriptor passes under +600s wall-clock skew
       (let [cap-ep {:capability/type :network/transport
                     :capability/provider pk-hex
-                    :capability/metadata {:transports [{:url "https://peer.example" :expires (- now-ms 600000) :expires-epoch 600}]}}
+                    :capability/metadata {:transports [{:url "https://peer.example" :expires (- now-ms 10000000) :expires-epoch 600}]}}
             blob-ep (data/make-blob (fressian/encode-canonical cap-ep))
             ptr-ep (data/sign-pointer
                     priv
@@ -256,10 +249,10 @@
                      :pointer/target (:blob/cid blob-ep)})
             unp-ep (storage/unpack-capability-descriptor
                     {:blob blob-ep :pointer ptr-ep :current-epoch 550 :skew-epochs 30 :now-ms now-ms})
-            ;; Legacy wall-clock-only transport descriptor emits :wallclock-fallback? true
+            ;; Mixed-version rolling safety: legacy descriptor without :expires-epoch is accepted regardless of wall-clock drift
             cap-leg {:capability/type :network/transport
                      :capability/provider pk-hex
-                     :capability/metadata {:transports [{:url "https://peer.example" :expires (+ now-ms 600000)}]}}
+                     :capability/metadata {:transports [{:url "https://peer.example" :expires (- now-ms 10000000)}]}}
             blob-leg (data/make-blob (fressian/encode-canonical cap-leg))
             ptr-leg (data/sign-pointer
                      priv
@@ -271,15 +264,14 @@
             unp-leg (storage/unpack-capability-descriptor
                      {:blob blob-leg :pointer ptr-leg :current-epoch 550 :skew-epochs 30 :now-ms now-ms})
             [d0 _] (disco/transition-disco (disco/init-disco-state) {:type :floor-loaded :cold? true :single-seed-lab-override? true :generation 1})
-            [_ fx-leg] (disco/transition-disco
-                        d0 {:type :descriptor-received
-                            :peer-pk pk-hex :blob blob-leg :pointer ptr-leg
-                            :current-epoch 550 :skew-epochs 30 :now-ms now-ms :seed-id "s1"})]
+            [d1 fx-leg] (disco/transition-disco
+                         d0 {:type :descriptor-received
+                             :peer-pk pk-hex :blob blob-leg :pointer ptr-leg
+                             :current-epoch 550 :skew-epochs 30 :now-ms now-ms :seed-id "s1"})]
         (is (and (true? (:ok? unp-ep))
-                 (not (:wallclock-fallback? unp-ep))
                  (true? (:ok? unp-leg))
-                 (true? (:wallclock-fallback? unp-leg))))
-        (is (some #(= :transport-expiry-wallclock-fallback (:reason %)) fx-leg))))))
+                 (some? (get-in d1 [:hwm pk-hex]))
+                 (empty? fx-leg)))))))
 
 ;; =============================================================================
 ;; Graduated from wave10a_epoch_poll_auth_test.cljc
@@ -945,28 +937,47 @@
   (testing "Calibrated default-transport-skew-epochs = 60 (~120s @ 2s/epoch per Axiom 2922 L1 / Lumen 487)"
     (is (= 60 storage/default-transport-skew-epochs)))
 
-  (testing "N-1 fallback: legacy descriptor lacking :expires-epoch still validates via :expires"
+  (testing "BIP-082 W1 R3: mixed-version rolling safety — legacy descriptor lacking :expires-epoch is never rejected on wall-clock now-ms, while :expires-epoch rejects strictly on epoch skew"
     (let [now-ms 1797900000000
-          packed (storage/pack-capability-descriptor
-                  {:privkey shared-priv
-                   :pubkey shared-pub-hex
-                   :subnet-id "global"
-                   :capability-type :network/transport
-                   :seq 1
-                   :metadata {:transports [{:protocol :webrtc
-                                            :host "ns2.bitecho.org"
-                                            :port 443
-                                            :expires (- now-ms 200000)}]}})
-          res (storage/unpack-capability-descriptor
-               {:blob (:blob packed)
-                :pointer (:pointer packed)
-                :min-expected-seq 1
-                :expected-path (:path packed)
-                :current-epoch 5000
-                :now-ms now-ms
-                :skew-tolerance-ms 120000})]
-      (is (false? (:ok? res)))
-      (is (= :expired-transport-descriptor (:error res)))))
+          packed-legacy (storage/pack-capability-descriptor
+                         {:privkey shared-priv
+                          :pubkey shared-pub-hex
+                          :subnet-id "global"
+                          :capability-type :network/transport
+                          :seq 1
+                          :metadata {:transports [{:protocol :webrtc
+                                                   :host "ns2.bitecho.org"
+                                                   :port 443
+                                                   :expires (- now-ms 10000000)}]}})
+          res-legacy (storage/unpack-capability-descriptor
+                      {:blob (:blob packed-legacy)
+                       :pointer (:pointer packed-legacy)
+                       :min-expected-seq 1
+                       :expected-path (:path packed-legacy)
+                       :current-epoch 5000
+                       :now-ms now-ms})
+          packed-ep (storage/pack-capability-descriptor
+                     {:privkey shared-priv
+                      :pubkey shared-pub-hex
+                      :subnet-id "global"
+                      :capability-type :network/transport
+                      :seq 2
+                      :metadata {:transports [{:protocol :webrtc
+                                               :host "ns2.bitecho.org"
+                                               :port 443
+                                               :expires (+ now-ms 10000000)
+                                               :expires-epoch 4900}]}})
+          res-ep (storage/unpack-capability-descriptor
+                  {:blob (:blob packed-ep)
+                   :pointer (:pointer packed-ep)
+                   :min-expected-seq 1
+                   :expected-path (:path packed-ep)
+                   :current-epoch 5000
+                   :skew-epochs 60
+                   :now-ms now-ms})]
+      (is (true? (:ok? res-legacy)))
+      (is (false? (:ok? res-ep)))
+      (is (= :expired-transport-descriptor (:error res-ep)))))
 
   (testing "transport_disco threads :current-epoch and :skew-epochs into unpack-capability-descriptor"
     (let [packed (storage/pack-capability-descriptor
@@ -1036,28 +1047,105 @@
        (true? (:ok? res))))))
 
 (deftest acme-pointer-retains-wallclock-pki-expiry-test
-  (testing "ACME challenge pointers (acme/challenge/*) stay external PKI wall-clock validated (Category (a))"
+  (testing "BIP-082 W1 R3: ACME challenge pointers (acme/challenge/*) also validate strictly by :pointer/expires-epoch and ignore wall-clock :pointer/expires"
     (let [base-ms 1797900000000
           blob (data/make-blob (fressian/utf8->bytes "acme-token") "text/plain")
-          signed (:pointer
-                  (rc/sign-record-pointer
-                   shared-priv
-                   {:pointer/subnet "bitecho.org/infra"
-                    :pointer/path "acme/challenge/tok1"
-                    :pointer/authority shared-pub-hex
-                    :pointer/seq 1
-                    :pointer/target (:blob/cid blob)
-                    :pointer/expires (- base-ms 120000)
-                    :pointer/expires-epoch 9999999
-                    :pointer/proof {:proof/type :self}}))
-          res (data/verify-pointer
-               signed
-               {:subnet "bitecho.org/infra"
-                :replication-pin-only? true
-                :current-epoch 100
-                :now-ms base-ms})]
-      (is (false? (:ok? res)))
-      (is (= :pointer-expired (:error res))))))
+          signed-ok (:pointer
+                     (rc/sign-record-pointer
+                      shared-priv
+                      {:pointer/subnet "bitecho.org/infra"
+                       :pointer/path "acme/challenge/tok1"
+                       :pointer/authority shared-pub-hex
+                       :pointer/seq 1
+                       :pointer/target (:blob/cid blob)
+                       :pointer/expires (- base-ms 10000000)
+                       :pointer/expires-epoch 200
+                       :pointer/proof {:proof/type :self}}))
+          signed-exp (:pointer
+                      (rc/sign-record-pointer
+                       shared-priv
+                       {:pointer/subnet "bitecho.org/infra"
+                        :pointer/path "acme/challenge/tok1"
+                        :pointer/authority shared-pub-hex
+                        :pointer/seq 2
+                        :pointer/target (:blob/cid blob)
+                        :pointer/expires (+ base-ms 10000000)
+                        :pointer/expires-epoch 50
+                        :pointer/proof {:proof/type :self}}))
+          ctx {:subnet "bitecho.org/infra"
+               :replication-pin-only? true
+               :current-epoch 100
+               :now-ms base-ms}
+          res-ok (data/verify-pointer signed-ok ctx)
+          res-exp (data/verify-pointer signed-exp ctx)]
+      (is (true? (:ok? res-ok)))
+      (is (false? (:ok? res-exp)))
+      (is (= :pointer-expired (:error res-exp))))))
+
+(defspec ^{:fast true
+           :doc "BIP-082 W1 (R3): relay/poll-v2, pointer admission (including acme/challenge/*), http-blob-auth, http-read-auth, and transport-disco admit/reject strictly by :epoch skew regardless of arbitrary +-10_000_000 ms wall-clock offset."}
+  prop-bip082-w1-pure-epoch-skew-ignores-arbitrary-wallclock-drift 45
+  (prop/for-all
+   [srv-ep (gen/choose 2000 400000)
+    drift-ms (gen/choose -10000000 10000000)
+    in-skew? gen/boolean
+    acme? gen/boolean
+    nonce-n (gen/choose 1 1000000)]
+   (let [base-ms 1798400000000
+         now-ms (+ base-ms drift-ms)
+         nonce (str "w1-r3-" nonce-n)
+         blob (data/make-blob (fressian/utf8->bytes "r3-epoch-only") "text/plain")
+         ;; 1. Relay poll-v2 + extract-authenticated-relay-poll-source
+         poll-max (:relay/max-poll-skew-epochs crypto/protocol-skew-policy)
+         poll-ep (if in-skew? (+ srv-ep (quot poll-max 2)) (+ srv-ep poll-max 1500))
+         poll-sig (relay/sign-poll-request
+                   shared-priv {:pubkey shared-pub-hex :since-seq 0 :poll-epoch poll-ep :nonce nonce})
+         poll-req {:type :relay-poll :pubkey shared-pub-hex :since-seq 0
+                   :poll-epoch poll-ep :current-epoch srv-ep
+                   :timestamp-ms (- base-ms drift-ms) :now-ms now-ms
+                   :nonce nonce :signature poll-sig}
+         poll-res (relay/reduce-relay (relay/init-relay-state) poll-req)
+         poll-src (relay/extract-authenticated-relay-poll-source {} poll-req "198.51.100.9")
+         ;; 2. Pointer admission (normal & acme/challenge/*)
+         ptr-exp-ep (if in-skew? (+ srv-ep 10) (- srv-ep 10))
+         ptr (:pointer
+              (rc/sign-record-pointer
+               shared-priv
+               {:pointer/subnet "bitecho.org/infra"
+                :pointer/path (if acme? "acme/challenge/r3" "docs/r3.txt")
+                :pointer/authority shared-pub-hex
+                :pointer/seq 1
+                :pointer/target (:blob/cid blob)
+                :pointer/expires (if in-skew? (- now-ms 10000000) (+ now-ms 10000000))
+                :pointer/expires-epoch ptr-exp-ep
+                :pointer/proof {:proof/type :self}}))
+         ptr-res (data/verify-pointer ptr {:subnet "bitecho.org/infra" :replication-pin-only? true
+                                           :current-epoch srv-ep :now-ms now-ms})
+         ;; 3. HTTP blob-auth v2 & read-auth v2
+         blob-max (:http-blob-auth/max-skew-epochs crypto/protocol-skew-policy)
+         http-ep (if in-skew? (- srv-ep (quot blob-max 2)) (+ srv-ep blob-max 5))
+         blob-hdrs (infra/sign-http-blob-auth shared-priv shared-pub-hex (:blob/cid blob) (- base-ms drift-ms) {:epoch http-ep})
+         blob-auth (infra/verify-http-blob-auth {:pubkey (get blob-hdrs "X-Bitecho-Pubkey")
+                                                 :epoch-str (get blob-hdrs "X-Bitecho-Blob-Epoch")
+                                                 :sig-hex (get blob-hdrs "X-Bitecho-Blob-Sig")
+                                                 :cid (:blob/cid blob)
+                                                 :server-epoch srv-ep})
+         ;; 4. Transport descriptor unpack
+         t-max (:storage/transport-skew-epochs crypto/protocol-skew-policy)
+         t-exp-ep (if in-skew? (- srv-ep (quot t-max 2)) (- srv-ep t-max 5))
+         t-pack (storage/pack-capability-descriptor
+                 {:privkey shared-priv :pubkey shared-pub-hex :subnet-id "global"
+                  :capability-type :network/transport :seq 1
+                  :metadata {:transports [{:protocol :webrtc :host "ns1.bitecho.org" :port 443
+                                           :expires (if in-skew? (- now-ms 10000000) (+ now-ms 10000000))
+                                           :expires-epoch t-exp-ep}]}})
+         t-res (storage/unpack-capability-descriptor
+                {:blob (:blob t-pack) :pointer (:pointer t-pack) :min-expected-seq 1
+                 :expected-path (:path t-pack) :current-epoch srv-ep :now-ms now-ms})]
+     (if in-skew?
+       (and (:ok? poll-res) (:authenticated? poll-src) (:ok? ptr-res) (:ok? blob-auth) (:ok? t-res))
+       (and (false? (:ok? poll-res)) (false? (:authenticated? poll-src))
+            (false? (:ok? ptr-res)) (false? (:ok? blob-auth)) (false? (:ok? t-res)))))))
 
 (defspec ^{:doc "Site #5B: datalog/query-cross-subnet-capabilities evaluates :cap/expires-epoch strictly by :current-epoch under +/-24h wall-clock drift even when legacy :cap/expires-at-ms is expired."}
   prop-datalog-cap-expires-epoch-drift-immune 40

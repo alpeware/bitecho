@@ -11,7 +11,6 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.observability.core :as obs]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
@@ -142,7 +141,7 @@
   (let [cur-gen (schema/long0 (:policy-generation defense-state))
         req-gen (schema/long0 generation)]
     (if (< req-gen cur-gen)
-      [(fx/record-diag defense-state :stale-defense-policy-ignored)
+      [(schema/record-diag defense-state :stale-defense-policy-ignored)
        [{:fx/type :fx/diagnose
          :reason :stale-defense-policy-ignored
          :generation req-gen
@@ -579,7 +578,7 @@
                     (assoc :global-relay-window-start-ms (if reset-win? now-ms win-start)
                            :global-relay-bytes-in-window bytes-so-far)
                     (inc-ctr :relay-pressure-shed)
-                    (fx/record-diag :relay-pressure-shed))
+                    (schema/record-diag :relay-pressure-shed))
             diag {:fx/type :fx/diagnose
                   :reason :relay-pressure-shed
                   :traffic-class effective-class
@@ -1168,7 +1167,7 @@
                                                 :route eff-route
                                                 :now-ms now})
             effs' (if (and (not= :allow (:action dec1))
-                           (not (some fx/diagnose? effs1)))
+                           (not (some schema/diagnose? effs1)))
                     (conj (vec effs1)
                           {:fx/type :fx/diagnose
                            :reason :dtls-ingress-frame-rejected
@@ -1536,7 +1535,7 @@
                            :pressure-backoff-ms next-backoff)
               changed?
               (-> (inc-ctr :pressure-transitions)
-                  (fx/record-diag :defense-pressure-transition)))
+                  (schema/record-diag :defense-pressure-transition)))
         effects (if changed?
                   [{:fx/type :fx/diagnose
                     :reason :defense-pressure-transition
@@ -1572,7 +1571,7 @@
             secret (when (schema/non-blank-str? raw-secret) raw-secret)
             win (long (:pre-auth-cookie-window-ms policy default-pre-auth-cookie-window-ms))]
         (if-not secret
-          (let [st' (cond-> (fx/record-diag defense-state :missing-cookie-secret)
+          (let [st' (cond-> (schema/record-diag defense-state :missing-cookie-secret)
                       enforce? (inc-ctr :pre-auth-rejected))]
             [st'
              (cond-> {:action (if enforce? :drop :allow)
@@ -1594,7 +1593,7 @@
                   counter-k (if (and enforce? supplied?) :pre-auth-rejected :pre-auth-challenged)
                   st' (-> defense-state
                           (update-in [:counters counter-k] schema/inc0)
-                          (fx/record-diag reason))]
+                          (schema/record-diag reason))]
               [st'
                (cond-> {:action (if enforce? :challenge :allow)
                         :cookie fresh

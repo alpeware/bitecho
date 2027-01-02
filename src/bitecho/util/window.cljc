@@ -5,7 +5,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock (caller passes `now-ms`), 0 unseeded rand (Rule 2).
    - Strictly bounded memory: `<= max-streams` and `<= max-seen`.
    - Zero silent drops: every rejection and eviction emits a counted `:fx/diagnose` (Rule 5)."
-  (:require [bitecho.fx :as fx]
+  (:require [bitecho.schema :as schema]
             [bitecho.util.registry :as reg]))
 
 (def ^:const default-max-seen
@@ -62,7 +62,7 @@
        :window win
        :hwm prev-hwm
        :error :window-invalid-seq
-       :effects [(fx/diag-fx :window-invalid-seq {:stream-key stream-key :seq seq-n})]}
+       :effects [(schema/diag-fx :window-invalid-seq {:stream-key stream-key :seq seq-n})]}
 
       :else
       (let [sq (long seq-n)]
@@ -73,10 +73,10 @@
              :window win
              :hwm prev-hwm
              :error :window-gap-exceeded
-             :effects [(fx/diag-fx :window-gap-exceeded {:stream-key stream-key
-                                                         :seq sq
-                                                         :hwm prev-hwm
-                                                         :gap-window gap})]}
+             :effects [(schema/diag-fx :window-gap-exceeded {:stream-key stream-key
+                                                             :seq sq
+                                                             :hwm prev-hwm
+                                                             :gap-window gap})]}
             (let [floor (- sq gap)
                   next-seen (if ooo?
                               (conj (prune-seen-window prev-seen floor) sq)
@@ -92,24 +92,24 @@
            :window win
            :hwm prev-hwm
            :error :window-seq-replay
-           :effects [(fx/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
+           :effects [(schema/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
 
           (<= sq (- prev-hwm gap))
           {:ok? false
            :window win
            :hwm prev-hwm
            :error :window-seq-too-old
-           :effects [(fx/diag-fx :window-seq-too-old {:stream-key stream-key
-                                                      :seq sq
-                                                      :hwm prev-hwm
-                                                      :gap-window gap})]}
+           :effects [(schema/diag-fx :window-seq-too-old {:stream-key stream-key
+                                                          :seq sq
+                                                          :hwm prev-hwm
+                                                          :gap-window gap})]}
 
           (contains? prev-seen sq)
           {:ok? false
            :window win
            :hwm prev-hwm
            :error :window-seq-replay
-           :effects [(fx/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
+           :effects [(schema/diag-fx :window-seq-replay {:stream-key stream-key :seq sq :hwm prev-hwm})]}
 
           :else
           (let [[streams' ev-fx] (reg/put (:streams win) stream-key {:hwm prev-hwm :seen (conj prev-seen sq)} 0)]
@@ -129,7 +129,7 @@
        :window (assoc win :seen s1)
        :evicted-count (count ttl-fx)
        :error :window-duplicate-id
-       :effects (conj ttl-fx (fx/diag-fx :window-duplicate-id {:id id}))}
+       :effects (conj ttl-fx (schema/diag-fx :window-duplicate-id {:id id}))}
       (let [[s2 put-fx] (reg/put s1 id t t)]
         {:ok? true
          :window (assoc win :seen s2)

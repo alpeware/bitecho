@@ -1,8 +1,9 @@
-;; BIP-081 §4.1 Wave Deletion Manifest.
+;; BIP-081 §4.1 / BIP-082 Wave Deletion Manifest.
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-081-W8.1"
+{:wave "BIP-082-W1"
+ :base-ref "b36c335509b3cf069705e90c3ff13747df001290"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -10,7 +11,18 @@
                 bitecho.state.root
                 bitecho.bridge.fx
                 bitecho.core.window
-                bitecho.core.lifecycle]
+                bitecho.core.lifecycle
+                ;; BIP-082-W1 Dead-Strata Burn (10 src/ namespaces + services/faucet/core.cljc)
+                bitecho.fx
+                bitecho.memento.circles
+                bitecho.memento.constants
+                bitecho.memento.memory-chain
+                bitecho.memento.rolodex
+                bitecho.physics.receipt
+                bitecho.physics.storage
+                bitecho.physics.stream
+                bitecho.core.bip043
+                bitecho.shell.repo-fetch]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -40,7 +52,6 @@
                  "commit-storage-put-compat"
                  "commit-artifact-put-compat"
                  "commit-pointer-replication-compat"
-                 ;; BIP-081-W8: All 18 shim_sunset_registry.edn shims + legacy pipe-signing builders
                  "rolling-upgrade-compatible?"
                  "legacy-unbound-offer-hash-sunset"
                  "legacy-grant"
@@ -71,6 +82,16 @@
                  "canonical-p2p-hub-relay-string"
                  "canonical-rendezvous-header-str"
                  "canonical-rendezvous-ack-str"
-                 "canonical-rendezvous-reveal-str"]
- :min-delta-total-sexprs 0
- :note "BIP-081-W8.1: Make init-chunked-encode zero-backref (:priority-cache nil), route core/mesh & shell/mesh snapshot encoders through fressian/encode-wire, update devnet/bootstrap.txt to backref-free copy, and assert strict :local-persistence decode on chunked validator snapshots."}
+                 "canonical-rendezvous-reveal-str"
+                 ;; BIP-082-W1 retired wall-clock skew & dead-strata symbols
+                 "http-blob-auth-max-skew-ms"
+                 "http-read-auth-max-skew-ms"
+                 "pointer-skew-tolerance-ms"
+                 "default-skew-tolerance-ms"
+                 "resolve-repo-fetch-plan"
+                 "sign-rolodex-entry"
+                 "seal-memory-frame"
+                 "transition-stream"
+                 "init-storage-state"]
+ :min-delta-total-sexprs -4875
+ :note "BIP-082-W1: Substrate (shell.cljc single-atom non-reentrant SC-4 trampoline + barrier rollback, kernel/step R1 tuple unwrap & sorted observers, schema.cljc catalogs + folded fx.cljc), dead-strata burn (memento/*, physics/*, core/bip043, shell/repo_fetch, services/faucet), and 100% pure epoch skew (0 *-ms wall-clock skew gates)."}

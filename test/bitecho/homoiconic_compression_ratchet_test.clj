@@ -59,20 +59,20 @@
    jvm-light 7957->7936, node-full 21624->21622, jvm-full 11365->11321,
    test-private-var-pokes 50->45, defspec-share 0.33687->0.33710). Zero slack."
   {;; P1-P3: Production AST size, namespace count, monolith & portability
-   :max-namespaces 163
-   :max-total-sexprs 319886
-   :max-sexprs-per-cap 5331.5
-   :min-cljc-share 0.7914
+   :max-namespaces 153
+   :max-total-sexprs 315011
+   :max-sexprs-per-cap 5250.2
+   :min-cljc-share 0.7920
    :max-ns-sexprs 14352
    :min-live-capabilities 41
-   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-081 W2/W3/W5/W6/W7/W8)
-   :max-shell-total-sexprs 98471
-   :max-non-shell-sexprs 221415
-   :max-shell-browser-sexprs 21891
-   :max-shell-node-light-sexprs 25133
-   :max-shell-jvm-light-sexprs 7495
-   :max-shell-node-full-sexprs 20884
-   :max-shell-jvm-full-sexprs 10803
+   ;; P4: Per-target shell s-exprs & monotonic non-shell ceiling (BIP-082 W1)
+   :max-shell-total-sexprs 97587
+   :max-non-shell-sexprs 217424
+   :max-shell-browser-sexprs 21889
+   :max-shell-node-light-sexprs 25131
+   :max-shell-jvm-light-sexprs 7494
+   :max-shell-node-full-sexprs 20882
+   :max-shell-jvm-full-sexprs 10691
    ;; P5-P8: Legacy effects, executors, atoms split, volatile!
    :max-legacy-effect-maps 0
    :max-effect-executors 3
@@ -88,24 +88,24 @@
    :max-silent-diagnose-sinks 0
    :max-wrap-agent-event-missing-opts 0
    ;; B1 & B2: Static BFS :require reachability & forbidden cross-role namespaces
-   :max-reachable-browser 100
-   :max-reachable-node-light 97
-   :max-reachable-node-full 112
-   :max-reachable-jvm-light 95
+   :max-reachable-browser 96
+   :max-reachable-node-light 93
+   :max-reachable-node-full 107
+   :max-reachable-jvm-light 91
    :max-forbidden-browser 0
    :max-forbidden-node-light 0
    :max-forbidden-node-full 0
    :max-forbidden-jvm-light 0
    ;; W1: Residual v1 wire sniffers, v1-compat pre-scans & v1 wall-clock auth fallbacks
    :max-v1-sniffers 0
-   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-081 W2/W7/W8)
-   :max-test-files 154
-   :max-test-sexprs 329705
-   :max-test-prod-sexpr-ratio 1.03070
+   ;; T1-T4: Test-tree ratchets & Anti-Gaming Coverage Floor (BIP-082 W1)
+   :max-test-files 152
+   :max-test-sexprs 324555
+   :max-test-prod-sexpr-ratio 1.03030
    :max-historical-test-files 0
-   :max-test-slurp-calls 162
-   :max-test-private-var-pokes 49
-   :min-defspec-share 0.43110})
+   :max-test-slurp-calls 154
+   :max-test-private-var-pokes 46
+   :min-defspec-share 0.43130})
 
 (def ^:const targets
   "BIP-060 §2 aspirational target trajectory across Waves 1-9.
@@ -187,7 +187,6 @@
     'bitecho.state-machine
     'bitecho.economy.cell-shadow
     'bitecho.economy.treasury
-    'bitecho.economy.rollup
     'bitecho.rpc.service-gateway
     'bitecho.circles.vault
     'bitecho.bridge.htlc
@@ -491,16 +490,18 @@
   [path]
   (or (str/starts-with? path "src/bitecho/core/")
       (str/starts-with? path "src/bitecho/hub/")
-      (str/starts-with? path "src/bitecho/physics/")
+      (str/starts-with? path "src/bitecho/primitive/")
+      (str/starts-with? path "src/bitecho/codec/")
+      (str/starts-with? path "src/bitecho/sci/")
       (contains? #{"src/bitecho/kernel.cljc"
-                   "src/bitecho/fx.cljc"
                    "src/bitecho/schema.cljc"}
                  path)))
 
 (defn- shell-file?
   [path]
   (or (str/starts-with? path "src/bitecho/shell/")
-      (contains? #{"src/bitecho/browser_main.cljs"
+      (contains? #{"src/bitecho/shell.cljc"
+                   "src/bitecho/browser_main.cljs"
                    "src/bitecho/node_main.cljs"
                    "src/bitecho/full_node_main.cljs"}
                  path)))

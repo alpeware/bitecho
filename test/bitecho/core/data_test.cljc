@@ -293,16 +293,17 @@
                                      :pointer/seq 1
                                      :pointer/target boot-cid
                                      :pointer/proof quorum-proof})
-          ;; 3. Expiry skew: ACME challenge expired by 90s is rejected (> 60s skew), while normal pointer expired by 90s is accepted (< 300s skew)
+          ;; 3. BIP-082 W1 R3 pure epoch expiry skew: expired by epoch (>= expires-epoch + skew-epochs) is rejected, while valid epoch with +-10_000_000 ms wall-clock drift is accepted!
           now-ms 10000000
-          expired-90s (- now-ms 90000)
+          drifted-past (- now-ms 10000000)
           p-acme (data/sign-pointer (:private leader-kp)
                                     {:pointer/authority leader-pub
                                      :pointer/subnet "bitecho.org/infra"
                                      :pointer/path "acme/challenge/tok1"
                                      :pointer/leader-term 1
                                      :pointer/seq 1
-                                     :pointer/expires expired-90s
+                                     :pointer/expires (+ now-ms 10000000)
+                                     :pointer/expires-epoch 90
                                      :pointer/target acme-cid
                                      :pointer/proof {:proof/type :acme-key-auth
                                                      :token "tok1"
@@ -312,22 +313,25 @@
                                          :pointer/subnet "global"
                                          :pointer/path "dir/axiom"
                                          :pointer/seq 2
-                                         :pointer/expires expired-90s
+                                         :pointer/expires drifted-past
+                                         :pointer/expires-epoch 110
                                          :pointer/target desc-cid
                                          :pointer/proof pop-proof})
           global-ctx {:subnet "global"
                       :path-acl [{:pattern "dir/*" :principal {:type :pubkey :pubkey dir-pub}}
                                  {:pattern "bootstrap" :principal {:type :quorum :threshold 2 :signers #{v1-pub v2-pub v3-pub}}}]
                       :trust-anchors #{v1-pub v2-pub v3-pub}
+                      :current-epoch 100
                       :now-ms now-ms}
           infra-ctx {:subnet "bitecho.org/infra"
                      :path-acl [{:pattern "acme/challenge/*" :principal {:type :leader}}]
                      :leader-pubkeys #{leader-pub}
+                     :current-epoch 100
                      :now-ms now-ms}]
       (is (:ok? (data/verify-pointer p-dir global-ctx)))
       (is (:ok? (data/verify-pointer p-boot global-ctx)))
-      (is (false? (:ok? (data/verify-pointer p-acme infra-ctx))) "ACME challenge 90s past expiry exceeds 60s tolerance")
-      (is (:ok? (data/verify-pointer p-dir-skew global-ctx)) "Directory pointer 90s past expiry within 5m tolerance"))))
+      (is (false? (:ok? (data/verify-pointer p-acme infra-ctx))) "ACME challenge past :pointer/expires-epoch fails closed regardless of future :pointer/expires")
+      (is (:ok? (data/verify-pointer p-dir-skew global-ctx)) "Directory pointer before :pointer/expires-epoch passes despite -10_000_000 ms wall-clock drift"))))
 
 (deftest test-f2-semantic-proof-verifiers
   (testing "F2: :cert, :acme-key-auth, and :dac proof verifiers enforce semantic checks against context and target Blobs"

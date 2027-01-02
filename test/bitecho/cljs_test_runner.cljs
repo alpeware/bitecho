@@ -54,13 +54,13 @@
             [bitecho.lumen0196-sync-stale-pointer-cache-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.mcp-bridge-test]
-            [bitecho.memento-golden-vectors-test]
             [bitecho.murmur.core-test]
             [bitecho.node-mesh-open-peers-test]
             [bitecho.rendezvous.core-test]
             [bitecho.rpc.envelope-pipeline-test]
             [bitecho.rpc.epoch-auth-test]
             [bitecho.rpc.paid-service-test]
+            [bitecho.shell-test]
             [bitecho.shell.browser-and-cli-ux-test]
             [bitecho.shell.browser-test]
             [bitecho.shell.epoch-soak-test]
@@ -137,7 +137,7 @@
                'bitecho.browser-cli-and-webrtc-diagnostics-test
                'bitecho.browser-keystore-locked-and-cli-hygiene-test
                'bitecho.fressian-test
-               'bitecho.memento-golden-vectors-test
+               'bitecho.shell-test
                'bitecho.basalt.core-test
                'bitecho.murmur.core-test
                'bitecho.contagion.core-test

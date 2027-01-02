@@ -10,12 +10,12 @@
    - Native `:datalog-query` Mode B parity across P2P & HTTP + JVM `build-jvm-rpc-ctx` integration"
   (:require [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.cli :as cli]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as gw]
@@ -344,7 +344,7 @@
                  (contains? (diag-codes (second (env2-h/admit-call stb1 ev-b2 {}))) :rpc-voucher-replay)
                  (contains? (diag-codes (second (env2-h/admit-call (assoc st0 :signing-configured? false) ev-b1 {}))) :rpc-missing-provider-key))))
       ;; MAX_SAFE_INTEGER receipt roundtrip
-      (let [max-ech receipt/max-safe-integer
+      (let [max-ech rollup/max-safe-integer
             whale-svc (make-test-service prov-hex {:service-id "whale-calc" :price-ech max-ech :settlement-mode :escrow})
             stw0 (first (pipeline/register-service st0 whale-svc))
             ev-w (make-paid-admit-ev {:caller-kp caller-kp :svc whale-svc :op :plugin.whale-calc/eval

@@ -28,7 +28,6 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.memento.constants :as mem-const]
             [bitecho.shell.browser :as browser]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -2358,9 +2357,9 @@
                 :owner-multisig {:threshold 1 :pubkeys [(:spki-hex kp)]}
                 :retention-policy (sample-retention)
                 :storage-accounting (sample-storage (:spki-hex kp))}]
-      (is (and (:ok? (mem-const/validate-pointer-discipline base))
-               (false? (:ok? (mem-const/validate-pointer-discipline (dissoc base :storage-accounting))))
-               (false? (:ok? (mem-const/validate-pointer-discipline (assoc-in base [:owner-multisig :threshold] 2)))))))))
+      (is (and (:ok? (principal/validate-pointer-discipline base))
+               (false? (:ok? (principal/validate-pointer-discipline (dissoc base :storage-accounting))))
+               (false? (:ok? (principal/validate-pointer-discipline (assoc-in base [:owner-multisig :threshold] 2)))))))))
 
 ;; =============================================================================
 ;; 2. Blocker 3 (INV-C1, INV-C2, MUT-10):

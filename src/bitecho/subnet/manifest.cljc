@@ -6,8 +6,8 @@
      non-nil `:treasury-principal` when `subnet-bps > 0` (Lumen F-1), `:overlay` carrier
      burn-floor and settlement-asset inheritance (Lumen F-1), and `:streamlet-bft` admission."
   (:require [bitecho.crypto :as crypto]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
-            [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -56,13 +56,13 @@
 
 (defn validate-split-policy
   "Validates a paid subnet's `:split-bps` map (`{:burn-bps :operator-bps :subnet-bps}`)
-   and `:treasury-principal` fail-closed by delegating to `bitecho.physics.receipt/validate-split-policy`
+   and `:treasury-principal` fail-closed by delegating to `bitecho.economy.rollup/validate-split-policy`
    (`Nexus 1B L1`, `Lumen 1B L1`)."
   [split-bps treasury-principal]
   (if-not (map? split-bps)
     {:ok? false :error :invalid-split-bps}
     (let [s (:subnet-bps split-bps)
-          res (receipt/validate-split-policy (assoc split-bps :treasury-principal treasury-principal))]
+          res (rollup/validate-split-policy (assoc split-bps :treasury-principal treasury-principal))]
       (cond
         (and (integer? s) (pos? s) (not (schema/valid-principal? treasury-principal)))
         {:ok? false :error :missing-treasury-principal}

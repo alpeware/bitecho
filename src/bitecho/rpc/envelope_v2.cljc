@@ -14,10 +14,10 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
@@ -101,37 +101,54 @@
   "RPC ops requiring `:channel :e2ee-session` (failing closed on `:wire`/`:http`)."
   #{:sci-eval :peer-diag})
 
+(def ^:const aead-frame-overhead-bytes
+  "Fixed outer AEAD tag + frame header overhead added to padded BIP-B buckets (16 B tag + 24 B nonce/hdr)."
+  40)
+
+(defn padded-wire-metrics
+  "Computes BIP-B `L1-G5` length-confidential padded bucket & outer wire byte counts
+   for `plaintext-bytes` (never exposing unpadded plaintext length to metering)."
+  [plaintext-bytes]
+  (if-not (schema/byte-buffer-like? plaintext-bytes)
+    {:ok? false :error :invalid-stream-payload}
+    (let [framed-len (+ 4 (fressian/count-bytes plaintext-bytes))
+          bucket (sb/compute-bucket-size framed-len)]
+      (if (> bucket sb/max-padded-plaintext-bytes)
+        {:ok? false :error :stream-frame-too-large}
+        {:ok? true
+         :padded-bucket-bytes bucket
+         :padded-wire-bytes (+ bucket aead-frame-overhead-bytes)}))))
+
 (def envelope-v2-type-table
-  "Closed 8-family Envelope v2 (`:v 2`) type registry (BIP-059 S5-1a & Item #15)."
+  "Closed 8-family Envelope v2 (`:v 2`) type registry (BIP-059 S5-1a & BIP-082 W1 R3 pure epoch skew)."
   (let [p crypto/protocol-skew-policy
-        ms (:relay/max-skew-ms p)
-        e (fn [req opt ctx ep max-ms wmode wmax rpm adm hops & [strip]]
+        e (fn [req opt ctx ep wmode wmax rpm adm hops & [strip]]
             {:required-keys req :optional-keys opt :context ctx
-             :wire-strip-keys (or strip #{}) :max-skew-epochs ep :max-skew-ms max-ms
+             :wire-strip-keys (or strip #{}) :max-skew-epochs ep
              :window {:mode wmode :max-entries wmax} :rate {:per-min rpm}
              :admission adm :max-hops hops :phase :b})]
     {:rpc/call        (e [:id :op :payload] [:ts-ms :idem-key :grant :payment :voucher :meta]
-                         :rpc (:peer-rpc/max-epoch-skew p) ms :epoch-or-ms 2048 30 :principal-signed 4)
+                         :rpc (:peer-rpc/max-epoch-skew p) :epoch-or-ms 2048 30 :principal-signed 4)
      :rpc/reply       (e [:in-reply-to :op :ok?] [:data :error :settlement-receipt :diagnose]
-                         :rpc (:peer-rpc/max-epoch-skew p) ms :in-reply-to 2048 60 :principal-signed 4)
+                         :rpc (:peer-rpc/max-epoch-skew p) :in-reply-to 2048 60 :principal-signed 4)
      :tx/intent       (e [:tx-id :sender :ops :nonce] [:fee-ech :grant :sig :principal-proof]
-                         :tx (:wire/default-max-epoch-skew p) ms :nonce-monotonic 4096 60 :principal-signed 8)
+                         :tx (:wire/default-max-epoch-skew p) :nonce-monotonic 4096 60 :principal-signed 8)
      :record/put      (e [:subnet :path :seq :target-cid]
                          [:mode :prev-cid :authority :proof :leader-term :anchor-cid :chain-depth
                           :retention-policy :size-bytes :expires :issued-epoch :expires-epoch :zone-serial]
-                         :record (:storage/transport-skew-epochs p) (:pointer/default-skew-ms p)
+                         :record (:storage/transport-skew-epochs p)
                          :seq-monotonic 4096 120 :authority-signed 8)
      :gossip/msg      (e [:subnet :msg-id :seq :body]
                          [:key-epoch :suite-id :sender :sig :burn-amount :epoch :kind]
-                         :gossip (:wire/max-offer-epoch-skew p) ms :content-id-dedup 4096 240 :subnet-admitted 8)
+                         :gossip (:wire/max-offer-epoch-skew p) :content-id-dedup 4096 240 :subnet-admitted 8)
      :session/msg     (e [:session-id :counter :ciphertext]
                          [:kem-ct :sender :ratchet-pub :suite-id :aad :kind]
-                         :session (:wire/max-offer-epoch-skew p) ms :ratchet-counter 2048 240 :session-or-offer 6)
+                         :session (:wire/max-offer-epoch-skew p) :ratchet-counter 2048 240 :session-or-offer 6)
      :chain/consensus (e [:epoch :view :kind :block-cid] [:qc :voter :sig :ancestors :txs :payload]
-                         :consensus (:validator-quorum/inband-max-epoch-skew p) (:pointer/acme-skew-ms p)
+                         :consensus (:validator-quorum/inband-max-epoch-skew p)
                          :epoch-view 1024 600 :dtls-attested 2 #{:dtls-attestation})
      :cas/chunk       (e [:cid :offset :bytes] [:total-bytes :length :eof? :media-type :req-id]
-                         :cas (:http-read-auth/max-skew-epochs p) (:http-read-auth/max-skew-ms p)
+                         :cas (:http-read-auth/max-skew-epochs p)
                          :cid-dedup 4096 600 :content-addressed 4)}))
 
 (def reserved-wire-metadata-names
@@ -221,7 +238,7 @@
     (if (and requires-e2ee? (not= :e2ee-session channel))
       {:ok? false
        :error :rpc-e2ee-session-required
-       :effects [(fx/diag-fx :rpc-e2ee-session-required {:op op :channel channel})]}
+       :effects [(schema/diag-fx :rpc-e2ee-session-required {:op op :channel channel})]}
       {:ok? true})))
 
 (defn canonical-gossip-content-id
@@ -451,7 +468,7 @@
 
 (defn- err-fx
   ([code] (err-fx code {}))
-  ([code detail] {:ok? false :error code :effects [(fx/diag-fx code detail)]}))
+  ([code detail] {:ok? false :error code :effects [(schema/diag-fx code detail)]}))
 
 (defn- valid-max-hops?
   [v fam-max]
@@ -590,7 +607,7 @@
    `:env2-hop-limit-exceeded` + counted `:fx/diagnose` when `(>= hop max-hops)`."
   ([env] (advance-hop env {}))
   ([env opts]
-   (let [fail (fn [code detail] (let [d (fx/diag-fx code detail)] {:ok? false :error code :diagnose d :effects [d]}))
+   (let [fail (fn [code detail] (let [d (schema/diag-fx code detail)] {:ok? false :error code :diagnose d :effects [d]}))
          spec (when (map? env) (get envelope-v2-type-table (:t env)))]
      (cond
        (not (map? env)) (fail :env2-malformed {})
@@ -690,7 +707,7 @@
                 :principal-id (:principal-id vres)
                 :signer-alg (:signer-alg vres)
                 :msg-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes sb))))}
-               {:ok? false :error (:error vres) :effects [(fx/diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
+               {:ok? false :error (:error vres) :effects [(schema/diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
 
 ;; =============================================================================
 ;; 4. Bounded Wire Decoder (`decode-envelope-v2-wire`)
@@ -761,25 +778,25 @@
             (> depth d-lim)
             {:ok? false
              :error :wire-bounds-exceeded
-             :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-depth-exceeded
-                                                          :depth depth
-                                                          :limit d-lim})]}
+             :effects [(schema/diag-fx :wire-bounds-exceeded {:reason :predecoded-depth-exceeded
+                                                              :depth depth
+                                                              :limit d-lim})]}
 
             (> next-nodes n-lim)
             {:ok? false
              :error :wire-bounds-exceeded
-             :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-nodes-exceeded
-                                                          :nodes next-nodes
-                                                          :limit n-lim})]}
+             :effects [(schema/diag-fx :wire-bounds-exceeded {:reason :predecoded-nodes-exceeded
+                                                              :nodes next-nodes
+                                                              :limit n-lim})]}
 
             (map? x)
             (let [n (count x)]
               (if (> n c-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
-                                                              :len n
-                                                              :limit c-lim})]}
+                 :effects [(schema/diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
+                                                                  :len n
+                                                                  :limit c-lim})]}
                 (let [next-depth (inc depth)
                       pushed (reduce (fn [st entry]
                                        (-> st
@@ -794,9 +811,9 @@
               (if (> n c-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
-                                                              :len n
-                                                              :limit c-lim})]}
+                 :effects [(schema/diag-fx :wire-bounds-exceeded {:reason :predecoded-collection-len-exceeded
+                                                                  :len n
+                                                                  :limit c-lim})]}
                 (let [next-depth (inc depth)
                       pushed (reduce (fn [st el] (conj st [el next-depth]))
                                      rest-stack
@@ -808,9 +825,9 @@
               (if (> nb b-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
-                                                              :bytes nb
-                                                              :limit b-lim})]}
+                 :effects [(schema/diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
+                                                                  :bytes nb
+                                                                  :limit b-lim})]}
                 (recur rest-stack next-nodes nb)))
 
             (string? x)
@@ -818,9 +835,9 @@
               (if (> nb b-lim)
                 {:ok? false
                  :error :wire-bounds-exceeded
-                 :effects [(fx/diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
-                                                              :bytes nb
-                                                              :limit b-lim})]}
+                 :effects [(schema/diag-fx :wire-bounds-exceeded {:reason :predecoded-payload-bytes-exceeded
+                                                                  :bytes nb
+                                                                  :limit b-lim})]}
                 (recur rest-stack next-nodes nb)))
 
             :else
@@ -1600,14 +1617,14 @@
 (defn- fail-ingress-res
   [err wv effs d0 extra]
   (let [e (if (keyword? err) err :wire-malformed)
-        d1 (or d0 (first (filter fx/diagnose? effs)))
+        d1 (or d0 (first (filter schema/diagnose? effs)))
         d (if d1
             (cond-> d1 (nil? (:reason d1)) (assoc :reason (or (:code d1) e))
                     (nil? (:code d1)) (assoc :code (or (:reason d1) e)))
-            (fx/diag-fx e (merge {:reason e} extra)))
+            (schema/diag-fx e (merge {:reason e} extra)))
         es (vec effs)]
     {:ok? false :wire-version wv :error e :diagnose d
-     :effects (if (some fx/diagnose? es) es (conj es d))
+     :effects (if (some schema/diagnose? es) es (conj es d))
      :diagnostics {:dropped 1 :causes {e 1}}}))
 
 (defn unwrap-authenticated-agent-event-detailed
@@ -1652,24 +1669,21 @@
       net-gen (assoc :network-generation net-gen))))
 
 (defn- enforce-type-table-policy
-  "BIP-075A: Pure Sans-IO enforcement of all 6 `envelope-v2-type-table` policy fields
-   (`:wire-strip-keys` in `strip-wire-only-fields`, plus `:max-skew-epochs`, `:max-skew-ms`,
+  "BIP-075A / BIP-082 W1 R3: Pure Sans-IO enforcement of all 5 `envelope-v2-type-table` policy fields
+   (`:wire-strip-keys` in `strip-wire-only-fields`, plus `:max-skew-epochs`,
    `:admission`, `:window`, and `:rate`) with counted `:fx/diagnose` on rejection."
   [ingress-state env verified-sender ctx]
   (let [t (:t env) spec (get envelope-v2-type-table t) body (:body env)
         {:keys [current-epoch now-ms]} ctx
-        max-ep (:max-skew-epochs spec) max-ms (:max-skew-ms spec)
+        max-ep (:max-skew-epochs spec)
         adm (:admission spec) win (:window spec) rt (:rate spec)
-        env-ep (or (:epoch env) (:epoch body)) env-ts (or (:ts-ms env) (:ts-ms body))
+        env-ep (or (:epoch env) (:epoch body))
         state-m (when (map? ingress-state) ingress-state)
         skew? (fn [a b mx] (and (integer? a) (integer? b) (integer? mx) (> (abs (- (long a) (long b))) (long mx))))
         fail (fn [c d] {:ok? false :error c :detail d})]
     (cond
       (skew? env-ep current-epoch max-ep)
       (fail :env2-epoch-skew-exceeded {:type t :epoch env-ep :current-epoch current-epoch :max-skew-epochs max-ep})
-
-      (skew? env-ts now-ms max-ms)
-      (fail :env2-ts-skew-exceeded {:type t :ts-ms env-ts :now-ms now-ms :max-skew-ms max-ms})
 
       (and (schema/kget ctx :enforce-admission? :enforce-policy?) (keyword? adm)
            (not (case adm
@@ -2213,7 +2227,7 @@
                   (let [iev (get-in b [:payload :event])]
                     (if (contains? v2-generic-agent-event-types (:type iev))
                       {:route t :event (assoc iev :envelope-version 2)}
-                      {:route :rejected :diagnose (fx/diag-fx :disallowed-agent-event {:event-type (:type iev)})}))
+                      {:route :rejected :diagnose (schema/diag-fx :disallowed-agent-event {:event-type (:type iev)})}))
                   {:route t :event (cond-> (merge {:bitecho/type :rpc-req :type :rpc-req :req-id (:id b) :op (:op b)
                                                    :payload (:payload b) :envelope-version 2}
                                                   (select-keys b [:ts-ms :grant :payment :voucher :meta]))

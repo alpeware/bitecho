@@ -2041,10 +2041,6 @@
         cur (max 0 (schema/long0 (:peer-repl-in-flight ms)))]
     (assoc ms :peer-repl-in-flight (max 0 (dec cur)))))
 
-(def http-blob-auth-max-skew-ms
-  "Maximum allowed clock skew (5 minutes) for legacy v1 signed HTTP `POST /artifact/v1/blob` requests."
-  (:http-blob-auth/max-skew-ms crypto/protocol-skew-policy))
-
 (def http-blob-auth-max-skew-epochs
   "Maximum allowed consensus-epoch skew (~6 minutes at ~2s/epoch cadence) for Wave 10B v2
    epoch-bound HTTP `POST /artifact/v1/blob` requests (`X-Bitecho-Blob-Epoch`)."
@@ -2175,10 +2171,6 @@
 ;; =============================================================================
 ;; 11. BIP A Wave 2 (U5): Signed HTTP Artifact Read-Auth & Read-ACL
 ;; =============================================================================
-
-(def http-read-auth-max-skew-ms
-  "Maximum allowed clock skew (5 minutes) for legacy v1 signed HTTP `/artifact/v1/*` read requests."
-  (:http-read-auth/max-skew-ms crypto/protocol-skew-policy))
 
 (def http-read-auth-max-skew-epochs
   "Maximum allowed consensus-epoch skew (~6 minutes at ~2s/epoch cadence) for Wave 10B v2

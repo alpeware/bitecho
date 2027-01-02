@@ -1,5 +1,5 @@
 (ns bitecho.shell.jvm
-  "BIP-048 Wave 2: `JvmShell` implementing `bitecho.fx/IShell` across all 6
+  "BIP-048 Wave 2: `JvmShell` implementing `bitecho.schema/IShell` across all 6
    canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`).
    - `<= 1` root atom per `JvmShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
@@ -9,7 +9,6 @@
      `Files/move` (`ATOMIC_MOVE`, `REPLACE_EXISTING`), and fsyncs the parent
      directory (`M2`) before delivering `:persist/saved`."
   (:require [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
@@ -162,7 +161,7 @@
 
 (defrecord ^{:doc "JVM `IShell` implementation with atomic `FileChannel.force` + `ATOMIC_MOVE` + parent-dir fsync persistence."}
  JvmShell [state-atom]
-  fx/IShell
+  schema/IShell
   (exec-effects! [_ effects enqueue-events!]
     (doseq [fx effects] (driver/exec-shell-effect! state-atom fx enqueue-events! jvm-persist!)))
   (write-barrier-fsync! [_ req enqueue-events!]
@@ -189,7 +188,7 @@
   ([]
    (create-jvm-shell {}))
   ([opts]
-   (->JvmShell (atom (driver/init-ishell-state opts)))))
+   (->JvmShell (driver/init-ishell-atom opts))))
 
 (defn sent-stream-frames
   "Returns the vector of outbound `:fx/stream` effects emitted through `JvmShell`."

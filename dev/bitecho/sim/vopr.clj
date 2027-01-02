@@ -29,12 +29,12 @@
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.sim :as sim-shell]
@@ -2868,7 +2868,7 @@
                       durable-payload {:epoch (long max-ep) :voted-epochs dur-floor}
                       cur-gen (long (or (get-in @root-atom [:ephemeral :persist :generation]) 1))]
                   ;; Queue :fx/persist on SimShell (manual mode)
-                  (fx/exec-effects!
+                  (schema/exec-effects!
                    sim-sh
                    [{:fx/type :fx/persist :op :save-root :gen cur-gen :seq ep :durable durable-payload}]
                    (fn [_] nil))
@@ -2934,7 +2934,7 @@
                        cmd-ep (kernel/vote-command-epoch eff)]
                    (when-not (and disk-map (contains? (set (:voted-epochs disk-map)) (long cmd-ep)))
                      (swap! acc assoc :disk-before-vote-ok? false))))
-               (fx/exec-effects! sim-sh [{:fx/type :fx/stream :op :send :cmd eff}] (fn [_] nil)))}]
+               (schema/exec-effects! sim-sh [{:fx/type :fx/stream :op :send :cmd eff}] (fn [_] nil)))}]
         (kernel-exec/step-and-exec!
          root-atom
          #(kernel/step-validator-root %1 %2 {:from-network? false :persist? true})

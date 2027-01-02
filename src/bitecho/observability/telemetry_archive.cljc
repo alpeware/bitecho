@@ -15,7 +15,6 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.observability.core :as obs]
-            [bitecho.physics.storage :as storage]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
@@ -220,7 +219,7 @@
                                                 :wrapped-key wrapped-dek}}
                         sealed-bytes (fressian/encode-canonical envelope)
                         snap-cid (fast-sha256-hex sealed-bytes)
-                        put-check (storage/validate-chunk snap-cid sealed-bytes)]
+                        put-check (data/validate-chunk snap-cid sealed-bytes)]
                     (if-not (:ok? put-check)
                       (arch-fail (or (:error put-check) :telemetry-seal-failed))
                       (assoc envelope

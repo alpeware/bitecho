@@ -18,7 +18,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -45,13 +44,26 @@
   "Default maximum logical byte budget for unpinned Blobs (128 MiB)."
   (* 128 1024 1024))
 
-(def default-pointer-skew-ms
-  "Default clock-skew tolerance for Pointer expiration (5 minutes)."
-  (:pointer/default-skew-ms crypto/protocol-skew-policy))
+(def max-chunk-bytes
+  "Maximum single CAS chunk payload size (`192 KiB` = `196,608` bytes)."
+  196608)
 
-(def acme-pointer-skew-ms
-  "Tighter clock-skew tolerance for short-lived ACME challenge Pointers (60 seconds)."
-  (:pointer/acme-skew-ms crypto/protocol-skew-policy))
+(defn validate-chunk
+  "Validates raw chunk `bs` against `[1, 196608]` byte bounds and expected lowercase SHA-256 `cid`."
+  [cid bs]
+  (let [n (when (schema/byte-buffer-like? bs) (fressian/count-bytes bs))]
+    (cond
+      (not (schema/valid-cid64? cid))
+      {:ok? false :error :invalid-cid}
+
+      (or (nil? n) (< n 1) (> n max-chunk-bytes))
+      {:ok? false :error :chunk-bounds-rejected}
+
+      (not= (str/lower-case cid) (str/lower-case (crypto/sha256-hex bs)))
+      {:ok? false :error :cid-mismatch-rejected}
+
+      :else
+      {:ok? true :cid (str/lower-case cid) :size-bytes n})))
 
 ;; =============================================================================
 ;; 1. Blob Primitives & Pure Store Reducer
@@ -152,7 +164,7 @@
                          (update :unpinned-bytes #(max 0 (- (schema/long0 %) sz)))
                          (cond-> was-hot?
                            (update :hot-bytes #(max 0 (- (schema/long0 %) sz))))
-                         (fx/record-diag :evicted-unpinned))))
+                         (schema/record-diag :evicted-unpinned))))
             st))))))
 
 (defn evict-hot-lru
@@ -201,8 +213,8 @@
                             (update :hot-bytes #(max 0 (- (schema/long0 %) sz)))
                             (cond-> was-app-pinned?
                               (update :pinned-app-bytes #(max 0 (- (schema/long0 %) sz))))
-                            (fx/record-diag :evicted-hot)
-                            (fx/record-diag :blob-hot-evicted))
+                            (schema/record-diag :evicted-hot)
+                            (schema/record-diag :blob-hot-evicted))
                         (conj effs diag)))
                [st effs]))))))))
 
@@ -234,7 +246,7 @@
                      (update :hot-bytes #(max 0 (- (schema/long0 %) sz)))
                      (cond-> was-app-pinned?
                        (update :pinned-app-bytes #(max 0 (- (schema/long0 %) sz))))
-                     (fx/record-diag :blob-demoted-cold))]
+                     (schema/record-diag :blob-demoted-cold))]
          {:demoted? true :cid cid :freed-bytes sz :store st'})))))
 
 (defn put-blob
@@ -249,7 +261,7 @@
          media-type (str (or (:blob/media-type blob) "application/octet-stream"))]
      (if (or (not (string? raw-cid)) (str/blank? raw-cid) (not (fressian/bytes? bs)))
        (let [diag {:fx/type :fx/diagnose :reason :malformed-blob}
-             st' (fx/record-diag store :cid-mismatch)]
+             st' (schema/record-diag store :cid-mismatch)]
          {:ok? false :error :malformed-blob :store st' :effects [diag]})
        (let [norm-cid (schema/lower-trim raw-cid)
              actual-cid (compute-cid bs)]
@@ -258,7 +270,7 @@
                        :reason :blob-cid-mismatch
                        :expected norm-cid
                        :actual actual-cid}
-                 st' (fx/record-diag store :cid-mismatch)]
+                 st' (schema/record-diag store :cid-mismatch)]
              {:ok? false :error :blob-cid-mismatch :store st' :effects [diag]})
            (let [existing (get-in store [:entries norm-cid])
                  sz (fressian/count-bytes bs)
@@ -327,7 +339,7 @@
                                    (update :committed-bytes #(max 0 (+ (schema/long0 %) delta-sz)))
                                    (cond-> (zero? pins)
                                      (update :unpinned-bytes #(max 0 (+ (schema/long0 %) delta-sz))))
-                                   (fx/record-diag :blob-stored-cold))
+                                   (schema/record-diag :blob-stored-cold))
                            st2 (evict-unpinned-lru st1 norm-cid)]
                        {:ok? true :cid norm-cid :store st2 :effects [diag]}))
                    (let [entry {:cid norm-cid
@@ -374,7 +386,7 @@
                     :size sz
                     :pinned-app-bytes curr-app
                     :max-pinned-app-bytes max-app}
-              st' (fx/record-diag store :pinned-app-cap-exceeded)]
+              st' (schema/record-diag store :pinned-app-cap-exceeded)]
           {:ok? false :error :pinned-app-cap-exceeded :cid norm-cid :store st' :effects [diag]})
 
         :else
@@ -464,7 +476,7 @@
                           :cid norm-cid
                           :pinned? pinned?}
                    (:subnet opts) (assoc :subnet (:subnet opts)))
-             st' (fx/record-diag store :cache-misses)]
+             st' (schema/record-diag store :cache-misses)]
          {:hit? false
           :blob nil
           :store st'
@@ -1170,15 +1182,6 @@
 
         {:ok? false :error :unknown-proof-type}))))
 
-(defn pointer-skew-tolerance-ms
-  "Returns clock-skew tolerance in ms for a Pointer (`60s` for `acme/challenge/*`, `5m` default)."
-  [pointer ctx]
-  (let [path (str (:pointer/path pointer))]
-    (cond
-      (some? (:skew-tolerance-ms ctx)) (long (:skew-tolerance-ms ctx))
-      (str/starts-with? path "acme/challenge/") acme-pointer-skew-ms
-      :else default-pointer-skew-ms)))
-
 (defn- cid64-hex?
   [s]
   (boolean (and (string? s)
@@ -1245,25 +1248,9 @@
                                  (contains? hosted-subnets ptr-subnet)))]
          (if-not subnet-ok?
            {:ok? false :error :pointer-subnet-mismatch}
-           (let [expires (:pointer/expires pointer)
-                 expires-epoch (:pointer/expires-epoch pointer)
-                 now-ms (:now-ms ctx)
+           (let [expires-epoch (:pointer/expires-epoch pointer)
                  current-epoch (:current-epoch ctx)
                  skew-epochs (max 0 (schema/long0 (:skew-epochs ctx)))
-                 acme-path? (str/starts-with? (str (:pointer/path pointer)) "acme/challenge/")
-                 epoch-primary? (and (not acme-path?)
-                                     (some? expires-epoch)
-                                     (integer? current-epoch)
-                                     (pos? (long current-epoch)))
-                 wc-fallback? (boolean (and (not epoch-primary?)
-                                            (not acme-path?)
-                                            (some? expires)
-                                            (some? now-ms)))
-                 skew-ms (pointer-skew-tolerance-ms pointer ctx)
-                 ms-expired? (and (not epoch-primary?)
-                                  (some? expires)
-                                  (some? now-ms)
-                                  (>= (long now-ms) (+ (long expires) skew-ms)))
                  epoch-expired? (and (some? expires-epoch)
                                      (some? current-epoch)
                                      (>= (long current-epoch) (+ (long expires-epoch) skew-epochs)))
@@ -1272,7 +1259,7 @@
                                      (<= (long (:pointer/seq pointer))
                                          (long (:pointer/seq prev-ptr 0))))]
              (cond
-               (or ms-expired? epoch-expired?)
+               epoch-expired?
                {:ok? false :error :pointer-expired}
 
                seq-regressed?
@@ -1424,8 +1411,7 @@
                                                               :pointer/mldsa65-pk (schema/normalize-hex (:pointer/mldsa65-pk pointer))
                                                               :pointer/mldsa65-pk-sig (schema/normalize-hex (:pointer/mldsa65-pk-sig pointer)))
                                                        ibind? (assoc :pointer/mldsa65-pk ipk :pointer/mldsa65-pk-sig isig))})))))))))))]
-                 (cond-> ver-res
-                   (and (:ok? ver-res) wc-fallback?) (assoc :wallclock-fallback? true)))))))))))
+                 ver-res)))))))))
 
 (defn- verify-pointer-mldsa65-pk-binding
   [auth norm-auth64 dsa-pk-hex pk-sig-hex]
@@ -1576,41 +1562,26 @@
           :else
           (let [new-target (:pointer/target valid-ptr)
                 delta? (= :delta (:pointer/mode valid-ptr))
-                wc-fb? (true? (:wallclock-fallback? v-res))
-                fb-fx (cond-> (vec (:effects rec-res))
-                        wc-fb? (conj {:fx/type :fx/diagnose :reason :pointer-wallclock-fallback
-                                      :subnet (:pointer/subnet valid-ptr) :path (:pointer/path valid-ptr)}))
                 blobs1 (if new-target (pin-blob (:blobs state) new-target) (:blobs state))
                 blobs' (if delta? blobs1 (reduce unpin-blob blobs1 prev-chain-cids))
-                st' (-> (:state rec-res)
-                        (assoc :blobs blobs')
-                        (cond-> wc-fb? (bump-data-diag :pointer-wallclock-fallback)))]
-            {:ok? true :applied? true :pointer valid-ptr :state st' :effects fb-fx}))))))
+                st' (assoc (:state rec-res) :blobs blobs')]
+            {:ok? true :applied? true :pointer valid-ptr :state st' :effects (vec (:effects rec-res))}))))))
 
 (defn resolve-pointer
   "Resolves the active Pointer at `(subnet, path)` from canonical `:record-table`.
-   Returns `nil` if absent, tombstoned, or expired."
+   Returns `nil` if absent, tombstoned, or expired by consensus epoch."
   ([state subnet path]
    (resolve-pointer state subnet path nil))
   ([state subnet path time-or-opts]
    (let [data-st (or (:data state) state)
          ptr (record/state-resolve-pointer data-st subnet path)]
      (when (and ptr (some? (:pointer/target ptr)))
-       (let [now-ms (if (map? time-or-opts) (:now-ms time-or-opts) time-or-opts)
-             anchor-epoch (when (map? time-or-opts) (schema/kget time-or-opts :anchor-epoch :current-epoch))
-             exp (:pointer/expires ptr)
+       (let [anchor-epoch (when (map? time-or-opts) (schema/kget time-or-opts :anchor-epoch :current-epoch))
              issued-ep (schema/kget ptr :pointer/issued-epoch :pointer/epoch)
              exp-ep (:pointer/expires-epoch ptr)
-             acme-path? (str/starts-with? (str (:pointer/path ptr)) "acme/challenge/")
-             epoch-primary? (and (not acme-path?)
-                                 (some? exp-ep)
-                                 (integer? anchor-epoch)
-                                 (pos? (long anchor-epoch)))
-             skew (pointer-skew-tolerance-ms ptr nil)
-             ms-expired? (and (not epoch-primary?) (some? exp) (some? now-ms) (>= (long now-ms) (+ (long exp) skew)))
              ep-expired? (and (some? exp-ep) (some? anchor-epoch) (>= (long anchor-epoch) (long exp-ep)))
              ep-future? (and (some? issued-ep) (some? anchor-epoch) (> (long issued-ep) (long anchor-epoch)))]
-         (if (or ms-expired? ep-expired? ep-future?)
+         (if (or ep-expired? ep-future?)
            nil
            ptr))))))
 

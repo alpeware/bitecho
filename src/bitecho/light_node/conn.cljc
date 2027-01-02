@@ -11,7 +11,6 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-msg]
@@ -242,7 +241,7 @@
 
         :disco/floor-loaded
         (let [[new-disco effs] (disco/transition-disco (:disco conn) (assoc event :type :floor-loaded))
-              diag-cnt (count (filter fx/diagnose? effs))
+              diag-cnt (count (filter schema/diagnose? effs))
               new-conn (-> conn
                            (assoc :disco new-disco)
                            (cond-> (pos? diag-cnt)
@@ -252,7 +251,7 @@
 
         :disco/descriptor-received
         (let [[new-disco effs] (disco/transition-disco (:disco conn) (assoc event :type :descriptor-received))
-              diag-cnt (count (filter fx/diagnose? effs))
+              diag-cnt (count (filter schema/diagnose? effs))
               last-err (some :reason effs)
               new-conn (-> conn
                            (assoc :disco new-disco)

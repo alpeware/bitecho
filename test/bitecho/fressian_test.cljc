@@ -4,7 +4,6 @@
    test.check generative properties."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.fx :as fx]
             [bitecho.schema :as schema]
             #?(:clj [clojure.data.fressian :as data-fressian])
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -343,8 +342,8 @@
             hex-chars (gen/vector (gen/elements (seq "0123456789abcdefABCDEF")) 64)]
            (let [cid-raw (apply str hex-chars)
                  sm (sorted-map "alpha" 1 "beta" 2)
-                 d-fx (fx/diag-fx :test-code {:n n})
-                 f-fx (fx/fail-diag :test-err {:n n})]
+                 d-fx (schema/diag-fx :test-code {:n n})
+                 f-fx (schema/fail-diag :test-err {:n n})]
              (and (= (long n) (schema/long0 n))
                   (= 0 (schema/long0 nil))
                   (= (long n) (schema/parse-long-safe (str " " n " ")))
