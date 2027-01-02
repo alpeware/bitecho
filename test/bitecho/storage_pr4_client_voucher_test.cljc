@@ -1,6 +1,5 @@
 (ns bitecho.storage-pr4-client-voucher-test
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
@@ -12,6 +11,7 @@
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as driver]
             #?(:clj [bitecho.shell.http :as shell-http])
@@ -333,7 +333,7 @@
           rel-kp (make-test-keypair)
           stranger-kp (make-test-keypair)
           holder-kp (make-test-keypair)
-          circle-nexus (:nexus config/default-circle-member-pubkeys)
+          circle-nexus (:nexus schema/default-circle-member-pubkeys)
           inst {:policy {:subnet/gate {:gate/trust-anchors #{(:pubkey-hex gate-kp)}}}}
           ;; 1. Explicit override in config takes strict precedence (does NOT merge fallback/Circle)
           explicit-set (rpc/resolve-trusted-dac-anchors

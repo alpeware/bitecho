@@ -10,30 +10,30 @@
    - Downgrade attack resistance: signed offer suite stripping, rendezvous suite tampering,
      directory descriptor suite binding, and mid-session suite switching rejection.
    - Live cross-runtime JVM <-> Node AEAD and wire envelope interop."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.config :as config]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.sealed :as sealed]
-               [bitecho.economy.account :as account]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.identity :as hub-identity]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.sync :as hub-sync]
-               [bitecho.rendezvous.core :as rendezvous]
-               [bitecho.sieve.core :as sieve]
-               [bitecho.state-machine :as sm]
-               [bitecho.streamlet.core :as streamlet]
-               [bitecho.test-envelope-helpers :as env2-h]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               #?(:clj [clojure.test.check.properties :refer [for-all]]
-                  :cljs [clojure.test.check.properties :refer-macros [for-all]])))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.sealed :as sealed]
+            [bitecho.economy.account :as account]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
+            [bitecho.sieve.core :as sieve]
+            [bitecho.state-machine :as sm]
+            [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-envelope-helpers :as env2-h]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            #?(:clj [clojure.test.check.properties :refer [for-all]]
+               :cljs [clojure.test.check.properties :refer-macros [for-all]])))
 
 (defrecord ^{:doc "Sample record for wire normalization testing."} WireRecordTest [field-a field-b field-c])
 
@@ -330,7 +330,7 @@
                            {:type :send-transcript-sig :targets [pub2] :epoch ep :digest "dig-1" :voter pub1 :signature "ab12"}
                            {:type :send-voucher :target pub2 :voucher (rendezvous/create-delivery-ack (:private kp2) pub2 :node1 ep "offer-h" 1 10)}
                            {:type :forward-rendezvous-offer :target pub2 :offer {:offer-hash "oh1" :caller pub1 :callee pub2 :epoch ep}}]
-                 cfg (assoc config/devnet-config :peers-map {pub1 (:public kp1) pub2 (:public kp2)} :validators [pub1 pub2] :mesh-nodes [pub1 pub2])
+                 cfg (assoc schema/devnet-config :peers-map {pub1 (:public kp1) pub2 (:public kp2)} :validators [pub1 pub2] :mesh-nodes [pub1 pub2])
                  val-state (assoc (sm/init-state [] pub2 (assoc cfg :keypair kp2)) :keypair kp2 :peers-map (:peers-map cfg) :validators (:validators cfg) :node-private-key (:private kp2))]
              (every? (fn [cmd]
                        (let [wb (fressian/encode-wire cmd) dec (fressian/decode-wire wb)
@@ -344,7 +344,7 @@
         validators (vec (sort [v1-pub v2-pub v3-pub]))
         kp-by-pub {v1-pub v1-kp v2-pub v2-kp v3-pub v3-kp}
         peers-map (into {} (map (fn [[p k]] [p (:public k)])) kp-by-pub)
-        val-cfg (assoc config/devnet-config
+        val-cfg (assoc schema/devnet-config
                        :genesis-ledger {alice-pub (account/map->AccountState {:balance 100000 :seq 0 :deps []})
                                         bob-pub (account/map->AccountState {:balance 0 :seq 0 :deps []})}
                        :peers-map peers-map :validators validators :mesh-nodes validators)

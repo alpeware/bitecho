@@ -2,7 +2,6 @@
   "Canonical domain test suite: network onboarding, low-latency infra, standalone MCP surface, circles integration, and multi-node matrix scenarios."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
@@ -1114,7 +1113,7 @@
           agent-pk (env2-h/kp->pk-hex agent-kp)
           val-st (-> (sm/init-state [{:pubkey val-pk}]
                                     val-pk
-                                    (assoc (config/devnet-6-config)
+                                    (assoc (puzzle/devnet-6-config)
                                            :genesis-ledger {agent-pk {:balance 777000 :seq 3 :deps []}}))
                      (assoc :last-executed-finalized-epoch 42))
           net-in-ch (async/chan 16)
@@ -1157,7 +1156,7 @@
           agent-conns (atom {"connected-agent" {:channel-id 0
                                                 :on-message (fn [wb] (swap! forwarded-to-agents conj wb))
                                                 :sent-msg-ids (atom #{})}})
-          colocated-val {:state-atom (atom (sm/init-state [{:pubkey val-pk}] val-pk (config/devnet-6-config)))
+          colocated-val {:state-atom (atom (sm/init-state [{:pubkey val-pk}] val-pk (puzzle/devnet-6-config)))
                          :identity {:pubkey-hex val-pk
                                     :privkey-hex (basalt/bytes->hex val-sk)
                                     :keypair {:public (:public val-kp) :private val-sk}}
@@ -2034,7 +2033,7 @@
           mk-val-node (fn [val-kp val-pk val-sk]
                         (let [st (-> (sm/init-state [{:pubkey val-pk}]
                                                     val-pk
-                                                    (assoc (config/devnet-6-config)
+                                                    (assoc (puzzle/devnet-6-config)
                                                            :genesis-ledger {agent-pk {:balance 950000 :seq 5 :deps []}}))
                                      (assoc :last-executed-finalized-epoch 77))]
                           {:state-atom (atom st)
@@ -2356,7 +2355,7 @@
                (str/includes? infra-sh "StrictHostKeyChecking=accept-new")
                (str/includes? infra-sh "bitecho.jar.bak")
                (str/includes? infra-sh "bitecho-light-node.cjs.sha256")))
-      (let [parts (mapv parse-long (re-seq #"\d+" config/version))]
+      (let [parts (mapv parse-long (re-seq #"\d+" puzzle/version))]
         (is (= 3 (count parts)))
         (is (>= (compare parts [0 23 11]) 0))))))
 
@@ -2601,7 +2600,7 @@
           kp-by-hex (into {} (map (fn [kp] [(:spki-hex kp) kp]) kps))
           ;; Initialize 6 validator states with identical genesis custody supply = 100,000 ECHO
           init-node (fn [kp]
-                      (-> (sm/init-state kp (config/make-config
+                      (-> (sm/init-state kp (puzzle/make-config
                                              {:network-uri net-uri
                                               :network-genesis-cid gen-cid
                                               :validators init-vals
@@ -2759,7 +2758,7 @@
           c-cid "2222222222222222222222222222222222222222222222222222222222222222"
           root-ms {:threshold 2 :pubkeys [(:spki-hex r1) (:spki-hex r2)]}
           peers {(:spki-hex v1) (:public v1)}
-          st0 (-> (sm/init-state v1 (config/make-config {:network-uri net :network-genesis-cid gen-cid
+          st0 (-> (sm/init-state v1 (puzzle/make-config {:network-uri net :network-genesis-cid gen-cid
                                                          :validators [(:spki-hex v1)] :root-owner-multisig root-ms}))
                   (assoc :network-uri net :network-genesis-cid gen-cid :validators [(:spki-hex v1)]
                          :root-owner-multisig root-ms :peers-map peers))

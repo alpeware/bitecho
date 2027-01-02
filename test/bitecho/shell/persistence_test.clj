@@ -1,9 +1,9 @@
 (ns bitecho.shell.persistence-test
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as obs]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.observability.core :as obs]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node :as light-node]

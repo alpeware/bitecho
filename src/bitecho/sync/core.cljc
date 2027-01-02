@@ -5,33 +5,13 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.observability.core :as obs]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.envelope :as admit]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.registry :as registry]
+            [bitecho.util.window :as window]
             [clojure.string :as str]))
-
-(def default-sync-interval-ms
-  "Unified periodic sync cadence (15s) across Node.js, JVM, and Browser (:visible)."
-  15000)
-
-(def min-sync-interval-ms
-  "Minimum allowed periodic sync interval (1s)."
-  1000)
-
-(def browser-hidden-sync-interval-ms
-  "Throttled periodic sync cadence (180s) when Browser tab visibilityState is hidden."
-  180000)
-
-(def default-fetch-timeout-ms
-  "Default per-tick quorum sync fetch timeout (10s)."
-  10000)
-
-(def default-stall-threshold-ms
-  "Default BIP-019 S3 F-EPOCH-1 stall threshold (180s)."
-  180000)
 
 (defn init-sync-state
   "Initializes single-authority generation-tagged periodic sync + F-EPOCH-1 stall state.
@@ -42,10 +22,10 @@
    {:generation (max 1 (schema/long0 (:generation opts) 1))
     :network-generation (max 1 (schema/long0 (:network-generation opts) 1))
     :enabled? (if (contains? opts :enabled?) (boolean (:enabled? opts)) true)
-    :interval-ms (max min-sync-interval-ms (schema/long0 (:interval-ms opts) default-sync-interval-ms))
-    :hidden-interval-ms (max min-sync-interval-ms (schema/long0 (:hidden-interval-ms opts) browser-hidden-sync-interval-ms))
-    :stall-threshold-ms (max 1 (schema/long0 (:stall-threshold-ms opts) default-stall-threshold-ms))
-    :fetch-timeout-ms (max 100 (schema/long0 (:fetch-timeout-ms opts) default-fetch-timeout-ms))
+    :interval-ms (max schema/min-sync-interval-ms (schema/long0 (:interval-ms opts) schema/default-sync-interval-ms))
+    :hidden-interval-ms (max schema/min-sync-interval-ms (schema/long0 (:hidden-interval-ms opts) schema/browser-hidden-sync-interval-ms))
+    :stall-threshold-ms (max 1 (schema/long0 (:stall-threshold-ms opts) schema/default-stall-threshold-ms))
+    :fetch-timeout-ms (max 100 (schema/long0 (:fetch-timeout-ms opts) schema/default-fetch-timeout-ms))
     :visibility (if (= :hidden (:visibility opts)) :hidden :visible)
     :role (or (:role opts) :single)
     :in-flight? false
@@ -70,10 +50,7 @@
 (defn effective-interval-ms
   "Returns active cadence (ms): `:hidden-interval-ms` when `:visibility` is `:hidden`, else `:interval-ms`."
   [sync-state]
-  (let [st (or sync-state (init-sync-state))]
-    (if (= :hidden (:visibility st))
-      (schema/long0 (:hidden-interval-ms st) browser-hidden-sync-interval-ms)
-      (schema/long0 (:interval-ms st) default-sync-interval-ms))))
+  (schema/effective-sync-interval-ms (or sync-state (init-sync-state))))
 
 (defn- build-auto-sync-event
   [{:keys [ok? synced? stalled? stall-duration-ms finalized-epoch balance spendable error]}]
@@ -89,7 +66,7 @@
 
 (defn- step-fetch-failure
   [st cur-gen now err reason extra-diag-k]
-  (let [threshold-ms (schema/long0 (:stall-threshold-ms st) default-stall-threshold-ms)
+  (let [threshold-ms (schema/long0 (:stall-threshold-ms st) schema/default-stall-threshold-ms)
         prev-adv-ms (:last-advanced-ms st)
         anchor-ms (long (or prev-adv-ms now))
         frozen-ms (max 0 (- now anchor-ms))
@@ -119,7 +96,7 @@
 
 (defn- fetch-and-timer-fx [st gen reason]
   [{:fx/type :fx/send :op :envelope :call-op :fetch-quorum-sync :generation gen
-    :timeout-ms (schema/long0 (:fetch-timeout-ms st) default-fetch-timeout-ms) :reason reason}
+    :timeout-ms (schema/long0 (:fetch-timeout-ms st) schema/default-fetch-timeout-ms) :reason reason}
    (sync-timer-fx st gen)])
 
 (defn step-auto-sync
@@ -151,7 +128,7 @@
               tick-now (when (and (some? (:now-ms event)) (pos? (long (:now-ms event))))
                          (long (:now-ms event)))
               gap (when tick-now
-                    (obs/detect-sleep-wake-gap (:last-tick-ms st) tick-now))
+                    (window/detect-sleep-wake-gap (:last-tick-ms st) tick-now))
               st-vis (cond-> (assoc st :visibility vis)
                        tick-now (assoc :last-tick-ms tick-now)
                        (:detected? gap) (assoc :sleep-wake-gap-detected? true
@@ -180,7 +157,7 @@
               head-ep (when (some? (:head-epoch event)) (long (:head-epoch event)))
               bal (:balance event)
               spend (:spendable event)
-              threshold-ms (max 1 (schema/long0 (:stall-threshold-ms st) default-stall-threshold-ms))
+              threshold-ms (max 1 (schema/long0 (:stall-threshold-ms st) schema/default-stall-threshold-ms))
               ev-net-gen (when (some? (:network-generation event)) (max 1 (long (:network-generation event))))
               prev-net-gen (schema/long0 (:network-generation st) 1)
               net-gen-advanced? (or (boolean (:network-generation-reset? event))
@@ -345,7 +322,7 @@
 
 (defn- check-quorum-stall [state now-ms stall-threshold-ms err-code]
   (let [{:keys [last-advanced-ms finalized-epoch]} (get-in state [:durable :quorum-sync])
-        thresh (max 1 (long (or stall-threshold-ms default-stall-threshold-ms)))
+        thresh (max 1 (long (or stall-threshold-ms schema/default-stall-threshold-ms)))
         frozen (max 0 (- now-ms (long (or last-advanced-ms now-ms))))
         stalled? (and (some? last-advanced-ms) (>= frozen thresh))]
     [(update-in state [:ephemeral :quorum-sync] merge

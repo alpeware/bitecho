@@ -7,13 +7,13 @@
    3. Proves N (`:subnet-id \"global\"`) <-> N+1 (`:subnet-id \"devnet.bitecho.org\"`)
       rolling-upgrade interoperability."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.e2e.remediation-and-tokenomics-test :as e2e-test]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
+            [bitecho.schema :as config]
             [bitecho.shell.network-and-mcp-integration-test :as net-test]
             [bitecho.shell.remediation-scenarios-test :as rem-test]
             [bitecho.state-machine :as sm]

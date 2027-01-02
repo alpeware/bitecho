@@ -6,7 +6,6 @@
    2. Chaos + Byzantine Shell Mode (packet loss/reordering + f=1 Byzantine validator)
    3. Dynamic Zero-Reset Membership Mode (3 -> 6 -> 5 validators with QC checkpoint catch-up)"
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -31,7 +30,7 @@
         eff-peers-map (or peers-map (:peers-map topo))
         eff-mesh-nodes (or mesh-nodes (:mesh-nodes topo))
         eff-ledger (or ledger (:genesis-ledger topo))
-        cfg (assoc config/default-config
+        cfg (assoc puzzle/default-config
                    :validators eff-validators
                    :peers-map eff-peers-map
                    :mesh-nodes eff-mesh-nodes

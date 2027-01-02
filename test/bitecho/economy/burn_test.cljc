@@ -1,6 +1,5 @@
 (ns bitecho.economy.burn-test
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
@@ -277,7 +276,7 @@
           gossip-msg (or (get-in decoded-env [:body :body]) (get-in decoded-env [:event :message]))
           val-st0 (-> (sm/init-state []
                                      val-pk
-                                     (merge config/default-config
+                                     (merge schema/default-config
                                             {:network-uri "devnet.bitecho.org"
                                              :economy-enabled? true
                                              :burn-floor 100

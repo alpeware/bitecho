@@ -6,8 +6,8 @@
      or `connected == true`, while preserving historical `diagnostics.last_error` (Rule 5).
    - `node_main.cljs` wires `derive-node-mesh-summary` cleanly in `sync-conn-diagnostics!`
      and `:build-runtime-ctx`."
-  (:require [bitecho.light-node.conn :as conn]
-            [bitecho.status.core :as status-core]
+  (:require [bitecho.cap.status :as status-core]
+            [bitecho.light-node.conn :as conn]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]

@@ -1,9 +1,9 @@
 (ns bitecho.state-machine-fuzz-test
   "Generative state-machine fuzzer."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -156,7 +156,7 @@
   [n drop-rate events seed]
   (let [rng (java.util.Random. seed)
         ;; Use a high TTL so messages survive the full fuzz run
-        cfg (config/make-config {:gossip-ttl-epochs 1000})
+        cfg (schema/make-config {:gossip-ttl-epochs 1000})
         initial-cluster (init-cluster-state n cfg)
         ;; Add a stabilization phase: 100 extra ticks to allow gossip/anti-entropy to converge
         all-events (concat (repeat 100 [:tick]) events (repeat 400 [:tick]))]

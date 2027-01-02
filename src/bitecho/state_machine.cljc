@@ -4,15 +4,14 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
+            [bitecho.cap.updater :as deploy]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.contagion.core :as contagion]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
             [bitecho.economy.bundle :as bundle]
@@ -186,9 +185,9 @@
 (defn init-state
   "Initializes the pure Bitecho state map.
    node-pubkey should be the hex-encoded public key of this node.
-   config is an optional protocol-parameter map (defaults to `config/default-config`)."
+   config is an optional protocol-parameter map (defaults to `schema/default-config`)."
   ([initial-peers node-pubkey]
-   (init-state initial-peers node-pubkey config/default-config))
+   (init-state initial-peers node-pubkey schema/default-config))
   ([initial-peers node-pubkey cfg]
    (let [genesis-ledger (when-let [gl (:genesis-ledger cfg)]
                           (into {} (map (fn [[k v]] [k (if (record? v)
@@ -253,8 +252,8 @@
       :rollup-ledger (rollup/init-rollup-ledger)
       ;; Subnet & Economy configuration (Milestone 12 / D23)
       :subnet-id (str (or (:subnet-id cfg) "global"))
-      :network-uri (or (config/resolve-network-uri cfg)
-                       (when (contains? (set (vals config/network-uris)) (str (:subnet-id cfg)))
+      :network-uri (or (schema/resolve-network-uri cfg)
+                       (when (contains? (set (vals schema/network-uris)) (str (:subnet-id cfg)))
                          (str (:subnet-id cfg)))
                        "devnet.bitecho.org")
       :economy-enabled? (boolean (get cfg :economy-enabled? true))
@@ -266,8 +265,8 @@
 (defn- state-network-uri
   [state]
   (or (:network-uri state)
-      (config/resolve-network-uri (:config state))
-      (when (contains? (set (vals config/network-uris)) (str (:subnet-id state)))
+      (schema/resolve-network-uri (:config state))
+      (when (contains? (set (vals schema/network-uris)) (str (:subnet-id state)))
         (str (:subnet-id state)))
       "devnet.bitecho.org"))
 
@@ -485,7 +484,7 @@
                 (not (string/blank? item-uri))
                 (if strict?
                   (not= expected-uri item-uri)
-                  (not (config/equivalent-subnet-id? item-uri expected-uri expected-uri))))
+                  (not (schema/equivalent-subnet-id? item-uri expected-uri expected-uri))))
            (and strict?
                 is-transfer?
                 (or (not (string? item-uri))
@@ -2328,7 +2327,7 @@
   "Returns canonical Fressian bytes for signing/verifying a :reconfigure-membership receipt."
   [receipt-id effective-epoch validators mesh-nodes]
   (let [canonical-vals (vec (sort (map #(if (keyword? %) (name %) (str %)) validators)))
-        canonical-mesh (deploy/canonical-membership-mesh mesh-nodes)]
+        canonical-mesh (cell-shadow/canonical-membership-mesh mesh-nodes)]
     (fressian/encode-canonical
      [:reconfigure-membership
       (str receipt-id)
@@ -2381,7 +2380,7 @@
                       (coll? vals-coll)
                       (seq vals-coll)
                       (some? mesh-coll)
-                      (seq (deploy/canonical-membership-mesh mesh-coll)))]
+                      (seq (cell-shadow/canonical-membership-mesh mesh-coll)))]
     (boolean
      (when base-ok?
        (let [msg-bytes (reconfigure-membership-signing-bytes rid eff-ep vals-coll mesh-coll)
@@ -3183,7 +3182,7 @@
                                        (if (and (verify-reconfigure-membership? s r)
                                                 (<= (long (:effective-epoch r)) b-epoch))
                                          (let [new-vals (vec (sort (map #(if (keyword? %) (name %) (str %)) (:validators r))))
-                                               new-mesh (deploy/canonical-membership-mesh (:mesh-nodes r))
+                                               new-mesh (cell-shadow/canonical-membership-mesh (:mesh-nodes r))
                                                next-peers (derive-active-peers-map (:peers-map s) (:new-peers-map r)
                                                                                    (set/union (set new-vals) (set (keys new-mesh))))]
                                            (-> (apply-membership-maps s new-vals new-mesh next-peers)
@@ -4140,7 +4139,7 @@
   (let [raw-rcpt (or (:receipt event) event)
         eff-ep (long (or (:effective-epoch raw-rcpt) (inc (schema/long0 (:epoch state)))))
         vals-coll (vec (sort (map #(if (keyword? %) (name %) (str %)) (or (:validators raw-rcpt) []))))
-        mesh-map (deploy/canonical-membership-mesh (or (:mesh-nodes raw-rcpt) vals-coll))
+        mesh-map (cell-shadow/canonical-membership-mesh (or (:mesh-nodes raw-rcpt) vals-coll))
         rid (or (:receipt-id raw-rcpt)
                 (str "reconfig:" eff-ep ":" (string/join "," vals-coll)))
         t-priv (or (:treasury-privkey event)
@@ -4529,8 +4528,8 @@
 
 (def compute-checkpoint-state-digest
   "Computes the canonical SHA-256 hex digest over the authoritative checkpoint state fields
-   (Schema v1 & Schema v2; alias for `deploy/compute-checkpoint-state-digest`)."
-  deploy/compute-checkpoint-state-digest)
+   (Schema v1 & Schema v2; alias for `cell-shadow/compute-checkpoint-state-digest`)."
+  cell-shadow/compute-checkpoint-state-digest)
 
 (defn checkpoint-signing-bytes
   "Returns canonical Fressian bytes for a validator checkpoint attestation."
@@ -4609,7 +4608,7 @@
         block (when raw-block (if (record? raw-block) raw-block (streamlet/map->Block raw-block)))
         active-res (streamlet/resolve-active-validators state fin-epoch)
         vals-vec (if (:ok? active-res) (:validators active-res) (streamlet/extract-validator-hexes state))
-        mesh-map (deploy/canonical-membership-mesh (or (:mesh-nodes state) (get-in state [:config :mesh-nodes]) vals-vec))
+        mesh-map (cell-shadow/canonical-membership-mesh (or (:mesh-nodes state) (get-in state [:config :mesh-nodes]) vals-vec))
         schema-ver (long (or (get-in state [:config :snapshot-schema-version])
                              (:snapshot-schema-version state)
                              1))
@@ -4823,7 +4822,7 @@
                                                 (or (:validators snapshot)
                                                     (let [ar (streamlet/resolve-active-validators state (max 0 fin-epoch))]
                                                       (if (:ok? ar) (:validators ar) (streamlet/extract-validator-hexes state))))))))
-            new-mesh (deploy/canonical-membership-mesh (or (:mesh-nodes snapshot) new-vals))
+            new-mesh (cell-shadow/canonical-membership-mesh (or (:mesh-nodes snapshot) new-vals))
             next-peers-map (derive-active-peers-map (:peers-map state) nil (set/union (set new-vals) (set (keys new-mesh))))
             next-last-pruned (max (long (or (:last-pruned-mint-epoch state) -1))
                                   (long (or (:last-pruned-mint-epoch snapshot) -1)))
@@ -5435,7 +5434,7 @@
             (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges :refund-rollup-escrow} (:type event)))
             (not= (str event-subnet) "*")
             (not= (str state-subnet) "*")
-            (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))
+            (not (schema/equivalent-subnet-id? event-subnet state-subnet net-uri)))
        (diag-reject state :subnet-mismatch-dropped {:event-subnet event-subnet :state-subnet state-subnet})
 
        (foreign-network-replay? state event)
@@ -5444,7 +5443,7 @@
 
        (and (integer? (:network-generation event))
             (< (long (:network-generation event)) (schema/long0 (:network-generation state) 1)))
-       (let [g-res (deploy/validate-envelope-network-generation state event)]
+       (let [g-res (cell-shadow/validate-envelope-network-generation state event)]
          {:state (:state g-res)
           :commands (:effects g-res)})
 
@@ -5470,7 +5469,7 @@
                                                                   :receipt-id (or (:receipt-id event) (str "config-pointer-stage:" (:config-hash p) ":" (:seq p)))
                                                                   :pointer (dissoc p :staged-by-bft?)})))
                                      {:state (:state r) :commands (:effects r)})))
-         :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset state (:reset-pointer event) (:preserved-accounts-blob event))]
+         :genesis-reset (let [r (cell-shadow/execute-balance-preserving-genesis-reset state (:reset-pointer event) (:preserved-accounts-blob event))]
                           {:state (:state r) :commands (:effects r)})
          :contagion-broadcast (handle-contagion-broadcast state event)
          :tick (handle-tick state event)

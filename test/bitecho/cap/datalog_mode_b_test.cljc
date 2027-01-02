@@ -2,6 +2,8 @@
   "Canonical Datalog Mode-B verification, witness election, archival telemetry, and LKG recovery test suite (graduated from BIP-050 Waves 1a–2c)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.status :as obs]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.cap.witness :as witness]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
@@ -20,11 +22,10 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.observability.core :as obs]
-            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.grant :as spend-dac]
             [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as puzzle]
             [bitecho.sci.sandbox]
             [bitecho.shell.browser :as browser]
@@ -34,8 +35,6 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.updater :as jvm-updater])
             #?(:clj [bitecho.state.root-manifest :as root-manifest])
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.data.json :as json])
@@ -413,7 +412,7 @@
                         (dissoc :expected-trust-root-digest)
                         (assoc :trusted-root-anchors canon-anchors))
           canon-ctx-dig (assoc-in canon-ctx [:trusted-root-anchors :manifest/sha256]
-                                  (witness/trusted-root-manifest-digest canon-anchors))
+                                  (principal/trusted-root-manifest-digest canon-anchors))
           r-canon (cap-dl/verify-mode-b-response query response canon-ctx-dig)
           r-sunset (cap-dl/verify-mode-b-response query response (assoc canon-ctx-dig :elapsed-days-since-pin 91))
           forged-tuples-resp (assoc response :tuples [{:cap/id "c1" :cap/price 999999 :source-cid blob-cid}])
@@ -491,7 +490,7 @@
                                 :registered-epoch created}
                           esc {:escrow-id ecid
                                :payer (:pub-hex kp)
-                               :receiver witness/canonical-witness-slash-sink
+                               :receiver principal/canonical-witness-slash-sink
                                :amount 10000
                                :deliverable-hash (witness/slash-puzzle-cid)
                                :puzzle-hash (witness/slash-puzzle-cid)
@@ -499,7 +498,7 @@
                                :expires-epoch expires
                                :status :locked}]
                       {:kp kp
-                       :cand (assoc base :sig (witness/sign-canonical-witness kp (witness/candidate-signing-tuple base)))
+                       :cand (assoc base :sig (principal/sign-canonical-witness kp (witness/candidate-signing-tuple base)))
                        :esc esc}))
         batch1 (mapv #(make-cand (str "c1-" %) (str "esc1-" %) 313200 313360) (range 5))
         batch2 (mapv #(make-cand (str "c2-" %) (str "esc2-" %) 313330 313490) (range 5))
@@ -507,10 +506,10 @@
         kps-by-pub (into {} (map (fn [{:keys [kp]}] [(:pub-hex kp) kp]) (concat batch1 batch2)))
         qc1 (env2-h/make-signed-qc [v1 v2] 313200)
         qc2 (env2-h/make-signed-qc [v1 v2] 313335)
-        e1 (witness/derive-elected-witness-committee
+        e1 (principal/derive-elected-witness-committee
             (mapv :cand batch1)
             {:network-uri net-uri :subnet-id subnet-id :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
-        d1 (witness/sign-witness-committee-descriptor
+        d1 (principal/sign-witness-committee-descriptor
             {:schema "bitecho.witness-committee-descriptor/v1"
              :bitecho/type :witness/committee-descriptor
              :rotation-kind :scheduled-election
@@ -533,10 +532,10 @@
              :election-seed (:election-seed e1)
              :equivocation-proof nil}
             [v1 v2])
-        e2 (witness/derive-elected-witness-committee
+        e2 (principal/derive-elected-witness-committee
             (mapv :cand batch2)
             {:network-uri net-uri :subnet-id subnet-id :final-qc qc2 :genesis-cid gen-cid :desired-k 5})
-        d2 (witness/sign-witness-committee-descriptor
+        d2 (principal/sign-witness-committee-descriptor
             {:schema "bitecho.witness-committee-descriptor/v1"
              :bitecho/type :witness/committee-descriptor
              :rotation-kind :scheduled-election
@@ -596,7 +595,7 @@
                       (let [kp (get kps-by-pub (:pubkey m))]
                         {:pubkey (:pub-hex kp)
                          :sig-alg (:alg kp)
-                         :sig (witness/sign-canonical-witness kp wtuple)}))
+                         :sig (principal/sign-canonical-witness kp wtuple)}))
                     (take (:quorum-threshold desc) (:committee desc)))]
     {:snapshot-bytes snap-bytes
      :pointer ptr
@@ -622,7 +621,7 @@
                        :finalized-epoch 313218
                        :service-counters {:client-ip "192.0.2.55" :requests 42}})
           oversized (assoc raw-digest :extra-padding (apply str (repeat 20000 "x")))
-          too-big-res (tarchive/seal-telemetry-snapshot
+          too-big-res (obs/seal-telemetry-snapshot
                        {:subnet-id subnet-id
                         :key-epoch 1
                         :epoch-finalized 313218
@@ -630,7 +629,7 @@
                         :prev-cid nil
                         :digest oversized
                         :reader reader})
-          s0 (tarchive/seal-telemetry-snapshot
+          s0 (obs/seal-telemetry-snapshot
               {:subnet-id subnet-id
                :key-epoch 1
                :epoch-finalized 313218
@@ -638,7 +637,7 @@
                :prev-cid nil
                :digest raw-digest
                :reader reader})
-          s1 (tarchive/seal-telemetry-snapshot
+          s1 (obs/seal-telemetry-snapshot
               {:subnet-id subnet-id
                :key-epoch 1
                :epoch-finalized 313219
@@ -646,17 +645,17 @@
                :prev-cid (:snapshot-cid s0)
                :digest (assoc raw-digest :head-epoch 313221 :finalized-epoch 313219)
                :reader reader})
-          range-ok (tarchive/reconstruct-range
+          range-ok (obs/reconstruct-range
                     (:snapshot-cid s1)
                     {(:snapshot-cid s0) s0 (:snapshot-cid s1) s1}
                     reader
                     {:skip-witness-verify? true})
-          broken-res (tarchive/reconstruct-range
+          broken-res (obs/reconstruct-range
                       (:snapshot-cid s1)
                       {(:snapshot-cid s1) s1}
                       reader
                       {:skip-witness-verify? true})
-          cap-res (tarchive/reconstruct-range
+          cap-res (obs/reconstruct-range
                    (:snapshot-cid s1)
                    {(:snapshot-cid s0) s0 (:snapshot-cid s1) s1}
                    reader
@@ -720,11 +719,11 @@
           opened-arch (kp/open-keystore-edn (:keystore ks-arch) "test-pass-1")
           loaded-arch (kp/load-archival-keyboxes opened-arch)
           sanitized-root (kernel/sanitize-state-root-for-persistence
-                          (-> (status-core/init-state-root)
+                          (-> (obs/init-state-root)
                               (assoc :archival-keyboxes loaded-arch)
                               (assoc :deks {"k" mk1})
                               (assoc :unsealed-telemetry {:secret 1})))
-          snap1 (tarchive/seal-telemetry-snapshot
+          snap1 (obs/seal-telemetry-snapshot
                  {:subnet-id subnet-id
                   :key-epoch 1
                   :epoch-finalized 313218
@@ -733,7 +732,7 @@
                   :digest (obs/build-telemetry-digest {:node-id "n1" :head-epoch 313220 :finalized-epoch 313218})
                   :reader reader})
           arch-proof (make-witnessed-snapshot-proof auth-reader subnet-id (:d1 wchain) (:kps-by-pub wchain) snap1 313220)
-          ent (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "nonce-1"})
+          ent (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "nonce-1"})
           ok-4 (sb/resolve-decrypt-epoch-key
                 (:state r-ap2) subnet-id 1
                 {:allow-historical-epochs? true
@@ -761,7 +760,7 @@
                                                       :genesis-validator-committee (:val-pks wchain)}})
           ;; Vault-spend-DAC without principal entitlement MUST fail :forbidden-archival-keybox (Axiom L2)
           rogue (env2-h/make-ed-kp "rogue-dac-holder")
-          rogue-ent (tarchive/sign-reader-entitlement rogue {:subnet-id subnet-id :epoch-range [1 2] :nonce "nonce-rogue"})
+          rogue-ent (obs/sign-reader-entitlement rogue {:subnet-id subnet-id :epoch-range [1 2] :nonce "nonce-rogue"})
           unauth-res (sb/resolve-decrypt-epoch-key
                       (:state r-ap2) subnet-id 1
                       {:allow-historical-epochs? true
@@ -797,7 +796,7 @@
                   :subnet/gate {:gate/mode :permissioned :gate/trust-anchors #{(:pub-hex auth-reader)}}
                   :subnet/path-acl [{:pattern "telemetry/*" :principal {:type :allowlist :signers #{(:pub-hex auth-reader)}}}]}
           mk1 (crypto/sha256 (fressian/utf8->bytes "sim-mk1"))
-          snap1 (tarchive/seal-telemetry-snapshot
+          snap1 (obs/seal-telemetry-snapshot
                  {:subnet-id subnet-id
                   :key-epoch 1
                   :epoch-finalized 313218
@@ -805,7 +804,7 @@
                   :prev-cid nil
                   :digest (obs/build-telemetry-digest {:node-id "sim-node" :head-epoch 313220 :finalized-epoch 313218})
                   :reader reader})
-          forged-snap (tarchive/seal-telemetry-snapshot
+          forged-snap (obs/seal-telemetry-snapshot
                        {:subnet-id subnet-id
                         :key-epoch 1
                         :epoch-finalized 313218
@@ -824,7 +823,7 @@
                                                   :valid-until-epoch 313334})
           ;; Attack 3: legitimate C_1 proof but caller supplies forged/swapped snapshot-cid != merkle-proof target
           valid-c1-proof (make-witnessed-snapshot-proof author subnet-id (:d1 wchain) (:kps-by-pub wchain) snap1 313220)
-          ent (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "sim-nonce"})
+          ent (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "sim-nonce"})
           base-opts {:allow-historical-epochs? true
                      :archival-keyboxes {subnet-id {1 {:epoch-master-key mk1}}}
                      :reader-entitlement ent
@@ -850,7 +849,7 @@
                (prop/for-all
                 [crash-step (gen/elements [:before-keystore :after-keystore-before-receipt :after-both])
                  chain-anchor-ok? gen/boolean]
-                (let [plan (tarchive/plan-keybox-first-write
+                (let [plan (obs/plan-keybox-first-write
                             {:subnet-id "bitecho.org/observability"
                              :key-epoch 1
                              :charges 1})
@@ -858,7 +857,7 @@
                                :before-keystore {:keystore-has-keybox? false :state-has-receipt? true :charges 1}
                                :after-keystore-before-receipt {:keystore-has-keybox? true :state-has-receipt? false :charges 1}
                                :after-both {:keystore-has-keybox? true :state-has-receipt? true :charges 1})
-                      rec (tarchive/reconcile-archival-write-crash
+                      rec (obs/reconcile-archival-write-crash
                            st-sim {:chain-receipt-exists? chain-anchor-ok?})]
                   (and (= [:keystore-enc-edn :state-fressian] (:write-order plan))
                        (<= (:additional-charges rec) 0)
@@ -882,7 +881,7 @@
           (loop [i 0 prev nil acc []]
             (if (>= i n-snaps)
               acc
-              (let [s (tarchive/seal-telemetry-snapshot
+              (let [s (obs/seal-telemetry-snapshot
                        {:subnet-id subnet-id
                         :key-epoch 1
                         :epoch-finalized (+ 313206 i)
@@ -924,19 +923,19 @@
                         :merkle-proofs merkle-proofs}]
       ;; Warmup both unseal baseline & cached-batch Merkle verify paths
       (dotimes [_ 10]
-        (tarchive/reconstruct-range head-cid store-map reader {:skip-witness-verify? true})
-        (tarchive/reconstruct-range head-cid store-map reader {:cached-witness-batch cached-batch :verify-pointers? false}))
+        (obs/reconstruct-range head-cid store-map reader {:skip-witness-verify? true})
+        (obs/reconstruct-range head-cid store-map reader {:cached-witness-batch cached-batch :verify-pointers? false}))
       (let [base-us
             (vec (for [_ (range 7)]
                    (let [t0 (nano-now)
-                         r (tarchive/reconstruct-range head-cid store-map reader {:skip-witness-verify? true})
+                         r (obs/reconstruct-range head-cid store-map reader {:skip-witness-verify? true})
                          t1 (nano-now)]
                      (is (true? (:ok? r)) (pr-str r))
                      (/ (/ (double (- t1 t0)) 1000.0) n-snaps))))
             verified-us
             (vec (for [_ (range 7)]
                    (let [t0 (nano-now)
-                         r (tarchive/reconstruct-range head-cid store-map reader {:cached-witness-batch cached-batch :verify-pointers? false})
+                         r (obs/reconstruct-range head-cid store-map reader {:cached-witness-batch cached-batch :verify-pointers? false})
                          t1 (nano-now)]
                      (is (true? (:ok? r)) (pr-str r))
                      (is (= n-snaps (count (:snapshots r))))
@@ -944,7 +943,7 @@
             med-base-us (nth (vec (sort base-us)) 3)
             med-verified-us (nth (vec (sort verified-us)) 3)
             med-marginal-us (max 0.0 (- med-verified-us med-base-us))]
-        (is (= (tarchive/fast-merkle-branch-hash head-cid mroot)
+        (is (= (obs/fast-merkle-branch-hash head-cid mroot)
                (pointer/merkle-branch-hash head-cid mroot)))
         (is (<= med-marginal-us 500.0)
             (str "Expected median marginal verify <= 500 us/snapshot, got " med-marginal-us
@@ -997,7 +996,7 @@
           r-ap2 (sb/apply-verified-keybox-bundle (:state r-ap1) b2 reader {:trusted-stewards #{(:pub-hex steward)}})
           padded-digest (assoc (obs/build-telemetry-digest {:node-id "n-hard" :head-epoch 313220 :finalized-epoch 313218})
                                :extra-padding (apply str (repeat 1024 "p")))
-          snap (tarchive/seal-telemetry-snapshot
+          snap (obs/seal-telemetry-snapshot
                 {:subnet-id subnet-id
                  :key-epoch 1
                  :epoch-finalized 313218
@@ -1006,17 +1005,17 @@
                  :digest padded-digest
                  :reader reader})
           forged-snap (assoc snap :unsealed-bytes 0)
-          unseal-forged (tarchive/unseal-telemetry-snapshot forged-snap reader)
-          range-forged (tarchive/reconstruct-range
+          unseal-forged (obs/unseal-telemetry-snapshot forged-snap reader)
+          range-forged (obs/reconstruct-range
                         (:snapshot-cid snap)
                         {(:snapshot-cid snap) forged-snap}
                         reader
                         {:max-unsealed-bytes 200 :skip-witness-verify? true})
-          range-glob-exceeded (tarchive/reconstruct-range
+          range-glob-exceeded (obs/reconstruct-range
                                (:snapshot-cid snap)
                                {(:snapshot-cid snap) snap}
                                reader
-                               {:global-used-bytes (- tarchive/global-max-unsealed-bytes 100)
+                               {:global-used-bytes (- obs/global-max-unsealed-bytes 100)
                                 :skip-witness-verify? true})
           arch-proof (make-witnessed-snapshot-proof auth-reader subnet-id (:d1 wchain) (:kps-by-pub wchain) snap 313220)
           base-opts {:allow-historical-epochs? true
@@ -1028,13 +1027,13 @@
                      :chain-state-qc (:qc2 wchain)
                      :trusted-root-anchors {:network-uri (:net-uri wchain)
                                             :genesis-validator-committee (:val-pks wchain)}}
-          ent-ok (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-ok"})
-          ent-single (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 1] :nonce "n-1"})
-          ent-wide (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 600] :nonce "n-wide"})
-          ent-inv (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [2 1] :nonce "n-inv"})
-          ent-zero (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [0 2] :nonce "n-zero"})
-          ent-expired (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-exp" :expires-at-epoch 313334})
-          ent-fresh (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-fresh" :expires-at-epoch 313335})
+          ent-ok (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-ok"})
+          ent-single (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 1] :nonce "n-1"})
+          ent-wide (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 600] :nonce "n-wide"})
+          ent-inv (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [2 1] :nonce "n-inv"})
+          ent-zero (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [0 2] :nonce "n-zero"})
+          ent-expired (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-exp" :expires-at-epoch 313334})
+          ent-fresh (obs/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-fresh" :expires-at-epoch 313335})
           bypass-res (sb/resolve-decrypt-epoch-key
                       (:state r-ap2) subnet-id 1
                       {:allow-historical-epochs? true
@@ -1092,7 +1091,7 @@
   [payer-pub escrow-cid created-ep expires-ep amount]
   {:escrow-id escrow-cid
    :payer payer-pub
-   :receiver witness/canonical-witness-slash-sink
+   :receiver principal/canonical-witness-slash-sink
    :amount amount
    :deliverable-hash (witness/slash-puzzle-cid)
    :puzzle-hash (witness/slash-puzzle-cid)
@@ -1118,7 +1117,7 @@
               :disjoint-from-commercial-operators #{:carrier :relay :indexer}
               :commercial-affiliation :none
               :registered-epoch reg}]
-    (assoc base :sig (witness/sign-canonical-witness kp (witness/candidate-signing-tuple base)))))
+    (assoc base :sig (principal/sign-canonical-witness kp (witness/candidate-signing-tuple base)))))
 
 (defn- build-pool-fixture
   [n pqc?]
@@ -1254,7 +1253,7 @@
                      :committee-valid-until-epoch 313334
                      :target-epoch 313206})
           eligible (:pool pool-res)
-          e1 (witness/derive-elected-witness-committee
+          e1 (principal/derive-elected-witness-committee
               eligible
               {:network-uri (:network-uri fx)
                :subnet-id (:subnet-id fx)
@@ -1262,14 +1261,14 @@
                :genesis-cid (:genesis-cid fx)
                :desired-k 5})
           alt-qc (assoc (:final-qc fx) :qc-hash (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes "qc-313200-alt"))))
-          e2 (witness/derive-elected-witness-committee
+          e2 (principal/derive-elected-witness-committee
               eligible
               {:network-uri (:network-uri fx)
                :subnet-id (:subnet-id fx)
                :final-qc alt-qc
                :genesis-cid (:genesis-cid fx)
                :desired-k 5})
-          no-qc (witness/derive-elected-witness-committee
+          no-qc (principal/derive-elected-witness-committee
                  eligible
                  {:network-uri (:network-uri fx)
                   :subnet-id (:subnet-id fx)
@@ -1280,14 +1279,14 @@
           dup-ecid "esc-dup-sybil"
           dup-cand (make-candidate-entry dup-kp "op-independent-0" "prefix-0" dup-ecid 313200 313360)
           only2 (take 2 eligible)
-          too-small (witness/derive-elected-witness-committee
+          too-small (principal/derive-elected-witness-committee
                      only2
                      {:network-uri (:network-uri fx)
                       :subnet-id (:subnet-id fx)
                       :final-qc (:final-qc fx)
                       :genesis-cid (:genesis-cid fx)
                       :desired-k 5})
-          with-dup (witness/derive-elected-witness-committee
+          with-dup (principal/derive-elected-witness-committee
                     (conj eligible dup-cand)
                     {:network-uri (:network-uri fx)
                      :subnet-id (:subnet-id fx)
@@ -1316,7 +1315,7 @@
                      :committee-valid-until-epoch 313334
                      :target-epoch 313206})
           eligible (:pool elig-res)
-          elected (witness/derive-elected-witness-committee
+          elected (principal/derive-elected-witness-committee
                    eligible
                    {:network-uri (:network-uri fx)
                     :subnet-id (:subnet-id fx)
@@ -1344,24 +1343,24 @@
                      :ejected-members []
                      :election-seed (:election-seed elected)
                      :equivocation-proof nil}
-          d1 (witness/sign-witness-committee-descriptor desc-base [v1 v2])
+          d1 (principal/sign-witness-committee-descriptor desc-base [v1 v2])
           v-ctx {:eligible-pool eligible
                  :chain-snapshot (:chain-snapshot fx)
                  :validator-committee val-comm
                  :final-qc (:final-qc fx)
                  :genesis-cid (:genesis-cid fx)
                  :network-uri (:network-uri fx)}
-          v1-res (witness/verify-witness-committee-descriptor d1 nil v-ctx)
-          tamper-pool-d (witness/sign-witness-committee-descriptor
+          v1-res (principal/verify-witness-committee-descriptor d1 nil v-ctx)
+          tamper-pool-d (principal/sign-witness-committee-descriptor
                          (assoc desc-base :candidate-pool-cid "0000000000000000000000000000000000000000000000000000000000000000")
                          [v1 v2])
-          tamper-pool-res (witness/verify-witness-committee-descriptor tamper-pool-d nil v-ctx)
-          short-lead-d (witness/sign-witness-committee-descriptor
+          tamper-pool-res (principal/verify-witness-committee-descriptor tamper-pool-d nil v-ctx)
+          short-lead-d (principal/sign-witness-committee-descriptor
                         (assoc desc-base :epoch-effective 313201 :valid-from-epoch 313201 :valid-until-epoch 313329)
                         [v1 v2])
-          short-lead-res (witness/verify-witness-committee-descriptor short-lead-d nil v-ctx)
+          short-lead-res (principal/verify-witness-committee-descriptor short-lead-d nil v-ctx)
           excess-sigs (vec (repeat 7 (first (:signatures d1))))
-          excess-res (witness/verify-witness-committee-descriptor (assoc d1 :signatures excess-sigs) nil v-ctx)]
+          excess-res (principal/verify-witness-committee-descriptor (assoc d1 :signatures excess-sigs) nil v-ctx)]
       (is (true? (:ok? v1-res)) (pr-str v1-res))
       (is (and (= :witness-pool-cid-mismatch (:error tamper-pool-res))
                (= :witness-rotation-lead-too-short (:error short-lead-res))
@@ -1375,8 +1374,8 @@
             bad-cand (first (filter #(= bad-pk (:pubkey %)) (:candidates fx)))
             msg1 (cap-dl/witness-signing-tuple (:subnet-id fx) 313220 "1111111111111111111111111111111111111111111111111111111111111111")
             msg2 (cap-dl/witness-signing-tuple (:subnet-id fx) 313220 "2222222222222222222222222222222222222222222222222222222222222222")
-            sig1 (witness/sign-canonical-witness bad-kp msg1)
-            sig2 (witness/sign-canonical-witness bad-kp msg2)
+            sig1 (principal/sign-canonical-witness bad-kp msg1)
+            sig2 (principal/sign-canonical-witness bad-kp msg2)
             eq-proof {:type :witness-batch-equivocation
                       :pubkey bad-pk
                       :subnet-id (:subnet-id fx)
@@ -1385,10 +1384,10 @@
                       :sig1 sig1
                       :msg2 msg2
                       :sig2 sig2}
-            eq-check (witness/verify-equivocation-proof eq-proof {:committee (:committee d1)})
+            eq-check (principal/verify-equivocation-proof eq-proof {:committee (:committee d1)})
             slash-env {:escrow-id bad-ecid
                        :payer bad-pk
-                       :receiver witness/canonical-witness-slash-sink
+                       :receiver principal/canonical-witness-slash-sink
                        :amount 10000
                        :epoch 313221
                        :timeout-epoch 313360
@@ -1412,7 +1411,7 @@
                          (assoc slash-env :epoch 313360))
             surviving (vec (remove #(= bad-pk (:pubkey %)) (:committee d1)))
             outgoing-kps (mapv #(get (:kps-by-pub fx) (:pubkey %)) (take 4 (:committee d1)))
-            d2-eject (witness/sign-witness-committee-descriptor
+            d2-eject (principal/sign-witness-committee-descriptor
                       {:schema "bitecho.witness-committee-descriptor/v1"
                        :bitecho/type :witness/committee-descriptor
                        :rotation-kind :equivocation-ejection
@@ -1435,10 +1434,10 @@
                        :election-seed (:election-seed d1)
                        :equivocation-proof eq-proof}
                       outgoing-kps)
-            eject-res (witness/verify-witness-committee-descriptor d2-eject d1 v-ctx)
+            eject-res (principal/verify-witness-committee-descriptor d2-eject d1 v-ctx)
             too-small-eject (dissoc (assoc d2-eject :committee (vec (take 2 surviving))) :descriptor-cid)
-            too-small-res (witness/verify-witness-committee-descriptor
-                           (witness/sign-witness-committee-descriptor too-small-eject outgoing-kps)
+            too-small-res (principal/verify-witness-committee-descriptor
+                           (principal/sign-witness-committee-descriptor too-small-eject outgoing-kps)
                            d1 v-ctx)
             ban-list (:disqualified-candidates eject-res)
             re-cand-res (witness/verify-witness-candidate
@@ -1449,7 +1448,7 @@
                           :disqualified-candidates ban-list})]
         (is (true? (:ok? eq-check)) (pr-str eq-check))
         (is (true? (:valid? slash-eval)) (pr-str slash-eval))
-        (is (= [{:type :release :receiver witness/canonical-witness-slash-sink :amount 10000}]
+        (is (= [{:type :release :receiver principal/canonical-witness-slash-sink :amount 10000}]
                (:conditions slash-eval)))
         (is (false? (:valid? early-refund)) "Bond cannot unlock via early refund before expiry")
         (is (true? (:valid? late-refund)))
@@ -1480,8 +1479,8 @@
                                    :ejected-members []
                                    :election-seed (:election-seed elected)
                                    :equivocation-proof nil}
-              d2-sched (witness/sign-witness-committee-descriptor scheduled-fork-base outgoing-kps)
-              d2-sched-alt (witness/sign-witness-committee-descriptor
+              d2-sched (principal/sign-witness-committee-descriptor scheduled-fork-base outgoing-kps)
+              d2-sched-alt (principal/sign-witness-committee-descriptor
                             (assoc scheduled-fork-base :epoch-effective 313226 :valid-from-epoch 313226)
                             outgoing-kps)
               fork-ej-wins (witness/resolve-committee-descriptor-fork d2-sched d2-eject d1 v-ctx)
@@ -1492,7 +1491,7 @@
           (is (true? (:ok? fork-ej-wins)) (pr-str fork-ej-wins))
           (is (= (:descriptor-cid d2-eject) (get-in fork-ej-wins [:winner :descriptor-cid])))
           (is (>= (count (:equivocation-proofs fork-ej-wins)) 3) "2*t - K overlapping signers exposed automatically")
-          (is (every? #(true? (:ok? (witness/verify-equivocation-proof % {:committee (:committee d1)})))
+          (is (every? #(true? (:ok? (principal/verify-equivocation-proof % {:committee (:committee d1)})))
                       (:equivocation-proofs fork-ej-wins)))
           (is (= expected-min-cid (get-in fork-same-kind [:winner :descriptor-cid]))))))))
 
@@ -1502,7 +1501,7 @@
           gov-ctx {:governance/type :quorum
                    :signers #{(:pub-hex g1) (:pub-hex g2) (:pub-hex g3)}
                    :threshold 2}
-          pol-payload (assoc witness/default-witness-election-params
+          pol-payload (assoc principal/default-witness-election-params
                              :wave1b-election-activation-epoch 313250)
           signed-pol (witness/sign-witness-election-params-policy pol-payload [g1 g2])
           pol-ok (witness/verify-witness-election-params-policy
@@ -1533,14 +1532,14 @@
                      :committee-valid-until-epoch 313334
                      :target-epoch 313206
                      :require-pqc-identity? true})
-          elected (witness/derive-elected-witness-committee
+          elected (principal/derive-elected-witness-committee
                    (:pool elig-res)
                    {:network-uri (:network-uri fx-pqc)
                     :subnet-id (:subnet-id fx-pqc)
                     :final-qc (:final-qc fx-pqc)
                     :genesis-cid (:genesis-cid fx-pqc)
                     :desired-k 5})
-          d1 (witness/sign-witness-committee-descriptor
+          d1 (principal/sign-witness-committee-descriptor
               {:schema "bitecho.witness-committee-descriptor/v1"
                :bitecho/type :witness/committee-descriptor
                :rotation-kind :scheduled-election
@@ -1563,7 +1562,7 @@
                :election-seed (:election-seed elected)
                :equivocation-proof nil}
               [v1 v2])
-          verify-d1 (witness/verify-witness-committee-descriptor
+          verify-d1 (principal/verify-witness-committee-descriptor
                      d1 nil
                      {:eligible-pool (:pool elig-res)
                       :chain-snapshot (:chain-snapshot fx-pqc)
@@ -1578,20 +1577,20 @@
           sigs (mapv (fn [kp]
                        {:pubkey (:pub-hex kp)
                         :sig-alg :mldsa65
-                        :sig (witness/sign-canonical-witness kp msg-tuple)})
+                        :sig (principal/sign-canonical-witness kp msg-tuple)})
                      quorum-kps)
-          cad-ok (witness/check-witness-cadence {} (:subnet-id fx-pqc) 313256 w-root)
-          cad-dup (witness/check-witness-cadence (:buckets cad-ok) (:subnet-id fx-pqc) 313260 "8888888888888888888888888888888888888888888888888888888888888888")]
+          cad-ok (principal/check-witness-cadence {} (:subnet-id fx-pqc) 313256 w-root)
+          cad-dup (principal/check-witness-cadence (:buckets cad-ok) (:subnet-id fx-pqc) 313260 "8888888888888888888888888888888888888888888888888888888888888888")]
       (is (and (true? (:ok? verify-d1)) (pr-str verify-d1)
                (true? (:ok? cad-ok))
                (= :witness-cadence-exceeded (:error cad-dup))))
       ;; Warmup + 7 timed 4-of-5 ML-DSA-65 batch verifications
       (dotimes [_ 15]
-        (witness/verify-witness-batch-quorum (:subnet-id fx-pqc) 313256 w-root sigs d1 {:require-pqc-identity? true}))
+        (principal/verify-witness-batch-quorum (:subnet-id fx-pqc) 313256 w-root sigs d1 {:require-pqc-identity? true}))
       (let [timings-ms
             (vec (for [_ (range 7)]
                    (let [t0 (nano-now)
-                         r (witness/verify-witness-batch-quorum (:subnet-id fx-pqc) 313256 w-root sigs d1 {:require-pqc-identity? true})
+                         r (principal/verify-witness-batch-quorum (:subnet-id fx-pqc) 313256 w-root sigs d1 {:require-pqc-identity? true})
                          t1 (nano-now)]
                      (is (true? (:ok? r)))
                      (/ (double (- t1 t0)) 1000000.0))))
@@ -1613,14 +1612,14 @@
                               :qc-hash (get-in fx [:final-qc :qc-hash])
                               :signatures [{:pubkey "aa" :sig "bb"}]}
           false-sigs-qc (assoc unverified-sigs-qc :verified? false)
-          elect-unverified (witness/derive-elected-witness-committee
+          elect-unverified (principal/derive-elected-witness-committee
                             eligible
                             {:network-uri (:network-uri fx)
                              :subnet-id (:subnet-id fx)
                              :final-qc unverified-sigs-qc
                              :genesis-cid (:genesis-cid fx)
                              :desired-k 5})
-          elect-false (witness/derive-elected-witness-committee
+          elect-false (principal/derive-elected-witness-committee
                        eligible
                        {:network-uri (:network-uri fx)
                         :subnet-id (:subnet-id fx)
@@ -1644,8 +1643,8 @@
                         :policy {:min-witness-bond-ech 10 :devnet? true}
                         :committee-valid-until-epoch 313334
                         :target-epoch 313206})]
-      (is (and (nil? (witness/extract-qc-digest unverified-sigs-qc))
-               (nil? (witness/extract-qc-digest false-sigs-qc))
+      (is (and (nil? (principal/extract-qc-digest unverified-sigs-qc))
+               (nil? (principal/extract-qc-digest false-sigs-qc))
                (= :witness-election-qc-missing (:error elect-unverified))
                (= :witness-election-qc-missing (:error elect-false))
                (= :witness-insufficient-bond (:error low-prod-res))))
@@ -1687,7 +1686,7 @@
                        :pubkey (:pub-hex w3)}]}
            :witness-sunset {:policy :whichever-first :max-days 90 :max-epochs 100000}
            :trusted-dac-anchors []}
-        dig (witness/trusted-root-manifest-digest m)]
+        dig (principal/trusted-root-manifest-digest m)]
     (assoc m :manifest/sha256 dig)))
 
 (defn- make-mode-b-fixture
@@ -2246,7 +2245,7 @@
 
   (testing "Pre-W2 missing :mode-b-floors safe seed & non-crash-loop .lkg guard (Prism 51 L1/L2)"
     (let [pre-w2-st {:epoch 10 :diagnostics {}}
-          seeded (witness/check-floor-release-generation (:mode-b-floors pre-w2-st) 5 {:lkg-recovery? false})
+          seeded (principal/check-floor-release-generation (:mode-b-floors pre-w2-st) 5 {:lkg-recovery? false})
           rollback-blocked (witness/plan-non-crash-loop-lkg-fallback
                             {:release-generation 5 :pointer-floor 200 :known-head-floors {}}
                             3
@@ -2901,7 +2900,7 @@
                         (let [kp (get kps-by-pub (:pubkey m))]
                           {:pubkey (:pub-hex kp)
                            :sig-alg (:alg kp)
-                           :sig (witness/sign-canonical-witness kp wtuple)}))
+                           :sig (principal/sign-canonical-witness kp wtuple)}))
                       (take 4 (:committee d1)))
           prop-ep (witness/select-witness-coordinator d1 w-ep)
           prop-kp (get kps-by-pub (:pubkey prop-ep))
@@ -2931,7 +2930,7 @@
                          (let [kp (get kps-by-pub (:pubkey m))]
                            {:pubkey (:pub-hex kp)
                             :sig-alg (:alg kp)
-                            :sig (witness/sign-canonical-witness kp ["bitecho-subnet-merkle-witness-v1" norm-sub same-bucket-ep mroot2])}))
+                            :sig (principal/sign-canonical-witness kp ["bitecho-subnet-merkle-witness-v1" norm-sub same-bucket-ep mroot2])}))
                        (take 4 (:committee d1)))
           prop2-ep (witness/select-witness-coordinator d1 same-bucket-ep)
           prop2-kp (get kps-by-pub (:pubkey prop2-ep))
@@ -2988,14 +2987,14 @@
     (let [peer (env2-h/make-ed-kp "w2c-cs-peer")
           stranger (env2-h/make-ed-kp "w2c-cs-stranger")
           req-unsigned {:op "witness_cosign" :pubkey (:pub-hex peer) :nonce "n-1" :epoch 313200}
-          sig-ok (witness/sign-canonical-witness peer ["bitecho-chain-state-cosign-v1" (:pub-hex peer) "n-1" 313200])
+          sig-ok (principal/sign-canonical-witness peer ["bitecho-chain-state-cosign-v1" (:pub-hex peer) "n-1" 313200])
           req-signed (assoc req-unsigned :signer (:pub-hex peer) :sig sig-ok)
           cfg {:trusted-cosign-pubkeys #{(:pub-hex peer)}}
           r-unauth (relay/evaluate-chain-state-request req-unsigned (defense/init-defense-state)
                                                        (assoc cfg :trusted-socket-addr "198.51.100.5" :now-ms 1000))
           r-stranger (relay/evaluate-chain-state-request
                       (assoc req-unsigned :signer (:pub-hex stranger)
-                             :sig (witness/sign-canonical-witness stranger ["bitecho-chain-state-cosign-v1" (:pub-hex peer) "n-1" 313200]))
+                             :sig (principal/sign-canonical-witness stranger ["bitecho-chain-state-cosign-v1" (:pub-hex peer) "n-1" 313200]))
                       (defense/init-defense-state)
                       (assoc cfg :trusted-socket-addr "198.51.100.6" :now-ms 1000))
           r-ok (relay/evaluate-chain-state-request req-signed (defense/init-defense-state)
@@ -3023,9 +3022,9 @@
           author (env2-h/make-ed-kp "w2c-rec-author")
           mk1 (crypto/sha256 (fressian/utf8->bytes "rec-mk-1"))
           d0 (obs/build-telemetry-digest {:node-id "n1" :version "0.23.30" :head-epoch 313210 :finalized-epoch 313208})
-          s0 (tarchive/seal-telemetry-snapshot {:subnet-id subnet-id :key-epoch 1 :epoch-finalized 313208 :witness-epoch 313210 :prev-cid nil :digest d0 :reader reader})
+          s0 (obs/seal-telemetry-snapshot {:subnet-id subnet-id :key-epoch 1 :epoch-finalized 313208 :witness-epoch 313210 :prev-cid nil :digest d0 :reader reader})
           d1s (obs/build-telemetry-digest {:node-id "n1" :version "0.23.30" :head-epoch 313215 :finalized-epoch 313214})
-          s1 (tarchive/seal-telemetry-snapshot {:subnet-id subnet-id :key-epoch 1 :epoch-finalized 313214 :witness-epoch 313215 :prev-cid (:snapshot-cid s0) :digest d1s :reader reader})
+          s1 (obs/seal-telemetry-snapshot {:subnet-id subnet-id :key-epoch 1 :epoch-finalized 313214 :witness-epoch 313215 :prev-cid (:snapshot-cid s0) :digest d1s :reader reader})
           store {(:snapshot-cid s0) s0 (:snapshot-cid s1) s1}
           ptr0 {:pointer/subnet subnet-id
                 :pointer/path (str "telemetry/archive/313214/" (:snapshot-cid s1))
@@ -3043,10 +3042,10 @@
                          (let [kp (get (:kps-by-pub fix) (:pubkey m))]
                            {:pubkey (:pub-hex kp)
                             :sig-alg (:alg kp)
-                            :sig (witness/sign-canonical-witness kp wtup1)}))
+                            :sig (principal/sign-canonical-witness kp wtup1)}))
                        (take (:quorum-threshold d1) (:committee d1)))
-          ent (tarchive/sign-reader-entitlement (:ed reader)
-                                                {:subnet-id subnet-id :epoch-range [1 2] :nonce "rec-n-1" :expires-at-epoch 313500})
+          ent (obs/sign-reader-entitlement (:ed reader)
+                                           {:subnet-id subnet-id :epoch-range [1 2] :nonce "rec-n-1" :expires-at-epoch 313500})
           arch-proof {:epoch-keybox {:subnet-id subnet-id :key-epoch 1}
                       :rotation-anchor {:min-key-epoch 1
                                         :committee-epoch (:committee-epoch d1)
@@ -3062,7 +3061,7 @@
                       (mapv (fn [kp]
                               {:pubkey (:pub-hex kp)
                                :sig-alg (:alg kp)
-                               :sig (witness/sign-canonical-witness kp (cap-dl/chain-state-qc-signing-tuple (:net-uri fix) 313220))})
+                               :sig (principal/sign-canonical-witness kp (cap-dl/chain-state-qc-signing-tuple (:net-uri fix) 313220))})
                             (take 2 (:v-kps fix))))
           base-st {:epoch 313215
                    :subnet-id subnet-id

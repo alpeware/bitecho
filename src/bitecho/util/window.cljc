@@ -207,3 +207,65 @@
                [])]
     [w' effs]))
 
+;; =============================================================================
+;; BIP-066 Wave 2 (Lumen 1067): Windowed Drop Counter & Sleep-Wake Gap Detection
+;; =============================================================================
+
+(def default-drop-window-ms
+  "Sliding window duration for recent kernel drop counts (5 minutes = 300,000 ms)."
+  300000)
+
+(def default-drop-window-max-entries
+  "Strict O(1) memory cap on retained recent drop timestamps."
+  256)
+
+(def default-sleep-wake-gap-ms
+  "Wall-clock gap threshold between consecutive sync ticks classifying a sleep-wake jump (60s)."
+  60000)
+
+(defn record-windowed-drop
+  "Pure Sans-IO helper: appends `now-ms` to `timestamps`, evicts entries older than
+   `window-ms` (default 300,000 ms), and enforces `max-entries` cap (default 256)."
+  ([timestamps now-ms]
+   (record-windowed-drop timestamps now-ms nil))
+  ([timestamps now-ms opts]
+   (let [ts (schema/long0 now-ms)
+         win-ms (max 1 (schema/long0 (:window-ms opts) default-drop-window-ms))
+         max-n (max 1 (schema/long0 (:max-entries opts) default-drop-window-max-entries))
+         cutoff (- ts win-ms)
+         kept (into [] (filter #(>= (long %) cutoff)) (or timestamps []))
+         v (conj kept ts)
+         c (count v)]
+     (if (> c max-n) (subvec v (- c max-n) c) v))))
+
+(defn count-recent-drops
+  "Pure Sans-IO helper: counts timestamps within `[now-ms - window-ms, now-ms]`."
+  ([timestamps now-ms]
+   (count-recent-drops timestamps now-ms nil))
+  ([timestamps now-ms opts]
+   (if (or (empty? timestamps) (nil? now-ms) (not (pos? (long now-ms))))
+     0
+     (let [ts (long now-ms)
+           win-ms (max 1 (schema/long0 (:window-ms opts) default-drop-window-ms))
+           cutoff (- ts win-ms)]
+       (reduce (fn [acc t]
+                 (let [tl (long t)]
+                   (if (and (>= tl cutoff) (<= tl ts))
+                     (inc acc)
+                     acc)))
+               0
+               timestamps)))))
+
+(defn detect-sleep-wake-gap
+  "Pure Sans-IO helper: detects wall-clock jumps `(- now-ms prev-tick-ms) > threshold-ms`
+   (default 60,000 ms) between consecutive sync ticks. Returns `{:detected? bool :gap-ms (or long nil)}`."
+  ([prev-tick-ms now-ms]
+   (detect-sleep-wake-gap prev-tick-ms now-ms nil))
+  ([prev-tick-ms now-ms opts]
+   (let [thresh (max 1 (schema/long0 (:threshold-ms opts) default-sleep-wake-gap-ms))]
+     (if (and (some? prev-tick-ms) (some? now-ms))
+       (let [gap (- (long now-ms) (long prev-tick-ms))]
+         (if (> gap thresh)
+           {:detected? true :gap-ms gap}
+           {:detected? false :gap-ms nil}))
+       {:detected? false :gap-ms nil}))))

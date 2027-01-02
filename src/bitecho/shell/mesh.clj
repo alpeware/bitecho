@@ -4,7 +4,8 @@
    authentication, transparent in-memory and datachannel transports,
    embedded HTTP /healthz & /statusz diagnostics, and node lifecycle management."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+            [bitecho.cap.status :as status-core]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.defense.core :as defense]
             [bitecho.economy.treasury :as treasury]
@@ -18,8 +19,6 @@
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.util.window :as uwin]
             [clojure.core.async :as async]
             [clojure.java.io :as io]
@@ -1280,7 +1279,7 @@
                                                              initial-state)
                             :ticker-executor (start-ticker! ctx (or (get-in config [:protocol :tick-interval-ms])
                                                                     (get-in initial-state [:config :tick-interval-ms])
-                                                                    (:tick-interval-ms config/devnet-config) 10000))
+                                                                    (:tick-interval-ms schema/devnet-config) 10000))
                             :agent-listener (mk-l false)
                             :agent-tcp-listener (mk-l true)})]
        (assoc node-map :stop! #(stop-mesh-node! node-map))))))

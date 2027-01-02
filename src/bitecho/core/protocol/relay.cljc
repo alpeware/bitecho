@@ -8,8 +8,6 @@
      - `:relay-ack`: Verifies PoP and prunes recipient inbox up to ack-seq.
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
@@ -302,11 +300,11 @@
         norm-actor (canonical-actor-id actor-pubkey)
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub (schema/kget policies subnet-id norm-sub))
-        private-default? (boolean (and norm-sub (config/private-by-default-subnet? norm-sub)))
+        private-default? (boolean (and norm-sub (schema/private-by-default-subnet? norm-sub)))
         eff-policy (cond
                      (map? explicit-policy) explicit-policy
                      private-default?
-                     (let [circle-keys (set (vals config/default-circle-member-pubkeys))]
+                     (let [circle-keys (set (vals schema/default-circle-member-pubkeys))]
                        {(first policy-keys) :allowlist :allowlist circle-keys :trust-anchors circle-keys})
                      :else {(first policy-keys) :public})
         mode (or (some eff-policy policy-keys) (if (and private-fallback? private-default?) :allowlist :public))]
@@ -497,7 +495,7 @@
    confidentiality gate (`T-ENC-3`, `T-ENC-4`):
    - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
    - When an explicit policy map is present, delegates to `sb/check-broadcast-confidentiality`.
-   - On cold boot (no explicit policy entry), `config/private-by-default-subnet?` subnets
+   - On cold boot (no explicit policy entry), `schema/private-by-default-subnet?` subnets
      (`chat/*` and `bitecho.org/{team,dev,ops,infra,observability}`) fail closed to encrypted-only
      (`:cleartext-rejected-on-encrypted-subnet`), while public subnets (`bitecho.org/welcome-01`,
      `devnet.bitecho.org`) allow cleartext."
@@ -509,7 +507,7 @@
                  (schema/kget policies subnet-id norm-sub))
         eff-policy (cond
                      (map? policy) policy
-                     (and norm-sub (config/private-by-default-subnet? norm-sub))
+                     (and norm-sub (schema/private-by-default-subnet? norm-sub))
                      cold-boot-private-confidentiality-policy
                      :else nil)
         norm-type (when inner-type
@@ -1328,7 +1326,7 @@
                         zero-burn-broadcast-exempt? (and broadcast-frame?
                                                          (or (<= min-burn 0)
                                                              (:from-validator? event)
-                                                             (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
+                                                             (schema/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
                         norm-id (fn [s] (or (schema/normalize-ed25519-pubkey-hex s)
                                             (principal/canonical-principal-id s)))
                         outer-verified-sender (when broadcast-frame?
@@ -2086,10 +2084,10 @@
                                     "witness_handover" "witness-handover"
                                     "handover" "handover_cosign" "handover-cosign"}
                                   norm-op))
-        allowed-signers (into (set (keep witness/normalize-witness-pubkey trusted-cosign-pubkeys))
-                              (concat (keep witness/normalize-witness-pubkey validator-committee)
-                                      (keep witness/normalize-witness-pubkey allowed-peer-pubkeys)))
-        norm-signer (witness/normalize-witness-pubkey signer)
+        allowed-signers (into (set (keep principal/normalize-witness-pubkey trusted-cosign-pubkeys))
+                              (concat (keep principal/normalize-witness-pubkey validator-committee)
+                                      (keep principal/normalize-witness-pubkey allowed-peer-pubkeys)))
+        norm-signer (principal/normalize-witness-pubkey signer)
         norm-target (or (normalize-chain-state-pubkey pubkey) "")
         eff-epoch (schema/long0 epoch)
         sig-valid? (boolean
@@ -2097,7 +2095,7 @@
                          norm-signer
                          (contains? allowed-signers norm-signer)
                          (some? sig)
-                         (witness/verify-canonical-witness
+                         (principal/verify-canonical-witness
                           norm-signer
                           ["bitecho-chain-state-cosign-v1" norm-target (str nonce) eff-epoch]
                           sig

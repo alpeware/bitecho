@@ -2,7 +2,6 @@
   "Canonical domain test suite: contagion soak and multi-epoch gate verification."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -896,7 +895,7 @@
   [kp-entry all-kps validators-vec root-ms net-uri gen-cid]
   (let [my-pub (:wire-pub kp-entry)
         peers-map (into {} (map (fn [k] [(:wire-pub k) (:public k)]) all-kps))
-        cfg (merge config/default-config
+        cfg (merge puzzle/default-config
                    {:network-uri net-uri
                     :network-genesis-cid gen-cid
                     :root-owner-multisig root-ms
@@ -1323,7 +1322,7 @@
          e-thresh (max 1 (long (Math/ceil (* 0.7 sample-size))))
          r-thresh (max 1 (long (Math/ceil (* 0.3 sample-size))))
          d-thresh (max 1 (long (Math/ceil (* 0.8 sample-size))))
-         cfg (assoc config/default-config
+         cfg (assoc puzzle/default-config
                     :economy-enabled? false
                     :burn-floor 0
                     :require-signed-control-frames false
@@ -1410,7 +1409,7 @@
          st (core-mesh/build-initial-node-state cfg ident)
          pcfg (:config st)
          ;; Also test rebind-restored-state upgrading a legacy E=2 snapshot when 6 validators are configured
-         legacy-st (assoc st :config (merge pcfg (select-keys config/devnet-config
+         legacy-st (assoc st :config (merge pcfg (select-keys puzzle/devnet-config
                                                               [:murmur-k :echo-sample-size :echo-threshold
                                                                :ready-sample-size :ready-threshold
                                                                :delivery-sample-size :delivery-threshold])))
@@ -1448,7 +1447,7 @@
          peer-entries (rest (vals nodes-map))
          peer-pks (mapv :pubkey peer-entries)
          peers (mapv (fn [e] (basalt/make-peer (:ip e) (:port e) (basalt/hex->bytes (:pubkey e)))) peer-entries)
-         m-cfg (assoc config/mainnet-config
+         m-cfg (assoc puzzle/mainnet-config
                       :genesis-ledger {self-pk (account/map->AccountState {:balance 100000 :seq 0 :deps []})})
          val-check (core-mesh/validate-contagion-config m-cfg all-pks)
          st0 (-> (sm/init-state peers self-pk m-cfg)
@@ -1609,7 +1608,7 @@
           peer (basalt/make-peer "10.0.0.2" 8000 (:public peer-kp))
           self-kp (crypto/generate-keypair "d34-s1-self")
           self-pk (env2-h/kp->pk-hex self-kp)
-          cfg (assoc config/default-config
+          cfg (assoc puzzle/default-config
                      :contagion-summary-window-epochs 3
                      :gossip-ttl-epochs 20)
           st0 (-> (sm/init-state [peer] self-pk cfg)
@@ -1756,7 +1755,7 @@
           (.delete tmp-file))))))
 
 (deftest scenario-s-d34-6-cluster-sh-and-version-02312-test
-  (testing "S-D34-6: scripts/cluster.sh renders devnet-6 Contagion sample parameters, cross-root-subnet offer/accept uses wildcard outer-sub, and config/version is 0.23.12"
+  (testing "S-D34-6: scripts/cluster.sh renders devnet-6 Contagion sample parameters, cross-root-subnet offer/accept uses wildcard outer-sub, and puzzle/version is 0.23.12"
     (let [cluster-sh (slurp "scripts/cluster.sh")
           lumen-kp (crypto/generate-keypair "d34-s6-lumen")
           lumen-pk (env2-h/kp->pk-hex lumen-kp)
@@ -1791,6 +1790,6 @@
                (str/includes? cluster-sh ":ready-threshold 2")
                (str/includes? cluster-sh ":delivery-sample-size 5")
                (str/includes? cluster-sh ":delivery-threshold 4")))
-      (let [parts (mapv parse-long (re-seq #"\d+" config/version))]
+      (let [parts (mapv parse-long (re-seq #"\d+" puzzle/version))]
         (is (= 3 (count parts)))
         (is (>= (compare parts [0 23 12]) 0))))))

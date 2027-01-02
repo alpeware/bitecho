@@ -10,7 +10,6 @@
      stale-generation response, unknown req-id, timeout, or transport reset emits a
      counted `:diagnose` effect."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -1226,7 +1225,7 @@
    2. Explicit non-empty `:trusted-dac-anchors` in `subnet-inst` (`:config`, `:policy`, or top-level).
    3. Cold-boot fallback union of `:release-signers`, `[:policy :subnet/gate :gate/trust-anchors]`,
       `[:policy :subnet/trust-anchors]`, `[:config :subnet/trust-anchors]`, and
-      `config/default-circle-member-pubkeys` (so Circle anchors and infra trust-anchors verify
+      `schema/default-circle-member-pubkeys` (so Circle anchors and infra trust-anchors verify
       cleanly on cold boot without extra config flags).
    Always returns a set of normalized lowercase trimmed non-blank pubkey strings."
   [node-config subnet-inst]
@@ -1250,7 +1249,7 @@
                (get-in subnet-inst [:policy :subnet/gate :gate/trust-anchors])
                (get-in subnet-inst [:policy :subnet/trust-anchors])
                (get-in subnet-inst [:config :subnet/trust-anchors])
-               (vals config/default-circle-member-pubkeys))))))
+               (vals schema/default-circle-member-pubkeys))))))
 
 (defn disk-blob-candidate-paths
   "Pure Sans-IO CAS cold-blob path resolver for `:blob-get-chunk`.

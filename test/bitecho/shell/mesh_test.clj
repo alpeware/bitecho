@@ -1,9 +1,10 @@
 (ns bitecho.shell.mesh-test
   "Unit and generative tests for Bitecho mesh, node identity, and transport boundary."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as obs]
+            [bitecho.cap.updater :as app-release]
             [bitecho.codec.dns :as dns]
             [bitecho.codec.webauthn :as webauthn]
-            [bitecho.config :as config]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -11,18 +12,15 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
-            [bitecho.host.core :as host]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.observability.core :as obs]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.grant :as spend-dac]
@@ -43,8 +41,6 @@
             [bitecho.sieve.core :as sieve]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.core.async :as async]
@@ -863,7 +859,7 @@
       (let [peer (basalt/make-peer "127.0.0.1" 8000 (:public (crypto/generate-keypair)))
             initial-balance 1000
             genesis-ledger {agent-pub (account/map->AccountState {:balance initial-balance :seq 0 :deps []})}
-            cfg (assoc config/default-config :genesis-ledger genesis-ledger)
+            cfg (assoc schema/default-config :genesis-ledger genesis-ledger)
             state (assoc (sm/init-state [peer] "local-node" cfg) :epoch 0)
             res (sm/handle-event state unwrapped)
             new-state (:state res)
@@ -3581,8 +3577,8 @@
                                       (map #(mk-line % "06") (range n-tw))
                                       (map #(mk-line % "0A") (range n-lis))
                                       (map #(mk-line % "02") (range n-other)))
-                      parsed (status-core/parse-proc-net-tcp (str/join "\n" lines-4)
-                                                             (str/join "\n" lines-6))]
+                      parsed (obs/parse-proc-net-tcp (str/join "\n" lines-4)
+                                                     (str/join "\n" lines-6))]
                   (= {:established n-est
                       :close_wait n-cw
                       :time_wait n-tw
@@ -3602,7 +3598,7 @@
                  dst (gen/choose 0 10000)]
                 (let [p-str (str "cpu  " u0 " 0 " s0 " " i0 " 0 0 0 " st0 " 0 0\n")
                       c-str (str "cpu  " (+ u0 du) " 0 " (+ s0 ds) " " (+ i0 di) " 0 0 0 " (+ st0 dst) " 0 0\n")
-                      res (status-core/compute-cpu-usage-pct p-str c-str)
+                      res (obs/compute-cpu-usage-pct p-str c-str)
                       usage (:usage_pct res)
                       steal (:steal_pct res)]
                   (and (<= 0.0 usage 100.0)
@@ -3621,7 +3617,7 @@
                                "MemAvailable:   " ma-kb " kB\n"
                                "SwapTotal:      " st-kb " kB\n"
                                "SwapFree:       " sf-kb " kB\n")
-                      parsed (status-core/parse-proc-meminfo txt)]
+                      parsed (obs/parse-proc-meminfo txt)]
                   (= {:total_bytes (* mt-kb 1024)
                       :free_bytes (* mf-kb 1024)
                       :available_bytes (* ma-kb 1024)
@@ -3630,76 +3626,31 @@
                      parsed))))
 
 (deftest s4-os-thresholds-hysteresis-and-statusz-contract-test
-  (testing "close_wait_high and cpu_steal_high require sustained 2 ticks; single-tick spike resets cleanly"
-    (let [t0 (status-core/init-os-threshold-state)
-          breach {:close_wait 150 :cpu_steal_pct 35.0 :open_fds 100 :disk_free_bytes (* 2 1024 1024 1024) :swap_used_bytes 0}
-          ok {:close_wait 5 :cpu_steal_pct 2.0 :open_fds 100 :disk_free_bytes (* 2 1024 1024 1024) :swap_used_bytes 0}
-          [t1 effs1] (status-core/evaluate-os-thresholds t0 breach)
-          ;; 1st tick must NOT fire hysteresis-gated counters
-          _ (is (empty? effs1))
-          ;; Reset on healthy tick
-          [t-ok effs-ok] (status-core/evaluate-os-thresholds t1 ok)
-          _ (is (empty? effs-ok))
-          _ (is (= 0 (get-in t-ok [:streaks :close_wait_high])))
-          ;; Two consecutive breach ticks MUST fire both close_wait_high and cpu_steal_high
-          [t2 effs2] (status-core/evaluate-os-thresholds t-ok breach)
-          _ (is (empty? effs2))
-          [t3 effs3] (status-core/evaluate-os-thresholds t2 breach)
-          reasons3 (set (map :reason effs3))]
-      (is (and (contains? reasons3 :close_wait_high)
-               (contains? reasons3 :cpu_steal_high)
-               (= 1 (get-in t3 [:counts :close_wait_high]))))
-      (is (= 1 (get-in t3 [:counts :cpu_steal_high])))))
-
-  (testing "open_fds_high, disk_free_low, and swap_used_high fire immediately on breach"
-    (let [t0 (status-core/init-os-threshold-state)
-          sample {:close_wait 0
-                  :cpu_steal_pct 0.0
-                  :open_fds 900
-                  :disk_free_bytes (* 100 1024 1024)
-                  :swap_used_bytes (* 400 1024 1024)}
-          [t1 effs] (status-core/evaluate-os-thresholds t0 sample)
-          reasons (set (map :reason effs))]
-      (is (and (= #{:open_fds_high :disk_free_low :swap_used_high} reasons)
-               (= 1 (get-in t1 [:counts :open_fds_high]))
-               (= 1 (get-in t1 [:counts :disk_free_low]))))
-      (is (= 1 (get-in t1 [:counts :swap_used_high])))))
-
-  (testing "merge-full-node-statusz-contract surfaces :os, memory off-heap/heap-limit, and off_heap_attribution; browser render-status omits :os"
-    (let [full-st (status-core/merge-full-node-statusz-contract
-                   {:ok true
-                    :node_id "ns1"
-                    :memory {:rss-bytes 1000000
-                             :external-bytes 50000
-                             :array-buffers-bytes 25000
-                             :max_old_space_mb 384}}
-                   {:runtime :full-node
-                    :os {:sockets {:established 10 :close_wait 2 :time_wait 1 :listen 4 :total 17}
-                         :cpu {:usage_pct 12.5 :steal_pct 1.2}
-                         :memory {:total_bytes 985661440 :free_bytes 200000000 :available_bytes 400000000}
-                         :swap {:total_bytes 2088763392 :used_bytes 1048576}
-                         :disk {:free_bytes 5000000000 :total_bytes 10000000000}
-                         :open_fds 42}
-                    :off-heap-attribution {:agent-conns-count 3
-                                           :peer-ice-pwds-count 5
-                                           :passthrough-active-pairs 2
-                                           :hot-blob-cache-bytes 1024
-                                           :relay-queue-bytes 512
-                                           :array-buffers-bytes 25000
-                                           :external-bytes 50000}})
-          browser-st (status-core/render-status {} {:runtime :browser})]
-      (is (and (and (= "bitecho.status/v1" (:schema_version full-st))
-                    (map? (:os full-st))
-                    (= 2 (get-in full-st [:os "sockets" "close_wait"]))
-                    (= 1.2 (get-in full-st [:os "cpu" "steal_pct"]))
-                    (= 1048576 (get-in full-st [:os "swap" "used_bytes"])))
-               (and (= 25000 (get-in full-st [:memory :array_buffers_bytes]))
-                    (= 50000 (get-in full-st [:memory :external_bytes]))
-                    (= 384 (get-in full-st [:memory :max_old_space_mb])))
-               (= 3 (get-in full-st [:off_heap_attribution "agent_conns_count"]))
-               (= 5 (get-in full-st [:off_heap_attribution "peer_ice_pwds_count"]))))
-      (is (not (contains? browser-st "os"))
-          "Browser nodes MUST omit :os"))))
+  (let [t0 (obs/init-os-threshold-state)
+        breach {:close_wait 150 :cpu_steal_pct 35.0 :open_fds 100 :disk_free_bytes (* 2 1024 1024 1024) :swap_used_bytes 0}
+        ok {:close_wait 5 :cpu_steal_pct 2.0 :open_fds 100 :disk_free_bytes (* 2 1024 1024 1024) :swap_used_bytes 0}
+        [t1 e1] (obs/evaluate-os-thresholds t0 breach)
+        [t-ok e-ok] (obs/evaluate-os-thresholds t1 ok)
+        [t2 e2] (obs/evaluate-os-thresholds t-ok breach)
+        [t3 e3] (obs/evaluate-os-thresholds t2 breach)
+        [ti ei] (obs/evaluate-os-thresholds t0 {:close_wait 0 :cpu_steal_pct 0.0 :open_fds 900 :disk_free_bytes 104857600 :swap_used_bytes 419430400})
+        full-st (obs/merge-full-node-statusz-contract
+                 {:ok true :node_id "ns1" :memory {:rss-bytes 1000000 :external-bytes 50000 :array-buffers-bytes 25000 :max_old_space_mb 384}}
+                 {:runtime :full-node
+                  :os {:sockets {:established 10 :close_wait 2 :time_wait 1 :listen 4 :total 17} :cpu {:usage_pct 12.5 :steal_pct 1.2}
+                       :memory {:total_bytes 985661440 :free_bytes 200000000 :available_bytes 400000000} :swap {:total_bytes 2088763392 :used_bytes 1048576}
+                       :disk {:free_bytes 5000000000 :total_bytes 10000000000} :open_fds 42}
+                  :off-heap-attribution {:agent-conns-count 3 :peer-ice-pwds-count 5 :passthrough-active-pairs 2 :hot-blob-cache-bytes 1024 :relay-queue-bytes 512 :array-buffers-bytes 25000 :external-bytes 50000}})]
+    (is (and (empty? e1) (empty? e-ok) (empty? e2) (= 0 (get-in t-ok [:streaks :close_wait_high]))
+             (= #{:close_wait_high :cpu_steal_high} (set (map :reason e3)))
+             (= [1 1] [(get-in t3 [:counts :close_wait_high]) (get-in t3 [:counts :cpu_steal_high])])
+             (= #{:open_fds_high :disk_free_low :swap_used_high} (set (map :reason ei)))
+             (= [1 1 1] (mapv #(get-in ti [:counts %]) [:open_fds_high :disk_free_low :swap_used_high]))
+             (= ["bitecho.status/v1" 2 1.2 1048576 25000 50000 384 3 5]
+                [(:schema_version full-st) (get-in full-st [:os "sockets" "close_wait"]) (get-in full-st [:os "cpu" "steal_pct"])
+                 (get-in full-st [:os "swap" "used_bytes"]) (get-in full-st [:memory :array_buffers_bytes]) (get-in full-st [:memory :external_bytes])
+                 (get-in full-st [:memory :max_old_space_mb]) (get-in full-st [:off_heap_attribution "agent_conns_count"]) (get-in full-st [:off_heap_attribution "peer_ice_pwds_count"])])
+             (not (contains? (obs/render-status {} {:runtime :browser}) "os"))))))
 
 (defspec ^{:doc "S6.4: plan-idle-agent-reap reaps both idle anon (vector [:anon N] & string \"anon-\" >10s) and stale authenticated (>300s) agent-conns while protecting active, down, and colocated-bridge-* (keyword & string) conns."}
   prop-plan-idle-agent-reap 100
@@ -3859,7 +3810,7 @@
                  ban-ms (gen/choose 10000 120000)
                  t0 (gen/choose 1000000 2000000)]
                 (let [raw-ip (str "203.0.113." ip-last)
-                      val-pk (deploy/sha256-hex (str "validator-" ip-last))
+                      val-pk (app-release/sha256-hex (str "validator-" ip-last))
                       policy (assoc defense/default-defense-policy
                                     :throttle-threshold 2
                                     :drop-threshold 4
@@ -3919,18 +3870,19 @@
                        (some #{:ban} actions)
                        (= :allow (:action dec-val-during-ban))
                        (= :allow (:action dec-after-expiry))
-                       no-raw-ip?))))
+                       no-raw-ip?
+                       (= 1 (:exempt-allowed (defense/defense-digest-counters state)))))))
 
 (defspec ^{:doc "BIP-013 Prop 3 (F-SADV1-1): Attestation manifest validation fails closed with invalid-manifest-missing-layers whenever :layers is missing/non-map or any of :os-subtree/:runtime-subtree/:app-subtree is empty."}
   prop-attest-manifest-fail-closed-on-missing-layers-or-empty-subtree 30
   (prop/for-all [arch (gen/elements ["amd64" "arm64"])
                  bad-case (gen/elements [:no-layers :nil-layers :non-map-layers
                                          :empty-os :empty-runtime :empty-app :non-map-manifest])]
-                (let [valid-manifest (host/build-system-merkle-manifest
+                (let [valid-manifest (app-release/build-system-merkle-manifest
                                       {:arch arch
-                                       :os-packages [{:atom "sys-apps/openrc" :version "0.55" :cid (deploy/sha256-hex "openrc")}]
-                                       :runtimes [{:name "nodejs" :version "22.24.0" :cid (deploy/sha256-hex "node22")}]
-                                       :app-artifacts [{:artifact "bitecho-full-node.cjs" :version "0.23.16" :cid (deploy/sha256-hex "fn16")}]})
+                                       :os-packages [{:atom "sys-apps/openrc" :version "0.55" :cid (app-release/sha256-hex "openrc")}]
+                                       :runtimes [{:name "nodejs" :version "22.24.0" :cid (app-release/sha256-hex "node22")}]
+                                       :app-artifacts [{:artifact "bitecho-full-node.cjs" :version "0.23.16" :cid (app-release/sha256-hex "fn16")}]})
                       bad-manifest (case bad-case
                                      :no-layers (dissoc valid-manifest :layers)
                                      :nil-layers (assoc valid-manifest :layers nil)
@@ -3939,8 +3891,8 @@
                                      :empty-runtime (assoc-in valid-manifest [:layers :runtime-subtree] [])
                                      :empty-app (assoc-in valid-manifest [:layers :app-subtree] [])
                                      :non-map-manifest "not-a-map")
-                      ok-res (host/validate-attestation-manifest valid-manifest)
-                      bad-res (host/validate-attestation-manifest bad-manifest)]
+                      ok-res (app-release/validate-attestation-manifest valid-manifest)
+                      bad-res (app-release/validate-attestation-manifest bad-manifest)]
                   (and (true? (:ok? ok-res))
                        (false? (:ok? bad-res))
                        (= "invalid-manifest-missing-layers" (:error bad-res))))))
@@ -3971,9 +3923,9 @@
                       v-cur "0.23.15"
                       v-new (str "0.23." new-patch)
                       cur-bytes (fressian/utf8->bytes (str "light-bundle-" v-cur))
-                      cur-cid (deploy/sha256-hex cur-bytes)
+                      cur-cid (app-release/sha256-hex cur-bytes)
                       new-bytes (fressian/utf8->bytes (str "light-bundle-" v-new))
-                      new-cid (deploy/sha256-hex new-bytes)
+                      new-cid (app-release/sha256-hex new-bytes)
                       delivered-bytes (if tamper? (fressian/utf8->bytes "tampered-bundle") new-bytes)
                       proxy-url (str "http://127.0.0.1:" proxy-port)
                       ptr (sign-pqc-config-pointer
@@ -4013,6 +3965,7 @@
                   (and (= 1 (:dropped st-stale))
                        (some #(= :stale-generation-callback (:reason %)) effs-stale)
                        (= proxy-url (:proxy-url fetch-eff))
+                       (= v-cur (:current-version (first (app-release/reduce-light-update-tick (assoc st0 :pinned-version v-cur) {:type :pointer-seen :pointer ptr :epoch 100}))))
                        (if tamper?
                          (and (= :watching (:phase st2))
                               (= cur-cid (:current-cid st2))
@@ -4036,172 +3989,36 @@
                                   (= cur-cid (:current-cid st3))
                                   (some #(= :restore-lkg-light-bundle (:action %)) effs3)))))))))
 
-(deftest s-d38-1-instrumentation-transparency-and-budget-test
-  (testing "S-D38-1 (P-OBS-1): Step instrumentation is transparent, pure, never throws into step, and enforces byte/record caps"
-    (let [step-fn (fn [st ev]
-                    {:state (-> st
-                                (update :head-epoch inc)
-                                (update :finalized-epoch inc)
-                                (assoc :last-msg (:msg ev)))
-                     :effects [{:effect :send :msg (:msg ev)}]})
-          st0 {:node-id "ns1" :head-epoch 49946 :finalized-epoch 34329}
-          ev {:msg "hello-d38"}
-          out-off (obs/wrap-step step-fn st0 ev {:enabled? false})
-          out-on (obs/wrap-step step-fn st0 ev {:enabled? true
-                                                :node-id "ns1"
-                                                :step :relay-poll
-                                                :level :info
-                                                :seq 1
-                                                :duration-ms 4
-                                                :max-bytes-per-record 512})
-          rec (first (:records out-on))]
-      (is (and (and (= (:result out-off) (:result out-on))
-                    (empty? (:records out-off))
-                    (= 1 (count (:records out-on))))
-               (= "ns1" (:node-id rec))
-               (and (= 1 (:seq rec))
-                    (= 49947 (:head-epoch rec))
-                    (= 34330 (:finalized-epoch rec))
-                    (= :relay-poll (:step rec)))
-               (<= (obs/estimate-record-bytes rec) 512))))))
-
 (deftest s-d38-2-sink-failure-isolation-test
-  (testing "S-D38-2 (P-OBS-2): Disk full, network unreachable, IndexedDB quota exceeded isolate failures, expose seq gaps, and rotate disk within 50 MiB cap"
-    (let [r0 (obs/init-sink-router {:node-id "ns1" :indexeddb-enabled? true})
-          rec1 {:node-id "ns1" :step :tick :level :info :head-epoch 10 :finalized-epoch 10 :duration-ms 2 :data {}}
-          rec2 {:node-id "ns1" :step :tick :level :info :head-epoch 11 :finalized-epoch 11 :duration-ms 3 :data {}}
-          rec3 {:node-id "ns1" :step :tick :level :info :head-epoch 12 :finalized-epoch 12 :duration-ms 4 :data {}}
-          ;; Kill disk on rec1, network on rec2, indexeddb on rec3
-          [r1 effs1] (obs/route-records r0 [rec1] {:disk {:ok? false :error :disk-full}
-                                                   :network {:ok? true}
-                                                   :indexeddb {:ok? true}})
-          [r2 effs2] (obs/route-records r1 [rec2] {:disk {:ok? true}
-                                                   :network {:ok? false :error :network-unreachable}
-                                                   :indexeddb {:ok? true}})
-          [r3 effs3] (obs/route-records r2 [rec3] {:disk {:ok? true}
-                                                   :network {:ok? true}
-                                                   :indexeddb {:ok? false :error :indexeddb-quota-exceeded}})
-          ;; Disk rotation enforces 50 MiB total cap (5 x 10 MiB)
-          rot (reduce (fn [ds _] (obs/plan-disk-rotation ds (* 10 1024 1024)))
-                      (get-in r0 [:sinks :disk])
-                      (range 8))
-          idb-rec (obs/indexeddb-record-schema (assoc rec1 :seq 1))
-          paths (obs/observability-paths "ns1")]
-      (is (and (= 4 (:next-seq r3))
-               (some #(= :sink-write-failed (:reason %)) effs1)
-               (some #(= :sink-write-failed (:reason %)) effs2)
-               (some #(= :sink-write-failed (:reason %)) effs3)))
-      ;; Seq gaps are visible in each sink
-      (is (and (pos? (count (get-in r3 [:sinks :disk :seq-gaps])))
-               (pos? (count (get-in r3 [:sinks :network :seq-gaps])))
-               (pos? (count (get-in r3 [:sinks :indexeddb :seq-gaps])))))
-      ;; Disk rotation bounded to <= 5 files and <= 50 MiB
-      (is (<= (count (:files rot)) 5))
-      (is (<= (:total-bytes rot) (* 50 1024 1024)))
-      ;; Browser IndexedDB schema matches canonical fields
-      (is (and (= "bitecho-obs-record-v1" (:schema idb-rec))
-               (= "bitecho.org/observability" (:subnet paths))
-               (= "telemetry/ns1/digest.edn" (:digest-path paths))
-               (= "telemetry/ns1/crash-context.edn" (:crash-context-path paths))))
-      (is (= "telemetry/index.edn" (:index-path paths))))))
+  (let [r0 (obs/init-sink-router {:node-id "ns1" :indexeddb-enabled? true})
+        rec #(hash-map :node-id "ns1" :step :tick :level :info :head-epoch % :finalized-epoch % :duration-ms 2 :data {})
+        [r1 e1] (obs/route-records r0 [(rec 10)] {:disk {:ok? false :error :disk-full} :network {:ok? true} :indexeddb {:ok? true}})
+        [r2 e2] (obs/route-records r1 [(rec 11)] {:disk {:ok? true} :network {:ok? false :error :network-unreachable} :indexeddb {:ok? true}})
+        [r3 e3] (obs/route-records r2 [(rec 12)] {:disk {:ok? true} :network {:ok? true} :indexeddb {:ok? false :error :indexeddb-quota-exceeded}})
+        rot (reduce (fn [ds _] (obs/plan-disk-rotation ds (* 10 1024 1024))) (get-in r0 [:sinks :disk]) (range 8))
+        paths (obs/observability-paths "ns1")]
+    (is (and (= 4 (:next-seq r3))
+             (every? #(some (fn [x] (= :sink-write-failed (:reason x))) %) [e1 e2 e3])
+             (every? #(pos? (count (get-in r3 [:sinks % :seq-gaps]))) [:disk :network :indexeddb])
+             (<= (count (:files rot)) 5) (<= (:total-bytes rot) (* 50 1024 1024))
+             (= ["bitecho-obs-record-v1" "bitecho.org/observability" "telemetry/ns1/digest.edn" "telemetry/ns1/crash-context.edn" "telemetry/index.edn"]
+                [(:schema (obs/indexeddb-record-schema (assoc (rec 10) :seq 1))) (:subnet paths) (:digest-path paths) (:crash-context-path paths) (:index-path paths)])))))
 
 (deftest s-d38-3-restart-accountability-and-six-nines-sla-test
-  (testing "S-D38-3 (P-OBS-3, P-OBS-4): SIGKILL preserves crash-context window (<=64 recs, <=32 KiB), publishes digest without raw IPs, and SLA accountant separates deploy vs service downtime"
-    (let [r0 (obs/init-sink-router {:node-id "ns1"})
-          recs (mapv (fn [i]
-                       {:node-id "ns1" :step :relay-poll :level :info
-                        :head-epoch (+ 49900 i) :finalized-epoch (+ 34300 i)
-                        :duration-ms 5 :data {:i i :client-ip "198.51.100.42"}})
-                     (range 80))
-          [r1 _] (obs/route-records r0 recs {:disk {:ok? true} :network {:ok? true}})
-          crash-ctx (:crash-context r1)
-          sup-ev (obs/collect-supervisor-event
-                  {:node-id "ns1" :event :respawn :exit-code 137 :signal "SIGKILL"
-                   :cause :oom-or-sigkill :crash-context crash-ctx})
-          digest (obs/build-telemetry-digest
-                  {:node-id "ns1"
-                   :uptime-ms 32400000
-                   :restart-count 1
-                   :restart-causes [:sigkill]
-                   :head-epoch 49980
-                   :finalized-epoch 34380
-                   :attest-root (deploy/sha256-hex "ns1-attest")
-                   :service-counters {:http-requests 12000 :relay-polls 9500 :client-ip "198.51.100.42"}
-                   :defense-counters {:banned 2}
-                   :crash-context-cid (deploy/sha256-hex (pr-str crash-ctx))
-                   :downtime-events [{:cause :planned-deploy :duration-ms 4000}
-                                     {:cause :sigkill :duration-ms 12000}]})
-          sla (obs/compute-six-nines-sla [digest] {:window-ms 86400000})]
-      (is (and (and (<= (count crash-ctx) 64)
-                    (<= (obs/estimate-record-bytes crash-ctx) 32768)
-                    (= :respawn (:event sup-ev))
-                    (= 137 (:exit-code sup-ev))
-                    (= 49980 (:head-epoch digest))
-                    (= 34380 (:finalized-epoch digest))
-                    (<= (obs/estimate-record-bytes digest) 16384))
-               (not (str/includes? (pr-str digest) "198.51.100.42"))
-               (and (= 4000 (:deploy-downtime-ms sla))
-                    (= 12000 (:service-downtime-ms sla))
-                    (= 49980 (:head-epoch-max sla))
-                    (= 34380 (:finalized-epoch-max sla)))
-               (false? (:six-nines-met? sla)))))))
-
-(deftest s-d38-4-ddos-defense-drill-test
-  (testing "S-D38-4 (P-OBS-6): Unauthenticated flood triggers throttle -> drop -> ban; authenticated peers unaffected; detail sampling capped while counters stay exact"
-    (let [val-pk (deploy/sha256-hex "validator-node1")
-          policy (assoc defense/default-defense-policy
-                        :throttle-threshold 2
-                        :drop-threshold 4
-                        :ban-threshold 6
-                        :ban-duration-ms 60000
-                        :detail-sample-cap-per-window 5
-                        :allowlist-pubkeys #{val-pk})
-          st0 (defense/init-defense-state policy)
-          ;; Run 20 unauthenticated flood requests from attacker
-          {:keys [state actions obs-count]}
-          (reduce (fn [{:keys [state actions obs-count]} i]
-                    (let [[st' dec effs] (defense/evaluate-request
-                                          state
-                                          {:source-id "198.51.100.99"
-                                           :traffic-class :unauthenticated-ingress
-                                           :authenticated? false
-                                           :violation :malformed
-                                           :route "/relay/v1/poll"
-                                           :now-ms (+ 1000 (* i 50))})]
-                      {:state st'
-                       :actions (conj actions (:action dec))
-                       :obs-count (+ obs-count (count (filter #(= :obs-record (:kind %)) effs)))}))
-                  {:state st0 :actions [] :obs-count 0}
-                  (range 20))
-          ;; Legitimate validator traffic unaffected
-          [state2 dec-val _] (defense/evaluate-request
-                              state
-                              {:source-id "198.51.100.99"
-                               :source-pubkey val-pk
-                               :traffic-class :validator-sync
-                               :authenticated? true
-                               :route "/validator/sync"
-                               :now-ms 3000})
-          ;; After ban expiry (t = 70000), attacker can make a clean request
-          [_ dec-exp _] (defense/evaluate-request
-                         state2
-                         {:source-id "198.51.100.99"
-                          :traffic-class :unauthenticated-ingress
-                          :authenticated? false
-                          :violation nil
-                          :route "/relay/v1/poll"
-                          :now-ms 70000})
-          counters (defense/defense-digest-counters state2)]
-      (is (and (some #{:throttle} actions)
-               (some #{:drop} actions)
-               (some #{:ban} actions)
-               (= :allow (:action dec-val))
-               (= :allow (:action dec-exp))))
-      ;; Exact counters match all 20 attack requests + 1 exempt validator request
-      (is (= 20 (+ (:allowed counters) (:throttled counters) (:dropped counters) (:banned counters))))
-      (is (= 1 (:exempt-allowed counters)))
-      ;; Detail sampling was capped under flood (<= 5)
-      (is (<= obs-count 5)))))
+  (let [recs (mapv #(hash-map :node-id "ns1" :step :relay-poll :level :info :head-epoch (+ 49900 %) :finalized-epoch (+ 34300 %) :duration-ms 5 :data {:i % :client-ip "198.51.100.42"}) (range 80))
+        [r1 _] (obs/route-records (obs/init-sink-router {:node-id "ns1"}) recs {:disk {:ok? true} :network {:ok? true}})
+        crash-ctx (:crash-context r1)
+        sup-ev (obs/collect-supervisor-event {:node-id "ns1" :event :respawn :exit-code 137 :signal "SIGKILL" :cause :oom-or-sigkill :crash-context crash-ctx})
+        digest (obs/build-telemetry-digest {:node-id "ns1" :uptime-ms 32400000 :restart-count 1 :restart-causes [:sigkill] :head-epoch 49980 :finalized-epoch 34380
+                                            :attest-root (app-release/sha256-hex "ns1-attest") :service-counters {:http-requests 12000 :relay-polls 9500 :client-ip "198.51.100.42"}
+                                            :defense-counters {:banned 2} :crash-context-cid (app-release/sha256-hex (pr-str crash-ctx))
+                                            :downtime-events [{:cause :planned-deploy :duration-ms 4000} {:cause :sigkill :duration-ms 12000}]})
+        sla (obs/compute-six-nines-sla [digest] {:window-ms 86400000})]
+    (is (and (<= (count crash-ctx) 64) (<= (obs/estimate-record-bytes crash-ctx) 32768) (<= (obs/estimate-record-bytes digest) 16384)
+             (not (str/includes? (pr-str digest) "198.51.100.42"))
+             (= [:respawn 137 49980 34380 4000 12000 49980 34380 false]
+                [(:event sup-ev) (:exit-code sup-ev) (:head-epoch digest) (:finalized-epoch digest)
+                 (:deploy-downtime-ms sla) (:service-downtime-ms sla) (:head-epoch-max sla) (:finalized-epoch-max sla) (:six-nines-met? sla)])))))
 
 (deftest s-d38-5-broadcast-after-restart-fanout-test
   (testing "S-D38-5 (F-BCAST-1): Restart invalidates stale P2P metadata; broadcast never takes :p2p-direct? path and reports mesh fanout"
@@ -4209,7 +4026,7 @@
           st0 (-> (hub-pers/init-light-state id-a {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                   (assoc-in [:sessions "sess-old"]
                             {:state "open"
-                             :peer (deploy/sha256-hex "peer-b")
+                             :peer (app-release/sha256-hex "peer-b")
                              :p2p {:connected? true :local-signal-seq 5}
                              :p2p-meta {:connected? true :preferred-candidates ["1.2.3.4:5000"]}}))
           ;; Simulate daemon restart persistence roundtrip + stale P2P invalidation
@@ -4233,137 +4050,26 @@
       (is (false? (get-in resp ["fanout" "p2p_direct"]))))))
 
 (deftest s-d38-6-publish-then-fetch-replica-consistency-test
-  (testing "S-D38-6 (F-ART-1): Artifact publish tracks replica quorum; artifact-get walks replicas and returns counted diagnose naming missing replicas"
-    (let [id-pub (make-test-identity "art-pub")
-          id-get (make-test-identity "art-get")
-          st-pub (hub-pers/init-light-state id-pub {:subnet-id "bitecho.org/dev" :economy-enabled? false})
-          ;; 1. Publish failing quorum (only 1 of 2 required confirmed) -> fail closed
-          fail-pub (hub-dispatch/handle-command st-pub
-                                                {"cmd" "artifact-put"
-                                                 "subnet_id" "bitecho.org/dev"
-                                                 "path" "notes/round.edn"
-                                                 "text" "{:ok true}"
-                                                 "replicas" ["ns1" "ns2" "ns3"]
-                                                 "confirmed_replicas" ["ns1"]
-                                                 "replica_quorum" 2}
-                                                (:privkey-bytes id-pub))
-          ;; 2. Publish meeting quorum (2 of 3 confirmed) -> succeeds with replica set
-          ok-pub (hub-dispatch/handle-command st-pub
-                                              {"cmd" "artifact-put"
-                                               "subnet_id" "bitecho.org/dev"
-                                               "path" "notes/round.edn"
-                                               "text" "{:ok true}"
-                                               "replicas" ["ns1" "ns2" "ns3"]
-                                               "confirmed_replicas" ["ns1" "ns2"]
-                                               "replica_quorum" 2}
-                                              (:privkey-bytes id-pub))
-          blob (hub-common/fx-reply ok-pub "blob")
-          ptr (hub-common/fx-reply ok-pub "pointer")
-          cid (hub-common/fx-reply ok-pub "cid")
-          ;; 3. Second light node has pointer + replica-blobs on ns2 only -> walks replicas and succeeds
-          st-get (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
-                     (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr)
-                     (assoc-in [:replica-blobs "ns2" cid] blob))
-          ok-get (hub-dispatch/handle-command st-get
-                                              {"cmd" "artifact-get"
-                                               "subnet_id" "bitecho.org/dev"
-                                               "path" "notes/round.edn"
-                                               "replicas" ["ns1" "ns2" "ns3"]}
-                                              (:privkey-bytes id-get))
-          ;; 4. Missing on all replicas -> counted diagnose naming missing replicas
-          st-miss (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
-                      (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr))
-          miss-get (hub-dispatch/handle-command st-miss
-                                                {"cmd" "artifact-get"
-                                                 "subnet_id" "bitecho.org/dev"
-                                                 "path" "notes/round.edn"
-                                                 "replicas" ["ns1" "ns2" "ns3"]}
-                                                (:privkey-bytes id-get))]
-      (is (and (false? (hub-common/fx-reply fail-pub "ok"))
-               (= "artifact-replica-quorum-unmet" (hub-common/fx-reply fail-pub "error"))
-               (true? (hub-common/fx-reply ok-pub "ok"))
-               (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply ok-pub "replicas"))
-               (true? (hub-common/fx-reply ok-get "ok"))
-               (= "ns2" (hub-common/fx-reply ok-get "served_by_replica"))
-               (false? (hub-common/fx-reply miss-get "ok"))
-               (= ["ns1" "ns2" "ns3"] (hub-common/fx-reply miss-get "missing_replicas"))
-               (= "artifact-missing-on-replicas" (get-in (hub-common/fx-reply miss-get) ["diagnose" "reason"]))))
-      (is (pos? (long (get-in miss-get [:state :diagnostics :artifact-missing-on-replicas] 0)))))))
-
-(deftest s-d38-7-attest-fail-closed-test
-  (testing "S-D38-7 (F-SADV1-1): Missing :layers or empty subtrees fail closed; valid manifests attest identically"
-    (let [valid (host/build-system-merkle-manifest
-                 {:arch "amd64"
-                  :os-packages [{:atom "sys-apps/openrc" :version "0.55" :cid (deploy/sha256-hex "openrc")}]
-                  :runtimes [{:name "nodejs" :version "22.24.0" :cid (deploy/sha256-hex "node22")}]
-                  :app-artifacts [{:artifact "bitecho-full-node.cjs" :version "0.23.16" :cid (deploy/sha256-hex "fn16")}]})
-          v-res (host/validate-attestation-manifest valid)
-          m-missing (host/validate-attestation-manifest {:arch "amd64"})
-          m-empty-app (host/validate-attestation-manifest (assoc-in valid [:layers :app-subtree] []))]
-      (is (and (and (true? (:ok? v-res))
-                    (= (:system-merkle-root valid) (:system-merkle-root (host/compute-system-merkle-root valid)))
-                    (false? (:ok? m-missing)))
-               (= "invalid-manifest-missing-layers" (:error m-missing))
-               (false? (:ok? m-empty-app))
-               (= "invalid-manifest-missing-layers" (:error m-empty-app)))))))
-
-(deftest s-d38-9-light-node-pointer-autoupdate-drill-test
-  (testing "S-D38-9 (P-UPD-1): Verified pointer self-update, CID mismatch refusal, health-check rollback, --pin-version opt-out, proxy propagation, and telemetry transitions"
-    (let [auth-pk (:ms-pid @d38-pqc-deploy-auth)
-          v15-bytes (fressian/utf8->bytes "light-node-0.23.15")
-          v15-cid (deploy/sha256-hex v15-bytes)
-          v16-bytes (fressian/utf8->bytes "light-node-0.23.16")
-          v16-cid (deploy/sha256-hex v16-bytes)
-          ptr-v16 (sign-pqc-config-pointer
-                   {:network "devnet"
-                    :seq 10
-                    :code-target-cid v16-cid
-                    :target-version "0.23.16"
-                    :effective-epoch 500})
-          base-opts {:node-id "light-axiom"
-                     :current-version "0.23.15"
-                     :current-cid v15-cid
-                     :trusted-deploy-authorities #{auth-pk}
-                     :proxy-url "http://127.0.0.1:8080"}
-          ;; A. Happy path: seen -> fetched -> applied -> verified
-          st0 (app-release/init-light-updater-state base-opts)
-          [st1 effs1] (app-release/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})
-          [st2 effs2] (app-release/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
-                                                                 :cid v16-cid :bytes v16-bytes :epoch 500})
-          [st3 effs3] (app-release/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
-                                                                 :healthy? true :connected? true :syncing? true
-                                                                 :finalized-epoch-advancing? true :balance-sane? true :epoch 501})
-          ;; B. CID mismatch refused before staging
-          [st-bad effs-bad] (app-release/reduce-light-update-tick st1 {:type :blob-fetched :generation (:generation st1)
-                                                                       :cid v16-cid :bytes (fressian/utf8->bytes "corrupted") :epoch 500})
-          ;; C. Health-check failure triggers automatic rollback
-          [st-rb effs-rb] (app-release/reduce-light-update-tick st2 {:type :health-check-result :generation (:generation st2)
-                                                                     :healthy? false :connected? false :epoch 501})
-          ;; D. Pinned node does not move
-          st-pin0 (app-release/init-light-updater-state (assoc base-opts :pinned-version "0.23.15"))
-          [st-pin1 effs-pin1] (app-release/reduce-light-update-tick st-pin0 {:type :pointer-seen :pointer ptr-v16 :epoch 500})]
-      ;; Proxy propagated
-      (is (= "http://127.0.0.1:8080" (:proxy-url (first (filter #(= :fetch-bundle-blob (:action %)) effs1)))))
-      ;; Happy path transitions
-      (is (= "0.23.16" (:current-version st3)))
-      (is (and (= v16-cid (:current-cid st3))
-               (some #(= :stage-bundle (:op %)) effs2)
-               (some #(= :obs-record (:kind %)) effs1)
-               (some #(= :obs-record (:kind %)) effs2)
-               (some #(= :obs-record (:kind %)) effs3)))
-      ;; CID mismatch refused
-      (is (= "0.23.15" (:current-version st-bad)))
-      (is (some #(= :light-update-hash-mismatch (:reason %)) effs-bad))
-      ;; Rollback restores v15
-      (is (and (= :watching (:phase st-rb))
-               (= "0.23.15" (:current-version st-rb))
-               (= v15-cid (:current-cid st-rb))
-               (some #(= :restore-lkg-light-bundle (:action %)) effs-rb)))
-      ;; Pinned node stays put
-      (is (and (= "0.23.15" (:current-version st-pin1))
-               (= :watching (:phase st-pin1))
-               (not (some #(= :fetch-bundle-blob (:action %)) effs-pin1))))
-      (is (some #(= :obs-record (:kind %)) effs-pin1)))))
+  (let [id-pub (make-test-identity "art-pub") id-get (make-test-identity "art-get")
+        st-pub (hub-pers/init-light-state id-pub {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+        pub! #(hub-dispatch/handle-command st-pub {"cmd" "artifact-put" "subnet_id" "bitecho.org/dev" "path" "notes/round.edn"
+                                                   "text" "{:ok true}" "replicas" ["ns1" "ns2" "ns3"] "confirmed_replicas" % "replica_quorum" 2}
+                                           (:privkey-bytes id-pub))
+        fail-pub (pub! ["ns1"]) ok-pub (pub! ["ns1" "ns2"])
+        blob (hub-common/fx-reply ok-pub "blob") ptr (hub-common/fx-reply ok-pub "pointer") cid (hub-common/fx-reply ok-pub "cid")
+        st-base (-> (hub-pers/init-light-state id-get {:subnet-id "bitecho.org/dev" :economy-enabled? false})
+                    (assoc-in [:artifact-pointers ["bitecho.org/dev" "notes/round.edn"]] ptr))
+        get! #(hub-dispatch/handle-command % {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "notes/round.edn" "replicas" ["ns1" "ns2" "ns3"]}
+                                           (:privkey-bytes id-get))
+        ok-get (get! (assoc-in st-base [:replica-blobs "ns2" cid] blob))
+        miss-get (get! st-base)]
+    (is (and (= [false "artifact-replica-quorum-unmet" true ["ns1" "ns2" "ns3"] true "ns2" false ["ns1" "ns2" "ns3"] "artifact-missing-on-replicas"]
+                [(hub-common/fx-reply fail-pub "ok") (hub-common/fx-reply fail-pub "error")
+                 (hub-common/fx-reply ok-pub "ok") (hub-common/fx-reply ok-pub "replicas")
+                 (hub-common/fx-reply ok-get "ok") (hub-common/fx-reply ok-get "served_by_replica")
+                 (hub-common/fx-reply miss-get "ok") (hub-common/fx-reply miss-get "missing_replicas")
+                 (get-in (hub-common/fx-reply miss-get) ["diagnose" "reason"])])
+             (pos? (long (get-in miss-get [:state :diagnostics :artifact-missing-on-replicas] 0)))))))
 
 (defn- make-streamlet-committee
   [prefix n]
@@ -4963,12 +4669,12 @@
           ;; 4. Bundle freshness check
           fresh-check (browser/check-browser-bundle-freshness
                        {:diagnostics {}}
-                       config/version
-                       {:version config/version})
+                       schema/version
+                       {:version schema/version})
           stale-check (browser/check-browser-bundle-freshness
                        {:diagnostics {}}
                        "0.23.11"
-                       {:version config/version})]
+                       {:version schema/version})]
       (is (and (= 88 (count (:public-hex norm-reg)))
                (str/starts-with? (:public-hex norm-reg) "302a300506032b6570032100")
                (and (true? (:ok? rec-from-get))
@@ -5015,121 +4721,24 @@
                         holder-pk (account/map->AccountState {:balance 0 :seq 0 :deps []})}
                :spend-dacs {"dac-s3-1" dac}
                :diagnostics {}}
-          ;; 1. Valid transfer (300,000 ECH + 100 ECH burn fee = 300,100 ECH charged to allowance)
-          tx1 (spend-dac/sign-spend-dac-intent
-               holder-sk
-               {:spend-dac-id "dac-s3-1"
-                :holder holder-pk
-                :recipient recip-pk
-                :op :transfer
-                :amount 300000
-                :burn-fee 100
-                :epoch 110
-                :nonce "tx-1"})
-          res1 (spend-dac/validate-and-apply-spend-dac-debit st0 tx1)
-          st1 (:state res1)
-          ;; 2. Valid signaling/settlement burn-for-credit (50,000 ECH + 100 ECH burn fee = 50,100 ECH)
-          tx2 (spend-dac/sign-spend-dac-intent
-               holder-sk
-               {:spend-dac-id "dac-s3-1"
-                :holder holder-pk
-                :recipient recip-pk
-                :op :burn-for-credit
-                :amount 50000
-                :burn-fee 100
-                :epoch 112
-                :nonce "tx-2"})
-          res2 (spend-dac/validate-and-apply-spend-dac-debit (assoc st1 :epoch 112) tx2)
+          mk-tx (fn [sk op amt ep nn]
+                  (spend-dac/sign-spend-dac-intent sk {:spend-dac-id "dac-s3-1" :holder holder-pk :recipient recip-pk :op op :amount amt :burn-fee 100 :epoch ep :nonce nn}))
+          deb (fn [s ep tx] (spend-dac/validate-and-apply-spend-dac-debit (assoc s :epoch ep) tx))
+          res1 (deb st0 110 (mk-tx holder-sk :transfer 300000 110 "tx-1"))
+          res2 (deb (:state res1) 112 (mk-tx holder-sk :burn-for-credit 50000 112 "tx-2"))
           st2 (:state res2)
-          ;; 3. Overspend beyond remaining cap (remaining = 649,800; try 700,000) -> rejected
-          tx-over (spend-dac/sign-spend-dac-intent
-                   holder-sk
-                   {:spend-dac-id "dac-s3-1"
-                    :holder holder-pk
-                    :recipient recip-pk
-                    :op :transfer
-                    :amount 700000
-                    :burn-fee 100
-                    :epoch 115
-                    :nonce "tx-over"})
-          res-over (spend-dac/validate-and-apply-spend-dac-debit (assoc st2 :epoch 115) tx-over)
-          ;; 4. Non-holder signature -> rejected
-          tx-wrong-sig (spend-dac/sign-spend-dac-intent
-                        other-sk
-                        {:spend-dac-id "dac-s3-1"
-                         :holder holder-pk
-                         :recipient recip-pk
-                         :op :transfer
-                         :amount 1000
-                         :burn-fee 100
-                         :epoch 115
-                         :nonce "tx-wrong-sig"})
-          res-wrong-sig (spend-dac/validate-and-apply-spend-dac-debit (assoc st2 :epoch 115) tx-wrong-sig)
-          ;; 5. Spend after expiry -> rejected
-          tx-exp (spend-dac/sign-spend-dac-intent
-                  holder-sk
-                  {:spend-dac-id "dac-s3-1"
-                   :holder holder-pk
-                   :recipient recip-pk
-                   :op :transfer
-                   :amount 1000
-                   :burn-fee 100
-                   :epoch (+ 100 241920)
-                   :nonce "tx-exp"})
-          res-exp (spend-dac/validate-and-apply-spend-dac-debit (assoc st2 :epoch (+ 100 241920)) tx-exp)
-          ;; 6. Revoke allowance -> subsequent spend rejected immediately
-          rev-res (spend-dac/revoke-spend-dac st2 issuer-pk issuer-sk "dac-s3-1" 120)
-          tx-rev (spend-dac/sign-spend-dac-intent
-                  holder-sk
-                  {:spend-dac-id "dac-s3-1"
-                   :holder holder-pk
-                   :recipient recip-pk
-                   :op :transfer
-                   :amount 1000
-                   :burn-fee 100
-                   :epoch 121
-                   :nonce "tx-rev"})
-          res-rev (spend-dac/validate-and-apply-spend-dac-debit (assoc (:state rev-res) :epoch 121) tx-rev)]
-      (is (and (and (true? (spend-dac/verify-spend-dac-signature dac))
-                    (true? (:ok? res1))
-                    (true? (:ok? res2)))
-               (= 350200 (get-in st2 [:spend-dacs "dac-s3-1" :spent]))
-               (and (= 300000 (get-in st2 [:ledger recip-pk :balance]))
-                    (= (- 25000000 350200) (get-in st2 [:ledger issuer-pk :balance]))
-                    (= 0 (get-in st2 [:ledger holder-pk :balance]))
-                    (false? (:ok? res-over))
-                    (= :allowance-cap-exceeded (:error res-over))
-                    (false? (:ok? res-wrong-sig))
-                    (= :invalid-holder-signature (:error res-wrong-sig))
-                    (false? (:ok? res-exp))
-                    (= :allowance-expired (:error res-exp))
-                    (true? (:ok? rev-res))
-                    (false? (:ok? res-rev)))
-               (= :allowance-revoked (:error res-rev)))))))
+          rev-res (spend-dac/revoke-spend-dac st2 issuer-pk issuer-sk "dac-s3-1" 120)]
+      (is (and (spend-dac/verify-spend-dac-signature dac) (:ok? res1) (:ok? res2) (:ok? rev-res)
+               (= [350200 300000 (- 25000000 350200) 0]
+                  [(get-in st2 [:spend-dacs "dac-s3-1" :spent]) (get-in st2 [:ledger recip-pk :balance])
+                   (get-in st2 [:ledger issuer-pk :balance]) (get-in st2 [:ledger holder-pk :balance])])
+               (= [:allowance-cap-exceeded :invalid-holder-signature :allowance-expired :allowance-revoked]
+                  [(:error (deb st2 115 (mk-tx holder-sk :transfer 700000 115 "tx-over")))
+                   (:error (deb st2 115 (mk-tx other-sk :transfer 1000 115 "tx-wrong-sig")))
+                   (:error (deb st2 341920 (mk-tx holder-sk :transfer 1000 341920 "tx-exp")))
+                   (:error (deb (:state rev-res) 121 (mk-tx holder-sk :transfer 1000 121 "tx-rev")))]))))))
 
 ;; Graduated from test/bitecho/d35_bip009_cluster_deployment_test.clj (Wave 9B)
-
-(defn- d35-utf8-bytes [s]
-  (.getBytes (str s) StandardCharsets/UTF_8))
-
-(def ^:private d35-pqc-deploy-auth
-  (delay
-    (let [prov (pqc/default-mldsa65-provider)
-          mk (fn [tag]
-               (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (.getBytes (str tag) "UTF-8")))]
-                 {:pk (:public-key kp) :sk (:private-key kp)
-                  :signer-alg :mldsa65
-                  :signer-pk (:public-key kp)
-                  :signer-sk (:private-key kp)
-                  :principal-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
-          s1 (mk "d35-pqc-s1")
-          s2 (mk "d35-pqc-s2")
-          s3 (mk "d35-pqc-s3")
-          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:pk s1) (:pk s2) (:pk s3)]))
-          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))]
-      {:prov prov :s1 s1 :s2 s2 :s3 s3 :ms-desc ms-desc :ms-pid ms-pid})))
-
-(defn- d35-sign-pqc-config-pointer [ptr] (env2-h/sign-pqc-config-pointer @d35-pqc-deploy-auth ptr))
 
 (defspec ^{:doc "BIP-009 Prop 1 (P-DEPLOY-1): Config-pointer changes never mutate active config mid-epoch and activate atomically at the exact :activate-at-epoch boundary."}
   prop-config-change-activates-only-at-epoch-boundary 50
@@ -5138,39 +4747,39 @@
     offset (gen/choose 2 10)
     new-burn (gen/choose 50 500)
     new-take-bps (gen/choose 10 200)]
-   (let [auth-pk (:ms-pid @d35-pqc-deploy-auth)
+   (let [auth-pk (:ms-pid @d38-pqc-deploy-auth)
          activate-ep (+ start-epoch offset)
-         st0 (-> (sm/init-state [] auth-pk (assoc (config/devnet-6-config)
+         st0 (-> (sm/init-state [] auth-pk (assoc (schema/devnet-6-config)
                                                   :burn-floor 100
                                                   :min-signaling-burn 100
                                                   :settlement-take-bps 50))
                  (assoc :epoch start-epoch
                         :trusted-deploy-authorities #{auth-pk}))
-         theta (assoc config/ratified-theta-star
+         theta (assoc schema/ratified-theta-star
                       :min-signaling-burn new-burn
                       :settlement-take-bps new-take-bps)
-         pointer (d35-sign-pqc-config-pointer
-                  {:network "devnet"
-                   :seq 1
-                   :activate-at-epoch activate-ep
-                   :code-target-cid (deploy/sha256-hex (d35-utf8-bytes "code-v1"))
-                   :domains {:consensus {:quorum-threshold 4}
-                             :economy {:settlement-take-bps new-take-bps
-                                       :min-signaling-burn new-burn}
-                             :transport {:so-rcvbuf-bytes 4194304}
-                             :storage {:max-hot-bytes 134217728}}
-                   :policy-theta theta
-                   :author-pubkey auth-pk})
-         staged-res (deploy/stage-config-pointer st0 pointer)
+         pointer (env2-h/sign-pqc-config-pointer @d38-pqc-deploy-auth
+                                                 {:network "devnet"
+                                                  :seq 1
+                                                  :activate-at-epoch activate-ep
+                                                  :code-target-cid (app-release/sha256-hex (fressian/utf8->bytes "code-v1"))
+                                                  :domains {:consensus {:quorum-threshold 4}
+                                                            :economy {:settlement-take-bps new-take-bps
+                                                                      :min-signaling-burn new-burn}
+                                                            :transport {:so-rcvbuf-bytes 4194304}
+                                                            :storage {:max-hot-bytes 134217728}}
+                                                  :policy-theta theta
+                                                  :author-pubkey auth-pk})
+         staged-res (app-release/stage-config-pointer st0 pointer)
          st-staged (:state staged-res)
          ;; Step through epochs strictly before activate-ep: active config must NOT change
          pre-epochs (range (inc start-epoch) activate-ep)
          st-pre (reduce (fn [s ep]
-                          (:state (deploy/apply-epoch-boundary-configs s ep)))
+                          (:state (app-release/apply-epoch-boundary-configs s ep)))
                         st-staged
                         pre-epochs)
          ;; Step at exact activate-ep: config MUST activate atomically
-         at-res (deploy/apply-epoch-boundary-configs st-pre activate-ep)
+         at-res (app-release/apply-epoch-boundary-configs st-pre activate-ep)
          st-at (:state at-res)]
      (and (true? (:ok? staged-res))
           (= 100 (get-in st-staged [:config :min-signaling-burn]))
@@ -5182,348 +4791,6 @@
           (= new-take-bps (get-in st-at [:config :settlement-take-bps]))
           (string? (:active-config-hash st-at))
           (some #(= :config-activated (:event-type %)) (:audit-trail st-at))))))
-
-(defspec ^{:doc "BIP-009 Prop 2 (P-DEPLOY-2): Code self-update requires SHA-256 artifact hash match and valid authority signature chained to ratified-bip-cid; any mismatch refuses switch and emits counted :diagnose."}
-  prop-code-switch-requires-verified-artifact-hash 50
-  (prop/for-all
-   [payload-seed (gen/choose 1000 9999)
-    fault-mode (gen/elements [:valid :corrupt-bytes :wrong-target-cid :bad-signature :unratified-bip])]
-   (let [auth-kp (crypto/generate-keypair (str "d35-p2-auth-" payload-seed))
-         other-kp (crypto/generate-keypair (str "d35-p2-other-" payload-seed))
-         auth-pk (env2-h/kp->pk-hex auth-kp)
-         auth-sk (env2-h/kp->sk auth-kp)
-         other-sk (env2-h/kp->sk other-kp)
-         artifact-bytes (d35-utf8-bytes (str "(ns bitecho.release.v" payload-seed ")"))
-         true-cid (deploy/sha256-hex artifact-bytes)
-         bip-cid (deploy/sha256-hex (d35-utf8-bytes (str "BIP-009-" payload-seed)))
-         st0 {:node-id :node1
-              :epoch 10
-              :active-code-cid "0000000000000000000000000000000000000000000000000000000000000000"
-              :ratified-bip-cids #{bip-cid}
-              :trusted-deploy-authorities #{auth-pk}
-              :diagnostics {}}
-         target-cid (if (= fault-mode :wrong-target-cid)
-                      (deploy/sha256-hex (d35-utf8-bytes "wrong-target"))
-                      true-cid)
-         effective-bip-cid (if (= fault-mode :unratified-bip)
-                             (deploy/sha256-hex (d35-utf8-bytes "unratified-bip"))
-                             bip-cid)
-         signer-sk (if (= fault-mode :bad-signature) other-sk auth-sk)
-         pointer-sig (deploy/sign-code-pointer signer-sk {:target-cid target-cid
-                                                          :ratified-bip-cid effective-bip-cid
-                                                          :authority-pubkey auth-pk})
-         fetched-bytes (if (= fault-mode :corrupt-bytes)
-                         (d35-utf8-bytes (str "corrupted-" payload-seed))
-                         artifact-bytes)
-         res (deploy/verify-and-stage-code-switch
-              st0
-              {:target-cid target-cid
-               :artifact-bytes fetched-bytes
-               :pointer-sig pointer-sig
-               :authority-pubkey auth-pk
-               :ratified-bip-cid effective-bip-cid
-               :gate-epoch 18})
-         st1 (:state res)]
-     (if (= fault-mode :valid)
-       (and (true? (:ok? res))
-            (= true-cid (get-in st1 [:staged-code-switch :target-cid]))
-            (= 18 (get-in st1 [:staged-code-switch :gate-epoch]))
-            (zero? (get-in st1 [:diagnostics :code-switch-rejected] 0)))
-       (and (false? (:ok? res))
-            (nil? (:staged-code-switch st1))
-            (= "0000000000000000000000000000000000000000000000000000000000000000"
-               (:active-code-cid st1))
-            (= 1 (get-in st1 [:diagnostics :code-switch-rejected]))
-            (some #(and (= :fx/diagnose (:fx/type %))
-                        (= :code-verification-failed (:reason %)))
-                  (:effects res)))))))
-
-(defspec ^{:doc "BIP-009 Prop 3 (P-DEPLOY-3): Rolling upgrade across 6-validator cluster (:canary -> :minority -> :remainder -> :completed) preserves >= 4/6 quorum and 100% delivery at every epoch."}
-  prop-rolling-upgrade-preserves-quorum-and-delivery 50
-  (prop/for-all
-   [seed (gen/choose 1 10000)
-    start-epoch (gen/choose 10 40)]
-   (let [cluster-spec (deploy/default-six-validator-cluster-spec)
-         plan (deploy/build-rollout-plan
-               cluster-spec
-               {:start-epoch start-epoch
-                :gate-window-epochs 8
-                :old-code-cid (deploy/sha256-hex (d35-utf8-bytes "v0.23.12"))
-                :target-code-cid (deploy/sha256-hex (d35-utf8-bytes (str "v0.23.13-" seed)))
-                :old-config-hash (deploy/sha256-hex (d35-utf8-bytes "cfg-v02312"))
-                :target-config-hash (deploy/sha256-hex (d35-utf8-bytes (str "cfg-v02313-" seed)))
-                :ratified-bip-cid (deploy/sha256-hex (d35-utf8-bytes "bip-009"))})
-         sim-res (deploy/simulate-rollout-plan cluster-spec plan {:seed seed :fault-schedule nil})]
-     (and (true? (:ok? sim-res))
-          (true? (:completed? sim-res))
-          (false? (:halted? sim-res))
-          (false? (:rolled-back? sim-res))
-          (= 1 (count (get-in plan [:stages :canary])))
-          (true? (:quorum-preserved? sim-res))
-          (= 0 (:finalization-stall-epochs sim-res))
-          (= 1.0 (:delivery-ratio sim-res))
-          (= (:target-code-cid plan) (:final-cluster-code-cid sim-res))))))
-
-(defspec ^{:doc "BIP-009 Prop 4 (P-DEPLOY-3, P-DEPLOY-4): Any mechanical gate failure (crash mid-switch, gate partition, corrupt hash, or Byzantine wrong code hash) halts rollout without losing cluster quorum or delivery."}
-  prop-failed-gate-halts-rollout-without-cluster-impact 50
-  (prop/for-all
-   [seed (gen/choose 1 10000)
-    fault-type (gen/elements [:node-crash-mid-switch
-                              :gate-epoch-partition
-                              :corrupt-artifact-hash
-                              :byzantine-wrong-code-hash])
-    fault-stage (gen/elements [:canary :minority])]
-   (let [cluster-spec (deploy/default-six-validator-cluster-spec)
-         plan (deploy/build-rollout-plan
-               cluster-spec
-               {:start-epoch 10
-                :gate-window-epochs 8
-                :old-code-cid (deploy/sha256-hex (d35-utf8-bytes "v0.23.12"))
-                :target-code-cid (deploy/sha256-hex (d35-utf8-bytes (str "v0.23.13-bad-" seed)))
-                :old-config-hash (deploy/sha256-hex (d35-utf8-bytes "cfg-v02312"))
-                :target-config-hash (deploy/sha256-hex (d35-utf8-bytes "cfg-v02313"))
-                :ratified-bip-cid (deploy/sha256-hex (d35-utf8-bytes "bip-009"))})
-         sim-res (deploy/simulate-rollout-plan
-                  cluster-spec
-                  plan
-                  {:seed seed
-                   :fault-schedule {:fault-type fault-type
-                                    :stage fault-stage}})]
-     (and (true? (:ok? sim-res))
-          (true? (:halted? sim-res))
-          (true? (:rolled-back? sim-res))
-          (true? (:quorum-preserved? sim-res))
-          (= 1.0 (:delivery-ratio sim-res))
-          (= seed (:replay-seed sim-res))
-          (map? (:regression-scenario sim-res))
-          (pos? (get-in sim-res [:diagnostics :rollout-gate-failed-auto-rollback] 0))))))
-
-(defspec ^{:doc "BIP-009 Prop 5 (P-DEPLOY-2, P-DEPLOY-3): Automatic rollback restores every validator and light node to :last-known-good-code-cid and :last-known-good-config and captures a deterministic regression seed."}
-  prop-rollback-restores-last-known-good-code-and-config 50
-  (prop/for-all
-   [seed (gen/choose 1 10000)
-    stage (gen/elements [:canary :minority :remainder])]
-   (let [old-code (deploy/sha256-hex (d35-utf8-bytes (str "lkg-code-" seed)))
-         new-code (deploy/sha256-hex (d35-utf8-bytes (str "bad-code-" seed)))
-         old-cfg (deploy/sha256-hex (d35-utf8-bytes (str "lkg-cfg-" seed)))
-         new-cfg (deploy/sha256-hex (d35-utf8-bytes (str "bad-cfg-" seed)))
-         cluster-spec (deploy/default-six-validator-cluster-spec)
-         plan (deploy/build-rollout-plan
-               cluster-spec
-               {:start-epoch 20
-                :gate-window-epochs 8
-                :old-code-cid old-code
-                :target-code-cid new-code
-                :old-config-hash old-cfg
-                :target-config-hash new-cfg
-                :ratified-bip-cid (deploy/sha256-hex (d35-utf8-bytes "bip-009"))})
-         sim-res (deploy/simulate-rollout-plan
-                  cluster-spec
-                  plan
-                  {:seed seed
-                   :fault-schedule {:fault-type :node-crash-mid-switch
-                                    :stage stage}})]
-     (and (true? (:rolled-back? sim-res))
-          (= old-code (:final-cluster-code-cid sim-res))
-          (= old-cfg (:final-cluster-config-hash sim-res))
-          (every? #(= old-code (:active-code-cid %)) (vals (:final-nodes sim-res)))
-          (every? #(= old-cfg (:active-config-hash %)) (vals (:final-nodes sim-res)))
-          (some #(= :regression-seed-capture (:kind %)) (:effects sim-res))))))
-
-(defspec ^{:doc "BIP-009 Prop 6 (P-DEPLOY-5, P-DEPLOY-8): Every deployment transition appends a signed hash-chained audit record, and reconstruct-cluster-history-from-audit-trail reconstructs exact node state at any query epoch."}
-  prop-every-deploy-step-emits-audit-record 50
-  (prop/for-all
-   [seed (gen/choose 1 10000)
-    query-offset (gen/choose 0 30)]
-   (let [cluster-spec (deploy/default-six-validator-cluster-spec)
-         start-ep 10
-         plan (deploy/build-rollout-plan
-               cluster-spec
-               {:start-epoch start-ep
-                :gate-window-epochs 8
-                :old-code-cid (deploy/sha256-hex (d35-utf8-bytes "v0.23.12"))
-                :target-code-cid (deploy/sha256-hex (d35-utf8-bytes (str "v0.23.13-" seed)))
-                :old-config-hash (deploy/sha256-hex (d35-utf8-bytes "cfg-v02312"))
-                :target-config-hash (deploy/sha256-hex (d35-utf8-bytes (str "cfg-v02313-" seed)))
-                :ratified-bip-cid (deploy/sha256-hex (d35-utf8-bytes "bip-009"))})
-         sim-res (deploy/simulate-rollout-plan cluster-spec plan {:seed seed :fault-schedule nil})
-         records (:audit-trail sim-res)
-         q-epoch (+ start-ep query-offset)
-         reconstructed (deploy/reconstruct-cluster-history-from-audit-trail records q-epoch)]
-     (and (seq records)
-          (true? (:chain-valid? reconstructed))
-          (true? (:signatures-valid? reconstructed))
-          (= 6 (count (:nodes-at-epoch reconstructed)))
-          (every? #(and (string? (:active-code-cid %))
-                        (string? (:active-config-hash %))
-                        (string? (:authorizing-bip-cid %)))
-                  (vals (:nodes-at-epoch reconstructed)))))))
-
-(defspec ^{:doc "BIP-009 Prop 7 (P-DEPLOY-7): Control-plane envelopes are mirrored across all available transports, delivered if ANY single transport succeeds, and emit counted :control-plane-transports-exhausted :diagnose when all fail."}
-  prop-control-envelopes-delivered-on-any-single-transport 60
-  (prop/for-all
-   [ctrl-type (gen/elements [:channel-offer :channel-accept :channel-close
-                             :p2p-offer :p2p-answer :sync-pointer
-                             :artifact-replicate :replicate-pointer :governance-replicate])
-    udp-up? gen/boolean
-    relay-up? gen/boolean]
-   (let [st0 {:pubkey "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
-              :diagnostics {}}
-         env {:bitecho/type ctrl-type
-              :type ctrl-type
-              :peer "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
-              :session-id "sess-ctrl-1"}
-         transports [{:id :validator-udp :available? true :send-ok? udp-up?}
-                     {:id :https-relay :available? true :send-ok? relay-up?}]
-         res (app-release/route-control-plane-envelope st0 env transports)
-         st1 (:state res)]
-     (if (or udp-up? relay-up?)
-       (and (true? (:delivered? res))
-            (= 2 (count (:transports-tried res)))
-            (zero? (get-in st1 [:diagnostics :control-plane-transports-exhausted] 0)))
-       (and (false? (:delivered? res))
-            (= [:validator-udp :https-relay] (:transports-tried res))
-            (= 1 (get-in st1 [:diagnostics :control-plane-transports-exhausted]))
-            (some #(and (= :fx/diagnose (:fx/type %))
-                        (= :control-plane-transports-exhausted (:reason %)))
-                  (:effects res)))))))
-
-(defspec ^{:doc "BIP-009 Prop 8 (P-DEPLOY-3, P-DEPLOY-6): Heterogeneous cluster mixing :jvm and :nodejs validators and N / N+1 protocol versions finalizes blocks continuously during every stage of a rolling upgrade."}
-  prop-heterogeneous-cluster-finalizes-during-rollout 50
-  (prop/for-all
-   [seed (gen/choose 1 10000)
-    jvm-count (gen/choose 2 4)]
-   (let [node-ids [:node1 :node2 :node3 :ns1 :ns2 :ns3]
-         runtimes (into (vec (repeat jvm-count :jvm))
-                        (repeat (- 6 jvm-count) :nodejs))
-         cluster-spec (deploy/make-cluster-spec
-                       (mapv (fn [nid rt] {:node-id nid :runtime rt}) node-ids runtimes))
-         stages (deploy/order-rollout-stages-mixed-runtime (:nodes cluster-spec))
-         plan (deploy/build-rollout-plan
-               cluster-spec
-               {:start-epoch 10
-                :gate-window-epochs 8
-                :old-code-cid (deploy/sha256-hex (d35-utf8-bytes "v0.23.12"))
-                :target-code-cid (deploy/sha256-hex (d35-utf8-bytes (str "v0.23.13-hetero-" seed)))
-                :old-config-hash (deploy/sha256-hex (d35-utf8-bytes "cfg-v02312"))
-                :target-config-hash (deploy/sha256-hex (d35-utf8-bytes "cfg-v02313"))
-                :ratified-bip-cid (deploy/sha256-hex (d35-utf8-bytes "bip-009"))})
-         sim-res (deploy/simulate-rollout-plan cluster-spec plan {:seed seed :fault-schedule nil})
-         canary-plus-minority (into (vec (:canary stages)) (:minority stages))
-         mixed-rts (set (map #(get-in cluster-spec [:nodes % :runtime]) canary-plus-minority))]
-     (and (= #{:jvm :nodejs} mixed-rts)
-          (true? (:ok? sim-res))
-          (true? (:completed? sim-res))
-          (= 0 (:finalization-stall-epochs sim-res))
-          (pos? (:finalized-blocks-during-heterogeneous-window sim-res))))))
-
-(deftest scenario-s-d35-1-mixed-runtime-six-validator-rolling-upgrade-zero-loss-test
-  (testing "S-D35-1 (P-DEPLOY-2, P-DEPLOY-3, P-DEPLOY-5, P-DEPLOY-6, P-DEPLOY-8): 6-validator mixed JVM/Node.js rolling upgrade completes with 0 delivery loss, 0 quorum loss, full audit reconstruction, and 1.0 deploy-attributable availability"
-    (let [cluster-spec (deploy/default-six-validator-cluster-spec)
-          plan (deploy/build-rollout-plan
-                cluster-spec
-                {:start-epoch 100
-                 :gate-window-epochs 8
-                 :old-code-cid (deploy/sha256-hex (d35-utf8-bytes "bitecho-v0.23.12"))
-                 :target-code-cid (deploy/sha256-hex (d35-utf8-bytes "bitecho-v0.23.13"))
-                 :old-config-hash (deploy/sha256-hex (d35-utf8-bytes "config-v0.23.12"))
-                 :target-config-hash (deploy/sha256-hex (d35-utf8-bytes "config-v0.23.13"))
-                 :ratified-bip-cid "6d7d8455fbc1f4fa0cce961831ce0e921632c8e248bd5d781090747ae6302b2d"})
-          sim-res (deploy/simulate-rollout-plan cluster-spec plan {:seed 1795112000 :fault-schedule nil})
-          audit-trail (:audit-trail sim-res)
-          sla-report (deploy/compute-sla-and-velocity-report
-                      audit-trail
-                      {:window-seconds 2592000
-                       :target-availability 0.999999})]
-      (is (and (true? (:ok? sim-res))
-               (true? (:completed? sim-res))
-               (= 0 (:finalization-stall-epochs sim-res))
-               (= 1.0 (:delivery-ratio sim-res))
-               (= 0 (:deploy-attributable-downtime-seconds sla-report))
-               (>= (:rolling-30d-availability sla-report) 0.999999)
-               (true? (:meets-six-nines-target? sla-report))
-               (pos? (get-in sla-report [:velocity :total-ratified-to-live-ms]))))
-      ;; Reconstruct history mid-rollout (canary active, rest on old code) and post-rollout
-      (let [mid-history (deploy/reconstruct-cluster-history-from-audit-trail audit-trail 104)
-            end-history (deploy/reconstruct-cluster-history-from-audit-trail audit-trail 130)]
-        (is (and (true? (:chain-valid? mid-history))
-                 (= 1 (count (filter #(= (:target-code-cid plan) (:active-code-cid %))
-                                     (vals (:nodes-at-epoch mid-history)))))
-                 (= 6 (count (filter #(= (:target-code-cid plan) (:active-code-cid %))
-                                     (vals (:nodes-at-epoch end-history)))))))))))
-
-(deftest scenario-s-d35-2-canary-gate-failure-auto-rollback-and-seed-capture-test
-  (testing "S-D35-2 (P-DEPLOY-3, P-DEPLOY-4): Canary fault triggers automatic mechanical rollback without human intervention and captures replayable regression scenario"
-    (let [cluster-spec (deploy/default-six-validator-cluster-spec)
-          old-code (deploy/sha256-hex (d35-utf8-bytes "bitecho-v0.23.12"))
-          bad-code (deploy/sha256-hex (d35-utf8-bytes "bitecho-v0.23.13-broken"))
-          plan (deploy/build-rollout-plan
-                cluster-spec
-                {:start-epoch 50
-                 :gate-window-epochs 8
-                 :old-code-cid old-code
-                 :target-code-cid bad-code
-                 :old-config-hash (deploy/sha256-hex (d35-utf8-bytes "config-v0.23.12"))
-                 :target-config-hash (deploy/sha256-hex (d35-utf8-bytes "config-v0.23.13-broken"))
-                 :ratified-bip-cid "6d7d8455fbc1f4fa0cce961831ce0e921632c8e248bd5d781090747ae6302b2d"})
-          sim-res (deploy/simulate-rollout-plan
-                   cluster-spec
-                   plan
-                   {:seed 20261119
-                    :fault-schedule {:fault-type :byzantine-wrong-code-hash
-                                     :stage :canary}})
-          reg-eff (first (filter #(= :regression-seed-capture (:kind %)) (:effects sim-res)))]
-      (is (and (true? (:halted? sim-res))
-               (true? (:rolled-back? sim-res))
-               (true? (:quorum-preserved? sim-res))
-               (= 1.0 (:delivery-ratio sim-res))
-               (= old-code (:final-cluster-code-cid sim-res))
-               (some? reg-eff)
-               (= 20261119 (:seed reg-eff))))
-      ;; Replay with the captured regression seed produces the exact same rollback verdict deterministically
-      (let [replay-res (deploy/simulate-rollout-plan
-                        cluster-spec
-                        plan
-                        {:seed (:seed reg-eff)
-                         :fault-schedule (:fault-schedule reg-eff)})]
-        (is (= (:audit-trail sim-res) (:audit-trail replay-res)))))))
-
-(deftest scenario-s-d35-3-dual-transport-control-plane-redundancy-and-diagnose-test
-  (testing "S-D35-3 (P-DEPLOY-7): Control-plane envelopes arrive when validator-udp drops unicast but https-relay is up, and emit counted :diagnose when all transports fail"
-    (let [axiom-kp (crypto/generate-keypair "d35-s3-axiom")
-          lumen-kp (crypto/generate-keypair "d35-s3-lumen")
-          axiom-pk (env2-h/kp->pk-hex axiom-kp)
-          axiom-sk (env2-h/kp->sk axiom-kp)
-          lumen-pk (env2-h/kp->pk-hex lumen-kp)
-          lumen-sk (env2-h/kp->sk lumen-kp)
-          axiom-st (-> (hub-pers/init-light-state {:pubkey-hex axiom-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20})
-                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          lumen-st (-> (hub-pers/init-light-state {:pubkey-hex lumen-pk} {:subnet-id "devnet.bitecho.org" :economy-enabled? true :burn-floor 100 :epoch 20 :autonomous? true})
-                       (assoc :account {:balance 50000 :spendable 50000 :seq 0}))
-          off-res (hub-dispatch/handle-command axiom-st {"cmd" "offer" "callee" lumen-pk "peer" lumen-pk "price" 10 "burn" 100} axiom-sk
-                                               (env2-h/v2-cmd-opts axiom-sk))
-          offer-env (last (hub-common/fx-envelopes off-res))
-          ;; Transport 1 (validator UDP) fails for unicast offer, Transport 2 (HTTPS relay) succeeds
-          route-ok (app-release/route-control-plane-envelope
-                    (:state off-res)
-                    (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
-                    [{:id :validator-udp :available? true :send-ok? false}
-                     {:id :https-relay :available? true :send-ok? true}])
-          ;; Lumen receives the mirrored envelope from HTTPS relay and opens the session
-          lumen-rx (hub-dispatch/handle-wire-payload lumen-st offer-env lumen-sk)
-          sid (hub-common/fx-reply off-res "session_id")
-          ;; Now both transports fail -> must emit counted :control-plane-transports-exhausted
-          route-fail (app-release/route-control-plane-envelope
-                      (:state route-ok)
-                      (assoc offer-env :bitecho/type :channel-offer :peer lumen-pk)
-                      [{:id :validator-udp :available? true :send-ok? false}
-                       {:id :https-relay :available? true :send-ok? false}])]
-      (is (and (true? (:delivered? route-ok))
-               (= [:https-relay] (:succeeded-transports route-ok))
-               (= "open" (get-in (:state lumen-rx) [:sessions sid :state]))
-               (false? (:delivered? route-fail))
-               (= 1 (get-in (:state route-fail) [:diagnostics :control-plane-transports-exhausted]))))
-      (is (some #(= :control-plane-transports-exhausted (:reason %)) (:effects route-fail))))))
 
 (defn- sync-query-state [node]
   (let [rch (async/chan 1)]

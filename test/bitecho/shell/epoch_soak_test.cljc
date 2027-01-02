@@ -5,17 +5,16 @@
    - S3: Honest SLA stall persistence across restarts (`observability.core/record-startup-event`)
          and light-node `auto-sync` stall detection (`light_node.core/evaluate-auto-sync-stall` & `exec-status`).
    - Postmortem #2: `INC-2026-11-22-fepoch1.{edn,md}` schema validation and `index.edn` registration."
-  (:require #?(:clj [bitecho.ops.incident :as incident])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as incident]
             #?(:clj [clojure.edn :as edn])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.string :as str])
-            [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.observability.core :as obs]
             [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -300,22 +299,22 @@
                  planned? gen/boolean]
                 (let [t0 1795200000000
                       t-stall (+ t0 10000)
-                      l0 (obs/record-startup-event nil {:node-id "node1" :now-ms t0})
+                      l0 (incident/record-startup-event nil {:node-id "node1" :now-ms t0})
                       ;; Stall starts at t-stall (head=85710, finalized=85690 -> lag 20 > 10)
-                      l-stalled (obs/record-stall-sample l0 {:node-id "node1"
-                                                             :now-ms t-stall
-                                                             :head-epoch 85710
-                                                             :finalized-epoch 85690
-                                                             :max-healthy-lag 10})
+                      l-stalled (incident/record-stall-sample l0 {:node-id "node1"
+                                                                  :now-ms t-stall
+                                                                  :head-epoch 85710
+                                                                  :finalized-epoch 85690
+                                                                  :max-healthy-lag 10})
                       ;; Perform restart-count restarts while stall is still ongoing
                       [l-after-restarts t-curr]
                       (reduce (fn [[l t] _]
                                 (let [t-stop (+ t restart-gap-ms)
                                       t-start (+ t-stop 3000)
                                       l-marked (if planned?
-                                                 (obs/record-shutdown-marker l {:now-ms t-stop :cause :planned-deploy})
+                                                 (incident/record-shutdown-marker l {:now-ms t-stop :cause :planned-deploy})
                                                  l)
-                                      l-up (obs/record-startup-event l-marked {:node-id "node1" :now-ms t-start})]
+                                      l-up (incident/record-startup-event l-marked {:node-id "node1" :now-ms t-start})]
                                   [l-up t-start]))
                               [l-stalled t-stall]
                               (range restart-count))
@@ -323,21 +322,21 @@
                       preserved-across-restarts? (= t-stall (:active-stall-started-ms l-after-restarts))
                       ;; Recovery occurs post-restart-ms later
                       t-recover (+ t-curr post-restart-ms)
-                      l-recovered (obs/record-stall-sample l-after-restarts {:node-id "node1"
-                                                                             :now-ms t-recover
-                                                                             :head-epoch 85750
-                                                                             :finalized-epoch 85749
-                                                                             :max-healthy-lag 10})
+                      l-recovered (incident/record-stall-sample l-after-restarts {:node-id "node1"
+                                                                                  :now-ms t-recover
+                                                                                  :head-epoch 85750
+                                                                                  :finalized-epoch 85749
+                                                                                  :max-healthy-lag 10})
                       expected-dur (- t-recover t-stall)
                       stall-ev (first (filter #(= :finalization-stall (:cause %)) (:downtime-events l-recovered)))
-                      digest (obs/build-telemetry-digest {:node-id "node1"
-                                                          :uptime-ms post-restart-ms
-                                                          :restart-count (:restart-count l-recovered)
-                                                          :restart-causes (:restart-causes l-recovered)
-                                                          :downtime-events (obs/effective-downtime-events l-recovered t-recover)
-                                                          :head-epoch 85750
-                                                          :finalized-epoch 85749})
-                      sla (obs/compute-six-nines-sla [digest] {:window-ms 86400000 :now-ms t-recover})]
+                      digest (incident/build-telemetry-digest {:node-id "node1"
+                                                               :uptime-ms post-restart-ms
+                                                               :restart-count (:restart-count l-recovered)
+                                                               :restart-causes (:restart-causes l-recovered)
+                                                               :downtime-events (incident/effective-downtime-events l-recovered t-recover)
+                                                               :head-epoch 85750
+                                                               :finalized-epoch 85749})
+                      sla (incident/compute-six-nines-sla [digest] {:window-ms 86400000 :now-ms t-recover})]
                   (and preserved-across-restarts?
                        (nil? (:active-stall-started-ms l-recovered))
                        (some? stall-ev)

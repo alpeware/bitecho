@@ -1,5 +1,5 @@
 (ns bitecho.ab-dedup-cache-test
-  (:require [bitecho.status.core :as status-core]
+  (:require [bitecho.cap.status :as status-core]
             [clojure.test :refer [deftest is testing]]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])

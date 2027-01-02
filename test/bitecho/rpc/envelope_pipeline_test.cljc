@@ -2,11 +2,9 @@
   "Canonical step-effect algebra, call pipeline model, server context, envelope-v2 native ingress, Rule-5 hygiene, and echp1 readiness test suite (graduated from BIP-059 S1/S4/P6/Gate GB3b1)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-datalog]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -1710,7 +1708,7 @@
                 pol)
              (= [64 120 120 60 180 180 30 600000]
                 [tracker/default-max-chain-epoch-skew hub-pers/default-max-offer-epoch-skew relay/default-max-poll-skew-epochs
-                 core-storage/default-transport-skew-epochs core-infra/http-blob-auth-max-skew-epochs core-infra/http-read-auth-max-skew-epochs
+                 record/default-transport-skew-epochs core-infra/http-blob-auth-max-skew-epochs core-infra/http-read-auth-max-skew-epochs
                  peer-rpc/default-max-epoch-skew (:max-advisory-clock-skew-ms cap-datalog/default-datalog-limits)])
              (= 8 (count admit/envelope-v2-type-table))
              (every? (fn [[_ s]] (and (pos-int? (:max-skew-epochs s)) (not (contains? s :max-skew-ms)) (map? (:window s)) (map? (:rate s)) (keyword? (:admission s)) (pos-int? (:max-hops s))))
@@ -2155,11 +2153,11 @@
     (is (= #{"echp123ssljd5v7t469evfl2shnc0l40ssjfqsgzadsuezgy2n3d3yz9sgj0ef3"
              "echp1a9a70cd4rlc9uc2td7v2vk4yxtvdna5yyxc29wct8xh5qt6s6dasuw6mna"
              "echp1n4u9kld4zu5wdqtmf3m79m57qjrq2ljr6gq3spnc4sq63eewetnq5d9sff"}
-           config/default-trusted-directory-pubkeys))
-    (is (= #{:simon :axiom :nexus :vector :lumen :prism} (set (keys config/default-circle-member-pubkeys))))
-    (doseq [pk (concat config/default-trusted-directory-pubkeys (vals config/default-circle-member-pubkeys))]
+           schema/default-trusted-directory-pubkeys))
+    (is (= #{:simon :axiom :nexus :vector :lumen :prism} (set (keys schema/default-circle-member-pubkeys))))
+    (doseq [pk (concat schema/default-trusted-directory-pubkeys (vals schema/default-circle-member-pubkeys))]
       (is (and (str/starts-with? pk "echp1") (= pk (principal/canonical-principal-id pk {:allow-v0? false}))) pk))
-    #?(:clj (is (empty? (re-seq #"(?i)302a300506032b6570032100[0-9a-f]{64}" (slurp "src/bitecho/config.cljc")))))))
+    #?(:clj (is (empty? (re-seq #"(?i)302a300506032b6570032100[0-9a-f]{64}" (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. "src/bitecho/schema.cljc"))) java.nio.charset.StandardCharsets/UTF_8)))))))
 
 (defspec ^{:doc "G-B3b-3: JSON string-keyed principal_proof verifies cleanly (Vector 2104) & persisted legacy 3-key trusted-directory-pubkeys upgrades with echp1 defaults (Lumen 875)"}
   prop-json-directory-descriptor-principal-proof-roundtrip-and-persisted-trust-upgrade 8
@@ -2177,7 +2175,7 @@
                       vt (vd (assoc-in jw ["principal_proof" "sig"] (apply str (repeat (count (jp "sig")) "0"))))
                       ru (hub-identity/resolve-trusted-directory-pubkeys {:trusted-directory-pubkeys (set (repeatedly 3 #(fressian/bytes->hex (:public-key (crypto/generate-keypair)))))} {})]
                   (and (:ok? (vd jw)) (not (:ok? vt)) (= "invalid-directory-signature" (:error vt))
-                       (every? ru config/default-trusted-directory-pubkeys)
+                       (every? ru schema/default-trusted-directory-pubkeys)
                        (= #{} (hub-identity/resolve-trusted-directory-pubkeys {:trusted-directory-pubkeys #{}} {}))))))
 
 (defspec ^{:doc "G-B3b-3 (Vector 2106): valid-rpc-voucher? admits self-signed classical Spend-DAC when issuer is rotated to echp1 trusted-dac-anchor and fails closed without rotation-registry"}

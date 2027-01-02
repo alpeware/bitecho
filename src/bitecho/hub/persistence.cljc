@@ -4,19 +4,19 @@
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - 0 circular requires (never requires `bitecho.light-node.core` or `bitecho.kernel`).
    - 0 inline diagnostic map mutations."
-  (:require [bitecho.config :as config]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.sealed :as sealed]
-            [bitecho.fressian :as fressian]
-            [bitecho.governance.core :as gov]
-            [bitecho.hub.common :as hub-common]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.primitive.blob :as data]
-            [bitecho.primitive.grant :as grant]
-            [bitecho.primitive.pointer :as record]
-            [bitecho.primitive.principal :as principal]
-            [bitecho.schema :as schema]
-            [clojure.string :as str]))
+  (:require
+   [bitecho.crypto :as crypto]
+   [bitecho.crypto.sealed :as sealed]
+   [bitecho.fressian :as fressian]
+   [bitecho.governance.core :as gov]
+   [bitecho.hub.common :as hub-common]
+   [bitecho.hub.messaging :as hub-msg]
+   [bitecho.primitive.blob :as data]
+   [bitecho.primitive.grant :as grant]
+   [bitecho.primitive.pointer :as record]
+   [bitecho.primitive.principal :as principal]
+   [bitecho.schema :as schema]
+   [clojure.string :as str]))
 
 (defn freeze-payload
   "Encodes a wire payload using Fressian wire codec (encode-wire)."
@@ -472,12 +472,12 @@
                                          (contains? opts :trusted-directory-pubkeys)
                                          (set (keep canon-pid (:trusted-directory-pubkeys opts)))
                                          dir-pk (if-let [p (canon-pid dir-pk)] #{p} #{})
-                                         :else (cond-> config/default-trusted-directory-pubkeys
+                                         :else (cond-> schema/default-trusted-directory-pubkeys
                                                  (canon-pid boot-dir-pk) (conj (canon-pid boot-dir-pk))))
             :trusted-dac-anchors (set (keep canon-pid (:trusted-dac-anchors opts)))
             :behavior-cid (or (schema/normalize-cid64 (:behavior-cid opts))
                               (schema/compute-behavior-cid {:runtime-role :light-node
-                                                            :version config/version
+                                                            :version schema/version
                                                             :verbs schema/supported-cli-verbs}))
             :home-set []
             :petnames {}
@@ -521,11 +521,11 @@
                                        :last-unsupported-format nil
                                        :subnet-mismatch-dropped 0
                                        :last-error nil}
-            :subnet-id (let [active-net (or (config/resolve-network-uri (:network-uri opts))
-                                            (config/resolve-network-uri (:network opts))
-                                            (config/resolve-network-uri (:bootstrap opts))
-                                            config/default-network-uri)
-                             norm (config/normalize-subnet-id (or (:subnet-id opts) (:subnet-id identity-pub-map))
+            :subnet-id (let [active-net (or (schema/resolve-network-uri (:network-uri opts))
+                                            (schema/resolve-network-uri (:network opts))
+                                            (schema/resolve-network-uri (:bootstrap opts))
+                                            schema/default-network-uri)
+                             norm (schema/normalize-subnet-id (or (:subnet-id opts) (:subnet-id identity-pub-map))
                                                               active-net)]
                          (if (= norm "global") active-net norm))
             :subscribed-subnets (let [raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
@@ -536,12 +536,12 @@
                                               (string? raw) (str/split raw #",")
                                               :else [])]
                                   (into default-subscribed-subnets (remove str/blank? (map (comp str/trim str) items))))
-            :network-uri (or (config/resolve-network-uri (:network-uri opts))
-                             (config/resolve-network-uri (:network opts))
-                             (config/resolve-network-uri (:bootstrap opts))
-                             (when (contains? (set (vals config/network-uris)) (str (:subnet-id opts)))
+            :network-uri (or (schema/resolve-network-uri (:network-uri opts))
+                             (schema/resolve-network-uri (:network opts))
+                             (schema/resolve-network-uri (:bootstrap opts))
+                             (when (contains? (set (vals schema/network-uris)) (str (:subnet-id opts)))
                                (str (:subnet-id opts)))
-                             config/default-network-uri)
+                             schema/default-network-uri)
             :economy-enabled? (boolean (get opts :economy-enabled? (get-in opts [:bootstrap :economy-enabled?] true)))
             :burn-floor (long (or (:burn-floor opts) (get-in opts [:bootstrap :burn-floor]) 0))
             :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts)

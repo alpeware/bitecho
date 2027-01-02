@@ -9,37 +9,37 @@
    - Fuel-bounded SCI executor (`bitecho.sci.sandbox`), code-as-CID, no-store-write proof & tx trace replay
    - CLJS `node-main` seam contracts (`ctl --cmd-file`, `replicate-published-pointer-async!`,
      `hydrate-artifact-get-async!` CID guard, `run-bounded-workers!`)."
-  (:require [bitecho.config :as config]
-            [bitecho.core.infra :as core-infra]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.common :as hub-common]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.identity :as hub-identity]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.conn :as conn-core]
-            [bitecho.primitive.blob :as data]
-            [bitecho.primitive.grant :as ct]
-            [bitecho.primitive.pointer :as pointer]
-            [bitecho.schema :as schema]
-            [bitecho.sci.sandbox :as exec]
-            [bitecho.shell.driver :as driver]
-            [bitecho.shell.light-node-shared :as ln-shared]
-            #?(:cljs [bitecho.shell.node :as node-shell])
-            #?(:clj [bitecho.shell.sim :as sim-shell]
-               :cljs [bitecho.node-main :as node-main])
-            [bitecho.sync.core :as sync-core]
-            [clojure.set :as set]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require
+   [bitecho.core.infra :as core-infra]
+   [bitecho.core.subnet :as subnet]
+   [bitecho.crypto :as crypto]
+   [bitecho.fressian :as fressian]
+   [bitecho.hub.common :as hub-common]
+   [bitecho.hub.dispatch :as hub-dispatch]
+   [bitecho.hub.identity :as hub-identity]
+   [bitecho.hub.ops :as hub-ops]
+   [bitecho.hub.persistence :as hub-pers]
+   [bitecho.hub.storage :as hub-storage]
+   [bitecho.hub.sync :as hub-sync]
+   [bitecho.light-node.conn :as conn-core]
+   [bitecho.primitive.blob :as data]
+   [bitecho.primitive.grant :as ct]
+   [bitecho.primitive.pointer :as pointer]
+   [bitecho.schema :as schema]
+   [bitecho.sci.sandbox :as exec]
+   [bitecho.shell.driver :as driver]
+   [bitecho.shell.light-node-shared :as ln-shared]
+   #?(:cljs [bitecho.shell.node :as node-shell])
+   #?(:clj [bitecho.shell.sim :as sim-shell]
+      :cljs [bitecho.node-main :as node-main])
+   [bitecho.sync.core :as sync-core]
+   [clojure.set :as set]
+   #?(:clj [clojure.test :refer [deftest is testing]]
+      :cljs [cljs.test :refer-macros [deftest is testing]])
+   #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+      :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+   [clojure.test.check.generators :as gen]
+   [clojure.test.check.properties :as prop]))
 
 (defn- make-node
   ([seed] (make-node seed {}))
@@ -202,7 +202,7 @@
                        (true? (hub-common/fx-reply reg-ok "ok")) (true? (hub-common/fx-reply reg-ok "verified"))
                        (= "untrusted-directory-authority" (hub-common/fx-reply l-out "error") (hub-common/fx-reply l-empty "error"))
                        (false? (:ok? v-exp)) (= "descriptor-expired" (:error v-exp))
-                       (set/subset? config/default-trusted-directory-pubkeys resolved-legacy)))))
+                       (set/subset? schema/default-trusted-directory-pubkeys resolved-legacy)))))
 
 (defspec ^{:doc "Executor code as cid canonical and tamper."}
   prop-executor-code-as-cid-canonical-and-tamper 30
@@ -348,9 +348,9 @@
                   (schema/normalize-relay-base-url "https://ns1.bitecho.org/"))
                (= {:needed? true :kind :capability-list :subnet "bitecho.org/lab-01" :prefix "subnet/bitecho.org/lab-01/capability/"}
                   (select-keys plan [:needed? :kind :subnet :prefix]))
-               (and (= "0.23.28" config/version)
-                    (= 3 (count config/default-trusted-directory-pubkeys))
-                    (= config/default-trusted-directory-pubkeys (:trusted-directory-pubkeys (hub-pers/init-light-state {:pubkey pubkey} {:subnet-id "devnet.bitecho.org" :epoch 100}))))
+               (and (= "0.23.28" schema/version)
+                    (= 3 (count schema/default-trusted-directory-pubkeys))
+                    (= schema/default-trusted-directory-pubkeys (:trusted-directory-pubkeys (hub-pers/init-light-state {:pubkey pubkey} {:subnet-id "devnet.bitecho.org" :epoch 100}))))
                (= #{} (:trusted-directory-pubkeys (hub-pers/init-light-state {:pubkey pubkey} {:subnet-id "devnet.bitecho.org" :epoch 100 :trusted-directory-pubkeys #{}}))))))))
 
 (deftest executor-cli-trace-replay-and-shell-orchestrators-test

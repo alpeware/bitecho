@@ -5,11 +5,10 @@
    3. MAINT-VERIFY-POINTER-DIAGNOSE: explicit verify-pointer :diagnose counters in data/apply-pointer & light_node/core/exec-artifact-get.
    4. MAINT-PARSER-BIPS-INVENTORY: parser-backed docs/bips/INDEX.md row verification (catches swapped/cross-row CIDs).
    5. MAINT-CAPABILITY-LIST-TRUNCATION: capability-list read-through 32-entry cap surfaces :capability-list-readthrough-truncated."
-  (:require [bitecho.config :as config]
-            [bitecho.core.infra :as core-infra]
+  (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.fressian :as fressian]
-            [bitecho.governance.integrity :as integrity]
+            [bitecho.governance.core-test :as integrity]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
@@ -17,6 +16,7 @@
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as pointer]
+            [bitecho.schema :as schema]
             [bitecho.shell.infra :as shell-infra]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.test :refer [deftest is testing]]
@@ -197,8 +197,8 @@
       (.delete ^java.io.File f))))
 
 (deftest prism-dev-acl-and-least-privilege-test
-  (testing "K_prism / k-prism-agent-pubkey is pinned identically across core/infra, shell/infra, and config/default-circle-member-pubkeys"
-    (let [expected (:prism config/default-circle-member-pubkeys)]
+  (testing "K_prism / k-prism-agent-pubkey is pinned identically across core/infra, shell/infra, and schema/default-circle-member-pubkeys"
+    (let [expected (:prism schema/default-circle-member-pubkeys)]
       (is (and (= expected core-infra/k-prism-agent-pubkey)
                (= expected core-infra/K_prism)
                (contains? shell-infra/default-dev-signers expected)))))

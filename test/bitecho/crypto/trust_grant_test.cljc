@@ -1,6 +1,8 @@
 (ns bitecho.crypto.trust-grant-test
   "Canonical trust grant verification and revocation persistence test suite (graduated from BIP-059 S2 & P2a)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as archive]
+            [bitecho.cap.updater :as app-release]
             [bitecho.circles.vault :as vault]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
@@ -19,7 +21,6 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.observability.telemetry-archive :as archive]
             [bitecho.primitive.grant :as caretaker]
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
@@ -28,7 +29,6 @@
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
-            [bitecho.storage.app-release :as app-release]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]

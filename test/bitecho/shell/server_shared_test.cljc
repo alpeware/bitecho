@@ -5,6 +5,8 @@
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
+            [bitecho.cap.status :as obs]
+            [bitecho.cap.updater :as app-rel]
             #?(:cljs [bitecho.codec.bootstrap :as boot-codec])
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.smtp :as smtp]
@@ -37,8 +39,6 @@
             [bitecho.light-node.conn :as light-rt]
             [bitecho.net.relay-pool :as relay-pool]
             #?(:cljs [bitecho.node-main :as node-main])
-            [bitecho.observability.core :as obs]
-            [bitecho.ops.incident :as incident]
             [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
@@ -59,8 +59,6 @@
             [bitecho.sieve.core :as sieve]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
@@ -498,7 +496,7 @@
 
 ;; =============================================================================
 ;; 7. Pass 3-4 Shared Helpers: step-atom-in!, dissoc-peer-ice-pwd, hub-common,
-;;    status-core/sample-runtime-baseline-ab, service-gw wire formatters, lock runner
+;;    obs/sample-runtime-baseline-ab, service-gw wire formatters, lock runner
 ;; =============================================================================
 
 (defspec ^{:fast true :doc "sample-runtime-baseline-ab freezes monotonically within max-cap-bytes."}
@@ -507,8 +505,8 @@
                  app (gen/choose 0 (* 512 1024))
                  cap (gen/choose 1024 (* 512 1024))
                  warm? gen/boolean]
-                (let [[st1 v1] (status-core/sample-runtime-baseline-ab nil ab app cap 1000 false)
-                      [_ v2] (status-core/sample-runtime-baseline-ab st1 (+ ab 50000) app cap 2000 warm?)]
+                (let [[st1 v1] (obs/sample-runtime-baseline-ab nil ab app cap 1000 false)
+                      [_ v2] (obs/sample-runtime-baseline-ab st1 (+ ab 50000) app cap 2000 warm?)]
                   (and (>= v1 0) (<= v1 cap) (>= v2 0) (<= v2 cap) (>= v2 v1)))))
 
 (deftest ^:fast pass3-and-pass4-lifted-helpers-test
@@ -2433,7 +2431,7 @@
                       _ (ln-shared/sync-conn-diagnostics!
                          st-atom conn-atom
                          {:runtime :jvm
-                          :mesh-summary-fn (fn [c] (status-core/derive-node-mesh-summary {:conn c}))})
+                          :mesh-summary-fn (fn [c] (obs/derive-node-mesh-summary {:conn c}))})
                       ;; record-ctl-latency!
                       rt-atom (atom {:telemetry {:ctl-ms [] :diagnostics {}}})
                       lat-effs (ln-shared/record-ctl-latency! rt-atom ctl-ms st-atom 500)
@@ -3912,7 +3910,7 @@
   (prop/for-all [epoch (gen/choose 1 100000)
                  waiters-n (gen/choose 0 20)
                  extra-shell-k (gen/elements [:shell/custom :shell/sockets :shell/buffers])]
-                (let [r0 (status-core/init-state-root {:node-id "ns1"})
+                (let [r0 (obs/init-state-root {:node-id "ns1"})
                       r1 (-> r0
                              (assoc-in [:core/validator :epoch] epoch)
                              (assoc-in [:core/validator :connected?] true)
@@ -3932,17 +3930,17 @@
   (prop/for-all [max-entries (gen/choose 1 1024)
                  interval-ms (gen/choose 1000 60000)
                  drop-field (gen/elements [:none :registry/bound :registry/reaper :registry/destroy!])]
-                (let [r0 (status-core/init-state-root {:node-id "ns1"})
+                (let [r0 (obs/init-state-root {:node-id "ns1"})
                       base-spec {:registry/name :shell/test-reg
                                  :registry/bound {:max-entries max-entries :max-bytes nil :eviction :oldest-idle}
                                  :registry/reaper {:interval-ms interval-ms}
                                  :registry/destroy! :close-fn}
                       spec (if (= drop-field :none) base-spec (dissoc base-spec drop-field))
-                      [r1 effs] (status-core/register-resource-registry r0 spec)]
+                      [r1 effs] (obs/register-resource-registry r0 spec)]
                   (if (= drop-field :none)
                     (and (empty? effs)
                          (contains? (:shell/registries r1) :shell/test-reg)
-                         (status-core/valid-registry-spec? (get-in r1 [:shell/registries :shell/test-reg])))
+                         (obs/valid-registry-spec? (get-in r1 [:shell/registries :shell/test-reg])))
                     (and (seq effs)
                          (every? #(= :invalid-registry-spec (:reason %)) effs)
                          (not (contains? (:shell/registries r1) :shell/test-reg)))))))
@@ -3957,7 +3955,7 @@
                  ext (gen/choose 1000000 50000000)
                  rss-extra (gen/choose 0 50000000)]
                 (let [rss (+ heap-tot ext rss-extra)
-                      res (status-core/compute-memory-accounting
+                      res (obs/compute-memory-accounting
                            {:rss-bytes rss
                             :heap-total-bytes heap-tot
                             :external-bytes ext
@@ -4130,7 +4128,7 @@
                                    (gen/choose 1000 200000)
                                    gen/boolean))])
             1 60)]
-   (loop [st (status-core/init-full-node-runtime-metrics {})
+   (loop [st (obs/init-full-node-runtime-metrics {})
           exp-polls 0
           exp-verrs 0
           seen-shutdown? false
@@ -4144,7 +4142,7 @@
               (= first-sha (:running-bundle-sha256 st))
               (<= 0 base-bytes 524288)))
        (let [ev (first remaining)
-             st' (status-core/transition-full-node-runtime-metrics st ev)
+             st' (obs/transition-full-node-runtime-metrics st ev)
              polls' (if (= :poll-inc (:type ev)) (inc exp-polls) exp-polls)
              verrs' (if (= :validator-event-error (:type ev)) (inc exp-verrs) exp-verrs)
              shut' (or seen-shutdown? (= :mark-shutting-down (:type ev)))
@@ -4342,7 +4340,7 @@
 
 (deftest bip028-state-root-and-telemetry-contracts-test
   (testing "When array-buffers-bytes or rss-bytes is nil, unattributed fields MUST be nil (never 0) with missing-sources recorded"
-    (let [res (status-core/compute-memory-accounting
+    (let [res (obs/compute-memory-accounting
                {:rss-bytes nil :heap-total-bytes 1000 :external-bytes 500 :array-buffers-bytes nil}
                {:hot-blob-cache-bytes 100 :relay-queue-bytes 50})]
       (is (and (nil? (:unattributed-array-buffers-bytes res))
@@ -4362,20 +4360,20 @@
       (is (= {:close-fn :c2} (:evicted-entry ev-eff)))))
 
   (testing "utf8-byte-length counts true UTF-8 bytes rather than UTF-16 code units"
-    (is (and (= 0 (status-core/utf8-byte-length ""))
-             (= 5 (status-core/utf8-byte-length "hello"))
-             (= 2 (status-core/utf8-byte-length "é"))
-             (= 3 (status-core/utf8-byte-length "€"))
-             (= 4 (status-core/utf8-byte-length "😀"))))
-    (is (= 10 (status-core/utf8-byte-length "aé€😀"))))
+    (is (and (= 0 (obs/utf8-byte-length ""))
+             (= 5 (obs/utf8-byte-length "hello"))
+             (= 2 (obs/utf8-byte-length "é"))
+             (= 3 (obs/utf8-byte-length "€"))
+             (= 4 (obs/utf8-byte-length "😀"))))
+    (is (= 10 (obs/utf8-byte-length "aé€😀"))))
 
   (testing "merge-full-node-statusz-contract preserves Layer 2 heap_spaces and jvm_buffer_pools"
     (let [heap-spaces [{:space_name "old_space" :space_size 33554432 :space_used_size 16777216 :space_available_size 16777216 :physical_space_size 33554432}]
           jvm-pools [{:name "direct" :count 12 :memory_used_bytes 65536 :total_capacity_bytes 65536}]
-          kw-res (status-core/merge-full-node-statusz-contract
+          kw-res (obs/merge-full-node-statusz-contract
                   {:memory {:array_buffers_bytes 1024 :external_bytes 2048 :heap_spaces heap-spaces :jvm_buffer_pools jvm-pools}}
                   {:off-heap-attribution {:array-buffers-bytes 1024 :external-bytes 2048 :unattributed-rss-bytes-heuristic 4096}})
-          str-res (status-core/merge-full-node-statusz-contract
+          str-res (obs/merge-full-node-statusz-contract
                    {"memory" {"array_buffers_bytes" 1024 "external_bytes" 2048 "heap_spaces" heap-spaces "jvm_buffer_pools" jvm-pools}}
                    {:off-heap-attribution {:array-buffers-bytes 1024 :external-bytes 2048 :unattributed-rss-bytes-heuristic 4096}})]
       (is (and (= heap-spaces (get-in kw-res [:memory :heap_spaces]))
@@ -4385,14 +4383,14 @@
                (= jvm-pools (get-in str-res ["memory" "jvm_buffer_pools"]))))
       (is (= 4096 (get-in str-res ["off_heap_attribution" "unattributed_rss_bytes_heuristic"])))))
 
-  (testing "kernel-exec/swap-transition! and status-core/sanitize-log-payload contracts"
+  (testing "kernel-exec/swap-transition! and obs/sanitize-log-payload contracts"
     (let [a (atom {:n 1})
           res (kernel-exec/swap-transition! a (fn [st] [(update st :n inc) {:prev (:n st)}]))
           raw #?(:clj (byte-array [1 2 3 4]) :cljs (js/Uint8Array. #js [1 2 3 4]))
           blob {:blob/cid "cid-1" :blob/media-type "text/plain" :blob/bytes raw}
-          kw-san (status-core/sanitize-log-payload [{:blob blob :raw raw}])
-          str-san (status-core/sanitize-log-payload {:blob blob :extra raw}
-                                                    {:size-key "size_bytes" :cid-key "cid" :media-type-key "media_type"})]
+          kw-san (obs/sanitize-log-payload [{:blob blob :raw raw}])
+          str-san (obs/sanitize-log-payload {:blob blob :extra raw}
+                                            {:size-key "size_bytes" :cid-key "cid" :media-type-key "media_type"})]
       (is (and (= {:n 2} @a)
                (= {:prev 1} res)
                (= [{:blob {:size_bytes 4 :cid "cid-1" :media_type "text/plain"} :raw {:size_bytes 4}}] kw-san)))
@@ -4448,7 +4446,7 @@
           [st-enf4 d-bad e-bad] (defense/evaluate-dtls-pre-auth-cookie st-enf3 {:transport-ip ip :cookie "00000000000000000000000000000000" :now-ms (+ now 250)})
           [st-enf5 d-ok e-ok] (defense/evaluate-dtls-pre-auth-cookie st-enf4 {:transport-ip ip :cookie fresh-cookie :now-ms (+ now 300)})
           summary (defense/defense-status-summary st-enf5 {:relay-legs-active 8 :now-ms (+ now 300)})
-          wire (status-core/merge-full-node-statusz-contract {"ok" true} {:defense summary})
+          wire (obs/merge-full-node-statusz-contract {"ok" true} {:defense summary})
           st-nosec0 (defense/init-defense-state {:enabled? true :pre-auth-cookie-enforce? true :max-concurrent-relay-legs 10})
           [st-nosec1 _ _] (defense/update-adaptive-pressure st-nosec0 {:relay-legs-active 9 :now-ms now})
           [_ dec-nosec effs-nosec] (defense/evaluate-dtls-pre-auth-cookie st-nosec1 {:transport-ip "203.0.113.1" :now-ms (+ now 100)})]
@@ -7923,7 +7921,7 @@
                           :diagnostics {:env2-tx-count tx
                                         :env2-rx-count rx
                                         :env2-rejected-count rej}}
-                      canon (status-core/render-status st {})
+                      canon (obs/render-status st {})
                       ctl (:payload (first (second (hub-ops/exec-status st nil {}))))
                       sf-canon (get canon "security_flags")
                       e2-ctl (get ctl "envelope_v2")
@@ -8325,20 +8323,20 @@
                                               {:claim "Chain halted" :status :falsified :falsifier "ns2/ns3 finalized epochs continuously"}]
                                  :action-items [{:bip-id "BIP-018" :invariant-test "prop-relay-pool-failover-cooldown-stale-gen-and-stale-epoch"}]
                                  :evidence-cids [cid1 cid2]}
-                      ok-res (incident/validate-postmortem-record valid-rec)
-                      bad-slo (incident/validate-postmortem-record (update valid-rec :slo-breakdown dissoc :edge-fleet))
-                      bad-hyp (incident/validate-postmortem-record
+                      ok-res (obs/validate-postmortem-record valid-rec)
+                      bad-slo (obs/validate-postmortem-record (update valid-rec :slo-breakdown dissoc :edge-fleet))
+                      bad-hyp (obs/validate-postmortem-record
                                (assoc valid-rec :hypotheses [{:claim "Unproven" :status :falsified}]))
                       ;; 60 requests within 1 min allowed, 61st rejected with retry-after-sec 5 & :diagnose
-                      rl0 (incident/init-status-rate-limiter)
+                      rl0 (obs/init-status-rate-limiter)
                       after-60 (reduce (fn [acc i]
-                                         (let [r (incident/check-status-rate-limit (:state acc) "203.0.113.10" (+ base-ts i))]
+                                         (let [r (obs/check-status-rate-limit (:state acc) "203.0.113.10" (+ base-ts i))]
                                            {:state (:state r) :all-ok? (and (:all-ok? acc) (:allowed? r))}))
                                        {:state rl0 :all-ok? true}
                                        (range 60))
-                      req-61 (incident/check-status-rate-limit (:state after-60) "203.0.113.10" (+ base-ts 100))
+                      req-61 (obs/check-status-rate-limit (:state after-60) "203.0.113.10" (+ base-ts 100))
                       ;; After window slides (>60000ms), request is allowed again
-                      req-after-window (incident/check-status-rate-limit (:state req-61) "203.0.113.10" (+ base-ts 60001))]
+                      req-after-window (obs/check-status-rate-limit (:state req-61) "203.0.113.10" (+ base-ts 60001))]
                   (and (true? (:ok? ok-res))
                        (false? (:ok? bad-slo))
                        (pos? (count (:diagnostics bad-slo)))
@@ -8364,7 +8362,7 @@
 
 (deftest test-bip018-status-snapshot-compact-shape
   (testing "build-status-snapshot produces compact JSON-ready payload with required keys"
-    (let [snap (incident/build-status-snapshot
+    (let [snap (obs/build-status-snapshot
                 {:finalized-epoch 14200
                  :release-seq 42
                  :relays [{:url "https://ns1.bitecho.org" :status :healthy :ewma-rtt-ms 28.5 :finalized-epoch 14200}
@@ -9170,16 +9168,16 @@
   (prop/for-all [samples (gen/vector (gen/choose 0 1000) 1 90)]
                 (let [warn-ms 250
                       [ring diags] (reduce (fn [[r ds] s]
-                                             (let [[r' effs] (status-core/record-latency-sample
+                                             (let [[r' effs] (obs/record-latency-sample
                                                               r s {:max-samples 60
                                                                    :warn-ms warn-ms
                                                                    :diag-reason :state-save-slow})]
                                                [r' (into ds effs)]))
                                            [[] []]
                                            samples)
-                      summary (status-core/summarize-latency-ring ring)
+                      summary (obs/summarize-latency-ring ring)
                       expected-slow (count (filter #(> % warn-ms) samples))
-                      rendered (status-core/render-status
+                      rendered (obs/render-status
                                 {:pubkey (hex-cid 5) :epoch 10}
                                 {:runtime :nodejs-light
                                  :storage {:state-bytes 1843200
@@ -9195,7 +9193,7 @@
                                            :ctl-ms [5 10]
                                            :event-loop-lag-ms [1 2 3]
                                            :snapshot-encode-ms [15 20]}})
-                      statusz (status-core/merge-full-node-statusz-contract
+                      statusz (obs/merge-full-node-statusz-contract
                                {:ok true :node_id "ns1"}
                                {:runtime :full-node
                                 :storage {:state-bytes 500000 :cache-bytes 0 :cache-entries 0}
@@ -10009,16 +10007,16 @@
   (testing "status.kem_keys renders null when absent and canonical snake_case wire map when present without leaking secret keys"
     (let [ed (env2-h/make-ed-id "kem-status-ed")
           st-empty (hub-pers/init-light-state {:pubkey (:pubkey-hex ed)} {:subnet-id "devnet.bitecho.org"})
-          r-empty (status-core/render-status st-empty {:runtime :nodejs})
+          r-empty (obs/render-status st-empty {:runtime :nodejs})
           e-empty (:payload (first (second (hub-ops/exec-status st-empty 1000))))
           fresh (kp/generate-fresh-kem-keys-metadata)
           _ (is (true? (:ok? fresh)))
           st-with-kem (assoc st-empty
                              :kem-keys (:kem-keys fresh)
                              :kem-member-keys (:member-keys fresh))
-          r-with-kem (status-core/render-status st-with-kem {:runtime :nodejs})
+          r-with-kem (obs/render-status st-with-kem {:runtime :nodejs})
           e-with-kem (:payload (first (second (hub-ops/exec-status st-with-kem 1000))))
-          b-with-kem (status-core/project-browser-status r-with-kem {})
+          b-with-kem (obs/project-browser-status r-with-kem {})
           wire-kem (sb/kem-keys->wire-map (:kem-keys fresh))]
       (is (and (contains? r-empty "kem_keys")
                (nil? (get r-empty "kem_keys"))
@@ -10579,7 +10577,7 @@
        (= got 60000)))))
 
 ;; =============================================================================
-;; 2. T0-2: `status-core/render-status` `binary_sha256` & `build_commit`
+;; 2. T0-2: `obs/render-status` `binary_sha256` & `build_commit`
 ;; =============================================================================
 
 (defspec ^{:doc "T0-2 (Prism 145): valid 64-hex :binary-sha256 normalizes to lowercase; invalid values are omitted fail-closed."}
@@ -10590,12 +10588,12 @@
    (let [st {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
              :connected? true
              :phase :open}
-         ok-out (status-core/render-status st {:runtime :nodejs
-                                               :binary-sha256 sha
-                                               :build-commit "924152e"})
-         bad-out (status-core/render-status st {:runtime :nodejs
-                                                :binary-sha256 bad
-                                                :build-commit "   "})]
+         ok-out (obs/render-status st {:runtime :nodejs
+                                       :binary-sha256 sha
+                                       :build-commit "924152e"})
+         bad-out (obs/render-status st {:runtime :nodejs
+                                        :binary-sha256 bad
+                                        :build-commit "   "})]
      (and (= (str/lower-case sha) (get ok-out "binary_sha256"))
           (= "924152e" (get ok-out "build_commit"))
           (not (contains? bad-out "binary_sha256"))

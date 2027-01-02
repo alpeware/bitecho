@@ -3,14 +3,14 @@
    Shared across JVM light nodes (`bitecho.shell.light-node`) and JVM full/infra nodes
    (`bitecho.main`), delegating all pointer verification, monotonic version checks,
    SHA-256 == CID checks, pin-version opt-out, stale-generation guards, and LKG rollback
-   decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
-  (:require [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
+   decisions to pure `.cljc` `bitecho.cap.updater/reduce-light-update-tick`."
+  (:require [bitecho.cap.updater :as app-rel]
+            [bitecho.cap.witness :as witness]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.storage.app-release :as app-rel]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io ByteArrayOutputStream InputStream]
@@ -84,7 +84,7 @@
        {:ok? false :status 500 :aborted-mid-body? (boolean (aborted-err? e)) :error (or (.getMessage e) (str e))}))))
 
 (defn resolve-boot-trusted-root-manifest
-  "Resolves JVM boot `:trusted-root-anchors` manifest from explicit option, config/env path,
+  "Resolves JVM boot `:trusted-root-anchors` manifest from explicit option, schema/env path,
    classpath resource, repo `resources/trusted-root-anchors.edn`, or compile-time embedded carrier."
   [opts]
   (let [explicit (or (:trusted-root-manifest-path opts) (System/getenv "BITECHO_TRUSTED_ROOT_MANIFEST"))
@@ -138,7 +138,7 @@
    the staged JAR without executing untrusted JAR code and enforces `verify-pupd1-trust-root-update`."
   ([^Path staged-jar] (verify-staged-jar-trust-root staged-jar {}))
   ([^Path staged-jar {:keys [active-manifest] :as opts}]
-   (witness/plan-pupd1-pre-swap-trust-root-check
+   (principal/plan-pupd1-pre-swap-trust-root-check
     (or active-manifest (:manifest (verify-boot-trusted-root! {})) witness/bundled-trusted-root-manifest)
     (read-jar-trusted-root-manifest staged-jar)
     (into {} (filter (comp some? val))
@@ -204,13 +204,13 @@
                      (.build))
           eff-trusted (if (some? trusted-deploy-authorities)
                         (set trusted-deploy-authorities)
-                        config/default-trusted-deploy-authorities)
+                        schema/default-trusted-deploy-authorities)
           persisted-pol (load-persisted-updater-policy-jvm state-dir)
           init-cfg (app-rel/build-updater-init-config-from-opts
                     opts
                     {:node-id (or node-id "jvm-node")
                      :artifact-role :jvm-jar
-                     :current-version (or current-version config/version)
+                     :current-version (or current-version schema/version)
                      :current-cid cur-cid
                      :prefer-manifest-first? (boolean prefer-manifest-first?)
                      :trusted-deploy-authorities eff-trusted

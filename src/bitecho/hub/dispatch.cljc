@@ -3,21 +3,21 @@
    Houses the remaining light-node command orchestration, subnet reconciliation,
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
-  (:require [bitecho.config :as config]
-            [bitecho.hub.common :as hub-common]
-            [bitecho.hub.economy :as hub-econ]
-            [bitecho.hub.federation :as hub-fed]
-            [bitecho.hub.messaging :as hub-msg]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.hub.session :as hub-session]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.kernel :as kernel]
-            [bitecho.primitive.envelope :as admit]
-            [bitecho.schema :as schema]
-            [bitecho.sync.core :as sync-core]
-            [clojure.string :as str]))
+  (:require
+   [bitecho.hub.common :as hub-common]
+   [bitecho.hub.economy :as hub-econ]
+   [bitecho.hub.federation :as hub-fed]
+   [bitecho.hub.messaging :as hub-msg]
+   [bitecho.hub.ops :as hub-ops]
+   [bitecho.hub.persistence :as hub-pers]
+   [bitecho.hub.session :as hub-session]
+   [bitecho.hub.storage :as hub-storage]
+   [bitecho.hub.wire-ingress :as hub-wire]
+   [bitecho.kernel :as kernel]
+   [bitecho.primitive.envelope :as admit]
+   [bitecho.schema :as schema]
+   [bitecho.sync.core :as sync-core]
+   [clojure.string :as str]))
 
 (defn- with-default-now-ms
   [state m]
@@ -171,10 +171,10 @@
        {:ok? true :wire-version :v2 :envelope env}))))
 
 (def ^:private canonical-network-uri-set
-  (set (vals config/network-uris)))
+  (set (vals schema/network-uris)))
 
 (defn- canonical-network-uri-for-subnet
-  "Resolves canonical network URI strictly against `(vals config/network-uris)` (BIP-021 §2.1).
+  "Resolves canonical network URI strictly against `(vals schema/network-uris)` (BIP-021 §2.1).
    Returns nil if `subnet-id` does not explicitly name a canonical network URI."
   [subnet-id]
   (when (schema/non-blank-str? subnet-id)
@@ -199,10 +199,10 @@
   ([state explicit-subnet-id explicit-subscribe-subnets]
    (reconcile-startup-subnet-id state explicit-subnet-id explicit-subscribe-subnets nil))
   ([state explicit-subnet-id explicit-subscribe-subnets opts]
-   (let [active-net (or (config/resolve-network-uri (:network-uri state))
-                        (config/resolve-network-uri (:bootstrap state))
-                        config/default-network-uri)
-         persisted-sub (config/normalize-subnet-id (:subnet-id state) active-net)
+   (let [active-net (or (schema/resolve-network-uri (:network-uri state))
+                        (schema/resolve-network-uri (:bootstrap state))
+                        schema/default-network-uri)
+         persisted-sub (schema/normalize-subnet-id (:subnet-id state) active-net)
          raw-explicit (when (and (some? explicit-subnet-id)
                                  (not (str/blank? (str explicit-subnet-id))))
                         (str/trim (str explicit-subnet-id)))

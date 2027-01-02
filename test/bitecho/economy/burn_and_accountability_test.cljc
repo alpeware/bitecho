@@ -1,8 +1,8 @@
 (ns bitecho.economy.burn-and-accountability-test
   "Canonical burn receipt catchup, accountability, Spend-DAC COSE closeout, and broadcast burn enforcement test suite (graduated from D59, D60, D62, D84)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as status-core]
             [bitecho.codec.webauthn :as cbor]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -14,8 +14,8 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.primitive.grant :as spend-dac]
+            [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -821,12 +821,12 @@
                  "bitecho.org/ops"
                  "bitecho.org/infra"
                  "bitecho.org/observability"]]
-      (is (true? (config/zero-burn-subnet? sub))
+      (is (true? (schema/zero-burn-subnet? sub))
           (str "Expected zero-burn subnet: " sub)))
     (doseq [sub ["devnet.bitecho.org" "global" "homebrew-cafe" "paid/topic" "" nil]]
-      (is (false? (config/zero-burn-subnet? sub))
+      (is (false? (schema/zero-burn-subnet? sub))
           (str "Expected non-exempt subnet: " (pr-str sub))))
-    (is (true? (config/zero-burn-subnet? "bip020.test/soak" #{"bip020.test/soak"})))))
+    (is (true? (schema/zero-burn-subnet? "bip020.test/soak" #{"bip020.test/soak"})))))
 
 (deftest test-light-node-broadcast-burn-floor-enforcement
   (let [alice (make-test-identity "d84-bcast-alice")
@@ -992,7 +992,7 @@
                                                         "text" "prop-bcast"
                                                         "burn" burn-amt}
                                                        (:privkey-bytes d84-prop-id))
-                      exempt? (config/zero-burn-subnet? sub)]
+                      exempt? (schema/zero-burn-subnet? sub)]
                   (if (or exempt? (>= burn-amt 100))
                     (and (true? (hub-common/fx-reply res "ok"))
                          (= (- 1000 burn-amt) (get-in res [:state :account :spendable])))

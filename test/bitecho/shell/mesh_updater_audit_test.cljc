@@ -14,9 +14,9 @@
    - Bounded positional disk CAS chunk read + semaphore (`max=2`)
    - Closure `:advanced` safety & 3-runtime wiring invariants."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.blob :as cc]
             [bitecho.primitive.principal :as principal]
@@ -27,7 +27,6 @@
                       [bitecho.shell.updater :as updater-shell]
                       [clojure.java.io :as io]
                       [datachannel.api :as dc-api]])
-            [bitecho.storage.app-release :as app-rel]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -126,7 +125,7 @@
    (merge {:node-id "d52-node"
            :artifact-role :light-node
            :current-version "0.23.22"
-           :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old-bundle"))
+           :current-cid (app-rel/sha256-hex (fressian/utf8->bytes "old-bundle"))
            :pointer-url "https://bitecho.org/pointer.edn"
            :relay-origins ["https://ns1.bitecho.org"
                            "https://ns2.bitecho.org"
@@ -157,7 +156,7 @@
                       5 25)]
                 (let [auth-kp (gen-kp 5201)
                       payload (make-payload 2048 "A")
-                      target-cid (deploy/sha256-hex payload)
+                      target-cid (app-rel/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 10 :light-node-cid target-cid :artifact-size-bytes 2048})
                       st0 (init-test-updater auth-kp {:range-chunk-bytes 1024})]
                   (loop [st st0
@@ -225,7 +224,7 @@
                       chunk-sz 1024
                       total-sz (* 3 chunk-sz)
                       payload (make-payload total-sz "B")
-                      target-cid (deploy/sha256-hex payload)
+                      target-cid (app-rel/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 3 :light-node-cid target-cid :artifact-size-bytes total-sz})]
                   (if (= mode :mesh)
                     (let [loop-res (loop [asm (app-rel/init-mesh-chunk-assembly target-cid chunk-sz)
@@ -299,7 +298,7 @@
                                             :busy])]
                 (let [auth-kp (gen-kp 5203)
                       payload (make-payload 512 "M")
-                      target-cid (deploy/sha256-hex payload)
+                      target-cid (app-rel/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 4 :light-node-cid target-cid :artifact-size-bytes 512})
                       st0 (init-test-updater auth-kp)
                       [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
@@ -342,7 +341,7 @@
                       chunk-sz 1024
                       total-sz 3072
                       payload (make-payload total-sz "R")
-                      target-cid (deploy/sha256-hex payload)
+                      target-cid (app-rel/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 5 :light-node-cid target-cid :artifact-size-bytes total-sz})
                       st0 (init-test-updater auth-kp {:range-chunk-bytes chunk-sz
                                                       :max-retries-per-relay 2})
@@ -464,7 +463,7 @@
                 (let [auth-kp (gen-kp 5205)
                       payload (make-payload 2048 "Z")
                       bad-payload (make-payload 2048 "X")
-                      target-cid (deploy/sha256-hex payload)
+                      target-cid (app-rel/sha256-hex payload)
                       ptr (make-signed-ptr auth-kp {:seq 7 :light-node-cid target-cid :artifact-size-bytes 2048})
                       st0 (init-test-updater auth-kp {:range-chunk-bytes 1024})]
                   (loop [st st0
@@ -523,7 +522,7 @@
           chunk-sz 1024
           total-sz 2048
           payload (make-payload total-sz "E")
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           ptr (make-signed-ptr auth-kp {:seq 8 :light-node-cid target-cid :artifact-size-bytes total-sz})
           st0 (init-test-updater auth-kp {:range-chunk-bytes chunk-sz :max-retries-per-relay 1})
           [st1 _] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen :pointer ptr :mesh-connected? false :generation 1})
@@ -572,7 +571,7 @@
   (testing ":force-http? true bypasses :fetching-mesh even when :mesh-connected? true"
     (let [auth-kp (gen-kp 5207)
           payload (make-payload 256 "F")
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           ptr (make-signed-ptr auth-kp {:seq 9 :light-node-cid target-cid})
           st0 (init-test-updater auth-kp {:force-http? true})
           [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
@@ -584,7 +583,7 @@
                (some #(= :fetch-bundle-blob (:action %)) effs1)))))
 
   (testing "build-blob-fetch-urls deduplicates origins and preserves pointer-url first"
-    (let [cid (deploy/sha256-hex (fressian/utf8->bytes "urls-test"))
+    (let [cid (app-rel/sha256-hex (fressian/utf8->bytes "urls-test"))
           urls (app-rel/build-blob-fetch-urls "https://ns1.bitecho.org/pointer.edn"
                                               ["https://bitecho.org"
                                                "https://ns1.bitecho.org/"
@@ -704,7 +703,7 @@
           chunk-sz 1024
           total-sz 2048
           payload (make-payload total-sz "Q")
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           ptr (make-signed-ptr auth-kp {:seq 11 :light-node-cid target-cid :artifact-size-bytes total-sz})
           ;; Single relay so exhaustion happens immediately after corrupted final 206 chunk
           st0 (init-test-updater auth-kp {:relay-origins [] :range-chunk-bytes chunk-sz})
@@ -742,38 +741,24 @@
 
 #?(:clj
    (deftest jvm-full-node-peer-mesh-chunk-fetch-test
-     (testing "F1 & F6: JVM full-node fetch-mesh-chunks-from-peers! sends real :artifact-blob-chunk-req frames over open peer DataChannels and reassembles verified bytes"
-       (let [payload (byte-array (map #(unchecked-byte (mod % 251)) (range 3000)))
-             target-cid (deploy/sha256-hex payload)
-             sent-reqs (atom [])
-             fake-peer-node ::mock-peer-dc
-             empty-mesh {:peer-conns (atom {"p0" {:phase :connecting :node fake-peer-node}})}
-             open-mesh {:peer-conns (atom {"peer-1" {:phase :open :node fake-peer-node :channel-id 7}})}
-             rt-var #'mesh-shell/jvm-mesh-runtime-atom]
-         (is (false? (mesh-shell/has-open-mesh-peers? empty-mesh))
-             "F6: has-open-mesh-peers? must be false when 0 peers are :open")
-         (is (true? (mesh-shell/has-open-mesh-peers? open-mesh))
-             "F6: has-open-mesh-peers? must be true when >= 1 peer is :open")
-         (with-redefs [dc-api/send! (fn [_node wire-bytes _ch-id]
-                                      (let [req (fressian/decode-wire wire-bytes)
-                                            _ (swap! sent-reqs conj req)
-                                            resp (app-rel/serve-mesh-blob-chunk payload req)]
-                                        (when-let [q (get-in @@rt-var [:peer-mesh-chunk-handlers (:req-id req)])]
-                                          (.offer ^java.util.concurrent.LinkedBlockingQueue q resp))))]
-           (let [res (mesh-shell/fetch-mesh-chunks-from-peers!
-                      open-mesh
-                      target-cid
-                      {:generation 2
-                       :chunk-size-bytes 1024
-                       :probe-timeout-ms 2000
-                       :chunk-timeout-ms 2000
-                       :total-timeout-ms 5000})]
-             (is (and (true? (:ok? res))
-                      (= :mesh (:source res))
-                      (= "peer-1" (:peer res))))
-             (is (= 3 (count @sent-reqs)) "3000-byte blob with 1024-byte chunks must send 3 :artifact-blob-chunk-req frames")
-             (is (every? #(= :artifact-blob-chunk-req (:type %)) @sent-reqs))
-             (is (= target-cid (deploy/sha256-hex (:bytes res))))))))))
+     (let [payload (byte-array (map #(unchecked-byte (mod % 251)) (range 3000)))
+           target-cid (app-rel/sha256-hex payload)
+           sent-reqs (atom [])
+           empty-mesh {:peer-conns (atom {"p0" {:phase :connecting :node ::mock-peer-dc}})}
+           open-mesh {:peer-conns (atom {"peer-1" {:phase :open :node ::mock-peer-dc :channel-id 7}})}
+           rt-var #'mesh-shell/jvm-mesh-runtime-atom]
+       (with-redefs [dc-api/send! (fn [_node wire-bytes _ch-id]
+                                    (let [raw (fressian/decode-wire wire-bytes)
+                                          req (or (get-in raw [:body :payload]) raw)]
+                                      (swap! sent-reqs conj req)
+                                      (when-let [q (get-in @@rt-var [:peer-mesh-chunk-handlers (:req-id req)])]
+                                        (.offer ^java.util.concurrent.LinkedBlockingQueue q (app-rel/serve-mesh-blob-chunk payload req)))))]
+         (let [res (mesh-shell/fetch-mesh-chunks-from-peers!
+                    open-mesh target-cid {:generation 2 :chunk-size-bytes 1024 :probe-timeout-ms 2000 :chunk-timeout-ms 2000 :total-timeout-ms 5000})]
+           (is (and (= [false true true :mesh "peer-1" 3 target-cid]
+                       [(mesh-shell/has-open-mesh-peers? empty-mesh) (mesh-shell/has-open-mesh-peers? open-mesh)
+                        (:ok? res) (:source res) (:peer res) (count @sent-reqs) (app-rel/sha256-hex (:bytes res))])
+                    (every? #(= :artifact-blob-chunk-req (:type %)) @sent-reqs))))))))
 
 #?(:clj
    (deftest jvm-updater-g4-c1-abort-range-resume-test
@@ -781,7 +766,7 @@
        (let [total-sz 655360 ; 640 KiB
              abort-at 524288 ; 512 KiB
              payload (byte-array (map #(unchecked-byte (mod (* 7 %) 251)) (range total-sz)))
-             target-cid (deploy/sha256-hex payload)
+             target-cid (app-rel/sha256-hex payload)
              auth-kp (gen-kp 5212)
              ptr (make-signed-ptr auth-kp {:seq 12 :jvm-jar-cid target-cid :artifact-size-bytes total-sz})
              req-log (atom [])
@@ -839,7 +824,7 @@
                       {:node-id "g4-c1-jvm"
                        :artifact-role :jvm-jar
                        :current-version "0.23.22"
-                       :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
+                       :current-cid (app-rel/sha256-hex (fressian/utf8->bytes "old"))
                        :pointer-url ptr-url
                        :relay-origins []
                        :trusted-deploy-authorities #{(:pub-hex auth-kp)}})
@@ -884,7 +869,7 @@
                       (= 206 (:status r2))
                       (= :health-checking (:phase st4))
                       (some? stage-eff)
-                      (= target-cid (deploy/sha256-hex (:bytes stage-eff)))))
+                      (= target-cid (app-rel/sha256-hex (:bytes stage-eff)))))
              (is (= 2 (count @req-log))))
            (finally
              (reset! running? false)

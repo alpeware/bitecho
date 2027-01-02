@@ -4,6 +4,7 @@
    suites stay fast while exercising real ML-DSA-65 signed `:v 2` envelopes end-to-end."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.cap.witness :as witness]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
@@ -18,8 +19,7 @@
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
-            [bitecho.schema :as schema]
-            [bitecho.storage.app-release :as app-rel]))
+            [bitecho.schema :as schema]))
 
 (defonce ^:private signer-cache (atom {}))
 
@@ -295,7 +295,7 @@
       :signatures (mapv (fn [kp]
                           {:pubkey (:pub-hex kp)
                            :sig-alg (:alg kp)
-                           :sig (witness/sign-canonical-witness kp tuple)})
+                           :sig (principal/sign-canonical-witness kp tuple)})
                         val-kps)})))
 
 (defn make-peer-node
@@ -416,16 +416,16 @@
                                   :bond-proof {:asset :ECHO :amount 10000 :escrow-cid ecid :locked-until-epoch expires}
                                   :disjoint-from-commercial-operators #{:carrier :relay :indexer}
                                   :commercial-affiliation :none :registered-epoch created}
-                            esc {:escrow-id ecid :payer (:pub-hex kp) :receiver witness/canonical-witness-slash-sink
+                            esc {:escrow-id ecid :payer (:pub-hex kp) :receiver principal/canonical-witness-slash-sink
                                  :amount 10000 :deliverable-hash (witness/slash-puzzle-cid)
                                  :puzzle-hash (witness/slash-puzzle-cid) :created-epoch created
                                  :expires-epoch expires :status :locked}]
-                        {:kp kp :cand (assoc base :sig (witness/sign-canonical-witness kp (witness/candidate-signing-tuple base))) :esc esc}))
+                        {:kp kp :cand (assoc base :sig (principal/sign-canonical-witness kp (witness/candidate-signing-tuple base))) :esc esc}))
                     (range 5))
         qc1 (make-signed-qc net-uri [v1 v2] 313200)
-        e1 (witness/derive-elected-witness-committee (mapv :cand batch)
-                                                     {:network-uri net-uri :subnet-id ns :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
-        d1 (witness/sign-witness-committee-descriptor
+        e1 (principal/derive-elected-witness-committee (mapv :cand batch)
+                                                       {:network-uri net-uri :subnet-id ns :final-qc qc1 :genesis-cid gen-cid :desired-k 5})
+        d1 (principal/sign-witness-committee-descriptor
             {:schema "bitecho.witness-committee-descriptor/v1" :bitecho/type :witness/committee-descriptor
              :rotation-kind :scheduled-election :network-uri net-uri :network-genesis-cid gen-cid :subnet-id ns
              :committee-epoch 1 :prev-descriptor-cid nil :epoch-finalized 313200 :qc-hash (:qc-hash qc1)

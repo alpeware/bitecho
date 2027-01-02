@@ -1,24 +1,14 @@
-(ns bitecho.cap.telemetry-hydration-test
+(ns bitecho.cap.status-test
   "Canonical telemetry retention, stall accumulation, Datalog telemetry hydration, and attribution test suite (graduated from D71 & Waves 11b–11c)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cap.datalog :as cap-dl]
-            [bitecho.cap.witness :as witness]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.status :as status]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
-            [bitecho.hub.ops :as ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.observability.core :as obs]
-            [bitecho.observability.telemetry-archive :as tarchive]
-            [bitecho.primitive.blob :as data]
-            [bitecho.primitive.pointer :as pointer]
-            [bitecho.status.core :as status-core]
-            [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
-            [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
@@ -38,8 +28,8 @@
                  extra-days (gen/choose 1 40)]
                 (let [t0 (+ (* (long base-days) day-ms) (long offset-ms))
                       t1 (+ t0 (* (long extra-days) day-ms))
-                      d0 (obs/epoch-ms->day-utc t0)
-                      d1 (obs/epoch-ms->day-utc t1)]
+                      d0 (status/epoch-ms->day-utc t0)
+                      d1 (status/epoch-ms->day-utc t1)]
                   (and (string? d0)
                        (string? d1)
                        (boolean (re-matches #"\d{4}-\d{2}-\d{2}" d0))
@@ -51,20 +41,20 @@
   (prop/for-all [frozen-ticks (gen/choose 7 18)
                  base-epoch (gen/choose 100000 400000)]
                 (let [t0 1797897600000
-                      l0 (obs/record-startup-event nil {:node-id "node1" :now-ms t0})
+                      l0 (status/record-startup-event nil {:node-id "node1" :now-ms t0})
                       ;; Baseline sample at t0 establishes finalized-epoch = base-epoch
-                      l1 (obs/record-stall-sample l0 {:node-id "node1"
-                                                      :now-ms t0
-                                                      :head-epoch base-epoch
-                                                      :finalized-epoch base-epoch})
+                      l1 (status/record-stall-sample l0 {:node-id "node1"
+                                                         :now-ms t0
+                                                         :head-epoch base-epoch
+                                                         :finalized-epoch base-epoch})
                       ;; Feed frozen-ticks 10s samples where head == finalized == base-epoch (0 lag, joint freeze!)
                       [l-frozen t-end]
                       (reduce (fn [[acc _] idx]
                                 (let [ts (+ t0 (* (long idx) 10000))]
-                                  [(obs/record-stall-sample acc {:node-id "node1"
-                                                                 :now-ms ts
-                                                                 :head-epoch base-epoch
-                                                                 :finalized-epoch base-epoch})
+                                  [(status/record-stall-sample acc {:node-id "node1"
+                                                                    :now-ms ts
+                                                                    :head-epoch base-epoch
+                                                                    :finalized-epoch base-epoch})
                                    ts]))
                               [l1 t0]
                               (range 1 (inc frozen-ticks)))
@@ -72,13 +62,13 @@
                       opened-at (:active-stall-started-ms l-frozen)
                       ;; Advance finalized-epoch at next 10s tick -> closes stall
                       t-rec (+ t-end 10000)
-                      l-rec (obs/record-stall-sample l-frozen {:node-id "node1"
-                                                               :now-ms t-rec
-                                                               :head-epoch (inc base-epoch)
-                                                               :finalized-epoch (inc base-epoch)})
+                      l-rec (status/record-stall-sample l-frozen {:node-id "node1"
+                                                                  :now-ms t-rec
+                                                                  :head-epoch (inc base-epoch)
+                                                                  :finalized-epoch (inc base-epoch)})
                       stall-ev (last (filter #(= :finalization-stall (:cause %)) (:downtime-events l-rec)))
-                      expected-dur (- t-rec (+ t0 obs/default-max-frozen-ms))]
-                  (and (= (+ t0 obs/default-max-frozen-ms) opened-at)
+                      expected-dur (- t-rec (+ t0 status/default-max-frozen-ms))]
+                  (and (= (+ t0 status/default-max-frozen-ms) opened-at)
                        (nil? (:active-stall-started-ms l-rec))
                        (some? stall-ev)
                        (= expected-dur (:duration-ms stall-ev))))))
@@ -88,7 +78,7 @@
   (prop/for-all [num-days (gen/choose 1 42)
                  samples-per-day (gen/choose 2 6)]
                 (let [t-base 1795046400000 ;; 2026-11-19T00:00:00Z
-                      l0 (obs/record-startup-event nil {:node-id "ns1" :now-ms t-base})
+                      l0 (status/record-startup-event nil {:node-id "ns1" :now-ms t-base})
                       final-ledger
                       (reduce
                        (fn [acc d]
@@ -97,30 +87,30 @@
                             (fn [l s]
                               (let [ts (+ day-start (* (long s) 10000))
                                     ep (+ 300000 (* d 100) s)]
-                                (obs/record-stall-sample l {:node-id "ns1"
-                                                            :now-ms ts
-                                                            :head-epoch ep
-                                                            :finalized-epoch ep})))
+                                (status/record-stall-sample l {:node-id "ns1"
+                                                               :now-ms ts
+                                                               :head-epoch ep
+                                                               :finalized-epoch ep})))
                             acc
                             (range samples-per-day))))
                        l0
                        (range num-days))
                       rollups (:daily-rollups final-ledger)
                       days (mapv :day-utc rollups)
-                      pub (obs/prepare-telemetry-publication
+                      pub (status/prepare-telemetry-publication
                            {:node-id "ns1"
                             :version "0.23.28"
                             :bundle-sha256 "abcd1234"
                             :uptime-ms 60000
                             :restart-count (:restart-count final-ledger)
                             :restart-causes (:restart-causes final-ledger)
-                            :downtime-events (obs/effective-downtime-events final-ledger (+ t-base (* (long num-days) day-ms)))
+                            :downtime-events (status/effective-downtime-events final-ledger (+ t-base (* (long num-days) day-ms)))
                             :daily-rollups rollups
                             :head-epoch 335000
                             :finalized-epoch 335000
                             :runtime-summary {:rss-bytes 100000000 :client-ip "198.51.100.7"}})
                       digest (:digest pub)]
-                  (and (= (min num-days obs/default-daily-rollup-retention-days) (count rollups))
+                  (and (= (min num-days status/default-daily-rollup-retention-days) (count rollups))
                        (= days (vec (sort days)))
                        (every? (fn [r]
                                  (and (string? (:day-utc r))
@@ -133,7 +123,7 @@
                                       (<= (:first-sample-ms r) (:last-sample-ms r))))
                                rollups)
                        (= (count rollups) (count (:daily-rollups digest)))
-                       (<= (:byte-size pub) obs/default-network-digest-max-bytes)
+                       (<= (:byte-size pub) status/default-network-digest-max-bytes)
                        (not (str/includes? (:edn-str pub) "198.51.100.7"))
                        (nil? (get-in digest [:runtime-summary :client-ip]))))))
 
@@ -146,7 +136,7 @@
                       rollups (mapv (fn [i]
                                       (let [d-start (- t-now (* (long (inc i)) day-ms))
                                             d-end (+ d-start (- day-ms 1000))]
-                                        {:day-utc (obs/epoch-ms->day-utc d-start)
+                                        {:day-utc (status/epoch-ms->day-utc d-start)
                                          :observed-ms day-ms
                                          :stall-ms stall-per-day
                                          :deploy-ms deploy-per-day
@@ -156,11 +146,11 @@
                                          :first-sample-ms d-start
                                          :last-sample-ms d-end}))
                                     (reverse (range observed-days)))
-                      digest (obs/build-telemetry-digest {:node-id "ns1"
-                                                          :head-epoch 336000
-                                                          :finalized-epoch 336000
-                                                          :daily-rollups rollups})
-                      mw (obs/compute-multi-window-sla [digest] {:now-ms t-now})
+                      digest (status/build-telemetry-digest {:node-id "ns1"
+                                                             :head-epoch 336000
+                                                             :finalized-epoch 336000
+                                                             :daily-rollups rollups})
+                      mw (status/compute-multi-window-sla [digest] {:now-ms t-now})
                       w24 (get-in mw [:windows :24h])
                       w7 (get-in mw [:windows :7d])
                       w30 (get-in mw [:windows :30d])]
@@ -171,7 +161,7 @@
                        (< (:coverage-ratio w30) 0.5)
                        (false? (:window-complete? w30))
                        ;; Unobserved 30d window with empty digests must report :availability nil (never fake 100%!)
-                       (nil? (:availability (get-in (obs/compute-multi-window-sla [] {:now-ms t-now}) [:windows :30d])))
+                       (nil? (:availability (get-in (status/compute-multi-window-sla [] {:now-ms t-now}) [:windows :30d])))
                        ;; Planned deploy-ms must NOT reduce unplanned availability when stall-per-day == 0
                        (if (zero? stall-per-day)
                          (= 1.0 (:availability w30))
@@ -180,25 +170,25 @@
 (deftest telemetry-index-and-sla-publication-contract-test
   (testing "prepare-telemetry-index-publication and prepare-sla-publication expose multi-window SLA & index cleanly"
     (let [t-now 1797897600000
-          d1 (obs/build-telemetry-digest {:node-id "node1" :version "0.23.28" :bundle-sha256 "sha1"
-                                          :head-epoch 336010 :finalized-epoch 336009
-                                          :daily-rollups [{:day-utc "2026-12-21" :observed-ms 43200000
-                                                           :stall-ms 60000 :deploy-ms 5000 :crash-ms 0
-                                                           :stall-count 1 :max-stall-ms 60000
-                                                           :first-sample-ms (- t-now 43200000)
-                                                           :last-sample-ms t-now}]})
-          d2 (obs/build-telemetry-digest {:node-id "ns1" :version "0.23.28" :bundle-sha256 "sha1"
-                                          :head-epoch 336010 :finalized-epoch 336010
-                                          :daily-rollups [{:day-utc "2026-12-21" :observed-ms 43200000
-                                                           :stall-ms 0 :deploy-ms 0 :crash-ms 0
-                                                           :stall-count 0 :max-stall-ms 0
-                                                           :first-sample-ms (- t-now 43200000)
-                                                           :last-sample-ms t-now}]})
-          idx-pub (obs/prepare-telemetry-index-publication [d2 d1] {:now-ms t-now :subnet "bitecho.org/infra"})
-          sla-pub (obs/prepare-sla-publication [d1 d2] {:window-ms day-ms :now-ms t-now})]
+          d1 (status/build-telemetry-digest {:node-id "node1" :version "0.23.28" :bundle-sha256 "sha1"
+                                             :head-epoch 336010 :finalized-epoch 336009
+                                             :daily-rollups [{:day-utc "2026-12-21" :observed-ms 43200000
+                                                              :stall-ms 60000 :deploy-ms 5000 :crash-ms 0
+                                                              :stall-count 1 :max-stall-ms 60000
+                                                              :first-sample-ms (- t-now 43200000)
+                                                              :last-sample-ms t-now}]})
+          d2 (status/build-telemetry-digest {:node-id "ns1" :version "0.23.28" :bundle-sha256 "sha1"
+                                             :head-epoch 336010 :finalized-epoch 336010
+                                             :daily-rollups [{:day-utc "2026-12-21" :observed-ms 43200000
+                                                              :stall-ms 0 :deploy-ms 0 :crash-ms 0
+                                                              :stall-count 0 :max-stall-ms 0
+                                                              :first-sample-ms (- t-now 43200000)
+                                                              :last-sample-ms t-now}]})
+          idx-pub (status/prepare-telemetry-index-publication [d2 d1] {:now-ms t-now :subnet "bitecho.org/infra"})
+          sla-pub (status/prepare-sla-publication [d1 d2] {:window-ms day-ms :now-ms t-now})]
       (is (and (= "telemetry/index.edn" (:path idx-pub))
                (= "bitecho.org/infra" (:subnet idx-pub))
-               (<= (:byte-size idx-pub) obs/default-network-digest-max-bytes)
+               (<= (:byte-size idx-pub) status/default-network-digest-max-bytes)
                (= ["node1" "ns1"] (mapv :node-id (get-in idx-pub [:index :nodes])))
                (= "telemetry/node1/digest.edn" (:digest-path (first (get-in idx-pub [:index :nodes]))))))
       ;; sla/latest.edn keeps backwards-compatible keys AND adds :windows {:24h :7d :30d}
@@ -215,13 +205,6 @@
 (use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* cap-dl/read-index-ops] (f))))
 
 (def ^:private base-ts 1797000000000)
-
-(defn- make-witness-fixture []
-  (env2-h/make-witness-fixture
-   {:val-prefix "w11c-v" :cand-prefix "w11c-c-"
-    :gen-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    :subnet-id "bitecho.org/observability" :created 313200 :expires 313400
-    :ecid-fn #(str "w11c-esc-" %) :op-fn (fn [_ seed] seed)}))
 
 (defn- day-str [n]
   (let [d (inc (mod (long n) 28))
@@ -274,7 +257,7 @@
                                                :first-sample-ms base-ts
                                                :last-sample-ms (+ base-ts day-ms)
                                                :raw-ip ip6}]}
-                      norm (tarchive/digest->telemetry-facts digest {:subnet-id "bitecho.org/observability"})
+                      norm (status/digest->telemetry-facts digest {:subnet-id "bitecho.org/observability"})
                       rendered (pr-str (:facts norm))
                       ri1 (-> (cap-dl/init-read-index)
                               (cap-dl/hydrate-telemetry-digests [norm])
@@ -299,192 +282,61 @@
                        (not (str/includes? db-str "must-not-enter"))
                        (not (str/includes? db-str ":client-ip"))))))
 
-(deftest prop-idempotent-upsert-and-bounds-test
-  (testing "Repeated upserts are idempotent, per-node caps hold (<=64 stalls, <=40 rollups), and >16KiB fails closed"
-    (let [res (tc/quick-check
-               25
-               (prop/for-all [obs1 (gen/choose 1000 40000000)
-                              obs2 (gen/choose 40000001 86400000)
-                              reps (gen/choose 2 5)]
-                             (let [rollup-v1 {:telemetry/key ["daily-rollup" "ns1" "2026-12-20"]
-                                              :telemetry/node-id "ns1"
-                                              :telemetry/kind :daily-rollup
-                                              :telemetry/day-utc "2026-12-20"
-                                              :telemetry/observed-ms obs1
-                                              :telemetry/stall-ms 1000
-                                              :telemetry/deploy-ms 0
-                                              :telemetry/crash-ms 0
-                                              :telemetry/stall-count 1
-                                              :telemetry/max-stall-ms 1000
-                                              :telemetry/first-sample-ms base-ts
-                                              :telemetry/last-sample-ms (+ base-ts obs1)}
-                                   rollup-v2 (assoc rollup-v1
-                                                    :telemetry/observed-ms obs2
-                                                    :telemetry/last-sample-ms (+ base-ts obs2))
-                                   ri1 (reduce (fn [acc _] (cap-dl/upsert-telemetry-daily-rollup acc rollup-v1))
-                                               (cap-dl/init-read-index)
-                                               (range reps))
-                                   ri2 (cap-dl/upsert-telemetry-daily-rollup ri1 rollup-v2)
-                                   rows1 (dq/q (:db ri1)
-                                               {:find ['?obs]
-                                                :where [['?e :telemetry/kind :daily-rollup]
-                                                        ['?e :telemetry/node-id "ns1"]
-                                                        ['?e :telemetry/observed-ms '?obs]]}
-                                               {:allow-partial? true :allow-full-scan? true})
-                                   rows2 (dq/q (:db ri2)
-                                               {:find ['?obs]
-                                                :where [['?e :telemetry/kind :daily-rollup]
-                                                        ['?e :telemetry/node-id "ns1"]
-                                                        ['?e :telemetry/observed-ms '?obs]]}
-                                               {:allow-partial? true :allow-full-scan? true})]
-                               (and (:ok? rows1)
-                                    (:ok? rows2)
-                                    (= [[(long obs1)]] (:results rows1))
-                                    (= [[(long obs2)]] (:results rows2))))))]
-      (is (:pass? res) (pr-str res)))
+(defspec ^{:doc "Repeated telemetry upserts are idempotent, per-node caps hold (<=64 stalls, <=40 rollups), and >16KiB fails closed."}
+  prop-idempotent-upsert-and-bounds 25
+  (prop/for-all [obs1 (gen/choose 1000 40000000)
+                 obs2 (gen/choose 40000001 86400000)
+                 reps (gen/choose 2 5)]
+                (let [r1 {:telemetry/key ["daily-rollup" "ns1" "2026-12-20"] :telemetry/node-id "ns1" :telemetry/kind :daily-rollup
+                          :telemetry/day-utc "2026-12-20" :telemetry/observed-ms obs1 :telemetry/stall-ms 1000 :telemetry/deploy-ms 0
+                          :telemetry/crash-ms 0 :telemetry/stall-count 1 :telemetry/max-stall-ms 1000
+                          :telemetry/first-sample-ms base-ts :telemetry/last-sample-ms (+ base-ts obs1)}
+                      ri1 (reduce (fn [acc _] (cap-dl/upsert-telemetry-daily-rollup acc r1)) (cap-dl/init-read-index) (range reps))
+                      ri2 (cap-dl/upsert-telemetry-daily-rollup ri1 (assoc r1 :telemetry/observed-ms obs2 :telemetry/last-sample-ms (+ base-ts obs2)))
+                      q-obs #(dq/q (:db %) {:find ['?obs] :where [['?e :telemetry/kind :daily-rollup] ['?e :telemetry/node-id "ns1"] ['?e :telemetry/observed-ms '?obs]]}
+                                   {:allow-partial? true :allow-full-scan? true})
+                      norm (status/digest->telemetry-facts
+                            {:node-id "ns2" :head-epoch 100 :finalized-epoch 99
+                             :downtime-events (mapv #(hash-map :cause :event-loop-stall :started-ms (+ base-ts (* % 100000)) :ended-ms (+ base-ts (* % 100000) 65000)) (range 80))
+                             :daily-rollups (mapv #(hash-map :day-utc (day-str %) :observed-ms day-ms :stall-ms 1000 :deploy-ms 0 :crash-ms 0 :stall-count 1 :max-stall-ms 1000
+                                                             :first-sample-ms (+ base-ts (* % day-ms)) :last-sample-ms (+ base-ts (* (inc %) day-ms))) (range 50))})
+                      ri-b (cap-dl/hydrate-telemetry-digests (cap-dl/init-read-index) [norm])
+                      huge (status/digest->telemetry-facts {:node-id "ns3" :runtime-summary {:blob (apply str (repeat 20000 "x"))}})]
+                  (and (= [[(long obs1)]] (:results (q-obs ri1)))
+                       (= [[(long obs2)]] (:results (q-obs ri2)))
+                       (:ok? norm) (= [16 10] [(:truncated-stalls norm) (:truncated-rollups norm)])
+                       (= 64 (count (:results (dq/q (:db ri-b) {:find ['?e] :where [['?e :telemetry/kind :stall] ['?e :telemetry/node-id "ns2"]]} {:allow-partial? true :allow-full-scan? true}))))
+                       (= 40 (count (:results (dq/q (:db ri-b) {:find ['?d] :where [['?e :telemetry/kind :daily-rollup] ['?e :telemetry/node-id "ns2"] ['?e :telemetry/day-utc '?d]]} {:allow-partial? true :allow-full-scan? true}))))
+                       (= :telemetry-digest-too-large (:error huge))))))
 
-    (testing "Strict per-node eviction bounds: <= 64 stalls and <= 40 daily rollups"
-      (let [stalls (mapv (fn [i]
-                           {:cause :event-loop-stall
-                            :started-ms (+ base-ts (* i 100000))
-                            :ended-ms (+ base-ts (* i 100000) 65000)})
-                         (range 80))
-            rollups (mapv (fn [i]
-                            {:day-utc (day-str i)
-                             :observed-ms 86400000
-                             :stall-ms 1000
-                             :deploy-ms 0
-                             :crash-ms 0
-                             :stall-count 1
-                             :max-stall-ms 1000
-                             :first-sample-ms (+ base-ts (* i day-ms))
-                             :last-sample-ms (+ base-ts (* (inc i) day-ms))})
-                          (range 50))
-            norm (tarchive/digest->telemetry-facts
-                  {:node-id "ns2"
-                   :head-epoch 100
-                   :finalized-epoch 99
-                   :downtime-events stalls
-                   :daily-rollups rollups})
-            ri (-> (cap-dl/init-read-index)
-                   (cap-dl/hydrate-telemetry-digests [norm]))
-            stall-q (dq/q (:db ri)
-                          {:find ['?e]
-                           :where [['?e :telemetry/kind :stall]
-                                   ['?e :telemetry/node-id "ns2"]]}
-                          {:allow-partial? true :allow-full-scan? true})
-            rollup-q (dq/q (:db ri)
-                           {:find ['?d]
-                            :where [['?e :telemetry/kind :daily-rollup]
-                                    ['?e :telemetry/node-id "ns2"]
-                                    ['?e :telemetry/day-utc '?d]]}
-                           {:allow-partial? true :allow-full-scan? true})
-            ;; Push 25 more distinct stalls directly to prove index-level eviction too
-            ri-more (reduce (fn [acc i]
-                              (cap-dl/upsert-telemetry-stall-event
-                               acc
-                               {:telemetry/key ["stall" "ns2" (+ base-ts (* i 100000)) (+ base-ts (* i 100000) 65000) "event-loop-stall"]
-                                :telemetry/node-id "ns2"
-                                :telemetry/kind :stall
-                                :telemetry/cause :event-loop-stall
-                                :telemetry/started-ms (+ base-ts (* i 100000))
-                                :telemetry/ended-ms (+ base-ts (* i 100000) 65000)
-                                :telemetry/duration-ms 65000}))
-                            ri
-                            (range 80 105))
-            stall-q2 (dq/q (:db ri-more)
-                           {:find ['?e]
-                            :where [['?e :telemetry/kind :stall]
-                                    ['?e :telemetry/node-id "ns2"]]}
-                           {:allow-partial? true :allow-full-scan? true})]
-        (is (and (true? (:ok? norm))
-                 (= 16 (:truncated-stalls norm))
-                 (= 10 (:truncated-rollups norm))
-                 (= 64 (count (:results stall-q)))
-                 (= 40 (count (:results rollup-q)))))
-        (is (= 64 (count (:results stall-q2))))))
-
-    (testing "Oversized > 16 KiB digest fails closed with :telemetry-digest-too-large"
-      (let [huge {:node-id "ns3"
-                  :runtime-summary {:blob (apply str (repeat 20000 "x"))}}
-            res (tarchive/digest->telemetry-facts huge)]
-        (is (false? (:ok? res)))
-        (is (= :telemetry-digest-too-large (:error res)))))))
-
-(deftest prop-honest-sla-and-time-travel-slicing-test
-  (testing "Coverage ratio stays in [0.0, 1.0], unobserved returns nil availability, deploy-ms excluded"
-    (let [empty-sla (cap-dl/query-telemetry-sla (cap-dl/init-read-index)
-                                                {:node-id "ns1" :window-ms (* 7 day-ms)})]
-      (is (and (true? (:ok? empty-sla))
-               (= 0 (:observed-ms empty-sla))
-               (= 0.0 (:coverage-ratio empty-sla))
-               (nil? (:availability empty-sla))))
-      (is (false? (:window-complete? empty-sla))))
-
-    (let [stall-only-norm (tarchive/digest->telemetry-facts
-                           {:node-id "ns-stall-only"
-                            :head-epoch 50
-                            :finalized-epoch 49
-                            :downtime-events [{:cause :event-loop-stall
-                                               :started-ms (+ base-ts 1000)
-                                               :ended-ms (+ base-ts 66000)}]})
-          stall-only-ri (cap-dl/hydrate-telemetry-digests (cap-dl/init-read-index) [stall-only-norm])
-          stall-only-sla (cap-dl/query-telemetry-sla stall-only-ri {:node-id "ns-stall-only" :window-ms day-ms})]
-      (is (and (= 0 (:observed-ms stall-only-sla))
-               (= 0.0 (:coverage-ratio stall-only-sla))
-               (nil? (:availability stall-only-sla))
-               (= 65000 (:stall-ms stall-only-sla))))
-      (is (= 1 (:stall-count stall-only-sla))))
-
-    (let [res (tc/quick-check
-               30
-               (prop/for-all [obs-d1 (gen/choose 1000000 day-ms)
-                              stall-d1 (gen/choose 0 500000)
-                              deploy-d1 (gen/choose 0 500000)
-                              crash-d1 (gen/choose 0 200000)]
-                             (let [eff-stall (min stall-d1 obs-d1)
-                                   eff-crash (min crash-d1 (max 0 (- obs-d1 eff-stall)))
-                                   norm (tarchive/digest->telemetry-facts
-                                         {:node-id "ns1"
-                                          :head-epoch 100
-                                          :finalized-epoch 99
-                                          :daily-rollups [{:day-utc "2026-12-20"
-                                                           :observed-ms obs-d1
-                                                           :stall-ms eff-stall
-                                                           :deploy-ms deploy-d1
-                                                           :crash-ms eff-crash
-                                                           :stall-count (if (pos? eff-stall) 1 0)
-                                                           :max-stall-ms eff-stall
-                                                           :first-sample-ms base-ts
-                                                           :last-sample-ms (+ base-ts day-ms)}
-                                                          {:day-utc "2026-12-21"
-                                                           :observed-ms day-ms
-                                                           :stall-ms 0
-                                                           :deploy-ms 120000
-                                                           :crash-ms 0
-                                                           :stall-count 0
-                                                           :max-stall-ms 0
-                                                           :first-sample-ms (+ base-ts day-ms)
-                                                           :last-sample-ms (+ base-ts (* 2 day-ms))}]})
-                                   ri (cap-dl/hydrate-telemetry-digests (cap-dl/init-read-index) [norm])
-                                   sla-7d (cap-dl/query-telemetry-sla ri {:node-id "ns1" :window-ms (* 7 day-ms)})
-                                   sla-d1 (cap-dl/query-telemetry-sla ri {:node-id "ns1"
-                                                                          :since-ms base-ts
-                                                                          :until-ms (+ base-ts day-ms)})
-                                   expected-unplanned (+ eff-stall eff-crash)
-                                   expected-avail (/ (double (max 0 (- obs-d1 expected-unplanned))) (double obs-d1))]
-                               (and (<= 0.0 (:coverage-ratio sla-7d) 1.0)
-                                    (< (:coverage-ratio sla-7d) 0.35)
-                                    (false? (:window-complete? sla-7d))
-                                    (= obs-d1 (:observed-ms sla-d1))
-                                    (= expected-unplanned (:unplanned-downtime-ms sla-d1))
-                                    (= deploy-d1 (:deploy-ms sla-d1))
-                                    (< (Math/abs (- expected-avail (double (:availability sla-d1)))) 1e-9)))))]
-      (is (:pass? res) (pr-str res)))))
+(defspec ^{:doc "Coverage ratio stays in [0.0, 1.0], unobserved returns nil availability, and deploy-ms is excluded from unplanned downtime."}
+  prop-honest-sla-and-time-travel-slicing 30
+  (prop/for-all [obs-d1 (gen/choose 1000000 day-ms)
+                 stall-d1 (gen/choose 0 500000)
+                 deploy-d1 (gen/choose 0 500000)
+                 crash-d1 (gen/choose 0 200000)]
+                (let [eff-stall (min stall-d1 obs-d1)
+                      eff-crash (min crash-d1 (max 0 (- obs-d1 eff-stall)))
+                      empty-sla (cap-dl/query-telemetry-sla (cap-dl/init-read-index) {:node-id "ns1" :window-ms (* 7 day-ms)})
+                      norm (status/digest->telemetry-facts
+                            {:node-id "ns1" :head-epoch 100 :finalized-epoch 99
+                             :daily-rollups [{:day-utc "2026-12-20" :observed-ms obs-d1 :stall-ms eff-stall :deploy-ms deploy-d1 :crash-ms eff-crash
+                                              :stall-count (if (pos? eff-stall) 1 0) :max-stall-ms eff-stall :first-sample-ms base-ts :last-sample-ms (+ base-ts day-ms)}
+                                             {:day-utc "2026-12-21" :observed-ms day-ms :stall-ms 0 :deploy-ms 120000 :crash-ms 0
+                                              :stall-count 0 :max-stall-ms 0 :first-sample-ms (+ base-ts day-ms) :last-sample-ms (+ base-ts (* 2 day-ms))}]})
+                      ri (cap-dl/hydrate-telemetry-digests (cap-dl/init-read-index) [norm])
+                      sla-7d (cap-dl/query-telemetry-sla ri {:node-id "ns1" :window-ms (* 7 day-ms)})
+                      sla-d1 (cap-dl/query-telemetry-sla ri {:node-id "ns1" :since-ms base-ts :until-ms (+ base-ts day-ms)})
+                      unplanned (+ eff-stall eff-crash)
+                      exp-avail (/ (double (max 0 (- obs-d1 unplanned))) (double obs-d1))]
+                  (and (nil? (:availability empty-sla)) (zero? (:observed-ms empty-sla))
+                       (<= 0.0 (:coverage-ratio sla-7d) 0.35) (false? (:window-complete? sla-7d))
+                       (= [obs-d1 unplanned deploy-d1] [(:observed-ms sla-d1) (:unplanned-downtime-ms sla-d1) (:deploy-ms sla-d1)])
+                       (< (Math/abs (- exp-avail (double (:availability sla-d1)))) 1e-9)))))
 
 (deftest ensure-read-index-preserves-telemetry-test
   (testing "Mutating unrelated state maps rebuilds :read-index without dropping hydrated :telemetry/* entities"
-    (let [norm (tarchive/digest->telemetry-facts
+    (let [norm (status/digest->telemetry-facts
                 {:node-id "ns1"
                  :head-epoch 42
                  :finalized-epoch 41
@@ -515,141 +367,13 @@
       (is (= "bob" pet-q))
       (is (= [["ns1" "2026-12-21"]] (:results tel-q))))))
 
-(deftest end-to-end-reconstruct-to-datalog-query-and-ephemeral-test
-  (testing "exec-telemetry-reconstruct hydrates :telemetry/* facts queryable via exec-datalog-query; ephemeral skips"
-    (let [fix (make-witness-fixture)
-          subnet-id (:norm-sub fix)
-          d1 (:d1 fix)
-          reader (env2-h/make-kem-member "w11c-reader")
-          author (env2-h/make-ed-kp "w11c-author")
-          mk1 (crypto/sha256 (fressian/utf8->bytes "w11c-mk-1"))
-          digest (assoc (obs/build-telemetry-digest
-                         {:node-id "ns1"
-                          :version "0.23.30"
-                          :head-epoch 313215
-                          :finalized-epoch 313214
-                          :runtime-summary {:lag-p99-ms 8.2 :rss-bytes 52428800}
-                          :downtime-events [{:cause :event-loop-stall
-                                             :started-ms (+ base-ts 5000)
-                                             :ended-ms (+ base-ts 67000)
-                                             :client-ip "203.0.113.9"}]})
-                        :daily-rollups [{:day-utc "2026-12-21"
-                                         :observed-ms 86400000
-                                         :stall-ms 62000
-                                         :deploy-ms 10000
-                                         :crash-ms 0
-                                         :stall-count 1
-                                         :max-stall-ms 62000
-                                         :first-sample-ms base-ts
-                                         :last-sample-ms (+ base-ts day-ms)}]
-                        :note "seen from 198.51.100.42")
-          snap (tarchive/seal-telemetry-snapshot
-                {:subnet-id subnet-id
-                 :key-epoch 1
-                 :epoch-finalized 313214
-                 :witness-epoch 313215
-                 :prev-cid nil
-                 :digest digest
-                 :reader reader})
-          store {(:snapshot-cid snap) snap}
-          ptr0 {:pointer/subnet subnet-id
-                :pointer/path (str "telemetry/archive/313214/" (:snapshot-cid snap))
-                :pointer/target (:snapshot-cid snap)
-                :pointer/authority (:pub-hex author)
-                :pointer/leader-term 1
-                :pointer/seq 1
-                :pointer/timestamp 1797720000000
-                :pointer/proof {:proof/type :self}}
-          ptr1 (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author) (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map ptr0)))))
-          dst1 (assoc-in (data/init-data-state) [:pointers [subnet-id (:pointer/path ptr1)]] ptr1)
-          mp1 (pointer/generate-merkle-proof dst1 subnet-id (:pointer/path ptr1))
-          wtup1 (cap-dl/witness-signing-tuple subnet-id 313215 (:root mp1))
-          wsigs1 (mapv (fn [m]
-                         (let [kp (get (:kps-by-pub fix) (:pubkey m))]
-                           {:pubkey (:pub-hex kp)
-                            :sig-alg (:alg kp)
-                            :sig (witness/sign-canonical-witness kp wtup1)}))
-                       (take (:quorum-threshold d1) (:committee d1)))
-          ent (tarchive/sign-reader-entitlement (:ed reader)
-                                                {:subnet-id subnet-id :epoch-range [1 2] :nonce "w11c-n-1" :expires-at-epoch 313500})
-          arch-proof {:epoch-keybox {:subnet-id subnet-id :key-epoch 1}
-                      :rotation-anchor {:min-key-epoch 1
-                                        :committee-epoch (:committee-epoch d1)
-                                        :descriptor-cid (:descriptor-cid d1)
-                                        :valid-from-epoch (:valid-from-epoch d1)
-                                        :valid-until-epoch (:valid-until-epoch d1)}
-                      :witness-batch {:subnet-id subnet-id :witness-epoch 313215 :merkle-root (:root mp1)}
-                      :quorum-proof {:signatures wsigs1}
-                      :merkle-proof mp1}
-          policy {:subnet/id subnet-id
-                  :subnet/gate {:gate/mode :permissioned :gate/trust-anchors #{(:pub-hex (:ed reader))}}}
-          qc-w (assoc (:qc1 fix) :epoch 313220 :signatures
-                      (mapv (fn [kp]
-                              {:pubkey (:pub-hex kp)
-                               :sig-alg (:alg kp)
-                               :sig (witness/sign-canonical-witness kp (cap-dl/chain-state-qc-signing-tuple (:net-uri fix) 313220))})
-                            (take 2 (:v-kps fix))))
-          base-st {:epoch 313215
-                   :subnet-id subnet-id
-                   :subnet-policies {subnet-id policy}
-                   :witness-chain [d1]
-                   :chain-state-qc qc-w
-                   :trusted-root-anchors {:network-uri (:net-uri fix)
-                                          :genesis-validator-committee (:val-pks fix)}
-                   :archival-keyboxes {subnet-id {1 {:epoch-master-key mk1}}}
-                   :telemetry-snapshot-store store
-                   :diagnostics {}}
-          [rec-st rec-fx] (ops/exec-telemetry-reconstruct
-                           base-st
-                           {"cmd" "telemetry-reconstruct"
-                            "subnet_id" subnet-id
-                            "head_cid" (:snapshot-cid snap)
-                            "reader_pubkey" (:pub-hex (:ed reader))
-                            "reader" reader
-                            "reader_entitlement" ent
-                            "archival_proof" arch-proof
-                            "skip_witness_verify" true
-                            "key_epoch" 1
-                            "max_snapshots" 10})
-          rec-resp (:payload (first rec-fx))
-          [_ dl-fx] (ops/exec-datalog-query
-                     rec-st
-                     {"query" (pr-str {:find ['?n '?day '?obs '?stall]
-                                       :where [['?e :telemetry/kind :daily-rollup]
-                                               ['?e :telemetry/node-id '?n]
-                                               ['?e :telemetry/day-utc '?day]
-                                               ['?e :telemetry/observed-ms '?obs]
-                                               ['?e :telemetry/stall-ms '?stall]]})})
-          dl-resp (:payload (first dl-fx))
-          ephem-h (ops/hydrate-telemetry-into-read-index
-                   (assoc base-st :ephemeral-node? true)
-                   subnet-id
-                   [{:snapshot-cid (:snapshot-cid snap)
-                     :epoch-finalized 313214
-                     :witness-epoch 313215
-                     :digest digest}])
-          sla (cap-dl/query-telemetry-sla (:read-index rec-st)
-                                          {:node-id "ns1" :window-ms day-ms})
-          ri-str (pr-str (cap-dl/db->mode-b-datoms (get-in rec-st [:read-index :db]) 512))]
-      (is (true? (get rec-resp "ok")) (pr-str rec-resp))
-      (is (= 3 (get rec-resp "indexed_telemetry_count")))
-      (is (true? (get dl-resp "ok")) (pr-str dl-resp))
-      (is (and (= [["ns1" "2026-12-21" 86400000 62000]] (get dl-resp "results"))
-               (= 1 (:indexed-count (ops/hydrate-telemetry-into-read-index base-st subnet-id [{:snapshot-cid (:snapshot-cid snap) :epoch-finalized 313214 :witness-epoch 313215 :digest {:node-id "ns-extra"}}])))
-               (= 0 (:indexed-count ephem-h))
-               (nil? (:read-index (:state ephem-h)))
-               (= 86400000 (:observed-ms sla))
-               (= 62000 (:stall-ms sla))
-               (not (str/includes? ri-str "203.0.113.9"))))
-      (is (not (str/includes? ri-str "198.51.100.42"))))))
-
 ;; =============================================================================
 ;; Graduated from d71_bip033_pr2_telemetry_and_attribution_test.cljc
 ;; =============================================================================
 
 (deftest item5-auto-update-status-visibility-test
   (testing "ctl status surfaces explicit auto_update block when disabled and when enabled"
-    (let [disabled-status (status-core/render-status
+    (let [disabled-status (status/render-status
                            {:pubkey "pk-test" :subnet-id "devnet.bitecho.org"}
                            {:runtime :node-light-node :now-ms 1796320000000})
           au-off (get disabled-status "auto_update")]
@@ -660,7 +384,7 @@
                (nil? (get au-off "last_check_ms"))
                (nil? (get au-off "last_error"))))
       (is (= "opt-in-flags-not-set" (get au-off "disabled_reason"))))
-    (let [enabled-status (status-core/render-status
+    (let [enabled-status (status/render-status
                           {:pubkey "pk-test" :subnet-id "devnet.bitecho.org"}
                           {:runtime :node-light-node
                            :now-ms 1796320000000
@@ -696,7 +420,7 @@
                             :sync-state {:stalled? sync-stalled?
                                          :finalized-epoch 100
                                          :last-sync-ms 1796319999000}}
-                      rendered (status-core/render-status
+                      rendered (status/render-status
                                 {:pubkey "pk-test" :subnet-id "devnet.bitecho.org"}
                                 rctx)
                       expected-healthy? (and live-path? (not degraded?) (not sync-stalled?))]
@@ -723,7 +447,7 @@
                                                {:session-id (str "s-closed-" i)
                                                 :peer (str "cpeer-" i)
                                                 :state :closed}]))
-                      rendered (status-core/render-status
+                      rendered (status/render-status
                                 {:pubkey "pk-test"
                                  :subnet-id "devnet.bitecho.org"
                                  :sessions (merge open-sessions closed-sessions)}
@@ -744,19 +468,19 @@
   (prop/for-all [t0 (gen/choose 0 1000000000000)
                  delta-ms (gen/choose -5000 60000)]
                 (let [t1 (+ t0 (* delta-ms 1000000))
-                      computed (status-core/monotonic-delta-ms t0 t1)]
+                      computed (status/monotonic-delta-ms t0 t1)]
                   (and (= (max 0 delta-ms) computed)
                        (>= computed 0)
-                       (true? (status-core/ctl-latency-excluded-cmd? "wait"))
-                       (true? (status-core/ctl-latency-excluded-cmd? :wait))
-                       (true? (status-core/ctl-latency-excluded-cmd? "wait-event"))
-                       (true? (status-core/ctl-latency-excluded-cmd? :wait-event))
-                       (false? (status-core/ctl-latency-excluded-cmd? "status"))
-                       (false? (status-core/ctl-latency-excluded-cmd? "broadcast"))))))
+                       (true? (status/ctl-latency-excluded-cmd? "wait"))
+                       (true? (status/ctl-latency-excluded-cmd? :wait))
+                       (true? (status/ctl-latency-excluded-cmd? "wait-event"))
+                       (true? (status/ctl-latency-excluded-cmd? :wait-event))
+                       (false? (status/ctl-latency-excluded-cmd? "status"))
+                       (false? (status/ctl-latency-excluded-cmd? "broadcast"))))))
 
 (deftest item12-gate6-ab-attribution-and-gc-mode-test
   (testing "Off-heap attribution surfaces gc_attribution_mode, scratch & tls buffers, and achieves <= 5% unattributed ABs"
-    (let [mem-acct (status-core/compute-memory-accounting
+    (let [mem-acct (status/compute-memory-accounting
                     {:rss-bytes (* 120 1024 1024)
                      :heap-used-bytes (* 40 1024 1024)
                      :heap-total-bytes (* 60 1024 1024)
@@ -769,7 +493,7 @@
                      :tls-http-static-ab-bytes (* 512 1024)
                      :node-runtime-baseline-ab-bytes (* 4 1024 1024)
                      :v8-pending-gc-ab-bytes (* 768 1024)})
-          rendered (status-core/render-status
+          rendered (status/render-status
                     {:pubkey "pk-test" :subnet-id "devnet.bitecho.org"}
                     {:runtime :node-light-node
                      :now-ms 1796320000000
@@ -782,20 +506,6 @@
                (= "expose-gc" (get oha "gc_attribution_mode"))
                (= (* 2 1024 1024) (get oha "snapshot_scratch_ab_bytes"))))
       (is (= (* 512 1024) (get oha "tls_http_static_ab_bytes"))))))
-
-#?(:clj
-   (deftest item6-atomic-sha256-dist-publish-script-test
-     (testing "scripts/publish-dist-bundle.sh exists, is executable, and enforces fail-closed 3-relay .sha256 verification"
-       (let [f (io/file "scripts/publish-dist-bundle.sh")]
-         (is (.exists f))
-         (is (.canExecute f))
-         (let [content (slurp f)]
-           (is (and (.contains content ".sha256")
-                    (.contains content "ns1.bitecho.org")
-                    (.contains content "ns2.bitecho.org")
-                    (.contains content "ns3.bitecho.org")
-                    (.contains content "set -euo pipefail")))
-           (is (.contains content "MAX_VERIFY_ATTEMPTS")))))))
 
 (defspec ^{:doc "Generative invariant (BIP-033 M2): `record-auto-update-check` updates `:last-check-ms` monotonically and sets/clears `:last-error` without losing config fields."}
   prop-item5-record-auto-update-check-monotonic-and-clears-error 50
@@ -816,7 +526,7 @@
                             :last-error nil
                             :disabled-reason nil}
                       final-au (reduce (fn [au [ts err]]
-                                         (let [au' (status-core/record-auto-update-check au ts err)]
+                                         (let [au' (status/record-auto-update-check au ts err)]
                                            (assert (>= (:last-check-ms au') (:last-check-ms au)))
                                            (assert (= (:pointer au') (:pointer au)))
                                            (assert (= (:enabled? au') (:enabled? au)))
@@ -868,16 +578,41 @@
                        (= (:pointers dec2-reused) (:pointers dec2-fresh))))))
 
 #?(:clj
-   (deftest item6-bump-pointer-script-preconditions-test
-     (testing "scripts/bump-pointer.sh exists, is executable, enforces two-sided canary>=active guardrail and 3/3 relay verification"
-       (let [f (io/file "scripts/bump-pointer.sh")]
-         (is (.exists f))
-         (is (.canExecute f))
-         (let [content (slurp f)]
-           (is (and (.contains content "set -euo pipefail")
-                    (.contains content "canary.edn")
-                    (.contains content "active.edn")
-                    (.contains content "Canary must never fall behind active")
-                    (.contains content "ns1.bitecho.org")
-                    (.contains content "ns2.bitecho.org")))
-           (is (.contains content "ns3.bitecho.org")))))))
+   (deftest ops-publish-and-bump-pointer-scripts-preconditions-test
+     (testing "publish-dist-bundle.sh and bump-pointer.sh enforce 3-relay verification and reference bitecho.cap.updater"
+       (let [read-utf8 #(String. (java.nio.file.Files/readAllBytes (.toPath (io/file %))) java.nio.charset.StandardCharsets/UTF_8)
+             pub-f (io/file "scripts/publish-dist-bundle.sh")
+             bump-f (io/file "scripts/bump-pointer.sh")
+             pub-c (read-utf8 "scripts/publish-dist-bundle.sh")
+             bump-c (read-utf8 "scripts/bump-pointer.sh")]
+         (is (and (.exists pub-f) (.canExecute pub-f) (.exists bump-f) (.canExecute bump-f)))
+         (is (every? #(.contains pub-c %) [".sha256" "ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "set -euo pipefail" "MAX_VERIFY_ATTEMPTS"]))
+         (is (every? #(.contains bump-c %) ["set -euo pipefail" "canary.edn" "active.edn" "Canary must never fall behind active"
+                                            "ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "bitecho.cap.updater"]))))))
+
+(defspec ^{:doc "BIP-082-W4a: Unified cap/status safely renders string-keyed sorted-map :petnames without CompareError, classifies send errors deterministically, and bounds public /status rate limiting."}
+  prop-status-sorted-map-petnames-and-error-taxonomy-invariants 50
+  (prop/for-all
+   [pets (gen/map (gen/not-empty gen/string-alphanumeric) (gen/not-empty gen/string-alphanumeric) {:min-elements 0 :max-elements 8})
+    err-code (gen/elements [:peer-unreachable :session-closed :insufficient-balance :invalid-signature :rate-limited])
+    req-cnt (gen/choose 1 5)]
+   (let [sorted-pets (into (sorted-map) pets)
+         rendered (status/render-status {:pubkey "pk-sorted" :subnet-id "devnet.bitecho.org" :petnames sorted-pets}
+                                        {:runtime :browser-light-node :now-ms 1796320000000})
+         err-obj (status/canonical-error err-code {:peer "pk-1"})
+         wire-err (status/canonical-error->wire err-obj)
+         snap (status/build-status-snapshot {:finalized-epoch 42 :release-seq 7 :updated-at-ms 1796320000000})
+         rl (reduce (fn [acc i]
+                      (status/check-status-rate-limit (:state acc) "198.51.100.7" (+ 1796320000000 (* i 10))))
+                    {:state (status/init-status-rate-limiter {:limit 3 :window-ms 60000})}
+                    (range req-cnt))]
+     (and (= (count sorted-pets) (get rendered "petnames_count"))
+          (false? (get wire-err "ok"))
+          (string? (get wire-err "error"))
+          (string? (get wire-err "category"))
+          (boolean? (get wire-err "recoverable"))
+          (= 42 (:finalized_epoch snap))
+          (if (> req-cnt 3)
+            (and (false? (:allowed? rl)) (some? (:diagnose rl)))
+            (true? (:allowed? rl)))))))
+

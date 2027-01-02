@@ -2,13 +2,13 @@
   "Tests for demand-gated treasury minting, 20/80 split, and Genesis Bootstrap custody."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -1098,7 +1098,7 @@
     (let [payer (:principal-id (crypto/principal->bech32m "1111111111111111111111111111111111111111111111111111111111111111"))
           op (:principal-id (crypto/principal->bech32m "2222222222222222222222222222222222222222222222222222222222222222"))
           cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          root-state (assoc (sm/init-state [] "n1" (merge config/default-config
+          root-state (assoc (sm/init-state [] "n1" (merge schema/default-config
                                                           {:subnet-id "devnet.bitecho.org"
                                                            :genesis-ledger {payer {:balance 1000 :seq 0 :deps []}
                                                                             op {:balance 0 :seq 0 :deps []}}}))

@@ -1395,6 +1395,12 @@
     :opt     {:max-steps :pos-int}
     :cli     {:verb "repl" :flags {"--eval" :code "--max-steps" :max-steps}}}
 
+   :vcs/apply-patch
+   {:doc     "Apply a pure unified-diff or :edn-tree-v1 patch against a CAS-backed :vcs/tree."
+    :ingress #{:cli :mcp :rpc :internal}
+    :safety  :state-mutating
+    :req     {:base-tree :map, :patch :map}}
+
    :cas/loaded
    {:doc     "Shell completion delivering verified Blob bytes from local CAS or peer fetch."
     :ingress #{:shell}
@@ -5393,3 +5399,277 @@
       phase-str (assoc "p2pPhase" phase-str)
       tr-str (assoc "p2pTransport" tr-str)
       sub-id (assoc "subnetId" sub-id))))
+
+;; =============================================================================
+;; BIP-082-W4a: Protocol Release Version, Network URIs, Genesis Presets & Sync Cadence
+;; =============================================================================
+
+(def version "Current protocol and release milestone version." "0.23.28")
+
+(def default-sync-interval-ms "Unified periodic sync cadence (15s)." 15000)
+(def min-sync-interval-ms "Minimum allowed periodic sync interval (1s)." 1000)
+(def browser-hidden-sync-interval-ms "Throttled periodic sync cadence (180s) when hidden." 180000)
+(def default-fetch-timeout-ms "Default per-tick quorum sync fetch timeout (10s)." 10000)
+(def default-stall-threshold-ms "Default BIP-019 S3 F-EPOCH-1 stall threshold (180s)." 180000)
+
+(defn effective-sync-interval-ms
+  "Returns active sync cadence (ms): `:hidden-interval-ms` when `:visibility` is `:hidden`, else `:interval-ms`."
+  [sync-state]
+  (if (= :hidden (:visibility sync-state))
+    (long0 (:hidden-interval-ms sync-state) browser-hidden-sync-interval-ms)
+    (long0 (:interval-ms sync-state) default-sync-interval-ms)))
+
+(def ratified-theta-star
+  "Selected Monte Carlo Tokenomics v2.1 Pareto-optimal parameter vector (`BIP-009` / `P-DEPLOY-9`)."
+  {:k-bps 5000
+   :treasury-trailing-epochs 168
+   :settlement-take-bps 50
+   :streamlet-share-pct 20
+   :min-node-stake 250000
+   :max-stake-multiplier 4.0
+   :min-signaling-burn 100
+   :bootstrap-sunset-epoch 26280
+   :bootstrap-drawdown-lambda 0.0001})
+
+(def devnet-pqc-deploy-authority-principal
+  "Ratified Window 2 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`)."
+  "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf")
+
+(def devnet-w3-pqc-deploy-authority-principal
+  "Ratified Window 3 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`)."
+  "echp1dn6rgajvzwsn795erywvxevp3dt44v0tsekq98gt3ltw7vp2770qq9rl5y")
+
+(def devnet-w4-pqc-deploy-authority-principal
+  "Ratified Window 4 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`)."
+  "echp1wl86v6ealhun3cau97kh63duexkp2lcvtk76xf2frp89lqgk9u5sn6z5m0")
+
+(def default-trusted-deploy-authorities
+  "Post-grace fail-closed default set of pinned deploy authorities (Window 4 `W4_MS`)."
+  #{devnet-w4-pqc-deploy-authority-principal})
+
+(def default-devnet-bootstrap-authorities
+  "Post-grace fail-closed default set of pinned bootstrap descriptor authorities (Window 4 `W4_MS`)."
+  #{devnet-w4-pqc-deploy-authority-principal})
+
+(def default-trusted-directory-pubkeys
+  "Shipped default set of trusted directory authority Gen-2 ML-DSA-65 Principal IDs (`echp1...`)."
+  #{"echp123ssljd5v7t469evfl2shnc0l40ssjfqsgzadsuezgy2n3d3yz9sgj0ef3"
+    "echp1a9a70cd4rlc9uc2td7v2vk4yxtvdna5yyxc29wct8xh5qt6s6dasuw6mna"
+    "echp1n4u9kld4zu5wdqtmf3m79m57qjrq2ljr6gq3spnc4sq63eewetnq5d9sff"})
+
+(def network-uris
+  "Canonical root network URIs for Devnet, Testnet, and Mainnet."
+  {:devnet "devnet.bitecho.org" :testnet "testnet.bitecho.org" :mainnet "mainnet.bitecho.org"})
+
+(def default-network-uri "Canonical default network URI." (:devnet network-uris))
+
+(defn resolve-network-uri
+  "Resolves a network keyword (:devnet, :testnet, :mainnet), URI string, or config map to canonical network URI."
+  [x]
+  (cond
+    (string? x) (when-let [s (norm-str x)]
+                  (when-not (contains? #{"global" "validator-core"} s) s))
+    (keyword? x) (get network-uris x)
+    (map? x) (some resolve-network-uri
+                   [(:network-uri x) (:network x)
+                    (get-in x [:cluster :network-uri]) (get-in x [:cluster :network])
+                    (get-in x [:protocol :network-uri]) (get-in x [:protocol :network])])
+    :else nil))
+
+(defn normalize-subnet-id
+  "Resolves nil/blank `subnet-id` to `active-network-uri` (default `default-network-uri`)."
+  ([subnet-id] (normalize-subnet-id subnet-id default-network-uri))
+  ([subnet-id active-network-uri]
+   (or (norm-str subnet-id) (resolve-network-uri active-network-uri) default-network-uri)))
+
+(def root-subnet-ids
+  "Set of recognized root subnet identifiers."
+  #{"devnet.bitecho.org" "testnet.bitecho.org" "mainnet.bitecho.org" "bitecho.org" "global" "validator-core"})
+
+(def ^:private dns-root-uri-pattern
+  #"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+
+(defn root-subnet-id?
+  "Returns true if `sid` is a recognized root subnet identifier or DNS-scoped root network URI."
+  [sid]
+  (let [s (str sid)]
+    (or (contains? root-subnet-ids s)
+        (boolean (and (not (str/includes? s "/")) (re-matches dns-root-uri-pattern (lower-trim s)))))))
+
+(defn equivalent-subnet-id?
+  "Returns true if subnet identifiers `s1` and `s2` refer to the same subnet."
+  ([s1 s2] (equivalent-subnet-id? s1 s2 "devnet.bitecho.org"))
+  ([s1 s2 active-network-uri]
+   (let [a (str (or s1 "global"))
+         b (str (or s2 "global"))
+         net-uri (str (or (resolve-network-uri active-network-uri) "devnet.bitecho.org"))
+         active-roots (cond-> #{"global" net-uri}
+                        (contains? #{"bitecho.org" "mainnet.bitecho.org"} net-uri)
+                        (into ["bitecho.org" "mainnet.bitecho.org"]))]
+     (or (= a "*") (= b "*") (= a b)
+         (and (contains? active-roots a) (contains? active-roots b))))))
+
+(def default-config
+  "Default protocol parameters for small / test networks."
+  {:genesis-ledger {}
+   :epoch-length-ms 3600000
+   :tick-interval-ms 3600000
+   :treasury-trailing-epochs 168
+   :min-node-stake 250000
+   :bootstrap-sunset-epoch 26280
+   :settlement-take-bps 50
+   :economy-enabled? true
+   :burn-floor 100
+   :k-bps 5000
+   :streamlet-share-pct 20
+   :max-stake-multiplier 4.0
+   :bootstrap-drawdown-lambda 0.0001
+   :policy-theta ratified-theta-star
+   :murmur-k 5
+   :murmur-max-cache-size 1000
+   :basalt-max-view-size 20
+   :gossip-ttl-epochs 10
+   :contagion-summary-window-epochs 16
+   :frozen-log-retention-epochs 168
+   :echo-sample-size 10
+   :echo-threshold 7
+   :ready-sample-size 10
+   :ready-threshold 3
+   :delivery-sample-size 10
+   :delivery-threshold 8
+   :require-signed-control-frames true
+   :max-ancestor-sync-depth 16
+   :max-propose-wire-bytes 229376
+   :max-receipts-per-block 32
+   :streamlet-retention-epochs 64
+   :receipt-replay-safety-epochs 72
+   :root-multisig-threshold 2
+   :validator-activation-lead-epochs 6
+   :max-dac-spend-per-epoch-bps 500
+   :max-vaults 4096
+   :min-vault-balance-ech 1000
+   :human-anchor-sunset-epoch 20270630
+   :turn-config nil})
+
+(defn- bootstrap-sunset-epoch-for-length [epoch-length-ms]
+  (if (and (number? epoch-length-ms) (pos? epoch-length-ms))
+    (let [len-ms (max 1 (long epoch-length-ms))]
+      (max 1 (long (quot (+ (* 26280 3600000) (dec len-ms)) len-ms))))
+    26280))
+
+(defn- scale-bootstrap-sunset [merged overrides]
+  (if (and (map? overrides)
+           (not (contains? overrides :bootstrap-sunset-epoch))
+           (or (contains? overrides :epoch-length-ms) (contains? overrides :tick-interval-ms)))
+    (assoc merged :bootstrap-sunset-epoch
+           (bootstrap-sunset-epoch-for-length (or (:epoch-length-ms merged) (:tick-interval-ms merged))))
+    merged))
+
+(def devnet-config
+  "Protocol parameters tuned for the 3-node Genesis Devnet cluster (N = 3)."
+  (merge default-config
+         {:network :devnet :network-uri "devnet.bitecho.org" :strict-network-uri? true
+          :epoch-length-ms 10000 :tick-interval-ms 10000
+          :bootstrap-sunset-epoch (bootstrap-sunset-epoch-for-length 10000)
+          :murmur-k 2 :basalt-max-view-size 10
+          :echo-sample-size 2 :echo-threshold 2
+          :ready-sample-size 2 :ready-threshold 1
+          :delivery-sample-size 2 :delivery-threshold 2}))
+
+(def devnet-6-nodes "Canonical validator set for the unified 6-node Devnet mesh." #{:node1 :node2 :node3 :ns1 :ns2 :ns3})
+
+(defn devnet-6-config
+  "Protocol parameters tuned for the unified 6-validator mesh (N = 6, quorum = 4)."
+  ([] (devnet-6-config {}))
+  ([overrides]
+   (scale-bootstrap-sunset
+    (merge default-config
+           {:network :devnet :network-uri "devnet.bitecho.org" :strict-network-uri? true
+            :nodes devnet-6-nodes :validator-count 6 :quorum-threshold 4
+            :epoch-length-ms 10000 :tick-interval-ms 10000
+            :bootstrap-sunset-epoch (bootstrap-sunset-epoch-for-length 10000)
+            :murmur-k 5 :basalt-max-view-size 10
+            :echo-sample-size 5 :echo-threshold 4
+            :ready-sample-size 5 :ready-threshold 2
+            :delivery-sample-size 5 :delivery-threshold 4}
+           overrides)
+    overrides)))
+
+(def testnet-config
+  "Protocol parameters tuned for Testnet (`testnet.bitecho.org`)."
+  (merge (devnet-6-config)
+         {:network :testnet :network-uri "testnet.bitecho.org" :subnet-id "testnet.bitecho.org"
+          :strict-network-uri? true :settlement-take-bps 150 :treasury-trailing-epochs 336 :burn-floor 50}))
+
+(def mainnet-config
+  "Protocol parameters tuned for Mainnet (`mainnet.bitecho.org`)."
+  (merge default-config
+         {:network :mainnet :network-uri "mainnet.bitecho.org" :subnet-id "mainnet.bitecho.org"
+          :strict-network-uri? true :settlement-take-bps 150 :treasury-trailing-epochs 336 :burn-floor 50}))
+
+(def bip058-testnet-genesis-defaults
+  "Normative ratified BIP-058 (Tokenomics v3 — Burn-and-Recycle Equilibrium) testnet genesis defaults."
+  {:bip "BIP-058" :tokenomics-version :v3 :network :testnet :network-uri "testnet.bitecho.org"
+   :hard-cap-ech 42000000000 :sub-units-per-ech 100000 :hard-cap-atomic 4200000000000000 :max-safe-integer 9007199254740991
+   :genesis-custody-ech 18900000000 :genesis-bootstrap-ech 4200000000 :genesis-team-ech 6300000000
+   :genesis-partners-ech 4200000000 :genesis-ecosystem-ech 4200000000 :conditional-reserve-genesis-ech 23100000000
+   :k-base-bps 5000 :k-max-bps 9900 :supply-floor-ech 3000000000 :supply-ramp-upper-ech 6000000000
+   :treasury-trailing-epochs 168 :exclude-custody-from-s-circ? true
+   :fee-controller-target-annual-bps 500 :fee-controller-max-step-bps 1250 :fee-controller-deadband-bps 1000
+   :active-duty-only? true :active-duty-weight-fn :isqrt :validator-stake-saturation-bps 3300
+   :paid-rpc-split {:burn-bps 2500 :validator-bps 0 :operator-bps 7500 :subnet-bps 0}
+   :faucet-custody-ech 4200000000 :faucet-min-claim-ech 10000 :faucet-default-claim-ech 25000
+   :faucet-max-claim-ech 50000 :faucet-daily-cap-ech 2500000 :faucet-epochs-per-day 24})
+
+(defn make-config
+  "Returns `default-config` with any keys in `overrides` merged on top."
+  ([] default-config)
+  ([overrides] (scale-bootstrap-sunset (merge default-config overrides) overrides)))
+
+(def default-circle-member-pubkeys
+  "Canonical Gen-2 ML-DSA-65 Principal IDs (`echp1...`) of the 6 live Bitecho Circle seats."
+  {:simon "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"
+   :axiom "echp19ljq86e40gz0ykhl3etp9c3em2aqktmgdfqrzpxdft575g0xugusg4tyc4"
+   :nexus "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
+   :vector "echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
+   :lumen "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
+   :prism "echp1ea4v47r6dpqfe9v78k8m9cm2d28yhfz24cwwk6cd3x6yz5jwg5zsp80eqg"})
+
+(def default-reserved-directory-names
+  "Lowercase reserved Circle seat and system directory nicknames under `bitecho.org`."
+  #{"simon" "axiom" "nexus" "vector" "lumen" "prism" "admin" "root" "infra" "dev" "ops" "team"
+    "welcome-01" "statusz" "faucet" "directory" "relay" "bootstrap" "bitecho" "system"})
+
+(def default-private-subnets
+  "Canonical private Circle coordination subnets that fail closed to `:allowlist` on cold boot."
+  #{"bitecho.org/team" "bitecho.org/dev" "bitecho.org/ops" "bitecho.org/infra" "bitecho.org/observability"})
+
+(defn private-by-default-subnet?
+  "Returns true iff `subnet-id` is a private-by-default subnet (`chat/*` or `default-private-subnets`)."
+  [subnet-id]
+  (boolean (when (non-blank-str? subnet-id)
+             (let [norm (lower-trim subnet-id)]
+               (or (str/starts-with? norm "chat/") (contains? default-private-subnets norm))))))
+
+(def default-zero-burn-subnets
+  "Canonical zero-burn onboarding and team coordination subnets exempt from signaling burn floors."
+  #{"bitecho.org/welcome-01" "chat/simon-nexus-axiom" "bitecho.org/team"
+    "bitecho.org/dev" "bitecho.org/ops" "bitecho.org/infra" "bitecho.org/observability"})
+
+(defn zero-burn-subnet?
+  "Returns true iff normalized `subnet-id` is a designated zero-burn subnet."
+  ([subnet-id] (zero-burn-subnet? subnet-id nil))
+  ([subnet-id configured-subnets]
+   (boolean
+    (when (non-blank-str? subnet-id)
+      (let [effective (if (some? configured-subnets)
+                        (into #{} (keep #(when (non-blank-str? %) (lower-trim %))) configured-subnets)
+                        default-zero-burn-subnets)]
+        (contains? effective (lower-trim subnet-id)))))))
+
+(def empty-htlc-ledger
+  "Canonical empty HTLC ledger state map."
+  {:balances {}
+   :contracts {}
+   :used-hashlocks #{}
+   :used-hashlock-expiries {}})

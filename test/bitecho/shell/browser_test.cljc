@@ -9,8 +9,9 @@
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
+            [bitecho.cap.status :as status-core]
+            [bitecho.cap.updater :as app-release]
             [bitecho.codec.bootstrap :as bc]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
@@ -35,8 +36,6 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as state-machine]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
             #?(:cljs [bitecho.test-envelope-helpers :as env2-h])
             [bitecho.transport.rpc :as transport-rpc]
             #?(:clj [clojure.java.io :as io])
@@ -1370,11 +1369,11 @@
     #?(:cljs
        (let [desc browser-main/default-bootstrap-descriptor
              res-ep0 (hub-fed/verify-bootstrap-descriptor
-                      config/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
+                      schema/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
              res-ep900 (hub-fed/verify-bootstrap-descriptor
-                        config/default-devnet-bootstrap-authorities desc 900 {:require-pqc-identity? true})]
+                        schema/default-devnet-bootstrap-authorities desc 900 {:require-pqc-identity? true})]
          (is (= 0 (:issued-epoch desc)))
-         (is (= config/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)))
+         (is (= schema/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)))
          (is (true? (:ok? res-ep0)) (str "default-bootstrap-descriptor failed at epoch 0: " (pr-str res-ep0)))
          (is (true? (:ok? res-ep900)) (str "default-bootstrap-descriptor failed at epoch 900: " (pr-str res-ep900)))))
     #?(:clj
@@ -1383,11 +1382,11 @@
          (when (.exists (io/file path))
            (let [desc (parse-fn (slurp path))
                  r0 (hub-fed/verify-bootstrap-descriptor
-                     config/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
+                     schema/default-devnet-bootstrap-authorities desc 0 {:require-pqc-identity? true})
                  r900 (hub-fed/verify-bootstrap-descriptor
-                       config/default-devnet-bootstrap-authorities desc 900 {:require-pqc-identity? true})]
+                       schema/default-devnet-bootstrap-authorities desc 900 {:require-pqc-identity? true})]
              (is (= 0 (:issued-epoch desc)) label)
-             (is (= config/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)) label)
+             (is (= schema/devnet-w4-pqc-deploy-authority-principal (:authority-pubkey desc)) label)
              (is (true? (:ok? r0)) (str label " failed at epoch 0: " (pr-str r0)))
              (is (true? (:ok? r900)) (str label " failed at epoch 900: " (pr-str r900)))))))))
 

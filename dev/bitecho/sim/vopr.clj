@@ -13,7 +13,6 @@
    - Active Byzantine Equivocation Nemesis (f < n/3)
    - Zero-pollution non-vacuity mutation testing gate (MUT-01..MUT-08 via with-redefs)"
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
@@ -400,7 +399,7 @@
         kp (or keypair (crypto/generate-keypair rng))
         pub-hex (streamlet/bytes->hex (:public kp))
         priv-bytes (:private kp)
-        cfg (config/make-config {:mesh-nodes {pub-hex 10}
+        cfg (schema/make-config {:mesh-nodes {pub-hex 10}
                                  :min-stake 10
                                  :byzantine? byzantine?})
         sm-state (assoc (sm/init-state [] pub-hex cfg)
@@ -1157,10 +1156,10 @@
     ;; MUT-05: Contagion delivery threshold <= ready threshold (violating R_hat/R < D_hat/D)
     (let [scenario-05
           (fn []
-            (check-sbrb-contagion-safety config/default-config))
+            (check-sbrb-contagion-safety schema/default-config))
           mutated-05
           (fn [sc-fn]
-            (with-redefs [config/default-config (assoc config/default-config :ready-threshold 8 :delivery-threshold 3)]
+            (with-redefs [schema/default-config (assoc schema/default-config :ready-threshold 8 :delivery-threshold 3)]
               (sc-fn)))]
       (swap! results assoc :MUT-05 (verify-mutant-killed :MUT-05 scenario-05 mutated-05)))
 
@@ -2661,7 +2660,7 @@
         oracle-pub (basalt/bytes->hex (:public oracle-kp))
         oracle-priv (basalt/bytes->hex (:private oracle-kp))
 
-        init-st (-> (sm/init-state [] "node-val-1" (assoc config/default-config :settlement-take-bps 50))
+        init-st (-> (sm/init-state [] "node-val-1" (assoc schema/default-config :settlement-take-bps 50))
                     (assoc-in [:ledger client-pub]
                               (account/map->AccountState {:balance 2000 :seq 0 :deps []})))
 
@@ -2833,7 +2832,7 @@
         pub-hex (basalt/bytes->hex (:public kp))
         init-chain (sm/init-state
                     [] pub-hex
-                    (merge config/default-config
+                    (merge schema/default-config
                            {:validators [pub-hex]
                             :keypair kp
                             :peers-map {pub-hex (:public kp)}

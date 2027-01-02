@@ -2,9 +2,10 @@
   "Canonical PQC key ceremony, ML-DSA-65 fleet rollout, deploy quorum CRL floor, and principal proof test suite (graduated from Windows 1 & 2)."
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.cap.status :as status-core]
+            [bitecho.cap.updater :as app-release]
             [bitecho.circles.vault :as vault]
             [bitecho.codec.bootstrap :as bootstrap-codec]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
@@ -14,7 +15,6 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
@@ -32,8 +32,6 @@
             #?(:clj [bitecho.shell.discovery :as discovery])
             #?(:cljs [bitecho.shell.server-shared :as server-shared])
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.edn :as edn]
@@ -112,7 +110,7 @@
                        (= msg-str (fressian/bytes->utf8 pqc-opened))))))
 
 (deftest test-window1-pqc-cli-flags-registered-and-parsed
-  (testing "Window 1 flags are registered in config/flags and schema/known-command-flags"
+  (testing "Window 1 flags are registered in schema/flags and schema/known-command-flags"
     (let [reg-set (set schema/registry-flag-names)
           cli-set (set schema/known-command-flags)]
       (doseq [f ["--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc"]]
@@ -756,7 +754,7 @@
             fin-block (streamlet/propose-block proposer-state 10)
             b-hash (streamlet/hash-block fin-block)
             base-state (-> (sm/init-state [] (:pubkey-hex v0)
-                                          (merge config/default-config
+                                          (merge schema/default-config
                                                  {:validators val-pks
                                                   :validator-keys hex-validator-keys}))
                            (assoc :validators val-pks
@@ -1040,7 +1038,7 @@
                    (range 1 7))
             ldr7 (leader-for 7)
             ldr7-state (-> (sm/init-state [] (:pubkey-hex ldr7)
-                                          (merge config/default-config
+                                          (merge schema/default-config
                                                  {:validators val-pks
                                                   :validator-keys hex-vks
                                                   :require-pqc-validator-qc? true}))
@@ -1063,7 +1061,7 @@
             ;; Lagging validator at epoch 1 (strict PQC mode, zero blocks yet) receives epoch 7 proposal + ancestors
             lag-v (leader-for 2)
             lag-state (-> (sm/init-state [] (:pubkey-hex lag-v)
-                                         (merge config/default-config
+                                         (merge schema/default-config
                                                 {:validators val-pks
                                                  :validator-keys hex-vks
                                                  :require-pqc-validator-qc? true}))
@@ -1082,7 +1080,7 @@
                           :now-ms 100000})
             vote-cmd (first (filter #(= :send-vote (:type %)) (:commands catchup-res)))]
         (is (= 229376 streamlet/default-max-propose-wire-bytes))
-        (is (= 229376 (:max-propose-wire-bytes config/default-config)))
+        (is (= 229376 (:max-propose-wire-bytes schema/default-config)))
         (is (= 6 (count ancestors))
             "All 6 compact ML-DSA-65 ancestors must fit within 224 KiB default-max-propose-wire-bytes")
         (is (every? #(= 4 (count (:votes %))) ancestors)
@@ -1808,7 +1806,7 @@
   (let [canon (app-release/canonical-config-pointer-map ptr)
         pbytes (w2crl-pointer-signing-bytes canon)]
     (assoc ptr
-           :config-hash (deploy/sha256-hex canon)
+           :config-hash (app-release/sha256-hex canon)
            :principal-proof (w2crl-sign-0x04 ms signing-members pbytes))))
 
 (defn- w2crl-sign-crl-0x04 [ms signing-members crl]

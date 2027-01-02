@@ -2,8 +2,8 @@
   "Bootstrap peer and WebRTC connection descriptor discovery and parsing.
    Supports both canonical EDN (devnet/bootstrap.edn) and text (devnet/bootstrap.txt) formats."
   (:require [bitecho.codec.bootstrap :as boot-codec]
-            [bitecho.config :as config]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -103,7 +103,7 @@
          (throw (ex-info "Missing required expected-authority-pubkey for bootstrap verification"
                          {:type :UntrustedBootstrapDescriptor :error :missing-expected-authority-pubkey :descriptor desc}))
          (let [v-res (boot-codec/verify-bootstrap-descriptor
-                      (or expected-authority-pubkey config/default-devnet-bootstrap-authorities)
+                      (or expected-authority-pubkey schema/default-devnet-bootstrap-authorities)
                       desc current-epoch
                       (if (contains? opts :require-pqc-identity?) {:require-pqc-identity? (boolean require-pqc-identity?)} {}))]
            (when-not (:ok? v-res)

@@ -5,10 +5,10 @@
    - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-storage-hub`, `mount-storage-hub`)
      and wires `seed-kernel-policies-from-state` (`Axiom 2885 L2`)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as errors]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]

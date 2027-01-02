@@ -4,6 +4,8 @@
    `bitecho.shell.http` (JVM)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.status :as obs]
+            [bitecho.cap.updater :as app-release]
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.stun :as stun-proto]
             [bitecho.core.infra :as core-infra]
@@ -13,7 +15,6 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
@@ -21,8 +22,6 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.observability.core :as obs]
-            [bitecho.ops.incident :as incident]
             [bitecho.plugin.artifact-browser :as artifact-browser]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.envelope :as admit]
@@ -33,8 +32,6 @@
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.platform :as platform]
             #?(:clj [clojure.data.json :as json])
@@ -828,7 +825,7 @@
            v8-heap-headroom-pct lag-samples rtm runtime]}]
   (let [cpu-ms (schema/long0 (:snapshot-encode-cpu-ms rtm))
         wall-ms (schema/long0 (:snapshot-encode-wall-ms rtm))
-        ratio-eval (status-core/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
+        ratio-eval (obs/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
     {:rss-bytes rss-bytes
      :heap-used-bytes heap-used-bytes
      :heap-total-bytes heap-total-bytes
@@ -2273,7 +2270,7 @@
                                 (if (map? (:pointer parsed)) (:pointer parsed) parsed))))))))
 
 (defn build-config-stage-response
-  "Formats `deploy/stage-config-pointer` outcome into `{:status :body}`."
+  "Formats `app-release/stage-config-pointer` outcome into `{:status :body}`."
   [chk]
   (if-not (:ok? chk)
     {:status 403
@@ -2288,7 +2285,7 @@
               :activate_at_epoch (:activate-at-epoch p)}})))
 
 (defn build-public-status-snapshot
-  "Pure builder for `/status` public status snapshot via `incident/build-status-snapshot`."
+  "Pure builder for `/status` public status snapshot via `obs/build-status-snapshot`."
   [sub config fin-ep now-ms]
   (let [le (:leader-election sub)
         peers (get-in config [:cluster :nodes] {})
@@ -2300,7 +2297,7 @@
                         :finalized-epoch fin-ep})
                      peers)
         rel-seq (record/state-min-seq (:data sub) "bitecho.org/infra" "web/app/release")]
-    (incident/build-status-snapshot
+    (obs/build-status-snapshot
      {:finalized-epoch fin-ep
       :release-seq rel-seq
       :relays relays
@@ -2380,7 +2377,7 @@
                                     :enable-peer-devops-admin?])))))
               :cell_shadow (cell-shadow/shadow-status-summary (:cell-shadow live-st) cs-mode (:cells live-st))
               :envelope_v2 env2-sz
-              :config_pointer (when live-st (deploy/statusz-config-pointer-summary live-st))
+              :config_pointer (when live-st (app-release/statusz-config-pointer-summary live-st))
               :diagnostics
               (merge
                (into {:runtime (:runtime shell-summaries) :http (:http shell-summaries)
@@ -2405,7 +2402,7 @@
                            :cold-blob-write-queue-full :snapshot-shutdown-flush-skipped-fresh
                            :snapshot-orphan-tmp-cleaned :agent-conn-idle-reaped]))
                (into {} (map (fn [[k v]] [(keyword k) v])) env2-sz))}]
-    (status-core/merge-full-node-statusz-contract
+    (obs/merge-full-node-statusz-contract
      base
      {:runtime :full-node
       :network-generation (long (or (:network-generation live-st)
@@ -2675,7 +2672,7 @@
                      (cap-dl/init-datalog-conn {:limits datalog-limits})
                      (cap-dl/init-datalog-conn)))
         cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
-        res (cap-dl/run-mode-b-server-query cur-conn cur-def dl-req)]
+        res (cap-dl/run-mode-b-server-query cur-conn cur-def (assoc dl-req :evaluate-defense-fn defense/evaluate-request))]
     (if dl-key
       (swap! dl-atom assoc dl-key (:conn-state res))
       (reset! dl-atom (:conn-state res)))
@@ -3342,7 +3339,7 @@
            on-ignored-stale-rpc! handle-rpc-req! handle-chunk-req! handle-query-chain-state!
            subnet-policies-fn on-gossip-rejected! on-gossip-admitted! on-other-event!
            channel-id-fn on-close-extra! now-ms-fn]}]
-  (let [cap (long (or max-agent-conns status-core/default-max-agent-conns))
+  (let [cap (long (or max-agent-conns obs/default-max-agent-conns))
         now! (or now-ms-fn wall-ms)]
     (fn [agent-node]
       (when prepare-agent-node! (prepare-agent-node! agent-node))

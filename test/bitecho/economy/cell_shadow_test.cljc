@@ -2,14 +2,13 @@
   "Canonical Cell-Shadow, dual-read, record codec, tracker marker, single-authority mode resolver, and cell hardening test suite (graduated from BIP-059/P5/Safety-Gate-0a)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
+            [bitecho.cap.status :as status-core]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell]
@@ -33,7 +32,6 @@
             [bitecho.sci.sandbox :as puzzle]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
@@ -434,7 +432,7 @@
           priv (:private kp)
           b (streamlet/->Block 10 "gen" [] pub-hex 10)
           bh (streamlet/hash-block b)
-          base-st (-> (sm/init-state [] pub-hex (assoc config/default-config :validators [pub-hex]))
+          base-st (-> (sm/init-state [] pub-hex (assoc schema/default-config :validators [pub-hex]))
                       (assoc :last-executed-finalized-epoch 10
                              :latest-finalized-block-hash bh
                              :blocks {bh b}
@@ -456,7 +454,7 @@
             d-v1 (sm/compute-checkpoint-state-digest snap-v1-a)
             cp-v1 (assoc snap-v1-a :state-digest d-v1 :checkpoint-qc [(sm/sign-checkpoint-attestation priv pub-hex 10 bh d-v1)])
             restored (:state (sm/handle-receive-checkpoint
-                              (assoc (sm/init-state [] pub-hex (assoc config/default-config :validators [pub-hex] :snapshot-schema-version 2 :min-snapshot-schema-version 2))
+                              (assoc (sm/init-state [] pub-hex (assoc schema/default-config :validators [pub-hex] :snapshot-schema-version 2 :min-snapshot-schema-version 2))
                                      :epoch 0 :last-executed-finalized-epoch 0)
                               cp-v2))]
         (is (= [2 {[:vault "v1"] 3} true true false true {[:vault "v1"] 3} #{"old-e1"}]
@@ -473,7 +471,7 @@
             [sh2 _] (cell/apply-shadow-op sh1 {:op :relock :origin-kind :vault :origin-id "v1" :spend-kind :dac-spend :new-amount 4900 :released-net 99 :burn-amount 1 :seq 1 :epoch 2})
             lift (cell/lift-shadow-to-genesis-cells sh2 {:network-uri "mainnet.bitecho.org" :network-genesis-cid "9999999999999999999999999999999999999999999999999999999999999999"})
             new-cid (first (keys (:cells lift)))
-            st-gen (deploy/reserve-genesis-v2-cell-state base-st {:network-genesis-cid "7777777777777777777777777777777777777777777777777777777777777777"})]
+            st-gen (cell/reserve-genesis-v2-cell-state base-st {:network-genesis-cid "7777777777777777777777777777777777777777777777777777777777777777"})]
         (is (= [true true 1 4900 9 9 true 2 2 {} {} {}]
                [(:ok? lift) (not= (first (keys (:cells sh2))) new-cid)
                 (get-in lift [:rev-by-origin [:vault "v1"]]) (:amount (get-in lift [:cells new-cid]))
@@ -962,7 +960,7 @@
                                     nxt (remove seen (get graph cur #{}))]
                                 (recur (into (pop q) nxt) (into seen nxt))))))]
          (doseq [edge-ns ['bitecho.primitive.blob
-                          'bitecho.storage.app-release
+                          'bitecho.cap.updater
                           'bitecho.shell.discovery]]
            (let [deps (transitive edge-ns)
                  bad (filter forbidden deps)]

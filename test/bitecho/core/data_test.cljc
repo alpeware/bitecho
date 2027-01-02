@@ -4,7 +4,7 @@
    Pointer canonical signing, path-prefix ACLs, typed proofs, leader-term fencing, and tombstones)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as read-index]
-            [bitecho.config :as config]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
@@ -21,7 +21,6 @@
             [bitecho.primitive.pointer :as record]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -530,7 +529,7 @@
   (prop/for-all [net-uri (gen/elements ["devnet.bitecho.org" "testnet.bitecho.org" "mainnet.bitecho.org"])
                  input-mode (gen/elements [:legacy-global :nil :blank :explicit-child :explicit-root])]
                 (let [raw-sub (case input-mode :legacy-global "global" :nil nil :blank "   " :explicit-child "bitecho.org/dev" :explicit-root net-uri)
-                      norm (config/normalize-subnet-id raw-sub net-uri)
+                      norm (schema/normalize-subnet-id raw-sub net-uri)
                       kp (env2-h/make-kp-pub-priv (str "b1-shim-" net-uri "-" (name input-mode)))
                       st (hub-pers/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id raw-sub :network-uri net-uri})]
                   (case input-mode
@@ -727,7 +726,7 @@
           rollback-res (core-infra/hydrate-infra-subnet-instance base-cfg :ns1 pk (assoc persisted-snap :policy-seq-floor 5))]
       (is (and (pos? (fressian/count-bytes bytes))
                (= (get-in proof [:signatures (:pub kp)]) sig-hex)
-               (= #{config/devnet-w4-pqc-deploy-authority-principal} config/default-trusted-deploy-authorities)
+               (= #{schema/devnet-w4-pqc-deploy-authority-principal} schema/default-trusted-deploy-authorities)
                (false? (get-in missing-res [:policy-boot :ok?]))
                (true? (get-in seeded-res [:policy-boot :ok?]))
                (true? (get-in persisted-res [:policy-boot :ok?]))

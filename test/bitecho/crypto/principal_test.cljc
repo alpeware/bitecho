@@ -4,10 +4,9 @@
    63-char Bech32m `echp1...`, SPKI stripping, self-certifying proofs, multisig 0x04,
    and rotation-continuity records)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cap.witness :as witness]
+            [bitecho.cap.updater :as deploy]
             [bitecho.circles.vault :as vault]
             [bitecho.codec.webauthn :as webauthn]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
@@ -16,7 +15,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
@@ -637,18 +635,18 @@
 (deftest window2-pqc-deploy-authority-dual-anchor-defaults-test
   (testing "Post-grace W4_MS is sole default deploy authority; historical W2_MS and Ed25519 constants remain valid for audit/override"
     (let [expected-w2 "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf"
-          norm-w2 (principal/normalize-id config/devnet-pqc-deploy-authority-principal {:allow-v0? false})
-          norm-w4 (principal/normalize-id config/devnet-w4-pqc-deploy-authority-principal {:allow-v0? false})
-          default-set config/default-trusted-deploy-authorities
+          norm-w2 (principal/normalize-id schema/devnet-pqc-deploy-authority-principal {:allow-v0? false})
+          norm-w4 (principal/normalize-id schema/devnet-w4-pqc-deploy-authority-principal {:allow-v0? false})
+          default-set schema/default-trusted-deploy-authorities
           resolved (browser/resolve-browser-bootstrap-verify-opts nil {} default-set)]
-      (is (and (= expected-w2 config/devnet-pqc-deploy-authority-principal)
+      (is (and (= expected-w2 schema/devnet-pqc-deploy-authority-principal)
                (true? (:ok? norm-w2))
                (= :v1 (:version norm-w2))
                (true? (:ok? norm-w4))
                (= :v1 (:version norm-w4))
-               (= #{config/devnet-w4-pqc-deploy-authority-principal} default-set)
-               (not (contains? default-set config/devnet-pqc-deploy-authority-principal))
-               (not (contains? default-set config/devnet-w3-pqc-deploy-authority-principal))
+               (= #{schema/devnet-w4-pqc-deploy-authority-principal} default-set)
+               (not (contains? default-set schema/devnet-pqc-deploy-authority-principal))
+               (not (contains? default-set schema/devnet-w3-pqc-deploy-authority-principal))
                (not (contains? default-set "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"))
                (not (contains? default-set "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"))))
       (is (= default-set (:authority resolved))))))
@@ -876,7 +874,7 @@
                (:ok? (principal/verify-equivocation (:pid pqc1) b1 p1-pqc b2 p2-pqc pqc-opts))
                (:ok? (principal/verify-equivocation hpid b1 p1-hyb b2 p2-hyb pqc-opts))
                (:ok? (principal/verify-equivocation (:pid pqc1) m1 s1-ed m2 p2-pqc {:rotation-registry rr :dsa-provider (:provider pqc1)}))
-               (:ok? (witness/verify-equivocation-proof {:pubkey (:spki-hex pqc1) :msg1 m1 :sig1 s1-pqc :msg2 m2 :sig2 s2-pqc} pqc-opts))
+               (:ok? (principal/verify-equivocation-proof {:pubkey (:spki-hex pqc1) :msg1 m1 :sig1 s1-pqc :msg2 m2 :sig2 s2-pqc} pqc-opts))
                (true? (principal/verify-equivocation-proof? {:validator-pubkey (:spki-hex ed1) :epoch 10 :message-1 m1 :sig-1 s1-ed :message-2 m2 :sig-2 s2-ed})))))))
 
 ;; Graduated from test/bitecho/window2_transport_delivery_and_ceremony_test.cljc (Wave 9B)
@@ -1015,7 +1013,7 @@
    (deftest test-jvm-agent-forward-delivers-same-set-as-http-poll-without-dupes
      (testing "Origin + replicated HTTP relay submissions push exact zero-burn broadcast and 0-burn DM set to WebRTC agents once"
        (let [alice (make-test-identity "w2-jvm-alice")
-             simon-pk (:simon config/default-circle-member-pubkeys)
+             simon-pk (:simon schema/default-circle-member-pubkeys)
              st0 (relay/init-relay-state {:min-signaling-burn 100
                                           :zero-burn-subnets #{"chat/simon-nexus-axiom"}
                                           :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
@@ -1183,7 +1181,7 @@
                {:clientExtensionResults {:prf {:results {:first (vec->bytes (vec (repeat 31 3)))}}}}]]
     (let [res (webauthn/derive-mldsa65-from-prf bad)]
       (is (and (false? (:ok? res)) (= :prf-output-missing (:error res) (get-in res [:diagnose :reason]))))))
-  (let [w4 config/devnet-w4-pqc-deploy-authority-principal
+  (let [w4 schema/devnet-w4-pqc-deploy-authority-principal
         derived (principal/derive-principal-id :multisig-mldsa65
                                                {:version 1 :threshold 2
                                                 :members ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
@@ -1192,13 +1190,13 @@
         revoked ["302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9"
                  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
                  "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
-                 config/devnet-pqc-deploy-authority-principal config/devnet-w3-pqc-deploy-authority-principal]]
-    (is (and (= #{w4} config/default-devnet-bootstrap-authorities config/default-trusted-deploy-authorities)
+                 schema/devnet-pqc-deploy-authority-principal schema/devnet-w3-pqc-deploy-authority-principal]]
+    (is (and (= #{w4} schema/default-devnet-bootstrap-authorities schema/default-trusted-deploy-authorities)
              (:ok? derived) (= w4 (:principal-id derived))
-             (not-any? config/default-devnet-bootstrap-authorities revoked)
+             (not-any? schema/default-devnet-bootstrap-authorities revoked)
              (every? #(= :authority-pubkey-mismatch
                          (:error (hub-fed/verify-bootstrap-descriptor
-                                  config/default-devnet-bootstrap-authorities
+                                  schema/default-devnet-bootstrap-authorities
                                   {:network :devnet :domain "bitecho.org" :authority-pubkey % :issued-epoch 264990
                                    :expires-epoch 1000000000 :principal-proof {:signer-alg :mldsa65}
                                    :treasury-pubkey w4 :custody-pubkey w4 :nodes {}}

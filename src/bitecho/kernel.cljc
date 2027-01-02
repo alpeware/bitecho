@@ -6,7 +6,8 @@
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
   #?(:cljs (:require-macros [bitecho.kernel]))
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.cap.vcs :as vcs]
+            [bitecho.crypto :as crypto]
             [bitecho.economy.rollup :as rollup]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
@@ -17,12 +18,12 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.observability.core :as obs]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
+            [bitecho.util.window :as window]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -545,7 +546,7 @@
                                            (update :dropped schema/inc0)
                                            (update-in [:causes code] schema/inc0))]
                                 (if (and (number? ts) (pos? (long ts)))
-                                  (update d1 :recent-drop-timestamps obs/record-windowed-drop (long ts))
+                                  (update d1 :recent-drop-timestamps window/record-windowed-drop (long ts))
                                   d1)))))))
               st))
           state
@@ -1593,6 +1594,10 @@
 (defmethod handle-event :default
   [state event]
   [state [(diag :unmounted-capability-op {:op (:op event)})]])
+
+(defmethod handle-event :vcs/apply-patch
+  [state event]
+  (vcs/step-vcs-apply-patch state event))
 
 (defmulti topic-observer
   "Open deterministic broadcast notification registry (`BIP-082` R1).

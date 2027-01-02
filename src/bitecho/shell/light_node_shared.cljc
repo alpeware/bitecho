@@ -6,8 +6,10 @@
    behind explicit `io` adapter maps and introducing zero new atoms."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.status :as errors]
+            [bitecho.cap.updater :as app-rel]
+            [bitecho.cap.vcs :as vcs]
             [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -15,7 +17,6 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -28,22 +29,18 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as admit]
             [bitecho.primitive.pointer :as core-record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             [bitecho.util.platform :as platform]
             [bitecho.util.registry :as ureg]
-            [bitecho.vcs.checkout :as vcs-checkout]
-            [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]))
 
 (declare atom-instance? emit-legacy-artifact-rep-envelopes? close-p2p-peer-entry! identity->pqc-cmd-opts execute-remote-mode-b-datalog-query!)
@@ -1509,16 +1506,16 @@
    bounded shell registries (`:shell/p2p-peers`, `:shell/ingress-peers`, `:shell/peer-ice-pwds`)."
   [node-id runtime-kw peer-ice-pwds-atom]
   (reduce (fn [r spec]
-            (first (status-core/register-resource-registry r spec)))
-          (status-core/register-persistence-sanitizer
-           (status-core/init-state-root {:node-id node-id :runtime runtime-kw})
+            (first (errors/register-resource-registry r spec)))
+          (errors/register-persistence-sanitizer
+           (errors/init-state-root {:node-id node-id :runtime runtime-kw})
            hub-pers/sanitize-core-state-for-persistence)
           [{:registry/name :shell/p2p-peers
-            :registry/bound {:max-entries status-core/default-max-p2p-peers :max-bytes nil :eviction :fifo}
+            :registry/bound {:max-entries errors/default-max-p2p-peers :max-bytes nil :eviction :fifo}
             :registry/reaper {:on-close true :on-shutdown true}
             :registry/destroy! close-entry!}
            {:registry/name :shell/ingress-peers
-            :registry/bound {:max-entries status-core/default-max-ingress-peers :max-bytes nil :eviction :fifo}
+            :registry/bound {:max-entries errors/default-max-ingress-peers :max-bytes nil :eviction :fifo}
             :registry/reaper {:on-close true :on-shutdown true}
             :registry/destroy! close-entry!}
            {:registry/name :shell/peer-ice-pwds
@@ -2894,7 +2891,7 @@
                                     ((:api-close! io) peer-node)
                                     (on-close-fn {:type :on-close})))]
         ((:admit-bounded-peer! io) ingress-peers-atom peer-key {:send-fn peer-send! :close-fn peer-close! :peer-cid 0}
-                                   status-core/default-max-ingress-peers :shell/ingress-peers state-atom)
+                                   errors/default-max-ingress-peers :shell/ingress-peers state-atom)
         ((:api-set-callbacks! io)
          peer-node
          {:on-open #(upd-peer! :peer-cid (event-channel-id %))
@@ -2926,7 +2923,7 @@
                         (upd-peer! :bound-sender norm-sender :bound-gen my-gen)
                         (when p2p-peers-atom
                           ((:admit-bounded-peer! io) p2p-peers-atom norm-sender {:send-fn peer-send! :close-fn peer-close! :session-id sid :generation my-gen}
-                                                     status-core/default-max-p2p-peers :shell/p2p-peers state-atom))
+                                                     errors/default-max-p2p-peers :shell/p2p-peers state-atom))
                         (emit-p2p-channel-state! state-atom (:privkey-bytes identity) event-out sid true {:generation my-gen} nil nil))
                       (when state-atom
                         (let [err (:error admitted)]
@@ -3302,7 +3299,7 @@
      (let [effs (kernel-exec/swap-transition!
                  peers-atom
                  #(ureg/put-meta-entry % ::order peer-id entry
-                                       {:max-entries (or max-peers status-core/default-max-p2p-peers)
+                                       {:max-entries (or max-peers errors/default-max-p2p-peers)
                                         :name (or registry-name :shell/peers)}))]
        (kernel-exec/exec-effects!
         effs
@@ -3363,10 +3360,10 @@
    (let [cur @runtime-atom
          nested? (contains? cur :telemetry)
          tm (if nested? (:telemetry cur) cur)
-         warn-ms (long (or warn-ms-override (get-in tm [:warn-thresholds :ctl-ms]) (:ctl-ms status-core/default-latency-thresholds)))
-         [ring effs] (status-core/record-latency-sample
+         warn-ms (long (or warn-ms-override (get-in tm [:warn-thresholds :ctl-ms]) (:ctl-ms errors/default-latency-thresholds)))
+         [ring effs] (errors/record-latency-sample
                       (:ctl-ms tm) (max 0 (schema/long0 ctl-ms))
-                      {:max-samples status-core/default-latency-ring-max :warn-ms warn-ms :diag-reason :ctl-latency-high})
+                      {:max-samples errors/default-latency-ring-max :warn-ms warn-ms :diag-reason :ctl-latency-high})
          upd #(cond-> (assoc % :ctl-ms ring) (seq effs) (schema/record-diag :ctl-latency-high))]
      (if nested? (swap! runtime-atom update :telemetry upd) (swap! runtime-atom upd))
      (when (and state-atom (seq effs)) (inc-diag! state-atom :ctl-latency-high))
@@ -3424,7 +3421,7 @@
 (defn reconcile-archival-startup!
   "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery shared by Node & JVM."
   [state identity opts]
-  (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
+  (errors/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
 
 (defn reconcile-boot-mode-b-floors!
   "Reconciles durable `:mode-b-floors` at light-node boot (`W2.3`)."
@@ -3435,7 +3432,7 @@
         pf (:mode-b-floors initial-state)
         qc (or (schema/kget opts :chain-state-qc :lkg-recovery-qc) (:last-verified-chain-state-qc initial-state))
         {:keys [ok? error action floors effects consume-marker?]}
-        (witness/check-floor-release-generation
+        (principal/check-floor-release-generation
          pf active-generation
          (cond-> {:lkg-recovery? lkg? :chain-state-qc qc}
            mi (merge (select-keys mi [:marker-mode :marker-fsynced?]))))]
@@ -3593,10 +3590,10 @@
         :else (finish! (reconnect-fn))))))
 
 (defn check-fd-pressure!
-  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`."
+  "Evaluates live process FD utilization via pure `errors/evaluate-os-thresholds`."
   [telemetry-atom telemetry-path state-atom event-out os-fd]
   (when os-fd
-    (let [upd #(let [[t-st effs] (status-core/evaluate-os-thresholds (:os-threshold-state %) os-fd)
+    (let [upd #(let [[t-st effs] (errors/evaluate-os-thresholds (:os-threshold-state %) os-fd)
                      fp? (boolean (some (fn [e] (= :fd-pressure-high (:reason e))) effs))]
                  (cond-> (assoc % :os-threshold-state t-st :last-fd-pressure-fire? fp?)
                    fp? (schema/record-diag :fd-pressure-high)))
@@ -3605,7 +3602,7 @@
                     (swap! telemetry-atom upd))]
       (when (:last-fd-pressure-fire? updated)
         (inc-diag! state-atom :fd-pressure-high)
-        (when-let [ev (and event-out (status-core/build-fd-pressure-event os-fd))] (event-out ev)))
+        (when-let [ev (and event-out (errors/build-fd-pressure-event os-fd))] (event-out ev)))
       os-fd)))
 
 (defn daemon-control-unreachable-error
@@ -5154,7 +5151,7 @@
    on-done]
   (let [base (artifact-endpoint-base-url rurl)
         clean-path (when (string? ptr-path) (str/replace (str/trim ptr-path) #"^/+" ""))
-        eff-sub (or (when (schema/non-blank-str? sub-id) (str/trim sub-id)) config/default-network-uri)
+        eff-sub (or (when (schema/non-blank-str? sub-id) (str/trim sub-id)) schema/default-network-uri)
         rpc-pk (schema/kget ident :pubkey-hex :pubkey)
         rpc-sk (:privkey-bytes ident)
         has-creds? (and (schema/non-blank-str? rpc-pk) ((or bytes-pred some?) rpc-sk))]
@@ -5368,7 +5365,7 @@
                 (if (empty? rem-urls)
                   (on-done {:ok? false :error :pointer-not-found})
                   (let [base (first rem-urls)
-                        eff-sub (or norm-sub config/default-network-uri)
+                        eff-sub (or norm-sub schema/default-network-uri)
                         legacy-get!
                         (fn []
                           (let [url (str base "/artifact/v1/pointer?subnet=" (enc eff-sub) "&path=" (enc norm-path))]
@@ -5542,7 +5539,7 @@
         explicit-cid (when (schema/non-blank-str? raw-cid) (schema/lower-trim raw-cid))
         req-path (schema/kget cmd-map "path" :path)
         norm-path (when (schema/non-blank-str? req-path) (str/replace (str/trim (str req-path)) #"^/+" ""))
-        req-sub (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) config/default-network-uri))
+        req-sub (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (state-subnet state-atom) schema/default-network-uri))
         fallback-cid (or (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map)
                          (when (and (nil? explicit-cid) norm-path)
                            (:pointer/target (core-record/state-resolve-pointer @state-atom req-sub norm-path))))
@@ -5890,7 +5887,7 @@
    optional monotonic signed `--path` pointer publishing, thin `state.fressian` disk cache
    persistence, and fail-closed counted Rule 5 diagnostics."
   [cmd-map state-atom identity state-file relay-url vcs-io on-done]
-  (let [parsed (vcs-checkout/parse-vcs-ctl-command (hub-ops/vcs-cmd-tokens cmd-map))
+  (let [parsed (vcs/parse-vcs-ctl-command (hub-ops/vcs-cmd-tokens cmd-map))
         finish-fail! (fn [err-k detail & [op-name extra-resp]]
                        (let [res (hub-ops/vcs-fail-response @state-atom err-k detail op-name)]
                          (reset! state-atom (:state res))
@@ -5904,7 +5901,7 @@
       (let [op (:op parsed)
             op-name (name op)
             local-only? (boolean (:local-only? parsed))
-            sub-id (str (or (:subnet-id parsed) (get cmd-map "subnet_id") (:subnet-id @state-atom) config/default-network-uri))
+            sub-id (str (or (:subnet-id parsed) (get cmd-map "subnet_id") (:subnet-id @state-atom) schema/default-network-uri))
             art-relay (conn-core/extract-cmd-relay-url cmd-map relay-url)
             art-relay-urls (vec (remove str/blank? (concat (conn-core/extract-cmd-relay-urls cmd-map relay-url) (when art-relay [art-relay]))))
             read-local-blob!
@@ -5912,7 +5909,7 @@
               (let [hot (or (get blobs-map norm-cid) (hub-ops/vcs-blob-bytes @state-atom norm-cid))
                     dres (when (and (not hot) state-file (fn? (:read-cache-blob! vcs-io))) ((:read-cache-blob! vcs-io) norm-cid))
                     bs (or hot (when (:ok? dres) (or (:bytes dres) (get-in dres [:blob :blob/bytes]))))]
-                (if (and bs (= norm-cid (vcs-patch/blob-cid bs)))
+                (if (and bs (= norm-cid (vcs/blob-cid bs)))
                   {:ok? true :bytes bs :source :cached}
                   {:ok? false})))
             ensure-blob!
@@ -5937,7 +5934,7 @@
                                 (let [bs (:bytes fres)]
                                   (cond
                                     (not (:ok? fres)) (fail! (or (:error-kw fres) :vcs-missing-blob) (merge {:cid norm-cid} (:detail fres)))
-                                    (not= norm-cid (vcs-patch/blob-cid bs)) (fail! :vcs-blob-hash-mismatch {:cid norm-cid :actual (vcs-patch/blob-cid bs)})
+                                    (not= norm-cid (vcs/blob-cid bs)) (fail! :vcs-blob-hash-mismatch {:cid norm-cid :actual (vcs/blob-cid bs)})
                                     (and max-bytes (> (fressian/count-bytes bs) (long max-bytes)))
                                     (fail! :vcs-checkout-too-large {:cid norm-cid :bytes (fressian/count-bytes bs) :max-bytes (long max-bytes)})
                                     :else (do (when write-disk! (try-nil #(write-disk! norm-cid bs))) (ok! bs :fetched)))))]
@@ -5946,7 +5943,7 @@
                             (rem-plain art-relay-urls norm-cid sub-id fetch-cb)))))))))
             ensure-cids!
             (fn [init-blobs cid-items allow-remote? max-total-bytes init-bytes cb]
-              (let [cap (long (or max-total-bytes vcs-checkout/default-max-checkout-bytes))
+              (let [cap (long (or max-total-bytes vcs/default-max-checkout-bytes))
                     norm-items
                     (:items (reduce (fn [{:keys [seen items] :as acc} item]
                                       (let [cid (if (map? item) (:cid item) item)
@@ -6035,16 +6032,16 @@
                   (proceed-prep! (get cmd-map "min_remote_seq")))))
             fetch-and-decode-tree!
             (fn [cid cid-key decode-opts op-lbl on-tree]
-              (let [eff-cap (long (or (:max-checkout-bytes parsed) vcs-checkout/default-max-checkout-bytes))]
+              (let [eff-cap (long (or (:max-checkout-bytes parsed) vcs/default-max-checkout-bytes))]
                 (ensure-blob!
-                 {} cid true (long (min vcs-patch/default-max-file-bytes eff-cap))
+                 {} cid true (long (min vcs/default-max-file-bytes eff-cap))
                  (fn [t-res]
                    (if-not (:ok? t-res)
                      (finish-fail! (if (#{:vcs-blob-hash-mismatch :vcs-checkout-too-large} (:error-kw t-res)) (:error-kw t-res) :vcs-missing-tree-blob)
                                    (merge {cid-key cid} (:detail t-res)) op-lbl)
                      (let [tree-res (if decode-opts
-                                      (vcs-checkout/decode-and-validate-vcs-tree (:bytes t-res) decode-opts)
-                                      (vcs-checkout/decode-and-validate-vcs-tree (:bytes t-res)))]
+                                      (vcs/decode-and-validate-vcs-tree (:bytes t-res) decode-opts)
+                                      (vcs/decode-and-validate-vcs-tree (:bytes t-res)))]
                        (if-not (:ok? tree-res)
                          (finish-fail! (or (:error tree-res) :vcs-invalid-tree-blob) (merge {cid-key cid} (:detail tree-res)) op-lbl)
                          (on-tree {:tree (:tree tree-res) :tree-bytes (fressian/count-bytes (:bytes t-res))
@@ -6083,11 +6080,11 @@
             (finish-fail! :vcs-shell-io-required {:op "import"} "import")
             (let [walk-res ((:walk-import-dir! vcs-io) (:in-dir parsed)
                                                        {:max-checkout-bytes (:max-checkout-bytes parsed)
-                                                        :max-file-bytes vcs-patch/default-max-file-bytes
-                                                        :max-tree-entries vcs-patch/default-max-tree-entries})]
+                                                        :max-file-bytes vcs/default-max-file-bytes
+                                                        :max-tree-entries vcs/default-max-tree-entries})]
               (if-not (:ok? walk-res)
                 (finish-fail! (or (:error walk-res) :vcs-invalid-source-dir) (:detail walk-res) "import")
-                (let [built (vcs-checkout/build-vcs-tree-from-files (:entries walk-res) {:max-checkout-bytes (:max-checkout-bytes parsed)})]
+                (let [built (vcs/build-vcs-tree-from-files (:entries walk-res) {:max-checkout-bytes (:max-checkout-bytes parsed)})]
                   (if-not (:ok? built)
                     (finish-fail! (or (:error built) :vcs-import-failed) (:detail built) "import")
                     (run-write-flow! (assoc (select-keys built [:tree :tree-cid :tree-blob :file-blobs :files-count :total-bytes]) :op :vcs/import)))))))
@@ -6097,7 +6094,7 @@
                 patch-res (cond
                             (some? (:patch parsed)) {:ok? true :diff (:patch parsed)}
                             (and (:patch-file parsed) (fn? (:read-patch-file! vcs-io)))
-                            ((:read-patch-file! vcs-io) (:patch-file parsed) vcs-patch/default-max-patch-bytes)
+                            ((:read-patch-file! vcs-io) (:patch-file parsed) vcs/default-max-patch-bytes)
                             :else {:ok? false :error :vcs-shell-io-required :detail {:op "apply"}})]
             (if-not (:ok? patch-res)
               (finish-fail! (or (:error patch-res) :vcs-patch-read-failed) (:detail patch-res) "apply")
@@ -6105,7 +6102,7 @@
                 (fetch-and-decode-tree!
                  btcid :base-tree-cid nil "apply"
                  (fn [{base-tree :tree :keys [tree-bytes blobs eff-cap]}]
-                   (let [plan (vcs-patch/collect-patch-target-paths base-tree diff-str)]
+                   (let [plan (vcs/collect-patch-target-paths base-tree diff-str)]
                      (if-not (:ok? plan)
                        (finish-fail! (or (:error plan) :vcs-invalid-diff) (:detail plan) "apply")
                        (ensure-cids!
@@ -6113,11 +6110,11 @@
                         (fn [b-res]
                           (if-not (:ok? b-res)
                             (finish-fail! (or (:error-kw b-res) :vcs-missing-base-blob) (merge {:base-tree-cid btcid} (:detail b-res)) "apply")
-                            (let [applied (vcs-patch/apply-patch base-tree #(get (:blobs b-res) %)
-                                                                 {:format :unified-diff :diff diff-str :expected-result-tree-cid (:expected-result-tree-cid parsed)})]
+                            (let [applied (vcs/apply-patch base-tree #(get (:blobs b-res) %)
+                                                           {:format :unified-diff :diff diff-str :expected-result-tree-cid (:expected-result-tree-cid parsed)})]
                               (if-not (:ok? applied)
                                 (finish-fail! (or (:error applied) :vcs-patch-failed) (:detail applied) "apply")
-                                (let [enc (vcs-patch/encode-tree-blob (:tree applied))]
+                                (let [enc (vcs/encode-tree-blob (:tree applied))]
                                   (if-not (:ok? enc)
                                     (finish-fail! (or (:error enc) :vcs-invalid-tree-schema) (:detail enc) "apply")
                                     (run-write-flow!

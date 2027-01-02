@@ -3,11 +3,11 @@
    defaults, explicit override preservation, and `rebind-restored-state` stale-snapshot guardrails."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.treasury :as treasury]
+            [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -49,20 +49,20 @@
     (is (= 100 (treasury/effective-bootstrap-sunset-epoch {:bootstrap-sunset-epoch 100 :epoch-length-ms 10000}))))
 
   (testing "Config presets preserve 1h mainnet default and scale 10s devnet/testnet presets"
-    (is (and (= 26280 (:bootstrap-sunset-epoch config/default-config))
-             (= 26280 (:bootstrap-sunset-epoch config/mainnet-config))
-             (= 9460800 (:bootstrap-sunset-epoch config/devnet-config))
-             (= 9460800 (:bootstrap-sunset-epoch (config/devnet-6-config)))
-             (= 50 (:bootstrap-sunset-epoch (config/devnet-6-config {:bootstrap-sunset-epoch 50})))
-             (= 7884000 (:bootstrap-sunset-epoch (config/devnet-6-config {:epoch-length-ms 12000})))
-             (= 9460800 (:bootstrap-sunset-epoch config/testnet-config))
-             (= 9460800 (:bootstrap-sunset-epoch (config/make-config {:epoch-length-ms 10000})))))
-    (is (= 5 (:bootstrap-sunset-epoch (config/make-config {:epoch-length-ms 10000 :bootstrap-sunset-epoch 5}))))))
+    (is (and (= 26280 (:bootstrap-sunset-epoch schema/default-config))
+             (= 26280 (:bootstrap-sunset-epoch schema/mainnet-config))
+             (= 9460800 (:bootstrap-sunset-epoch schema/devnet-config))
+             (= 9460800 (:bootstrap-sunset-epoch (schema/devnet-6-config)))
+             (= 50 (:bootstrap-sunset-epoch (schema/devnet-6-config {:bootstrap-sunset-epoch 50})))
+             (= 7884000 (:bootstrap-sunset-epoch (schema/devnet-6-config {:epoch-length-ms 12000})))
+             (= 9460800 (:bootstrap-sunset-epoch schema/testnet-config))
+             (= 9460800 (:bootstrap-sunset-epoch (schema/make-config {:epoch-length-ms 10000})))))
+    (is (= 5 (:bootstrap-sunset-epoch (schema/make-config {:epoch-length-ms 10000 :bootstrap-sunset-epoch 5}))))))
 
 (deftest devnet-ep-253600-does-not-burn-custody-test
   (let [custody-pk "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf"
         bal 4200000000
-        base-cfg (dissoc config/default-config :bootstrap-sunset-epoch)]
+        base-cfg (dissoc schema/default-config :bootstrap-sunset-epoch)]
     (testing "Treasury boundary at devnet ep 253600 with 10s epochs does NOT burn custody balance"
       (let [s0 (sm/init-state [] "node-1"
                               (assoc base-cfg
@@ -109,7 +109,7 @@
         custody-pk "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf"
         bal 4200000000
         loaded-state (-> (sm/init-state [] (:pubkey-hex ident)
-                                        (assoc config/default-config
+                                        (assoc schema/default-config
                                                :epoch-length-ms 10000
                                                :tick-interval-ms 10000
                                                :bootstrap-sunset-epoch 26280

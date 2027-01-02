@@ -1,6 +1,6 @@
 (ns bitecho.dev-subnet-lockdown-welcome01-test
   "Strict-TDD tests for `DEV-SUBNET-LOCKDOWN-WELCOME01` / `PLAN-DEV-LOCKDOWN-AND-WELCOME01` (P0):
-   1. Cold-boot fail-closed confidentiality on `config/private-by-default-subnet?` subnets
+   1. Cold-boot fail-closed confidentiality on `schema/private-by-default-subnet?` subnets
       (`bitecho.org/{dev,team,ops,infra,observability}`, `chat/*`) in BOTH
       `relay/check-subnet-confidentiality-admission` and `relay/check-gossip-wire-confidentiality`,
       while keeping `bitecho.org/welcome-01` public cleartext and honoring explicit loaded policies.
@@ -9,19 +9,19 @@
       64-hex raw), monotonic handling of missing/non-positive/skewed `:now-ms`, and bounded
       FIFO/LRU eviction of `:welcome-rate-windows` under pubkey-rotation flood.
    3. `devnet.bitecho.org` remains burn-gated (500 ECH floor) in code defaults."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.schema :as schema]
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -165,8 +165,8 @@
         (is (every? :admitted? [r1 r2 r3 r4 r5]))))
 
     (testing "devnet.bitecho.org remains burn-gated (not zero-burn exempt)"
-      (is (false? (config/zero-burn-subnet? "devnet.bitecho.org")))
-      (is (true? (config/zero-burn-subnet? "bitecho.org/welcome-01"))))))
+      (is (false? (schema/zero-burn-subnet? "devnet.bitecho.org")))
+      (is (true? (schema/zero-burn-subnet? "bitecho.org/welcome-01"))))))
 
 (defspec ^{:doc "Property: welcome-01 rate-limit window map stays strictly bounded <= max-tracked-senders under arbitrary pubkey-rotation floods and SPKI/raw representations share one bucket."}
   prop-welcome-rate-windows-strictly-bounded-and-canonical

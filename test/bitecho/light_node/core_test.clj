@@ -2,7 +2,6 @@
   "Tests and generative invariants for the pure light-node protocol state machine."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.browser-ui :as browser-ui]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
@@ -370,7 +369,7 @@
                       acct #(account/map->AccountState {:balance % :seq 0 :deps []})
                       hc hub-dispatch/handle-command v2-opts (env2-h/v2-cmd-opts alice-priv)
                       step-val #(:state (sm/handle-event %1 (:event (core-mesh/unwrap-authenticated-agent-event-detailed %2))))
-                      cfg (config/make-config {:mode :consensus :genesis-ledger {alice-pub (acct init-balance) bob-pub (acct 0) val-pub (acct 0)}
+                      cfg (puzzle/make-config {:mode :consensus :genesis-ledger {alice-pub (acct init-balance) bob-pub (acct 0) val-pub (acct 0)}
                                                :peers-map {val-pub (:public (:keypair validator))}})
                       val-st1 (assoc-in (sm/init-state [] val-pub (assoc cfg :keypair (:keypair validator)))
                                         [:home-sets [alice-pub 1]]

@@ -935,7 +935,7 @@
 
 (deftest transport-capability-n1-legacy-and-disco-plumbing-test
   (testing "Calibrated default-transport-skew-epochs = 60 (~120s @ 2s/epoch per Axiom 2922 L1 / Lumen 487)"
-    (is (= 60 storage/default-transport-skew-epochs)))
+    (is (= 60 rc/default-transport-skew-epochs)))
 
   (testing "BIP-082 W1 R3: mixed-version rolling safety — legacy descriptor lacking :expires-epoch is never rejected on wall-clock now-ms, while :expires-epoch rejects strictly on epoch skew"
     (let [now-ms 1797900000000

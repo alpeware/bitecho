@@ -1,9 +1,9 @@
 (ns bitecho.shell.infra-test
   "Unit and integration tests for co-located infra-node + validator and port separation (A-U2-3, A-CARB-1,3,5)."
-  (:require [bitecho.config :as config]
-            [bitecho.core.mesh :as core-mesh]
+  (:require [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.main :as main]
+            [bitecho.schema :as schema]
             [bitecho.shell.infra :as infra]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.file Files]))
@@ -14,7 +14,7 @@
 
 (deftest test-devnet-6-config-invariants
   (testing "devnet-6-config contains 6 canonical nodes and quorum threshold 4"
-    (let [cfg (config/devnet-6-config)]
+    (let [cfg (schema/devnet-6-config)]
       (is (and (= 6 (:validator-count cfg))
                (= 4 (:quorum-threshold cfg))
                (= #{:node1 :node2 :node3 :ns1 :ns2 :ns3} (:nodes cfg))

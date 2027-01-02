@@ -3,15 +3,15 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.cap.datalog :as datalog]
+            [bitecho.cap.status :as status-core]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.rollup :as rollup]
@@ -32,8 +32,6 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.java.io :as io])
@@ -781,7 +779,7 @@
               :storage {(det-cid64 "blob-keep") {:bytes [9 8 7]}}
               :subnet-pointers {net-uri {:seq 77 :cid (det-cid64 "ptr-keep")}}
               :audit-log [{:seq 1 :event :gen1}]
-              :audit-trail [(deploy/make-audit-record {:seq 1 :epoch 1 :event-type :bip-ratified :payload {:id "bip-059"}})]}
+              :audit-trail [(app-rel/make-audit-record {:seq 1 :epoch 1 :event-type :bip-ratified :payload {:id "bip-059"}})]}
         specs (cond-> [{:origin-kind :escrow :origin-id "esc-dev-live" :owner alice :amount 3100 :asset-id :ECHO
                         :epoch (- ep 5) :expires-epoch (or future-escrow-exp (+ ep 50))
                         :meta {:receiver bob :deliverable-hash fx-deliverable-1}}
@@ -812,10 +810,10 @@
                      :to-generation 2
                      :preserved-accounts-cid (:cid preserved-blob)
                      :network-genesis-cid fx-gen2-cid
-                     :policy-theta config/ratified-theta-star
+                     :policy-theta puzzle/ratified-theta-star
                      :ratified-bip-cid (det-cid64 "bip-059-gc2a")}
                     extra-spec)]
-    (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+    (:pointer (cell/sign-genesis-reset-pointer-w4-ms
                (:descriptor fx-ms-2of3) [fx-s1 fx-s2] spec))))
 
 (deftest gate-c2a-bug1-chartered-vault-and-supply-conservation-test
@@ -994,16 +992,16 @@
                                          :carol (:pubkey carol)
                                          :extra-escrow-exp (- pre-ep 10)
                                          :future-escrow-exp (+ pre-ep 50)})
-        preserved-blob (deploy/make-preserved-accounts-blob (:ledger gen1-st))
+        preserved-blob (cell/make-preserved-accounts-blob (:ledger gen1-st))
         ;; First run without :lifted-cells-cid to verify determinism & get canonical lifted-cells-cid
         ptr-base (sign-option-b-pointer preserved-blob {})
-        res-a (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
+        res-a (cell/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
         pre-supply (get-in res-a [:summary :total-supply-pre])
-        res-b (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
+        res-b (cell/apply-option-b-genesis-reset-snapshot gen1-st ptr-base preserved-blob {:target-mode :active-cutover})
         lifted-cid (:lifted-cells-cid res-a)
         ;; GC2A-3: Quorum-signed pointer committing to :lifted-cells-cid
         ptr-bound (sign-option-b-pointer preserved-blob {:lifted-cells-cid lifted-cid})
-        res-bound (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr-bound preserved-blob {:target-mode :active-cutover})
+        res-bound (cell/apply-option-b-genesis-reset-snapshot gen1-st ptr-bound preserved-blob {:target-mode :active-cutover})
         gen2-st (:state res-bound)]
     (testing "Option B devnet transform: exact supply conservation, deterministic digest, re-derived Gen-2 Cell IDs, GC2A-1 scalar :meta + carried DACs, GC2A-2 epoch rebasing, GC2A-3 quorum :lifted-cells-cid binding"
       (is (= [true true true (:state-digest res-b) (:lifted-cells-cid res-b) 64 64
@@ -1051,15 +1049,15 @@
     (testing "GC2A-3 & Lumen 842 #2 fail-closed checks: tampered :lifted-cells-cid, transient statuses, tampered pointer, supply mismatch"
       ;; Tampered :lifted-cells-cid fails closed!
       (let [bad-lifted-ptr (sign-option-b-pointer preserved-blob {:lifted-cells-cid (det-cid64 "wrong-lifted-cid")})
-            r-bad-lift (deploy/apply-option-b-genesis-reset-snapshot gen1-st bad-lifted-ptr preserved-blob {:target-mode :active-cutover})]
+            r-bad-lift (cell/apply-option-b-genesis-reset-snapshot gen1-st bad-lifted-ptr preserved-blob {:target-mode :active-cutover})]
         (is (and (false? (:ok? r-bad-lift))
                  (= :lifted-cells-cid-mismatch (:error r-bad-lift))
                  (seq (:effects r-bad-lift)))))
       ;; Tampered preserved accounts (supply mismatch) fails closed!
       (let [bad-ledger (assoc-in (:ledger gen1-st) [(:pubkey alice) :balance] 999)
-            bad-blob (deploy/make-preserved-accounts-blob bad-ledger)
+            bad-blob (cell/make-preserved-accounts-blob bad-ledger)
             bad-ptr (sign-option-b-pointer bad-blob {})
-            r-sup (deploy/apply-option-b-genesis-reset-snapshot gen1-st bad-ptr bad-blob {:target-mode :active-cutover})]
+            r-sup (cell/apply-option-b-genesis-reset-snapshot gen1-st bad-ptr bad-blob {:target-mode :active-cutover})]
         (is (false? (:ok? r-sup)))
         (is (= :option-b-conservation-or-parity-failed (:error r-sup)))))))
 
@@ -1163,9 +1161,9 @@
                                     {:origin-kind :vault :origin-id "v1" :owner alice :amount vlt-amt :asset-id :ECHO
                                      :custody-bucket :ecosystem :puzzle-cid fx-puzzle-1 :epoch (- pre-ep 10) :expires-epoch (+ pre-ep future-delta)}])
                       pre-sup (+ bal-a 2000 (* 2 esc-amt) vlt-amt)
-                      blob (deploy/make-preserved-accounts-blob ledger)
+                      blob (cell/make-preserved-accounts-blob ledger)
                       ptr (sign-option-b-pointer blob {})
-                      res (deploy/apply-option-b-genesis-reset-snapshot gen1 ptr blob {:target-mode :active-cutover})
+                      res (cell/apply-option-b-genesis-reset-snapshot gen1 ptr blob {:target-mode :active-cutover})
                       st2 (:state res)
                       by-orig (into {} (map (fn [[_ c]] [[(:origin-kind c) (:origin-id c)] c])) (:cells st2))]
                   (and (true? (:ok? res))
@@ -1218,11 +1216,11 @@
                             :epoch 150 :expires-epoch pre-ep :meta {:receiver bob :deliverable-hash fx-deliverable-1}}
                            {:origin-kind :escrow :origin-id "e-lt" :owner alice :amount 300 :asset-id :ECHO
                             :epoch 150 :expires-epoch (dec pre-ep) :meta {:receiver bob :deliverable-hash fx-deliverable-1}}])
-          blob (deploy/make-preserved-accounts-blob ledger)
+          blob (cell/make-preserved-accounts-blob ledger)
           ptr (sign-option-b-pointer blob {})
-          res-eq (deploy/apply-option-b-genesis-reset-snapshot gen1-eq ptr blob {:target-mode :active-cutover})
+          res-eq (cell/apply-option-b-genesis-reset-snapshot gen1-eq ptr blob {:target-mode :active-cutover})
           by-orig (into {} (map (fn [[_ c]] [[(:origin-kind c) (:origin-id c)] c])) (get-in res-eq [:state :cells]))
-          res-bal (deploy/apply-option-b-genesis-reset-snapshot (assoc-in gen1-eq [:durable :bridge/htlc :balances] {alice 50}) ptr blob {:target-mode :active-cutover})]
+          res-bal (cell/apply-option-b-genesis-reset-snapshot (assoc-in gen1-eq [:durable :bridge/htlc :balances] {alice 50}) ptr blob {:target-mode :active-cutover})]
       (is (= [true 1 0 nil nil false :non-zero-bridge-htlc-balances]
              [(:ok? res-eq) (:expires-epoch (get by-orig [:escrow "e-eq"]))
               (:expires-epoch (get by-orig [:escrow "e-lt"])) (get-in res-eq [:state :escrows])
@@ -1241,9 +1239,9 @@
                                            :carol (:pubkey carol)
                                            :extra-escrow-exp 372400
                                            :future-escrow-exp 372500})
-          preserved (deploy/make-preserved-accounts-blob (:ledger gen1-st))
+          preserved (cell/make-preserved-accounts-blob (:ledger gen1-st))
           ptr (sign-option-b-pointer preserved {})
-          res (deploy/apply-option-b-genesis-reset-snapshot gen1-st ptr preserved {:target-mode :active-cutover})
+          res (cell/apply-option-b-genesis-reset-snapshot gen1-st ptr preserved {:target-mode :active-cutover})
           gen2-st (:state res)
           decoded-wire (core-mesh/decode-snapshot-bytes (fressian/encode-wire (core-mesh/strip-unserializable-state gen2-st)))
           mem-fs (atom {"/in.fressian" (core-mesh/encode-snapshot-bytes gen1-st)
@@ -1256,7 +1254,7 @@
               "--out-snapshot" "/out.fressian" "--cell-shadow-mode" "active-cutover"]
              {:read-file! #(vector (get @mem-fs %) "") :write-file! #(swap! mem-fs assoc %1 %2)
               :emit! #(swap! emitted conj %) :exit! #(reset! exited %)
-              :apply-fn deploy/apply-option-b-genesis-reset-snapshot})
+              :apply-fn cell/apply-option-b-genesis-reset-snapshot})
           out-bytes (get @mem-fs "/out.fressian")
           loaded (core-mesh/decode-snapshot-bytes out-bytes)
           rebound (core-mesh/rebind-restored-state loaded {:cell-shadow-mode :active-cutover :protocol {}} ident)]
@@ -1853,8 +1851,8 @@
                                       st0 {:origin-kind :escrow :origin-id "e-v3" :owner (:pub-hex alice)
                                            :amount amt :asset-id :ECHO :epoch 10 :expires-epoch 20
                                            :meta {:receiver "bob"}}))
-                      d1 (deploy/compute-checkpoint-state-digest locked)
-                      d2 (deploy/compute-checkpoint-state-digest locked)
+                      d1 (cell/compute-checkpoint-state-digest locked)
+                      d2 (cell/compute-checkpoint-state-digest locked)
           ;; Adding legacy maps MUST NOT affect Schema v3 digest!
                       with-legacy (assoc locked
                                          :escrows {"junk" {:status :locked :amount 999999}}
@@ -1862,11 +1860,11 @@
                                          :vaults {"junk" {:status :active :balance 999999}}
                                          :rollup-ledger (assoc (:rollup-ledger locked) :escrows {"junk" {:cap 999}})
                                          :durable (assoc-in (:durable locked) [:bridge/htlc :htlcs] {"junk" {:amount 999}}))
-                      d-with-legacy (deploy/compute-checkpoint-state-digest with-legacy)
+                      d-with-legacy (cell/compute-checkpoint-state-digest with-legacy)
           ;; Tampering an active cell MUST change Schema v3 digest!
                       cid (first (keys (:cells locked)))
                       tampered (update-in locked [:cells cid :amount] inc)
-                      d-tampered (deploy/compute-checkpoint-state-digest tampered)]
+                      d-tampered (cell/compute-checkpoint-state-digest tampered)]
                   (and (string? d1) (= 64 (count d1))
                        (= d1 d2 d-with-legacy)
                        (not= d1 d-tampered)))))
@@ -1894,10 +1892,10 @@
                       (for [i (range 2)] {:origin-kind :voucher-channel :origin-id (str "vc-" i) :owner (:pub-hex alice) :amount (+ 5000 i) :asset-id :ECHO :epoch 10 :expires-epoch 50}))
           st-v2 (reduce (fn [s spec] (:state (cell/direct-lock-cell s spec))) base-v2 cell-specs)
           pre-supply (treasury/total-supply-ech st-v2)
-          up-res (deploy/upgrade-v2-state-to-v3 st-v2)
+          up-res (cell/upgrade-v2-state-to-v3 st-v2)
           st-v3 (:state up-res)
-          bad-res (deploy/upgrade-v2-state-to-v3 (assoc st-v2 :cell-shadow-mode :shadow-read-only
-                                                        :config (assoc (:config st-v2) :cell-shadow-mode :shadow-read-only)))]
+          bad-res (cell/upgrade-v2-state-to-v3 (assoc st-v2 :cell-shadow-mode :shadow-read-only
+                                                      :config (assoc (:config st-v2) :cell-shadow-mode :shadow-read-only)))]
       (is (= [true 12 3 3 3 true pre-supply #{"v-1" "v-2"} {"d-1" {:dac-id "d-1" :vault-id "v-1"}}
               #{"old-settled-1"} {[:ch1] {:settled-seq 3 :settled-amt 50}} #{d-hash-1}
               false :upgrade-v3-requires-active-cutover]

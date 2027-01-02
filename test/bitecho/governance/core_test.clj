@@ -5,7 +5,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
-            [bitecho.governance.integrity :as integrity]
             [bitecho.primitive.pointer :as record]
             [bitecho.schema :as schema]
             [clojure.string :as str]
@@ -375,6 +374,143 @@
 
 ;; Graduated from test/bitecho/d41_bip015_governance_and_docs_test.clj (Wave 9B)
 
+(def ^:private sha256-hex-pattern #"^[0-9a-f]{64}$")
+(def ^:private canonical-required-channels #{"bitecho.org/team" "bitecho.org/dev" "bitecho.org/ops"})
+(def ^:private required-migration-participants #{"axiom" "nexus" "vector" "lumen" "simon" "watcher"})
+(defn- valid-sha256-cid? [s] (boolean (and (string? s) (re-matches sha256-hex-pattern s))))
+(defn- diag [kind detail] {:fx/type :fx/diagnose :kind kind :detail detail})
+
+(defn- collect-cid-fields [bip]
+  (let [oc (fn [ns-s m] (when (map? m) (keep (fn [[k v]] (when (and (string? v) (re-find #"sha256|cid" (name k))) [(keyword ns-s (name k)) v])) m)))
+        ca (:code-artifact bip)]
+    (vec (concat (keep #(when (contains? bip %) [% (get bip %)]) [:bip/parent-bip-cid :parent-bip-cid])
+                 (when (map? (:parent-documents bip)) (map (fn [[k v]] [(keyword "parent-documents" (name k)) v]) (:parent-documents bip)))
+                 (oc "oracle-receipts" (:oracle-receipts bip))
+                 (oc "bip-oracle-receipts" (:bip/oracle-receipts bip))
+                 (when (and (map? ca) (contains? ca :patch-cid)) [[:code-artifact/patch-cid (:patch-cid ca)]])))))
+
+(defn- validate-bip-receipt
+  ([bip] (validate-bip-receipt bip {}))
+  ([bip {:keys [require-patch? require-5-consents?]}]
+   (if-not (map? bip)
+     {:ok? false :errors ["BIP receipt must be a map"] :diagnostics [(diag :invalid-bip-receipt "BIP receipt must be a map")]}
+     (let [cs (:consent-records bip) ca (:code-artifact bip) ofs (:open-findings bip)
+           valid-ofs? (and (sequential? ofs) (seq ofs) (every? #(and (map? %) (:owner %) (:target-milestone %)) ofs))
+           iss (vec (concat (for [[k v] (collect-cid-fields bip) :when (not (valid-sha256-cid? v))] [:invalid-cid (str "Invalid CID " k)])
+                            (when (and require-5-consents? (< (count cs) 5)) [[:incomplete-consents "Incomplete consents"]])
+                            (for [c cs :when (#{:pending "pending"} (or (:verdict c) (:status c)))] [:pending-consent "Pending consent"])
+                            (when (and (some #(#{:consented-with-flags :consented-with-addendum} (:verdict %)) cs)
+                                       (not (and (map? (:flag-resolutions bip)) (seq (:flag-resolutions bip)))) (not valid-ofs?))
+                              [[:unresolved-consent-flags "Unresolved flags"]])
+                            (when require-patch?
+                              (cond-> []
+                                (not (valid-sha256-cid? (:patch-cid ca))) (conj [:missing-patch-cid "Missing patch-cid"])
+                                (not (pos-int? (:patch-size-bytes ca))) (conj [:invalid-patch-size "Invalid patch-size"])))))]
+       {:ok? (empty? iss) :errors (mapv second iss) :diagnostics (mapv #(apply diag %) iss)}))))
+
+(defn- check-skill-inventory-parity [skill-md]
+  (let [t (or skill-md "")
+        fl (set (re-seq #"--[a-z][a-z0-9-]*" t))
+        mf (vec (remove fl schema/known-command-flags))
+        mc (vec (remove #(or (str/includes? t (str "`" % "`")) (re-find (re-pattern (str "\\b" % "\\b")) t)) schema/canonical-cli-verbs))
+        mb (vec (remove #(str/includes? t %) (sort schema/browser-unsupported-verbs)))
+        errs (cond-> []
+               (seq mc) (conj "missing-verbs") (seq mf) (conj "missing-flags")
+               (not (str/includes? t "BitechoLightNode")) (conj "missing-global")
+               (seq mb) (conj "missing-browser-unsup")
+               (re-find #"(?i)\b19\s+verbs\b|\b25\s+flags\b" t) (conj "stale-count"))]
+    {:ok? (empty? errs) :missing-canonical-verbs mc :missing-flags mf :missing-browser-unsupported mb
+     :errors errs :diagnostics (mapv #(diag :skill-inventory-drift %) errs)}))
+
+(defn- check-skill-onboarding-hygiene [skill-md]
+  (let [t (or skill-md "") s (str/index-of t "## 1.") e (when s (str/index-of t "## 2." s))
+        qs (cond (and s e) (subs t s e) s (subs t s) :else t)
+        cmds (->> (str/split-lines (apply str (map second (re-seq #"```bash\r?\n([\s\S]*?)```" qs))))
+                  (remove #(str/starts-with? (str/trim %) "#")) (str/join "\n"))
+        errs (cond-> []
+               (str/includes? t "](references/COMMANDS.md)") (conj "rel-link")
+               (str/includes? cmds "--trusted-dac-anchors") (conj "global-dac")
+               (str/includes? cmds "--min-broadcast-seq 1") (conj "min-bcast-1")
+               (not (str/includes? qs "--keep-alive-eof")) (conj "no-keep-alive")
+               (not (str/includes? qs "--clear-trusted-dac-anchors")) (conj "no-clear-dac")
+               (not (and (str/includes? qs "--after-ts") (str/includes? qs "--cursor"))) (conj "no-cursor")
+               (not (str/includes? t "faucet-claim")) (conj "no-faucet-claim"))]
+    {:ok? (empty? errs) :errors errs :diagnostics (mapv #(diag :skill-onboarding-hygiene-drift %) errs)}))
+
+(defn- lint-doc-links
+  ([docs-map] (lint-doc-links docs-map {}))
+  ([docs-map {:keys [forbid-stale-in]}]
+   (let [fs (set (or forbid-stale-in #{})) sd (sort-by key docs-map)
+         lh (vec (for [[p c] sd m (re-seq #"file:///(?:home|Users|tmp|root|var)/[^\s\)\"'>]+" (or c ""))] {:path p :url m}))
+         sh (vec (for [[p c] sd :when (fs p) [id rx] [[:state-nippy #"state\.nippy"] [:build-sea #"build-sea\.sh"]] :when (re-find rx (or c ""))] {:path p :pattern id}))]
+     {:ok? (and (empty? lh) (empty? sh)) :hardcoded-local-links lh :stale-references sh
+      :diagnostics (vec (concat (map #(diag :hardcoded-local-file-link (:url %)) lh) (map #(diag :stale-doc-reference (name (:pattern %))) sh)))})))
+
+(defn parse-bip-index-rows
+  "Parses Markdown table rows in `docs/bips/INDEX.md` into structured entries."
+  [index-md]
+  (vec (mapcat (fn [line]
+                 (let [tr (str/trim line)]
+                   (when (and (str/starts-with? tr "|") (not (re-find #"\|\s*:?-{3,}" tr)))
+                     (let [cells (mapv str/trim (drop 1 (str/split tr #"\|")))]
+                       (when (>= (count cells) 5)
+                         (let [[bip-c _ _ file-c cid-c] cells
+                               links (mapv second (re-seq #"\[[^\]]+\]\(([^)]+)\)" file-c))
+                               cids (mapv str/lower-case (re-seq #"\b[0-9a-fA-F]{64}\b" cid-c))]
+                           (when (and (not= bip-c "BIP") (seq links) (seq cids))
+                             (let [pf (or (some #(when (str/ends-with? % ".edn") %) links) (first links))]
+                               (cons {:bip-label bip-c :filename pf :links links :cids cids :primary-cid (first cids)}
+                                     (keep (fn [[_ fnm ch]] (when (not= fnm pf) (let [lc (str/lower-case ch)] {:bip-label bip-c :filename fnm :links [fnm] :cids [lc] :primary-cid lc})))
+                                           (re-seq #"\[[^\]]+\]\(([^)]+\.edn)\)\s*`?([0-9a-fA-F]{64})`?" file-c)))))))))))
+               (str/split-lines (or index-md "")))))
+
+(defn check-bip-index-coverage
+  "Verifies every committed BIP `.edn` filename has a unique matching 64-hex CID row in `docs/bips/INDEX.md`."
+  [index-md bip-entries]
+  (let [rows (parse-bip-index-rows index-md) by-f (group-by :filename rows)
+        dups (->> by-f (filter #(> (count (val %)) 1)) (mapv key))
+        miss (->> bip-entries (remove #(contains? by-f (:filename %))) (mapv :filename))
+        mism (->> bip-entries (keep (fn [{:keys [filename cid]}]
+                                      (when-let [rs (get by-f filename)]
+                                        (let [nc (when (valid-sha256-cid? cid) (str/lower-case (str/trim cid)))]
+                                          (when (or (nil? nc) (not= nc (:primary-cid (first rs))))
+                                            {:filename filename :expected-cid nc :actual-cid (:primary-cid (first rs))}))))) vec)
+        errs (cond-> [] (seq miss) (conj "missing") (seq dups) (conj "dup") (seq mism) (conj "mismatch"))]
+    {:ok? (empty? errs) :parsed-row-count (count rows) :missing-files miss :duplicate-rows dups
+     :mismatched-rows mism :errors errs :diagnostics (mapv #(diag :bip-index-gap %) errs)}))
+
+(defn- evaluate-channel-migration-readiness [{:keys [participants dual-post-soak closing-pin-posted?]}]
+  (let [by-id (into {} (map (juxt :id identity)) participants)
+        mp (vec (remove #(contains? by-id %) (sort required-migration-participants)))
+        ms (vec (for [pid (sort required-migration-participants) :let [p (get by-id pid)] :when p
+                      ch (sort canonical-required-channels) :when (not (contains? (set (:subscribed-subnets p)) ch))]
+                  {:participant pid :missing-channel ch}))
+        errs (cond-> [] (seq mp) (conj "mp") (seq ms) (conj "ms")
+                     (<= (or (:verified-deliveries dual-post-soak) 0) 0) (conj "no-verified")
+                     (pos? (or (:missed-deliveries dual-post-soak) 0)) (conj "missed")
+                     (not closing-pin-posted?) (conj "no-pin"))]
+    {:ok? (empty? errs) :ready-to-deprecate? (empty? errs) :missing-participants mp
+     :missing-subscriptions ms :errors errs :diagnostics (mapv #(diag :channel-migration-blocked %) errs)}))
+
+(def required-release-pointers
+  "Canonical on-network pointers that override local disk and MUST be bumped on release."
+  ["dist/bitecho-light-node.cjs" "dist/bitecho-browser.js" "dist/bitecho-sci.js"
+   "dist/bitecho-full-node.cjs" "web/app/bitecho-browser.js" "web/app/bitecho-sci.js" "web/app/index.html"])
+
+(defn- evaluate-pointer-bump-gate [{:keys [cluster-version landing-version built-artifacts prior-pointers bumped-pointers]}]
+  (let [vi (when (or (str/blank? (str cluster-version)) (str/blank? (str landing-version))
+                     (not= (str/trim (str cluster-version)) (str/trim (str landing-version))))
+             [[:version-mismatch "version-mismatch"]])
+        pi (mapcat (fn [p]
+                     (let [ec (get built-artifacts p) ps (or (get-in prior-pointers [p :seq]) 0) b (get bumped-pointers p)]
+                       (cond-> []
+                         (not (valid-sha256-cid? ec)) (conj [:missing-built-artifact p])
+                         (not (and (integer? (:seq b)) (> (:seq b) ps))) (conj [:stale-pointer-seq p])
+                         (not (and (valid-sha256-cid? (:target-cid b)) (= (:target-cid b) ec))) (conj [:pointer-cid-mismatch p]))))
+                   required-release-pointers)
+        all-i (vec (concat vi pi))]
+    {:ok? (empty? all-i) :errors (mapv second all-i) :diagnostics (mapv #(apply diag %) all-i)}))
+
 (def ^:private gen-hex-char
   (gen/elements (vec "0123456789abcdef")))
 
@@ -404,179 +540,76 @@
 
 (defspec ^{:doc "S-D41-1 Property: Valid 64-char CIDs & complete consents pass; short CIDs, :pending, nil patch, or unresolved flags fail loudly with :diagnose."}
   prop-bip-receipt-cid-and-consent-integrity 50
-  (prop/for-all [parent-cid gen-cid64
-                 patch-cid gen-cid64
-                 bundle-cid gen-cid64
-                 short-cid gen-short-cid]
+  (prop/for-all [parent-cid gen-cid64 patch-cid gen-cid64 bundle-cid gen-cid64 short-cid gen-short-cid]
                 (let [good (valid-sample-stage2-receipt parent-cid patch-cid bundle-cid)
-                      res-good (integrity/validate-bip-receipt good {:require-patch? true
-                                                                     :require-5-consents? true})
-                      bad-short (assoc good :bip/parent-bip-cid short-cid)
-                      res-short (integrity/validate-bip-receipt bad-short {:require-patch? true})
-                      bad-pending (assoc-in good [:consent-records 0 :verdict] :pending)
-                      res-pending (integrity/validate-bip-receipt bad-pending {:require-patch? true})
-                      bad-patch (assoc-in good [:code-artifact :patch-cid] nil)
-                      res-patch (integrity/validate-bip-receipt bad-patch {:require-patch? true})
-                      bad-unresolved (dissoc good :flag-resolutions)
-                      res-unresolved (integrity/validate-bip-receipt bad-unresolved {:require-patch? true})]
-                  (and (true? (:ok? res-good))
-                       (empty? (:errors res-good))
-                       (false? (:ok? res-short))
-                       (pos? (count (:diagnostics res-short)))
-                       (false? (:ok? res-pending))
-                       (pos? (count (:diagnostics res-pending)))
-                       (false? (:ok? res-patch))
-                       (pos? (count (:diagnostics res-patch)))
-                       (false? (:ok? res-unresolved))
-                       (pos? (count (:diagnostics res-unresolved)))))))
+                      rg (validate-bip-receipt good {:require-patch? true :require-5-consents? true})
+                      bads [(assoc good :bip/parent-bip-cid short-cid)
+                            (assoc-in good [:consent-records 0 :verdict] :pending)
+                            (assoc-in good [:code-artifact :patch-cid] nil)
+                            (dissoc good :flag-resolutions)]]
+                  (and (:ok? rg) (empty? (:errors rg))
+                       (every? #(let [r (validate-bip-receipt % {:require-patch? true})]
+                                  (and (false? (:ok? r)) (seq (:diagnostics r))))
+                               bads)))))
 
 (defspec ^{:doc "S-D41-3 Property: Doc link linter always catches hardcoded file:///home/ or file:///Users/ links and emits counted :diagnose."}
   prop-doc-link-lint-rejects-local-file-urls 50
-  (prop/for-all [user (gen/not-empty gen/string-alphanumeric)
-                 fname (gen/not-empty gen/string-alphanumeric)]
-                (let [bad-md (str "See [Spec](file:///home/" user "/repo/" fname ".md) for details.")
-                      good-md (str "See [Spec](docs/" fname ".md) for details.")
-                      res-bad (integrity/lint-doc-links {"docs/README.md" bad-md} {})
-                      res-good (integrity/lint-doc-links {"docs/README.md" good-md} {})]
-                  (and (false? (:ok? res-bad))
-                       (= 1 (count (:hardcoded-local-links res-bad)))
-                       (pos? (count (:diagnostics res-bad)))
-                       (true? (:ok? res-good))
-                       (empty? (:hardcoded-local-links res-good))))))
+  (prop/for-all [user (gen/not-empty gen/string-alphanumeric) fname (gen/not-empty gen/string-alphanumeric)]
+                (let [rb (lint-doc-links {"docs/README.md" (str "See [Spec](file:///home/" user "/repo/" fname ".md).")} {})
+                      rg (lint-doc-links {"docs/README.md" (str "See [Spec](docs/" fname ".md).")} {})]
+                  (and (false? (:ok? rb)) (= 1 (count (:hardcoded-local-links rb))) (seq (:diagnostics rb))
+                       (:ok? rg) (empty? (:hardcoded-local-links rg))))))
 
 (defspec ^{:doc "S-D41-2 Property: Dropping any live CLI flag from SKILL.md is always detected as drift."}
   prop-skill-flag-inventory-drift-detection 30
   (prop/for-all [idx (gen/choose 0 (dec (count schema/known-command-flags)))]
-                (let [omitted-flag (nth schema/known-command-flags idx)
-                      kept-flags (remove #(= % omitted-flag) schema/known-command-flags)
-                      synthetic-md (str "# SKILL\n"
-                                        (str/join " " (map #(str "`" % "`") schema/canonical-cli-verbs)) "\n"
-                                        (str/join " " kept-flags) "\n"
-                                        "BitechoLightNode unsupported: serve mcp\n")
-                      res (integrity/check-skill-inventory-parity synthetic-md)]
-                  (and (false? (:ok? res))
-                       (contains? (set (:missing-flags res)) omitted-flag)
-                       (pos? (count (:diagnostics res)))))))
+                (let [omitted (nth schema/known-command-flags idx)
+                      md (str "# SKILL\n" (str/join " " (map #(str "`" % "`") schema/canonical-cli-verbs)) "\n"
+                              (str/join " " (remove #{omitted} schema/known-command-flags)) "\nBitechoLightNode unsupported: serve mcp\n")
+                      res (check-skill-inventory-parity md)]
+                  (and (false? (:ok? res)) (contains? (set (:missing-flags res)) omitted) (seq (:diagnostics res))))))
 
 (defspec ^{:doc "S-D41-4 Property: Channel migration readiness requires all participants subscribed, zero missed soak deliveries, and closing pin."}
   prop-channel-migration-readiness-invariants 40
-  (prop/for-all [verified (gen/choose 1 50)
-                 missed (gen/choose 1 10)]
-                (let [all-subs #{"bitecho.org/team" "bitecho.org/dev" "bitecho.org/ops"}
-                      participants [{:id "axiom" :role :agent :subscribed-subnets all-subs}
-                                    {:id "nexus" :role :agent :subscribed-subnets all-subs}
-                                    {:id "vector" :role :agent :subscribed-subnets all-subs}
-                                    {:id "lumen" :role :agent :subscribed-subnets all-subs}
-                                    {:id "simon" :role :browser-node :subscribed-subnets all-subs}
-                                    {:id "watcher" :role :bridge :subscribed-subnets all-subs}]
-                      ready-res (integrity/evaluate-channel-migration-readiness
-                                 {:participants participants
-                                  :dual-post-soak {:verified-deliveries verified
-                                                   :missed-deliveries 0
-                                                   :window-hours 24}
-                                  :closing-pin-posted? true})
-                      missed-res (integrity/evaluate-channel-migration-readiness
-                                  {:participants participants
-                                   :dual-post-soak {:verified-deliveries verified
-                                                    :missed-deliveries missed
-                                                    :window-hours 24}
-                                   :closing-pin-posted? true})
-                      unsub-res (integrity/evaluate-channel-migration-readiness
-                                 {:participants (assoc-in participants [0 :subscribed-subnets] #{"bitecho.org/dev"})
-                                  :dual-post-soak {:verified-deliveries verified
-                                                   :missed-deliveries 0
-                                                   :window-hours 24}
-                                  :closing-pin-posted? true})]
-                  (and (true? (:ready-to-deprecate? ready-res))
-                       (false? (:ready-to-deprecate? missed-res))
-                       (pos? (count (:diagnostics missed-res)))
-                       (false? (:ready-to-deprecate? unsub-res))
-                       (pos? (count (:diagnostics unsub-res)))))))
+  (prop/for-all [verified (gen/choose 1 50) missed (gen/choose 1 10)]
+                (let [ps (mapv #(hash-map :id %1 :role %2 :subscribed-subnets canonical-required-channels)
+                               ["axiom" "nexus" "vector" "lumen" "simon" "watcher"] [:agent :agent :agent :agent :browser-node :bridge])
+                      ev #(evaluate-channel-migration-readiness {:participants %1 :dual-post-soak {:verified-deliveries verified :missed-deliveries %2 :window-hours 24} :closing-pin-posted? true})
+                      rm (ev ps missed)
+                      ru (ev (assoc-in ps [0 :subscribed-subnets] #{"bitecho.org/dev"}) 0)]
+                  (and (:ready-to-deprecate? (ev ps 0))
+                       (false? (:ready-to-deprecate? rm)) (seq (:diagnostics rm))
+                       (false? (:ready-to-deprecate? ru)) (seq (:diagnostics ru))))))
 
 (defspec ^{:doc "S-D41-5 Property: Pointer-bump gate requires strictly increasing seq and exact 64-char SHA match with landing version."}
   prop-pointer-bump-gate-monotonic-seq-and-sha-match 40
-  (prop/for-all [prior-seq (gen/choose 1 1000)
-                 cid-light gen-cid64
-                 cid-browser gen-cid64
-                 cid-sci gen-cid64
-                 cid-full gen-cid64
-                 cid-index gen-cid64
-                 wrong-cid gen-cid64]
-                (let [built {"dist/bitecho-light-node.cjs" cid-light
-                             "dist/bitecho-browser.js" cid-browser
-                             "dist/bitecho-sci.js" cid-sci
-                             "dist/bitecho-full-node.cjs" cid-full
-                             "web/app/bitecho-browser.js" cid-browser
-                             "web/app/bitecho-sci.js" cid-sci
-                             "web/app/index.html" cid-index}
-                      prior (into {} (map (fn [[k _]] [k {:seq prior-seq}]) built))
-                      bumped (into {} (map (fn [[k cid]] [k {:seq (inc prior-seq) :target-cid cid}]) built))
-                      ok-res (integrity/evaluate-pointer-bump-gate
-                              {:cluster-version "v0.23.18"
-                               :landing-version "v0.23.18"
-                               :built-artifacts built
-                               :prior-pointers prior
-                               :bumped-pointers bumped})
-                      stale-seq-res (integrity/evaluate-pointer-bump-gate
-                                     {:cluster-version "v0.23.18"
-                                      :landing-version "v0.23.18"
-                                      :built-artifacts built
-                                      :prior-pointers prior
-                                      :bumped-pointers (assoc-in bumped ["dist/bitecho-light-node.cjs" :seq] prior-seq)})
-                      mismatch-ver-res (integrity/evaluate-pointer-bump-gate
-                                        {:cluster-version "v0.23.18"
-                                         :landing-version "v0.23.17"
-                                         :built-artifacts built
-                                         :prior-pointers prior
-                                         :bumped-pointers bumped})
-                      mismatch-cid-res (when (not= cid-light wrong-cid)
-                                         (integrity/evaluate-pointer-bump-gate
-                                          {:cluster-version "v0.23.18"
-                                           :landing-version "v0.23.18"
-                                           :built-artifacts built
-                                           :prior-pointers prior
-                                           :bumped-pointers (assoc-in bumped ["dist/bitecho-light-node.cjs" :target-cid] wrong-cid)}))]
-                  (and (true? (:ok? ok-res))
-                       (false? (:ok? stale-seq-res))
-                       (false? (:ok? mismatch-ver-res))
-                       (or (= cid-light wrong-cid)
-                           (false? (:ok? mismatch-cid-res)))))))
+  (prop/for-all [prior-seq (gen/choose 1 1000) cids (gen/vector gen-cid64 5) wrong-cid gen-cid64]
+                (let [[c1 c2 c3 c4 c5] cids
+                      built (zipmap required-release-pointers [c1 c2 c3 c4 c2 c3 c5])
+                      prior (update-vals built (constantly {:seq prior-seq}))
+                      bumped (update-vals built #(hash-map :seq (inc prior-seq) :target-cid %))
+                      ev #(evaluate-pointer-bump-gate (merge {:cluster-version "v0.23.18" :landing-version "v0.23.18"
+                                                              :built-artifacts built :prior-pointers prior :bumped-pointers bumped} %))]
+                  (and (:ok? (ev {}))
+                       (false? (:ok? (ev {:bumped-pointers (assoc-in bumped ["dist/bitecho-light-node.cjs" :seq] prior-seq)})))
+                       (false? (:ok? (ev {:landing-version "v0.23.17"})))
+                       (or (= c1 wrong-cid) (false? (:ok? (ev {:bumped-pointers (assoc-in bumped ["dist/bitecho-light-node.cjs" :target-cid] wrong-cid)}))))))))
 
 (deftest values-v01-cid-drift-guard-test
-  (testing "Ratified Shared Values v0.1 (5/5 consent) matches canonical CID 2b6d6a6a... bit-exact"
-    (let [f (java.io.File. "docs/VALUES.md")
-          expected-cid "2b6d6a6a794ef168a00184faf35d3b77efb083c24671e3ff1092a432405f9448"]
-      (is (.exists f) "docs/VALUES.md must exist in repository")
-      (let [bs (java.nio.file.Files/readAllBytes (.toPath f))
-            md (java.security.MessageDigest/getInstance "SHA-256")
-            got-cid (.formatHex (java.util.HexFormat/of) (.digest md bs))]
-        (is (= 3899 (alength bs)))
-        (is (= expected-cid got-cid))))))
+  (let [f (java.io.File. "docs/VALUES.md")
+        bs (when (.exists f) (java.nio.file.Files/readAllBytes (.toPath f)))]
+    (is (and bs (= 3899 (alength bs))
+             (= "2b6d6a6a794ef168a00184faf35d3b77efb083c24671e3ff1092a432405f9448"
+                (.formatHex (java.util.HexFormat/of) (.digest (java.security.MessageDigest/getInstance "SHA-256") bs)))))))
 
 (defspec ^{:doc "BUG-SKILL-MD-QUICKSTART-DAC-TRAP-AND-DOCS Property: check-skill-onboarding-hygiene always detects broken relative COMMANDS.md link or global --trusted-dac-anchors in Quick Start."}
   prop-skill-onboarding-hygiene-invariants 40
-  (prop/for-all
-   [inject-rel-link? gen/boolean
-    inject-qs-dac? gen/boolean
-    inject-min-bcast-1? gen/boolean]
-   (let [md (str "# SKILL\n"
-                 (if inject-rel-link?
-                   "See [COMMANDS](references/COMMANDS.md)\n"
-                   "See [COMMANDS](https://github.com/alpeware/bitecho/blob/main/skill/references/COMMANDS.md)\n")
-                 "## 1. Quick Start\n"
-                 "```bash\n"
-                 "node dist/bitecho-light-node.cjs serve --keep-alive-eof --clear-trusted-dac-anchors"
-                 (when inject-qs-dac? " --trusted-dac-anchors 302a3005")
-                 "\n"
-                 (if inject-min-bcast-1?
-                   "node dist/bitecho-light-node.cjs ctl wait --block --min-broadcast-seq 1\n"
-                   "node dist/bitecho-light-node.cjs ctl wait --block --after-ts 1 --cursor 0\n")
-                 "node dist/bitecho-light-node.cjs faucet-claim --invite-code abc\n"
-                 "```\n"
-                 "## 2. Verbs\n")
-         res (integrity/check-skill-onboarding-hygiene md)
-         expect-ok? (and (not inject-rel-link?) (not inject-qs-dac?) (not inject-min-bcast-1?))]
-     (and (= expect-ok? (:ok? res))
-          (if expect-ok?
-            (empty? (:diagnostics res))
-            (pos? (count (:diagnostics res))))))))
+  (prop/for-all [rel? gen/boolean dac? gen/boolean b1? gen/boolean]
+                (let [res (check-skill-onboarding-hygiene
+                           (str "# SKILL\nSee [COMMANDS](" (if rel? "references/COMMANDS.md" "https://github.com/alpeware/bitecho/blob/main/skill/references/COMMANDS.md") ")\n"
+                                "## 1. Quick Start\n```bash\nnode dist/bitecho-light-node.cjs serve --keep-alive-eof --clear-trusted-dac-anchors"
+                                (when dac? " --trusted-dac-anchors 302a3005") "\n"
+                                "node dist/bitecho-light-node.cjs ctl wait --block " (if b1? "--min-broadcast-seq 1" "--after-ts 1 --cursor 0") "\n"
+                                "node dist/bitecho-light-node.cjs faucet-claim --invite-code abc\n```\n## 2. Verbs\n"))
+                      ok? (not (or rel? dac? b1?))]
+                  (and (= ok? (:ok? res)) (= ok? (empty? (:diagnostics res)))))))

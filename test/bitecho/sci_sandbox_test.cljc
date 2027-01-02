@@ -6,12 +6,11 @@
      evaluation, behavior-CID verification/execution, tiered REPL, and plugin evaluation.
    - Canonical AST content-addressing, tokenomic conservation, UOp/Oracle split, escrow B-P23-1
      bypass defense, unloaded-SCI fail-closed dispatch, and browser static-dependency isolation."
-  (:require #?(:clj [bitecho.governance.integrity :as integrity])
+  (:require #?(:clj [bitecho.governance.core-test :as integrity])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -229,7 +228,7 @@
           bad-res (schema/eval-puzzle puzzle-code {:uop-kernel-source kernel-src :oracle-sig (platform/bytes->hex (platform/make-bytes 64))} env)
           client-pub "302a300506032b65700321001111111111111111111111111111111111111111111111111111111111111111"
           author-pub "302a300506032b65700321002222222222222222222222222222222222222222222222222222222222222222"
-          init-st (assoc-in (sm/init-state [] "val-1" (assoc config/default-config :settlement-take-bps 50))
+          init-st (assoc-in (sm/init-state [] "val-1" (assoc schema/default-config :settlement-take-bps 50))
                             [:ledger client-pub]
                             (account/map->AccountState {:balance 2000 :seq 0 :deps []}))
           escrow-id (escrow/compute-escrow-id client-pub author-pub 1000 kernel-hash 1 100 "test-bypass-escrow")

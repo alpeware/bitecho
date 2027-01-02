@@ -10,13 +10,12 @@
    - Async WebCrypto boundary implementing ICryptoBoundary.
    - Deterministic multi-peer browser subnet simulation."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+            [bitecho.cap.status :as errors]
             [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -33,7 +32,6 @@
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
-            [bitecho.status.core :as status-core]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
@@ -2081,12 +2079,12 @@
 (defn resolve-browser-bootstrap-verify-opts
   "Resolves trusted bootstrap authority (single key or collection) and `:require-pqc-identity?`
    for browser bootstrap verification across explicit call `opts`, `node`, `[:light-state]`,
-   and `default-authority` (defaulting to `config/default-devnet-bootstrap-authorities`)."
+   and `default-authority` (defaulting to `schema/default-devnet-bootstrap-authorities`)."
   ([node opts]
-   (resolve-browser-bootstrap-verify-opts node opts config/default-devnet-bootstrap-authorities))
+   (resolve-browser-bootstrap-verify-opts node opts schema/default-devnet-bootstrap-authorities))
   ([node opts default-authority]
    (let [ls (:light-state node)
-         fallback (or default-authority config/default-devnet-bootstrap-authorities)
+         fallback (or default-authority schema/default-devnet-bootstrap-authorities)
          explicit-auths (or (schema/kget opts :trusted-authority-pubkeys :trustedAuthorityPubkeys) (:trusted-authority-pubkeys node) (:trusted-authority-pubkeys ls))
          single-auth (or (schema/kget opts :authority-pubkey :authorityPubkey) (:trusted-directory-pubkey node) (:trusted-directory-pubkey ls) fallback)]
      {:authority (cond
@@ -3767,7 +3765,7 @@
                         (merge (select-keys light-st [:trusted-dac-anchors :trusted-dac-anchors-provenance
                                                       :trusted-deploy-authorities :pin-version :auto-update-pointer])
                                (select-keys principal-summary [:principal-id :sig-alg])
-                               {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+                               {:subnet-id (or (:subnet-id light-st) (:subnet-id node) schema/default-network-uri)
                                 :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
                                 :keystore-security-tier keystore-security-tier
                                 :envelope-v2-read? (boolean (get env2-policy :envelope-v2-read? true))
@@ -3775,11 +3773,11 @@
                                 :envelope-v2-pin-enforce? (boolean (get env2-policy :envelope-v2-pin-enforce? true))}))
         st-for-render (assoc (or light-st {})
                              :pubkey pubkey-hex
-                             :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+                             :subnet-id (or (:subnet-id light-st) (:subnet-id node) schema/default-network-uri)
                              :petnames (or (:petnames node) (:petnames light-st) default-petnames))
         runtime-ctx {:runtime :browser
                      :now-ms now-ms
-                     :version config/version
+                     :version schema/version
                      :conn conn
                      :user-disconnected? user-disconnected?
                      :connected? (if user-disconnected? false (boolean (:connected? projected)))
@@ -3801,7 +3799,7 @@
                      :storage (or cache-storage
                                   (merge (cache/cache-storage-summary @*browser-cache-index*)
                                          {:cache-budget-bytes cache/default-browser-max-cache-bytes}))}
-        canonical (status-core/render-status st-for-render runtime-ctx)
+        canonical (errors/render-status st-for-render runtime-ctx)
         canon-diags (get canonical "diagnostics")
         merged-diags (into (merge core-diags canon-diags env2-counters
                                   {"lastError" eff-last-err "ignoredStale" eff-stale
@@ -3833,7 +3831,7 @@
                         "pendingOffers" (redact (or (:pending-offers light-st) {}))
                         "broadcastInbox" (redact (or (:broadcast-inbox light-st) []))
                         "chatHistory" (or (:chat-history node) [])}]
-    (status-core/project-browser-status canonical-with-diags browser-extras)))
+    (errors/project-browser-status canonical-with-diags browser-extras)))
 
 ;; =============================================================================
 ;; G-D2: Pure Inbound Wire Projection, Keybox Planning, Chain-State/Statusz,
@@ -4348,15 +4346,15 @@
    :ns3 (mk-boot-node "ns3" "35.211.30.106" "ns3.bitecho.org" "302a300506032b6570032100c9cee982d272e9761035aea742378daebf06e20bf1edead46254c8c8b0c90013" "07:E8:5C:30:B1:20:B6:10:D2:78:7F:E5:7E:60:D5:47:74:B2:F3:AF:2A:FA:6E:B7:CD:3D:F1:CB:92:48:0A:5E" "155e0342" "b2f54d989597ec7a278a2a61")})
 
 (defn make-default-bootstrap-descriptor
-  "Returns the default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`
+  "Returns the default devnet bootstrap descriptor pinned to `schema/devnet-w4-pqc-deploy-authority-principal`
    with embedded 2-of-3 W4_MS ML-DSA-65 `:principal-proof` (`:issued-epoch 0`, Gen-2 seq 17)."
   []
-  (let [auth config/devnet-w4-pqc-deploy-authority-principal
+  (let [auth schema/devnet-w4-pqc-deploy-authority-principal
         stewards ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
                   "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
                   "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]]
     {:network :devnet
-     :network-uri config/default-network-uri
+     :network-uri schema/default-network-uri
      :domain "bitecho.org"
      :authority-pubkey auth
      :issued-epoch 0

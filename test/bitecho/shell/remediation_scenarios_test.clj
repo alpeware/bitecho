@@ -3,7 +3,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.codec.bootstrap :as bootstrap-codec]
             [bitecho.codec.dns :as dns-proto]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
@@ -1278,8 +1277,8 @@
 ;; =============================================================================
 
 (deftest test-scenario-s20-release-proof-generator-and-deploy-gate
-  (testing "config/version is valid semver"
-    (is (some? (re-matches #"^\d+\.\d+\.\d+$" config/version))))
+  (testing "schema/version is valid semver"
+    (is (some? (re-matches #"^\d+\.\d+\.\d+$" schema/version))))
 
   (testing "scripts/cluster.sh and scripts/infra_cluster.sh contain verify_release_proof_gate"
     (doseq [p ["scripts/cluster.sh" "scripts/infra_cluster.sh"]
@@ -1641,11 +1640,11 @@
 
 (deftest test-f-d27-12-network-uri-and-replay-equivalence
   (testing "resolve-network-uri returns nil for generic subnet aliases 'global' and 'validator-core'"
-    (is (and (nil? (config/resolve-network-uri "global"))
-             (nil? (config/resolve-network-uri "global   "))
-             (nil? (config/resolve-network-uri "validator-core"))
-             (= "devnet.bitecho.org" (config/resolve-network-uri "devnet.bitecho.org"))))
-    (is (= "devnet.bitecho.org" (config/resolve-network-uri :devnet))))
+    (is (and (nil? (schema/resolve-network-uri "global"))
+             (nil? (schema/resolve-network-uri "global   "))
+             (nil? (schema/resolve-network-uri "validator-core"))
+             (= "devnet.bitecho.org" (schema/resolve-network-uri "devnet.bitecho.org"))))
+    (is (= "devnet.bitecho.org" (schema/resolve-network-uri :devnet))))
 
   (testing "foreign-network-replay? treats 'global' as equivalent on non-strict devnet/testnet"
     (let [dev-state {:network :devnet :network-uri "devnet.bitecho.org" :config {:network :devnet}}]
@@ -1707,7 +1706,7 @@
       (is (= [mid] (:missing-ids pull-cmd)))))
 
   (testing "devnet-6-config sets :murmur-k 5"
-    (let [cfg (config/devnet-6-config)]
+    (let [cfg (schema/devnet-6-config)]
       (is (= 5 (:murmur-k cfg))))))
 
 ;; -----------------------------------------------------------------------------
@@ -1900,16 +1899,16 @@
 ;; -----------------------------------------------------------------------------
 
 (deftest test-d27-version-and-cold-root-pins
-  (testing "config/version is at least 0.23.5"
-    (let [parts (mapv parse-long (re-seq #"\d+" config/version))]
+  (testing "schema/version is at least 0.23.5"
+    (let [parts (mapv parse-long (re-seq #"\d+" schema/version))]
       (is (= 3 (count parts)))
       (is (>= (compare parts [0 23 5]) 0)
-          (str "Expected config/version >= 0.23.5, got " config/version))))
+          (str "Expected schema/version >= 0.23.5, got " schema/version))))
 
-  (testing "config/default-trusted-deploy-authorities pins W4_MS PQC authority (legacy Ed25519 cold root retired)"
-    (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
-           config/default-trusted-deploy-authorities))
-    (is (not (contains? config/default-trusted-deploy-authorities
+  (testing "schema/default-trusted-deploy-authorities pins W4_MS PQC authority (legacy Ed25519 cold root retired)"
+    (is (= #{schema/devnet-w4-pqc-deploy-authority-principal}
+           schema/default-trusted-deploy-authorities))
+    (is (not (contains? schema/default-trusted-deploy-authorities
                         "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"))))
 
   (testing "resources/public/index.html and resources/public/relay.html exist"
@@ -1982,7 +1981,7 @@
                       node-b-kp (test-keypair)
                       node-a-pk (env2-h/kp->pk-hex node-a-kp)
                       node-b-pk (env2-h/kp->pk-hex node-b-kp)
-                      cfg (assoc config/default-config
+                      cfg (assoc schema/default-config
                                  :gossip-ttl-epochs 10
                                  :max-tracked-receipts max-tracked
                                  :max-expired-gossip-ids max-tracked
@@ -2032,7 +2031,7 @@
           peers-map (into {} (map (fn [pk] [pk (:public (get kp-by-pub pk))]) pubs))
           sender-kp (test-keypair)
           sender-pk (env2-h/kp->pk-hex sender-kp)
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :gossip-ttl-epochs 10
                      :validators pubs
                      :peers-map peers-map

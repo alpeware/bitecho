@@ -2,8 +2,8 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-082-W3b"
- :base-ref "2c9ea1a6903d9d558acf454bd31241a0d6359ee1"
+{:wave "BIP-082-W4a"
+ :base-ref "e25fd4cec8bb2ccae848bf44831ef7e48f495c9d"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -68,7 +68,21 @@
                 bitecho.light-node.cli
                 bitecho.light-node.mcp
                 bitecho.light-node.mcp-bridge
-                bitecho.browser-cli]
+                bitecho.browser-cli
+                ;; BIP-082-W4a Base Capabilities cap/{vcs,updater,status,devops_repl}, config->schema, governance/integrity->test, & 8-Dir Retirement (13 deleted src/ namespaces)
+                bitecho.config
+                bitecho.governance.integrity
+                bitecho.vcs.patch
+                bitecho.vcs.checkout
+                bitecho.transport.mealy-rpc
+                bitecho.storage.app-release
+                bitecho.deploy.core
+                bitecho.host.core
+                bitecho.status.core
+                bitecho.observability.core
+                bitecho.observability.telemetry-archive
+                bitecho.ops.incident
+                bitecho.errors.core]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -149,6 +163,12 @@
                  ;; BIP-082-W2b retired wall-clock fallback in SCI sandbox
                  "now-ms-default"
                  ;; BIP-082-W3b retired host process-env reader in pure CLI arg parser
-                 "default-process-env"]
- :min-delta-total-sexprs -2474
- :note "BIP-082-W3b: Fold & deduplicate declarative CLI verbs, flag-registry, args, --help, MCP JSON-RPC/HTTP, and pure Browser CLI inventories/normalizers into Layer-0 schema.cljc (zero upward requires/wall-clock/env), fold mcp_bridge.cljc into pure bitecho.plugin.artifact-browser, move browser runtime glue to shell/browser.cljc, delete 6 legacy src/ namespaces, and retire src/bitecho/config/."}
+                 "default-process-env"
+                 ;; BIP-082-W4a pruned 0-prod-caller lint/rollout simulator defs from src/
+                 "validate-bip-receipt"
+                 "lint-doc-links"
+                 "simulate-rollout-plan"
+                 "compute-sla-and-velocity-report"
+                 "min-required-runtime-major-versions"]
+ :min-delta-total-sexprs -1831
+ :note "BIP-082-W4a: Consolidate 13 legacy src/ namespaces into 4 pure Layer-4 Base Capabilities (cap/{vcs,updater,status,devops_repl}.cljc) + Layer-0 schema.cljc, relocate 0-prod-caller governance/integrity.cljc & unwired rollout simulators to test/, move live P-DEPLOY-9 economy genesis-reset functions to economy/cell_shadow.cljc, and retire 8 top-level src/bitecho/ directories (vcs, storage, deploy, host, status, observability, ops, errors)."}

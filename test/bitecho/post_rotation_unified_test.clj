@@ -7,7 +7,6 @@
    4. No orphan signaling burn when gossip carries a rejected `:transfer`.
    5. Fail-closed DTLS fingerprint pinning in `connect-validators!` + truthful `:transport` in `build-serve-ready-event`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -18,6 +17,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state-machine :as sm]
@@ -77,7 +77,7 @@
         custody-pk (basalt/bytes->hex (:public custody-kp))
         node-kp (crypto/generate-keypair)
         node-pk (basalt/bytes->hex (:public node-kp))
-        base-state (-> (sm/init-state [] node-pk (merge (config/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
+        base-state (-> (sm/init-state [] node-pk (merge (schema/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
                        (assoc :ledger {(:ed-pub-hex id) (account/map->AccountState {:balance 100000 :seq 3 :deps ["h3"]})
                                        custody-pk (account/map->AccountState {:balance 900000 :seq 0 :deps []})}
                               :custody-pubkey custody-pk))]
@@ -119,7 +119,7 @@
         val-kp (crypto/generate-keypair)
         val-pk (basalt/bytes->hex (:public val-kp))
         val-ident {:pubkey-hex val-pk :keypair val-kp}
-        st0 (-> (sm/init-state [] val-pk (merge (config/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
+        st0 (-> (sm/init-state [] val-pk (merge (schema/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
                 (assoc :ledger {(:ed-pub-hex alice) (account/map->AccountState {:balance 50000 :seq 0 :deps []})
                                 (:ed-pub-hex bob) (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
                 (sm/apply-principal-rotation (:rotation-record alice) stub-dsa)
@@ -225,7 +225,7 @@
         bob-pk (basalt/bytes->hex (:public bob-kp))
         val-kp (crypto/generate-keypair)
         val-pk (basalt/bytes->hex (:public val-kp))
-        st0 (-> (sm/init-state [] val-pk (merge (config/devnet-6-config)
+        st0 (-> (sm/init-state [] val-pk (merge (schema/devnet-6-config)
                                                 {:network-uri "devnet.bitecho.org"
                                                  :economy-enabled? true
                                                  :burn-floor 100}))
@@ -291,7 +291,7 @@
         bob (make-rotated-identity "bob-nontx" 10)
         val-kp (crypto/generate-keypair)
         val-pk (basalt/bytes->hex (:public val-kp))
-        st0 (-> (sm/init-state [] val-pk (merge (config/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
+        st0 (-> (sm/init-state [] val-pk (merge (schema/devnet-6-config) {:network-uri "devnet.bitecho.org"}))
                 (assoc :dsa-provider stub-dsa
                        :ledger {(:ed-pub-hex alice) (account/map->AccountState {:balance 50000 :seq 0 :deps []})
                                 (:ed-pub-hex bob) (account/map->AccountState {:balance 10000 :seq 0 :deps []})})

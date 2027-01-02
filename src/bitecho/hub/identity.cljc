@@ -6,7 +6,6 @@
      the locked S6-1 r2 / S6-2 r1 / S6-3 r2 template (ingress guard + subtracted `diag-delta-effects` +
      `:privkey-bytes` stripping per `Axiom 2895 L1`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -267,11 +266,11 @@
                                              (when (and (string? s) (not (str/blank? s)))
                                                (str/lower-case (str/trim s)))))
                                  reserved-names)
-                           config/default-reserved-directory-names)
+                           schema/default-reserved-directory-names)
             eff-allowlist (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true}))
                                 (if (some? allowlist)
                                   allowlist
-                                  (vals config/default-circle-member-pubkeys)))
+                                  (vals schema/default-circle-member-pubkeys)))
             first-seg (when req-nick (first (str/split req-nick #"/")))
             existing-m (when (map? existing-descriptor) (normalize-wire-map existing-descriptor))
             existing-pub (when existing-m
@@ -731,7 +730,7 @@
    1. Explicit per-command `directory_pubkey` / `directory-pubkey` (pinned to that single key).
    2. Node-owned `:trusted-directory-pubkeys` set on `state` (may be empty `#{}` to distrust all).
    3. Legacy persisted state without `:trusted-directory-pubkeys`: union of
-      `config/default-trusted-directory-pubkeys` (`ns1..ns3`) plus any legacy
+      `schema/default-trusted-directory-pubkeys` (`ns1..ns3`) plus any legacy
       `(:trusted-directory-pubkey state)` / bootstrap `:directory-pubkey`."
   [state cmd-map]
   (let [cmd-pub (or (get cmd-map "directory_pubkey") (get cmd-map "directory-pubkey")
@@ -743,11 +742,11 @@
       (contains? state :trusted-directory-pubkeys)
       (let [ks (:trusted-directory-pubkeys state)]
         (if (and (set? ks) (>= (count ks) 3) (every? schema/valid-pubkey-hex? ks))
-          (into ks config/default-trusted-directory-pubkeys)
+          (into ks schema/default-trusted-directory-pubkeys)
           ks))
 
       :else
-      (into config/default-trusted-directory-pubkeys
+      (into schema/default-trusted-directory-pubkeys
             (keep #(principal/canonical-principal-id % {:allow-v0? true})
                   [(:trusted-directory-pubkey state)
                    (get-in state [:bootstrap :directory-pubkey])])))))

@@ -66,8 +66,8 @@
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
    :max-dup-names-ge2 130
-   :max-re-export-aliases 16
-   :max-diag-writes 434
+   :max-re-export-aliases 15
+   :max-diag-writes 433
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 6
    :max-pointer-table-writers 0
@@ -99,10 +99,10 @@
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 1
    :max-unverified-order-calls 0
-   :max-distinct-domain-tags 175
+   :max-distinct-domain-tags 174
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W3b Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 175886
+   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W4a Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 166621
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
@@ -112,8 +112,8 @@
    :max-overdue-shims 0
    :max-bespoke-admission-impls 0
    :min-reachable-callers-admit 17
-   :min-reachable-callers-authorized 3
-   :min-reachable-callers-verify-threshold 23
+   :min-reachable-callers-authorized 4
+   :min-reachable-callers-verify-threshold 19
    :min-reachable-callers-prove 69
    :min-reachable-callers-correlate 3
    :min-reachable-callers-registry 28
@@ -210,7 +210,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-082-W3b")
+  "BIP-082-W4a")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -338,11 +338,9 @@
    "src/bitecho/economy/"
    "src/bitecho/cap/"
    "src/bitecho/state/"
-   "src/bitecho/deploy/"
    "src/bitecho/governance/"
    "src/bitecho/circles/"
    "src/bitecho/streamlet/"
-   "src/bitecho/storage/"
    "src/bitecho/sieve/"
    "src/bitecho/primitive/"
    "src/bitecho/codec/"
@@ -401,7 +399,7 @@
   #{'assoc 'assoc-in 'update 'update-in 'dissoc 'merge 'into 'swap!})
 
 (def ^:private consensus-ns-prefixes
-  ["src/bitecho/economy/" "src/bitecho/deploy/" "src/bitecho/circles/"
+  ["src/bitecho/economy/" "src/bitecho/circles/"
    "src/bitecho/bridge/" "src/bitecho/streamlet/"])
 
 (defn- consensus-file?
@@ -603,11 +601,10 @@
    Every legacy pipe-delimited signature builder has been deleted; any other
    `bitecho-*-vN|` string anywhere in `src/bitecho/` fails CI immediately."
   {"src/bitecho/crypto/pqc.cljc" #{"bitecho-mldsa65-pk-bind-v2|" "bitecho-pid-v1|"}
-   "src/bitecho/crypto/sealed.cljc" #{"bitecho-offer-x25519-v1|" "bitecho-offer-mlkem768-v2|" "bitecho-sealed-offer-v1|"}
+   "src/bitecho/crypto/sealed.cljc" #{"bitecho-offer-x25519-v1|" "bitecho-offer-mlkem768-v2|" "bitecho-sealed-offer-v1|" "bitecho-snap-dek-wrap-v1|"}
    "src/bitecho/crypto/subnet_broadcast.cljc" #{"bitecho-bcast-sender-v1|" "bitecho-bcast-msg-v1|" "bitecho-bcast-inner-id-v1|" "bitecho-keybox-v1|"}
    "src/bitecho/economy/escrow.cljc" #{"bitecho-escrow-v1|"}
    "src/bitecho/hub/messaging.cljc" #{"bitecho-broadcast-id-v1|"}
-   "src/bitecho/observability/telemetry_archive.cljc" #{"bitecho-snap-dek-wrap-v1|"}
    "src/bitecho/primitive/envelope.cljc" #{"bitecho-env-v2|"}
    "src/bitecho/primitive/grant.cljc" #{"bitecho-dac-v1|"}
    "src/bitecho/primitive/principal.cljc" #{"bitecho-pid-v1|" "bitecho-pid-rotate-v1|" "bitecho-ctx-v1|"}})
@@ -641,7 +638,8 @@
    "src/bitecho/core/infra.cljc" #{:static-public-web :public-blob-cid
                                    :public-web-pointer-target :authenticated-keybox-target}
    "src/bitecho/core/storage.cljc" #{:raw-bytes}
-   "src/bitecho/host/core.cljc" #{:os :runtime :app}
+   "src/bitecho/cap/updater.cljc" #{:os :runtime :app}
+   "src/bitecho/cap/devops_repl.cljc" #{:devops}
    "src/bitecho/hub/messaging.cljc" #{:broadcast}
    "src/bitecho/hub/session.cljc" #{:direct}
    "src/bitecho/hub/storage.cljc" #{:storage :artifact :anchor :bip
@@ -2182,6 +2180,12 @@
                    (str/starts-with? nm "bitecho.sci.")
                    (str/starts-with? nm "bitecho.crypto.")
                    (str/starts-with? nm "bitecho.util."))
+          :cap (or (= nm "bitecho.fressian") (= nm "bitecho.schema") (= nm "bitecho.kernel")
+                   (= nm "bitecho.crypto") (= nm "bitecho.sci.sandbox")
+                   (str/starts-with? nm "bitecho.util.")
+                   (str/starts-with? nm "bitecho.crypto.")
+                   (str/starts-with? nm "bitecho.primitive.")
+                   (str/starts-with? nm "bitecho.codec."))
           true))))
 
 (defn- has-non-local-volatile?
@@ -2243,19 +2247,31 @@
     {:ok? (empty? cycles)
      :cycle-nodes cycles}))
 
+(def required-w4a-cap-paths
+  "BIP-082-W4a: Canonical Layer-4 Base Capabilities enforcing strict §5.1 downward requires & 100% pure .cljc."
+  #{"src/bitecho/cap/datalog.cljc"
+    "src/bitecho/cap/vcs.cljc"
+    "src/bitecho/cap/updater.cljc"
+    "src/bitecho/cap/status.cljc"
+    "src/bitecho/cap/devops_repl.cljc"})
+
 (defn audit-end-arch-strata-file
-  "BIP-082-W1/W2a/W2b R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` strictly obeys
-   Blueprint §5.1 downward requires, `0` wall-clock/RNG/IO, `0` mutable cells in `primitive`/`codec`,
+  "BIP-082-W1/W2a/W2b/W4a R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` and
+   consolidated Layer-4 `src/bitecho/cap/` strictly obeys Blueprint §5.1 downward requires,
+   `0` wall-clock/RNG/IO, `0` mutable cells in `primitive`/`codec`/`cap`, `0` host interop in `cap`,
    and `0` atoms + `<= 1` invocation-local `let`-bound `(volatile! ...)` fuel meter in `sci`."
   [path forms]
   (let [stratum (cond
                   (str/starts-with? path "src/bitecho/primitive/") :primitive
                   (str/starts-with? path "src/bitecho/codec/") :codec
                   (str/starts-with? path "src/bitecho/sci/") :sci
+                  (and (str/starts-with? path "src/bitecho/cap/")
+                       (not= path "src/bitecho/cap/witness.cljc")) :cap
                   :else nil)]
     (if-not stratum
       {:ok? true :stratum nil}
-      (let [[_ reqs] (ratchet/extract-ns-requires forms)
+      (let [cljc? (str/ends-with? path ".cljc")
+            [_ reqs] (ratchet/extract-ns-requires forms)
             bad-reqs (->> reqs (remove #(allowed-strata-bitecho-require? stratum %)) sort vec)
             mut-map (scan-mutable-cells forms)
             mut (:total mut-map 0)
@@ -2265,15 +2281,20 @@
                       (and (<= vols 1) (= mut vols) (not non-local-vol?))
                       (zero? mut))
             clk (count (scan-kernel-clock-rng path forms))
-            io-hits (count (scan-core-io-calls path forms))]
-        {:ok? (and (empty? bad-reqs) mut-ok? (zero? clk) (zero? io-hits))
+            io-hits (count (if (= :cap stratum)
+                             (into (scan-core-io-calls path forms) (scan-plugin-io-or-interop-hits path forms))
+                             (scan-core-io-calls path forms)))
+            host-interop? (when (= :cap stratum) (file-has-host-interop-or-handles? forms))]
+        {:ok? (and cljc? (empty? bad-reqs) mut-ok? (zero? clk) (zero? io-hits) (not host-interop?))
          :stratum stratum
+         :cljc? cljc?
          :bad-requires bad-reqs
          :mutable-cells mut
          :volatiles vols
          :non-local-volatile? (boolean non-local-vol?)
          :clock-rng clk
-         :io-calls io-hits}))))
+         :io-calls io-hits
+         :host-interop? (boolean host-interop?)}))))
 
 (defn audit-script-deleted-nses
   "Rule 6: Returns sorted `[ns-str]` of deleted namespaces referenced via `[ns ...]` or `-m ns` in `txt`."
@@ -2295,20 +2316,33 @@
         prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
         codec-paths (filterv #(str/starts-with? % "src/bitecho/codec/") src-paths)
         sci-paths (filterv #(str/starts-with? % "src/bitecho/sci/") src-paths)
-        retired-w3b-files #{"src/bitecho/config/flags.cljc"
+        retired-w3b-files #{"src/bitecho/config.cljc"
+                            "src/bitecho/config/flags.cljc"
+                            "src/bitecho/governance/integrity.cljc"
+                            "src/bitecho/transport/mealy_rpc.cljc"
                             "src/bitecho/light_node/args.cljc"
                             "src/bitecho/light_node/cli.cljc"
                             "src/bitecho/light_node/mcp.cljc"
                             "src/bitecho/light_node/mcp_bridge.cljc"
                             "src/bitecho/browser_cli.cljc"
                             "src/bitecho/shell/tracker_fold.clj"}
-        retired-src-paths (filterv #(or (str/starts-with? % "src/bitecho/memento/")
-                                        (str/starts-with? % "src/bitecho/physics/")
-                                        (str/starts-with? % "src/bitecho/index/")
-                                        (str/starts-with? % "src/bitecho/backup/")
-                                        (str/starts-with? % "src/bitecho/config/")
+        retired-dir-prefixes ["src/bitecho/memento/"
+                              "src/bitecho/physics/"
+                              "src/bitecho/index/"
+                              "src/bitecho/backup/"
+                              "src/bitecho/config/"
+                              "src/bitecho/vcs/"
+                              "src/bitecho/storage/"
+                              "src/bitecho/deploy/"
+                              "src/bitecho/host/"
+                              "src/bitecho/status/"
+                              "src/bitecho/observability/"
+                              "src/bitecho/ops/"
+                              "src/bitecho/errors/"]
+        retired-src-paths (filterv #(or (some (fn [pfx] (str/starts-with? % pfx)) retired-dir-prefixes)
                                         (contains? retired-w3b-files %))
                                    src-paths)
+        missing-w4a-caps (vec (sort (set/difference required-w4a-cap-paths (set src-paths))))
         all-plugin-files (ratchet/list-source-paths ["plugins"])
         plugin-src-paths (filterv #(re-find #"^plugins/[^/]+/src/" %) all-plugin-files)
         plugin-violations (->> plugin-src-paths
@@ -2322,7 +2356,9 @@
                                         (when s [s (set r)]))) prim-paths)
         prim-dag (audit-primitive-dag-acyclic prim-ns->deps)
         strata-violations (->> src-paths
-                               (filter #(re-find #"^src/bitecho/(primitive|codec|sci)/" %))
+                               (filter #(or (re-find #"^src/bitecho/(primitive|codec|sci)/" %)
+                                            (and (str/starts-with? % "src/bitecho/cap/")
+                                                 (not= % "src/bitecho/cap/witness.cljc"))))
                                (map #(assoc (audit-end-arch-strata-file % (ratchet/read-parsed-forms %)) :path %))
                                (remove :ok?) vec)
         del-nses (:deleted-nses (ratchet/load-wave-manifest))
@@ -2337,6 +2373,7 @@
                (= frozen-codec-paths (set codec-paths))
                (= frozen-sci-paths (set sci-paths))
                (empty? retired-src-paths)
+               (empty? missing-w4a-caps)
                (= frozen-plugin-paths (set plugin-src-paths))
                (empty? plugin-violations)
                (empty? core-plugin-leaks)
@@ -2344,7 +2381,7 @@
                (:ok? prim-dag) (empty? strata-violations) (empty? script-hits))
      :skew-ms-keys ms-keys :schema-contract schema-res :shell-contract shell-res :primitive-dag prim-dag
      :codec-paths codec-paths :sci-paths sci-paths
-     :retired-src-paths retired-src-paths :plugin-src-paths plugin-src-paths
+     :retired-src-paths retired-src-paths :missing-w4a-caps missing-w4a-caps :plugin-src-paths plugin-src-paths
      :plugin-violations plugin-violations :core-plugin-leaks core-plugin-leaks
      :tracker-script-ok? tracker-script-ok?
      :strata-violations strata-violations :script-deleted-ns-hits script-hits}))
@@ -2503,7 +2540,7 @@
                                                         ["src/bitecho/primitive/principal.cljc" :pubkey]
                                                         ["src/bitecho/primitive/grant.cljc" :cap-ech]
                                                         ["src/bitecho/cap/witness.cljc" :batch]
-                                                        ["src/bitecho/host/core.cljc" :os]])]
+                                                        ["src/bitecho/cap/updater.cljc" :os]])]
                 (let [scan #(:legacy-kind-maps (scan-legacy-effect-shapes %1 (parse-src %2)))
                       demo "src/bitecho/shell/demo.clj"
                       dom-src (str "(defn g [] {:kind " domain-kw " :id \"x\"})")]
@@ -2848,9 +2885,22 @@
                       bad-schema-req (audit-schema-layer0-contract
                                       (parse-src (str "(ns bitecho.schema (:require [bitecho.fressian :as f] [" upward-req " :as u]))")))
                       bad-schema-interop (audit-schema-layer0-contract
-                                          (parse-src "(ns bitecho.schema (:require [bitecho.fressian :as f])) (defn g [] (js/Date.now))"))]
+                                          (parse-src "(ns bitecho.schema (:require [bitecho.fressian :as f])) (defn g [] (js/Date.now))"))
+                      clean-cap (audit-end-arch-strata-file
+                                 "src/bitecho/cap/status.cljc"
+                                 (parse-src "(ns bitecho.cap.status (:require [bitecho.schema :as schema] [bitecho.kernel :as kernel] [bitecho.primitive.principal :as principal] [bitecho.sci.sandbox :as sandbox])) (defn f [x] (inc x))"))
+                      bad-cap-sibling (audit-end-arch-strata-file
+                                       "src/bitecho/cap/updater.cljc"
+                                       (parse-src "(ns bitecho.cap.updater (:require [bitecho.cap.status :as st])) (defn f [x] x)"))
+                      bad-cap-legacy (audit-end-arch-strata-file
+                                      "src/bitecho/cap/devops_repl.cljc"
+                                      (parse-src (str "(ns bitecho.cap.devops-repl (:require [" (if (= "bitecho.kernel" upward-req) "bitecho.transport.peer-rpc" upward-req) " :as u]))")))
+                      bad-cap-interop (audit-end-arch-strata-file
+                                       "src/bitecho/cap/vcs.cljc"
+                                       (parse-src "(ns bitecho.cap.vcs) (defn f [x] (Math/round x))"))]
                   (and (:ok? live) (= [bad-ms-k] bad-pol)
                        (:ok? clean-schema) (not (:ok? bad-schema-req)) (not (:ok? bad-schema-interop))
+                       (:ok? clean-cap) (not (:ok? bad-cap-sibling)) (not (:ok? bad-cap-legacy)) (not (:ok? bad-cap-interop))
                        (not (:ok? bad-sh-req)) (not (:ok? bad-sh-vol)) (not (:ok? bad-sh-atoms))
                        (:ok? clean-strata) (not (:ok? bad-strata-req)) (not (:ok? bad-strata-impure))
                        (:ok? sci-local-vol) (not (:ok? sci-top-vol)) (not (:ok? sci-two-vols))

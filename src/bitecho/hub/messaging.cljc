@@ -4,11 +4,10 @@
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
    - Mounted into `bitecho.kernel` at `[:durable :hub/messaging]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+            [bitecho.cap.status :as errors]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.primitive.envelope :as admit]
@@ -84,7 +83,7 @@
   (let [base-floor (schema/long0 (common/effective-signaling-burn-floor state))]
     (if (or (<= base-floor 0)
             has-valid-dac?
-            (config/zero-burn-subnet? subnet-id (:zero-burn-subnets state)))
+            (schema/zero-burn-subnet? subnet-id (:zero-burn-subnets state)))
       0
       base-floor)))
 
@@ -790,12 +789,12 @@
   (or (subnet-encrypted-members? state sub-id)
       (let [pol (resolve-subnet-policy-map state sub-id)]
         (and (nil? (when (map? pol) (schema/kget pol :confidentiality/mode :confidentiality-mode)))
-             (config/private-by-default-subnet? sub-id)))))
+             (schema/private-by-default-subnet? sub-id)))))
 
 (defn plan-keybox-boot-hydration
   "Pure boot/unlock planner for eager `:http/fetch-keybox-bundle` hydration across subscribed
    encrypted and private-by-default subnets (`:keybox-known-epochs`, `:subnet-policies`, or
-   `config/private-by-default-subnet?` via `:subscribed-subnets`/`:extra-subnets`).
+   `schema/private-by-default-subnet?` via `:subscribed-subnets`/`:extra-subnets`).
    Skips public-cleartext subnets and subnets whose active epoch key is already `:ready` in `:keybox-keyring`,
    and enforces `sb/admit-keybox-fetch` rate limits.
    Returns `{:state next-state :effects [...]}`."
@@ -1137,7 +1136,7 @@
                           (ack-has-rollback-fields? (or rollback-opts {}))
                           (merge (select-keys rollback-opts [:replay-rejected? :rejected-seq :peer-high-seq :accepted-ciphertext-sha256])))
                         :defer-crypto (:pubkey state) ack-sign-bytes :signature)
-           outer-sub (if (and (pos? burn-amt) (config/root-subnet-id? sub-id)) "*" sub-id)
+           outer-sub (if (and (pos? burn-amt) (schema/root-subnet-id? sub-id)) "*" sub-id)
            raw-env (common/build-gossip-envelope (:pubkey state) crypto-mode ack-payload burn-amt outer-sub)]
        (cond-> raw-env
          p2p-open? (assoc :p2p-direct? true

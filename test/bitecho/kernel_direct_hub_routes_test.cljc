@@ -12,8 +12,8 @@
       and non-secret fields (no over-strip, no under-strip, CLJS `sorted-map`-safe)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.status :as obs]
             [bitecho.codec.bootstrap :as boot-codec]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.wave-c :as wave-c]
@@ -42,7 +42,6 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.conn :as conn-core]
             #?(:clj [bitecho.main :as main])
-            [bitecho.observability.core :as obs]
             [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.envelope :as correlate]
@@ -66,7 +65,6 @@
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.shell.sim :as sim]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.sync.core :as sync-core]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -74,6 +72,7 @@
             [bitecho.transport.plugin-rpc :as prpc]
             [bitecho.transport.rpc :as rpc]
             [bitecho.util.platform :as platform]
+            [bitecho.util.window :as window]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             #?(:clj [clojure.java.io :as io])
@@ -1978,7 +1977,7 @@
    (v3-chain-state {}))
   ([overrides]
    (let [base (sm/init-state [] "node-p1a-test"
-                             (assoc config/default-config
+                             (assoc schema/default-config
                                     :network-genesis-cid p1a-genesis-cid
                                     :snapshot-schema-version 3
                                     :min-snapshot-schema-version 3))]
@@ -2217,7 +2216,7 @@
 (defn- p1c-v3-chain-state
   [epoch]
   (let [base (sm/init-state [] "node-p1c-test"
-                            (assoc config/default-config
+                            (assoc schema/default-config
                                    :network-genesis-cid p1c-genesis-cid
                                    :snapshot-schema-version 3
                                    :min-snapshot-schema-version 3))]
@@ -8107,7 +8106,7 @@
         pk2 (basalt/bytes->hex (:public kp2))
         p2 (basalt/make-peer "127.0.0.1" 8002 (:public kp2))
         gcid (basalt/bytes->hex (env2-h/det-bytes-32 "c2-gcid"))
-        st0 (-> (sm/init-state [p2] pk1 (merge config/devnet-config
+        st0 (-> (sm/init-state [p2] pk1 (merge schema/devnet-config
                                                {:network-genesis-cid gcid
                                                 :validators [pk1 pk2]
                                                 :mesh-nodes {pk1 1.0 pk2 1.0}}))
@@ -8145,7 +8144,7 @@
                  delta (gen/choose 1 50)]
                 (let [stale-gen (max 0 (- cur-gen delta))
                       gcid (basalt/bytes->hex (env2-h/det-bytes-32 "h2-gcid"))
-                      st0 (sm/init-state [] "aa" (merge config/devnet-config {:network-genesis-cid gcid}))
+                      st0 (sm/init-state [] "aa" (merge schema/devnet-config {:network-genesis-cid gcid}))
                       k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
                       r1 (kernel/step-chain-event k0 {:type :tick :rng (crypto/make-random 1)}
                                                   {:genesis-cid gcid :ingress :timer
@@ -8237,7 +8236,7 @@
   (prop/for-all [wire-gen (gen/choose 2 10000)
                  shell-gen (gen/choose 1 5)]
                 (let [gcid (basalt/bytes->hex (env2-h/det-bytes-32 "h2-wire-gcid"))
-                      st0 (sm/init-state [] "aa" (merge config/devnet-config {:network-genesis-cid gcid}))
+                      st0 (sm/init-state [] "aa" (merge schema/devnet-config {:network-genesis-cid gcid}))
                       k0 (assoc-in (kernel/init-kernel-state {:genesis-cid gcid}) [:durable :chain] st0)
                       r1 (kernel/step-chain-event
                           k0 {:type :tick :generation wire-gen :ingress :internal :rng (crypto/make-random 1)}
@@ -8327,7 +8326,7 @@
                       legacy-res (hub-dispatch/handle-command light0 {"cmd" "status"} nil
                                                               {:ingress :cli :generation 1 :now-ms 1003})
                       ;; 4. Legacy validator chain snapshot extraction via kernel/chain-state
-                      chain0 (sm/init-state [] "aa" (merge config/devnet-config {:network-genesis-cid gcid}))
+                      chain0 (sm/init-state [] "aa" (merge schema/devnet-config {:network-genesis-cid gcid}))
                       val-root (kernel/with-chain-state (kernel/init-kernel-state {:genesis-cid gcid}) chain0)]
                   (and (kernel/kernel-root? root1)
                        (nil? (get-in root1 [:ephemeral :light/last-state]))
@@ -9638,24 +9637,24 @@
                 (let [base-ts 1000000
                       ;; 1. Sliding window expiry: old drops (> 300s ago) expire; recent drops stay counted
                       ts-after-old (reduce (fn [acc i]
-                                             (obs/record-windowed-drop acc (+ base-ts (* i 100))))
+                                             (window/record-windowed-drop acc (+ base-ts (* i 100))))
                                            []
                                            (range old-count))
                       query-now (+ base-ts 350000)
                       ts-after-recent (reduce (fn [acc i]
-                                                (obs/record-windowed-drop acc (- query-now (* i 1000))))
+                                                (window/record-windowed-drop acc (- query-now (* i 1000))))
                                               ts-after-old
                                               (range recent-count))
-                      recent-cnt (obs/count-recent-drops ts-after-recent query-now)
+                      recent-cnt (window/count-recent-drops ts-after-recent query-now)
                       ;; 2. O(1) cap: burst > 256 timestamps is strictly capped at 256
                       burst-ts (reduce (fn [acc i]
-                                         (obs/record-windowed-drop acc (+ query-now i)))
+                                         (window/record-windowed-drop acc (+ query-now i)))
                                        []
                                        (range burst-count))
                       ;; 3. Sleep-wake gap detection: > 60000ms detected, <= 60000ms not detected
-                      normal-gap (obs/detect-sleep-wake-gap base-ts (+ base-ts normal-dt))
-                      big-gap-ms (+ obs/default-sleep-wake-gap-ms gap-excess)
-                      sleep-gap (obs/detect-sleep-wake-gap base-ts (+ base-ts big-gap-ms))
+                      normal-gap (window/detect-sleep-wake-gap base-ts (+ base-ts normal-dt))
+                      big-gap-ms (+ window/default-sleep-wake-gap-ms gap-excess)
+                      sleep-gap (window/detect-sleep-wake-gap base-ts (+ base-ts big-gap-ms))
                       ;; 4. step-auto-sync + kernel fold-diagnostics + hub-ops/exec-status integration
                       s0 (sync-core/init-sync-state {:generation 1})
                       [s1 _] (sync-core/step-auto-sync s0 {:type :tick :generation 1 :now-ms base-ts :active? true})
@@ -9666,8 +9665,8 @@
                       [k1 _] (kernel/fold-diagnostics k0 [{:fx/type :fx/diagnose :code :stale-generation-ignored :now-ms base-ts}])
                       [k2 _] (kernel/fold-diagnostics k1 [{:fx/type :fx/diagnose :code :stale-generation-ignored :now-ms query-now}])
                       status-resp (hub-common/fx-reply (second (hub-ops/exec-status k2 query-now {:sync-state s4 :now-ms query-now})))]
-                  (= [recent-cnt true obs/default-drop-window-max-entries false nil true big-gap-ms 2 1 true big-gap-ms]
-                     [recent-count (<= (count burst-ts) obs/default-drop-window-max-entries) (count burst-ts)
+                  (= [recent-cnt true window/default-drop-window-max-entries false nil true big-gap-ms 2 1 true big-gap-ms]
+                     [recent-count (<= (count burst-ts) window/default-drop-window-max-entries) (count burst-ts)
                       (:detected? normal-gap) (:gap-ms normal-gap) (:detected? sleep-gap) (:gap-ms sleep-gap)
                       (get status-resp "kernel_dropped") (get status-resp "recent_kernel_dropped")
                       (get status-resp "sleep_wake_gap_detected") (get status-resp "last_sleep_wake_gap_ms")]))))
@@ -10161,10 +10160,10 @@
 (defspec ^{:fast true :doc "BIP-081 W6 (CC-3a): /statusz and light-node status expose shadow_divergences."}
   prop-bip081-w6-statusz-and-light-status-shadow-divergence-exposure 25
   (prop/for-all [n (gen/choose 0 50)]
-                (and (= 0 (:shadow_divergences (status-core/merge-full-node-statusz-contract {:node_id "ns1"} {})))
-                     (= n (:shadow_divergences (status-core/merge-full-node-statusz-contract {:node_id "ns1" :diagnostics {:shadow-divergence n}} {})))
-                     (= 0 (get (status-core/normalize-diagnostics {}) "shadow_divergences"))
-                     (= n (get (status-core/normalize-diagnostics {:causes {:shadow-divergence n}}) "shadow_divergences")))))
+                (and (= 0 (:shadow_divergences (obs/merge-full-node-statusz-contract {:node_id "ns1"} {})))
+                     (= n (:shadow_divergences (obs/merge-full-node-statusz-contract {:node_id "ns1" :diagnostics {:shadow-divergence n}} {})))
+                     (= 0 (get (obs/normalize-diagnostics {}) "shadow_divergences"))
+                     (= n (get (obs/normalize-diagnostics {:causes {:shadow-divergence n}}) "shadow_divergences")))))
 
 (defspec ^{:fast true :doc "BIP-081 W7 (CC-3b): Kernel :hydration/{start,chunk-ok,failed} enforces depth<=16, verifies tree-v1 manifests, emits :fx/cas + :fx/send/:fx/http, and diagnoses failures."}
   prop-bip081-w7-hydration-kernel-reducer-invariants 30

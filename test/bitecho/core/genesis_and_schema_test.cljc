@@ -2,14 +2,14 @@
   "Canonical domain test suite: genesis reset, light genesis cache clearing, schema digest & fee controller, core protocol extensions, and delivery telemetry."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
+            [bitecho.cap.status :as status-core]
+            [bitecho.cap.updater :as deploy]
             [bitecho.circles.vault :as vault]
             [bitecho.codec.bootstrap :as boot-codec]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -29,7 +29,6 @@
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.sync.core :as sync-core]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -216,7 +215,7 @@
         bob (det-cid64 "ob4-bob")
         pre-ledger {alice (account/map->AccountState {:balance 2000000 :seq 12 :deps ["tx-12"]})
                     bob (account/map->AccountState {:balance 3500000 :seq 7 :deps ["tx-7"]})}
-        preserved-blob (deploy/make-preserved-accounts-blob pre-ledger)
+        preserved-blob (cell-shadow/make-preserved-accounts-blob pre-ledger)
         gen2-cid (det-cid64 "gen2-network-genesis-cid")
         base-spec {:network "devnet"
                    :seq 1
@@ -224,7 +223,7 @@
                    :to-generation 2
                    :preserved-accounts-cid (:cid preserved-blob)
                    :network-genesis-cid (str/upper-case gen2-cid)
-                   :policy-theta config/ratified-theta-star
+                   :policy-theta schema/ratified-theta-star
                    :ratified-bip-cid (det-cid64 "bip-059-ratified")}
         st-base (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)
                                          (:principal-id fx-ms-1of3)
@@ -233,11 +232,11 @@
                                        pre-ledger
                                        {})]
     (testing "OB-4 PASS: 2-of-3 W4_MS 0x04 :principal-proof succeeds and sets :signer = ms-pid in audit record"
-      (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (cell-shadow/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
             _ (is (true? (:ok? signed)))
             ptr (:pointer signed)
-            res (deploy/execute-balance-preserving-genesis-reset st-base ptr preserved-blob)
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-base ptr preserved-blob)
             st' (:state res)
             audit-rec (peek (:audit-trail st'))]
         (is (and (true? (:ok? res))
@@ -251,7 +250,7 @@
         (is (= gen2-cid (get-in st' [:config :network-genesis-cid])))))
 
     (testing "OB-4 PASS/FAIL: :principal-proofs map with 2 distinct trusted 0x03 ML-DSA-65 signers passes, 1 fails closed"
-      (let [payload-bytes (crypto/canonical-signing-bytes (deploy/canonical-genesis-reset-payload base-spec))
+      (let [payload-bytes (crypto/canonical-signing-bytes (cell-shadow/canonical-genesis-reset-payload base-spec))
             pf1 (:proof (principal/sign-principal-proof
                          {:signer-alg :mldsa65 :signer-pk (:pk fx-s1) :signer-sk (:sk fx-s1) :context :pointer}
                          payload-bytes (pqc/default-mldsa65-provider)))
@@ -260,25 +259,25 @@
                          payload-bytes (pqc/default-mldsa65-provider)))
             ptr-2 (assoc base-spec :principal-proofs {(:principal-id fx-s1) pf1 (:principal-id fx-s2) pf2})
             ptr-1 (assoc base-spec :principal-proofs {(:principal-id fx-s1) pf1})
-            r2 (deploy/execute-balance-preserving-genesis-reset st-base ptr-2 preserved-blob)
-            r1 (deploy/execute-balance-preserving-genesis-reset st-base ptr-1 preserved-blob)]
+            r2 (cell-shadow/execute-balance-preserving-genesis-reset st-base ptr-2 preserved-blob)
+            r1 (cell-shadow/execute-balance-preserving-genesis-reset st-base ptr-1 preserved-blob)]
         (is (and (true? (:ok? r2))
                  (false? (:ok? r1))
                  (= :insufficient-reset-quorum (:cause r1))))))
 
     (testing "OB-4 FAIL CLOSED: 1-of-3 member proof on 2-of-3 descriptor fails closed"
-      (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (cell-shadow/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1] base-spec)
-            res (deploy/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= 1 (get-in (:state res) [:diagnostics :genesis-reset-rejected]))))
         (is (= :fx/diagnose (:fx/type (first (:effects res)))))))
 
     (testing "OB-4 FAIL CLOSED: 1-of-3 W4_MS descriptor (threshold 1) fails closed even if trusted"
-      (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (cell-shadow/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-1of3) [fx-s1] base-spec)
-            res (deploy/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= :insufficient-reset-quorum (:cause res))))
@@ -286,39 +285,39 @@
 
     (testing "OB-4 FAIL CLOSED: single 0x03 ML-DSA-65 proof fails closed (below 2-of-N quorum)"
       (let [spec (assoc base-spec :author-pubkey (:principal-id fx-s1))
-            payload-bytes (crypto/canonical-signing-bytes (deploy/canonical-genesis-reset-payload spec))
+            payload-bytes (crypto/canonical-signing-bytes (cell-shadow/canonical-genesis-reset-payload spec))
             pf (:proof (principal/sign-principal-proof
                         {:signer-alg :mldsa65 :signer-pk (:pk fx-s1) :signer-sk (:sk fx-s1) :context :pointer}
                         payload-bytes
                         (pqc/default-mldsa65-provider)))
             ptr (assoc spec :principal-proof pf)
-            res (deploy/execute-balance-preserving-genesis-reset st-base ptr preserved-blob)]
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-base ptr preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= :insufficient-reset-quorum (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: revoked member in W4_MS :member-proofs is rejected"
-      (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (cell-shadow/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
             st-revoked (assoc st-base :deploy-authority-revocations #{(:principal-id fx-s2)})
-            res (deploy/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= :revoked-deploy-authority (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: revoked W4_MS author principal itself is rejected"
-      (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (cell-shadow/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2] base-spec)
             st-revoked (assoc-in st-base [:config :deploy-authority-revocations] #{(:principal-id fx-ms-2of3)})
-            res (deploy/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-revoked (:pointer signed) preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= :revoked-deploy-authority (:cause res))))))
 
     (testing "OB-4 FAIL CLOSED: untrusted W4_MS author is rejected"
-      (let [signed (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (cell-shadow/sign-genesis-reset-pointer-w4-ms
                     (:descriptor fx-ms-untrusted) [fx-s1 fx-s2] base-spec)
-            res (deploy/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-base (:pointer signed) preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= :unauthorized-reset-authority (:cause res))))))
@@ -331,20 +330,20 @@
                             :trusted-deploy-authorities #{(:principal-id fx-ms-2of3)
                                                           (:pubkey ed1) (:pubkey ed2) (:pubkey ed3)}
                             :validators [(:pubkey ed1) (:pubkey ed2) (:pubkey ed3)])
-            legacy-ptr (deploy/build-signed-genesis-reset-pointer [ed1 ed2 ed3] base-spec)
+            legacy-ptr (cell-shadow/build-signed-genesis-reset-pointer [ed1 ed2 ed3] base-spec)
             ;; G-B3a: pure legacy Ed25519 reset pointer fails closed unconditionally (:pqc-reset-proof-required)
-            res-legacy (deploy/execute-balance-preserving-genesis-reset st-mixed legacy-ptr preserved-blob)
+            res-legacy (cell-shadow/execute-balance-preserving-genesis-reset st-mixed legacy-ptr preserved-blob)
             _ (is (false? (:ok? res-legacy)))
             _ (is (= :pqc-reset-proof-required (:cause res-legacy)))
             ;; Attach an invalid 1-of-3 W4_MS proof alongside valid Ed25519 :signatures
-            bad-pqc (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+            bad-pqc (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                                (:descriptor fx-ms-2of3) [fx-s1] base-spec))
             hybrid-bad (assoc legacy-ptr
                               :author-pubkey (:principal-id fx-ms-2of3)
                               :principal-proof (:principal-proof bad-pqc))
-            res-bad (deploy/execute-balance-preserving-genesis-reset st-mixed hybrid-bad preserved-blob)
+            res-bad (cell-shadow/execute-balance-preserving-genesis-reset st-mixed hybrid-bad preserved-blob)
             ;; Also malformed non-map :principal-proof alongside valid Ed25519 :signatures
-            res-malformed (deploy/execute-balance-preserving-genesis-reset
+            res-malformed (cell-shadow/execute-balance-preserving-genesis-reset
                            st-mixed (assoc legacy-ptr :principal-proof "not-a-proof") preserved-blob)]
         (is (and (false? (:ok? res-bad))
                  (= :genesis-reset-rejected (:error res-bad))
@@ -352,22 +351,22 @@
         (is (= :genesis-reset-rejected (:error res-malformed)))))
 
     (testing "OB-4 FAIL CLOSED: tampered :preserved-accounts-cid, :network-genesis-cid, or :to-generation <= cur-gen"
-      (let [signed (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+      (let [signed (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                               (:descriptor fx-ms-2of3) [fx-s1 fx-s3] base-spec))
-            res-tamper-cid (deploy/execute-balance-preserving-genesis-reset
+            res-tamper-cid (cell-shadow/execute-balance-preserving-genesis-reset
                             st-base (assoc signed :preserved-accounts-cid (det-cid64 "tampered-cid")) preserved-blob)
-            res-tamper-ngc (deploy/execute-balance-preserving-genesis-reset
+            res-tamper-ngc (cell-shadow/execute-balance-preserving-genesis-reset
                             st-base (assoc signed :network-genesis-cid (det-cid64 "tampered-ngc")) preserved-blob)
-            res-bad-blob (deploy/execute-balance-preserving-genesis-reset
+            res-bad-blob (cell-shadow/execute-balance-preserving-genesis-reset
                           st-base signed (assoc preserved-blob :bytes (fressian/utf8->bytes "corrupted")))
-            same-gen-ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+            same-gen-ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                                     (:descriptor fx-ms-2of3) [fx-s1 fx-s2]
                                     (assoc base-spec :to-generation 1)))
-            res-same-gen (deploy/execute-balance-preserving-genesis-reset st-base same-gen-ptr preserved-blob)
-            bad-ngc-ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+            res-same-gen (cell-shadow/execute-balance-preserving-genesis-reset st-base same-gen-ptr preserved-blob)
+            bad-ngc-ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                                    (:descriptor fx-ms-2of3) [fx-s1 fx-s2]
                                    (assoc base-spec :network-genesis-cid "not-a-64-hex-cid")))
-            res-bad-ngc (deploy/execute-balance-preserving-genesis-reset st-base bad-ngc-ptr preserved-blob)]
+            res-bad-ngc (cell-shadow/execute-balance-preserving-genesis-reset st-base bad-ngc-ptr preserved-blob)]
         (is (and (false? (:ok? res-tamper-cid))
                  (false? (:ok? res-tamper-ngc))
                  (false? (:ok? res-bad-blob))
@@ -383,8 +382,8 @@
             st-pqc (assoc st-base
                           :require-pqc-identity? true
                           :trusted-deploy-authorities #{(:pubkey ed1) (:pubkey ed2)})
-            legacy-ptr (deploy/build-signed-genesis-reset-pointer [ed1 ed2] base-spec)
-            res (deploy/execute-balance-preserving-genesis-reset st-pqc legacy-ptr preserved-blob)]
+            legacy-ptr (cell-shadow/build-signed-genesis-reset-pointer [ed1 ed2] base-spec)
+            res (cell-shadow/execute-balance-preserving-genesis-reset st-pqc legacy-ptr preserved-blob)]
         (is (and (false? (:ok? res))
                  (= :genesis-reset-rejected (:error res))
                  (= :pqc-reset-proof-required (:cause res))))))))
@@ -400,10 +399,10 @@
           pre-ledger {alice (account/map->AccountState {:balance 1500000000000000 :seq 55 :deps ["tx-55"]})
                       bob   (account/map->AccountState {:balance 2700000000000000 :seq 18 :deps ["tx-18"]})}
           expected-supply 4200000000000000
-          preserved-blob (deploy/make-preserved-accounts-blob pre-ledger)
+          preserved-blob (cell-shadow/make-preserved-accounts-blob pre-ledger)
           gen2-cid (det-cid64 "ob5-gen2-cid")
           st0 (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)} pre-ledger {})
-          ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+          ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                          (:descriptor fx-ms-2of3) [fx-s2 fx-s3]
                          {:network "devnet"
                           :seq 2
@@ -411,11 +410,11 @@
                           :to-generation 2
                           :preserved-accounts-cid (:cid preserved-blob)
                           :network-genesis-cid gen2-cid
-                          :policy-theta config/ratified-theta-star
+                          :policy-theta schema/ratified-theta-star
                           :ratified-bip-cid (det-cid64 "ob5-bip")}))
-          res (deploy/execute-balance-preserving-genesis-reset st0 ptr preserved-blob)
+          res (cell-shadow/execute-balance-preserving-genesis-reset st0 ptr preserved-blob)
           st1 (:state res)
-          st2 (deploy/reserve-genesis-v2-cell-state st1 {:network-genesis-cid (str " " (str/upper-case gen2-cid) " ")})
+          st2 (cell-shadow/reserve-genesis-v2-cell-state st1 {:network-genesis-cid (str " " (str/upper-case gen2-cid) " ")})
           cons-check (vault/verify-8-bucket-conservation
                       (assoc st2 :genesis-custody-supply expected-supply :total-minted 0 :total-burned 0 :sunset-custody-burned 0 :root-unallocated 0)
                       {:hard-cap expected-supply})]
@@ -455,8 +454,8 @@
       (doseq [k [:escrow-cells :bounties :vault-cells :rollup-escrows]]
         (is (zero? (get-in cons-check [:buckets k]))))
       ;; reserve-genesis-v2-cell-state initializes missing [:durable :bridge/htlc], stamps valid 64-hex, and ignores invalid CID (L2 r2)
-      (let [bare (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid (str/upper-case gen2-cid)})
-            bad-cid (deploy/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid "not-a-valid-64-hex-cid"})]
+      (let [bare (cell-shadow/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid (str/upper-case gen2-cid)})
+            bad-cid (cell-shadow/reserve-genesis-v2-cell-state {:config {}} {:network-genesis-cid "not-a-valid-64-hex-cid"})]
         (is (and (= (htlc/init-htlc-ledger) (get-in bare [:durable :bridge/htlc]))
                  (= gen2-cid (:network-genesis-cid bare))
                  (= gen2-cid (get-in bare [:config :network-genesis-cid]))
@@ -472,10 +471,10 @@
           tr-pub (basalt/bytes->hex (:public tr-kp))
           pre-ledger {cust (account/map->AccountState {:balance 10000000000 :seq 3 :deps ["d0"]})
                       v0   (account/map->AccountState {:balance 4500000000 :seq 8 :deps ["d1"]})}
-          blob (deploy/make-preserved-accounts-blob pre-ledger)
+          blob (cell-shadow/make-preserved-accounts-blob pre-ledger)
           gen2-cid (det-cid64 "ob5-r2-gen2-cid")
-          optb-theta (merge config/ratified-theta-star
-                            config/bip058-testnet-genesis-defaults
+          optb-theta (merge schema/ratified-theta-star
+                            schema/bip058-testnet-genesis-defaults
                             {:custody-pubkeys #{cust}
                              :emission-mode :burn-and-recycle
                              :fee-controller-enabled? true
@@ -487,7 +486,7 @@
           st0 (-> (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)} pre-ledger {})
                   (assoc :validators [v0]
                          :epoch 371400))
-          ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+          ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                          (:descriptor fx-ms-2of3) [fx-s1 fx-s2]
                          {:network "devnet"
                           :seq 3
@@ -496,7 +495,7 @@
                           :preserved-accounts-cid (:cid blob)
                           :network-genesis-cid gen2-cid
                           :policy-theta optb-theta}))
-          reset-res (deploy/execute-balance-preserving-genesis-reset st0 ptr blob)
+          reset-res (cell-shadow/execute-balance-preserving-genesis-reset st0 ptr blob)
           st-reset (:state reset-res)
           ;; Seed fresh Gen-2 epoch-0 burn + active-duty validator work and advance to Gen-2 epoch 1
           st-gen2 (-> st-reset
@@ -537,7 +536,7 @@
                       bob (det-cid64 "prop-ob4-bob")
                       ledger {alice (account/map->AccountState {:balance bal-a :seq 3 :deps ["d1"]})
                               bob   (account/map->AccountState {:balance bal-b :seq 4 :deps ["d2"]})}
-                      blob (deploy/make-preserved-accounts-blob ledger)
+                      blob (cell-shadow/make-preserved-accounts-blob ledger)
                       st0 (assoc (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)} ledger {})
                                  :network-generation cur-gen)
                       spec {:network "devnet"
@@ -546,13 +545,13 @@
                             :to-generation (+ cur-gen delta-gen)
                             :preserved-accounts-cid (:cid blob)
                             :network-genesis-cid (det-cid64 (str "gen-" (+ cur-gen delta-gen)))}
-                      ok-ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms (:descriptor fx-ms-2of3) chosen spec))
-                      bad-1-ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms (:descriptor fx-ms-2of3) single spec))
-                      bad-gen-ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+                      ok-ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms (:descriptor fx-ms-2of3) chosen spec))
+                      bad-1-ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms (:descriptor fx-ms-2of3) single spec))
+                      bad-gen-ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                                              (:descriptor fx-ms-2of3) chosen (assoc spec :to-generation cur-gen)))
-                      r-ok (deploy/execute-balance-preserving-genesis-reset st0 ok-ptr blob)
-                      r-bad-1 (deploy/execute-balance-preserving-genesis-reset st0 bad-1-ptr blob)
-                      r-bad-gen (deploy/execute-balance-preserving-genesis-reset st0 bad-gen-ptr blob)]
+                      r-ok (cell-shadow/execute-balance-preserving-genesis-reset st0 ok-ptr blob)
+                      r-bad-1 (cell-shadow/execute-balance-preserving-genesis-reset st0 bad-1-ptr blob)
+                      r-bad-gen (cell-shadow/execute-balance-preserving-genesis-reset st0 bad-gen-ptr blob)]
                   (and (true? (:ok? r-ok))
                        (= (+ cur-gen delta-gen) (:network-generation (:state r-ok)))
                        (= (:principal-id fx-ms-2of3) (:signer (peek (:audit-trail (:state r-ok)))))
@@ -575,7 +574,7 @@
                       ledger {alice (account/map->AccountState {:balance bal-a :seq 9 :deps ["x"]})
                               bob   (account/map->AccountState {:balance bal-b :seq 2 :deps ["y"]})}
                       total-supply (+ bal-a bal-b)
-                      blob (deploy/make-preserved-accounts-blob ledger)
+                      blob (cell-shadow/make-preserved-accounts-blob ledger)
                       gen2-cid (det-cid64 (str "prop-ob5-gen2-" gen-tag))
                       st0 (make-dirty-gen1-state #{(:principal-id fx-ms-2of3)}
                                                  ledger
@@ -584,7 +583,7 @@
                                                   :vault-amt vault-amt
                                                   :rollup-cap rollup-cap
                                                   :htlc-amt htlc-amt})
-                      ptr (:pointer (deploy/sign-genesis-reset-pointer-w4-ms
+                      ptr (:pointer (cell-shadow/sign-genesis-reset-pointer-w4-ms
                                      (:descriptor fx-ms-2of3) [fx-s1 fx-s2]
                                      {:network "devnet"
                                       :seq gen-tag
@@ -592,9 +591,9 @@
                                       :to-generation 2
                                       :preserved-accounts-cid (:cid blob)
                                       :network-genesis-cid gen2-cid}))
-                      res (deploy/execute-balance-preserving-genesis-reset st0 ptr blob)
+                      res (cell-shadow/execute-balance-preserving-genesis-reset st0 ptr blob)
                       st1 (:state res)
-                      st2 (deploy/reserve-genesis-v2-cell-state st1 {:network-genesis-cid gen2-cid})
+                      st2 (cell-shadow/reserve-genesis-v2-cell-state st1 {:network-genesis-cid gen2-cid})
                       restored-sum (reduce + 0 (map (comp :balance val) (:ledger st2)))]
                   (and (true? (:ok? res))
                        (= total-supply restored-sum)
@@ -1524,7 +1523,7 @@
         priv (:private kp)
         b (streamlet/->Block 12 "gen" [] pub 12)
         bh (streamlet/hash-block b)
-        base (-> (sm/init-state [] pub (assoc config/default-config :validators [pub]))
+        base (-> (sm/init-state [] pub (assoc schema/default-config :validators [pub]))
                  (assoc :epoch 12
                         :last-executed-finalized-epoch 12
                         :latest-finalized-block-hash bh
@@ -1860,7 +1859,7 @@
                       att (sm/sign-checkpoint-attestation priv pub 12 block-hash d-orig)
                       cp (assoc snap :checkpoint-qc [att])
                       ;; Fresh v2 node with stale local fee-scale-bps catches up via handle-receive-checkpoint
-                      fresh-v2 (-> (sm/init-state [] pub (assoc config/default-config
+                      fresh-v2 (-> (sm/init-state [] pub (assoc schema/default-config
                                                                 :validators [pub]
                                                                 :snapshot-schema-version 2
                                                                 :min-snapshot-schema-version 2))
@@ -1902,7 +1901,7 @@
         base-ledger {cust (account/map->AccountState {:balance 10000000000 :seq 0 :deps []})
                      v0 (account/map->AccountState {:balance 4500000000 :seq 0 :deps []})}]
     (testing "Pre-Option-B default keeps :fee-controller-enabled? FALSE and state 100% untouched"
-      (let [st0 (-> (sm/init-state [] v0 (assoc config/default-config
+      (let [st0 (-> (sm/init-state [] v0 (assoc schema/default-config
                                                 :validators [v0]
                                                 :treasury-trailing-epochs 1))
                     (assoc :ledger base-ledger
@@ -1913,8 +1912,8 @@
                  (= 100 (burn/effective-signaling-burn-floor st1))))))
 
     (testing "Option B opt-in wires fee-controller through apply-epoch-treasury-boundary, burn floor, hysteresis, idempotency, and /statusz (whole-ECH & 4.2e15 atomic scale)"
-      (let [optb-cfg (merge config/default-config
-                            config/bip058-testnet-genesis-defaults
+      (let [optb-cfg (merge schema/default-config
+                            schema/bip058-testnet-genesis-defaults
                             {:validators [v0]
                              :custody-pubkeys #{cust}
                              :emission-mode :burn-and-recycle
@@ -2005,8 +2004,8 @@
     (testing "BIP-058 Option B 4.2e15 atomic sub-unit scale (:sub-units-per-ech 100000, :hard-cap-atomic 4.2e15) (M3)"
       (let [t-kp (crypto/generate-keypair "optb-atomic-treasury")
             t-pub (basalt/bytes->hex (:public t-kp))
-            atomic-cfg (merge config/default-config
-                              config/bip058-testnet-genesis-defaults
+            atomic-cfg (merge schema/default-config
+                              schema/bip058-testnet-genesis-defaults
                               {:validators [v0]
                                :mesh-nodes [v0]
                                :custody-pubkeys #{cust}
@@ -2053,8 +2052,8 @@
                  enabled? gen/boolean]
                 (let [v0 (hex64 "prop-v0")
                       cust (hex64 "prop-cust")
-                      cfg (merge config/default-config
-                                 config/bip058-testnet-genesis-defaults
+                      cfg (merge schema/default-config
+                                 schema/bip058-testnet-genesis-defaults
                                  {:validators [v0]
                                   :custody-pubkeys #{cust}
                                   :emission-mode :burn-and-recycle

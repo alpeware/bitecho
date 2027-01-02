@@ -1,11 +1,11 @@
 (ns bitecho.shell.agent-sim-test
   "Tests for the Light Agent Swarm Simulator pure builders and CLI parsers."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.envelope :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.agent-sim :as sim]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
@@ -22,7 +22,7 @@
   "Constructs a clean state-machine test state with funded sender."
   [node-hex sender-hex initial-balance]
   (let [view (basalt/init-view [] 10 (java.util.Random. 42))
-        cfg config/devnet-config]
+        cfg schema/devnet-config]
     {:epoch 1
      :config cfg
      :node-pubkey node-hex

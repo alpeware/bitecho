@@ -1,10 +1,13 @@
 ;; BIP-073 / BIP-076 / BIP-081 §4.3 Ratchet v3.2 Expiring Ceiling Monotonicity Exceptions Registry.
 {:v2 {:min-cljc-share
-      {:from 0.7889 :to 0.7878 :bip "BIP-082-W3b" :expires-bip "BIP-082-W6"
-       :reason "BIP-082-W3a/W3b extract pure .cljc plugin & MCP app-bridge namespaces (artifact-browser + mcp_bridge, tracker, rolodex-backup) out of src/ into top-level plugins/ and compress 5 pure .cljc CLI/flag/MCP namespaces (-2,472 S-exprs) while leaving shell/*.{clj,cljs} untouched until BIP-082-W6, shifting src/-only cljc_sexprs / total_sexprs from 0.7913 -> 0.7878 until W6 shell collapse."}}
+      {:from 0.7878 :to 0.7865 :bip "BIP-082-W4a" :expires-bip "BIP-082-W6"
+       :reason "BIP-082-W4a consolidates 13 pure .cljc namespaces into 4 Layer-4 capabilities + Layer-0 schema (-1,831 .cljc S-exprs, retiring 8 src/ directories and relocating 0-prod-caller governance/integrity.cljc & rollout simulators to test/) while leaving shell/*.{clj,cljs} untouched until BIP-082-W6, shifting src/-only cljc_sexprs / total_sexprs from 0.7878 -> 0.7865 until W6 shell collapse."}}
  :v3 {:min-type-table-field-readers
       {:from 6 :to 5 :bip "BIP-082-W1" :expires-bip "BIP-082-W6"
        :reason "BIP-082-W1 R3: retired :max-skew-ms wall-clock skew field from envelope-v2-type-table so protocol admission relies 100% on consensus-epoch skew (6 -> 5 policy fields)."}
       :min-reachable-callers-prove
       {:from 71 :to 69 :bip "BIP-082-W1" :expires-bip "BIP-082-W6"
-       :reason "BIP-082-W1 dead-strata burn: deleted 2 dead memento principal/prove callers (sign-rolodex-entry and sign-genesis-memory) from src/bitecho/shell/mesh.clj (71 -> 69)."}}}
+       :reason "BIP-082-W1 dead-strata burn: deleted 2 dead memento principal/prove callers (sign-rolodex-entry and sign-genesis-memory) from src/bitecho/shell/mesh.clj (71 -> 69)."}
+      :min-reachable-callers-verify-threshold
+      {:from 23 :to 19 :bip "BIP-082-W4a" :expires-bip "BIP-082-W6"
+       :reason "BIP-082-W4a moves pure witness committee & batch quorum verifiers (verify-committee-descriptor-chain [3 calls] and verify-witness-batch-quorum [1 call]) from cap/witness.cljc into bitecho.primitive.principal so Layer-4 cap/* has zero sibling cap/witness requires; scan-primitive-callers excludes self-calls inside the defining namespace (23 -> 19 external callers)."}}}

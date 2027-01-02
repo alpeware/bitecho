@@ -1,22 +1,11 @@
-(ns bitecho.transport.mealy-rpc
-  "Pure Sans-IO Dev-Subnet-Gated Mealy Agent RPC Policy & Session Lifecycle
-   State Machine (BIP-054 PR 1, Rules 1-6):
-   - 100% pure `.cljc` portable across JVM and ClojureScript, with ZERO static
-     `sci.core` or `bitecho.economy.puzzle` requires (preserves browser SCI-split).
-   - Default-deny: requires explicit host opt-in (`:enabled? true`, non-empty
-     `:workspace-roots`) AND verified `bitecho.org/dev` subnet membership.
-   - Per-session owner binding: only the launching authenticated sender may
-     `:mealy/chat`, `:mealy/traces`, `:mealy/stop`, or see the session in `:mealy/list`.
-   - Defense-in-depth validation: workspace-root containment + sensitive-path &
-     `.git/hooks` blocklist, model argv-injection guard (forbids leading `-`/`.`),
-     harness allowlist (`#{:agy :gemini :llama :mock}`), unsandboxed opt-in gate
-     for non-mock harnesses, allowlist-only child env scrubbing, CSPRNG session-id
-     validation, single in-flight turn per session, per-owner rate & session quotas,
-     bounded secret-redacted traces, and generation-tagged lifecycle with counted
-     `:diagnose` effects."
+(ns bitecho.cap.devops-repl
+  "Layer-4 Pure Base Capability: Grant-Gated Metered SCI DevOps REPL (`:devops/sci-eval`)
+   and Generation-Tagged Mealy Agent RPC Lifecycle/Policy State Machine (`BIP-054`, `BIP-082-W4a`).
+   - 0 atoms/volatiles, 0 wall-clock/RNG, 0 I/O, 0 host interop, 0 static `sci.core` requires."
   (:require [bitecho.fressian :as fressian]
+            [bitecho.kernel :as kernel]
+            [bitecho.primitive.grant :as grant]
             [bitecho.schema :as schema]
-            [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
             [clojure.walk :as walk]))
 
@@ -533,7 +522,8 @@
       :mealy-rpc-request
       (let [req-id (:req-id event)
             op (:op event)
-            sender (peer-rpc/normalize-pubkey (:authenticated-sender event))
+            sender (when (schema/non-blank-str? (:authenticated-sender event))
+                     (schema/normalize-principal-or-spki-hex (:authenticated-sender event)))
             now-ms (long (or (:now-ms event) 0))
             subnets (set (map str (or (:member-subnets event) [])))
             ev (assoc event :authenticated-sender sender :now-ms now-ms)]
@@ -568,3 +558,37 @@
       (handle-reap-expired st event)
 
       [st [{:fx/type :fx/diagnose :reason :unknown-mealy-rpc-event :event-type etype}]])))
+
+;; =============================================================================
+;; Grant-Gated Metered SCI DevOps REPL (:devops/sci-eval, Blueprint §3.4 Ex 4)
+;; =============================================================================
+
+(defn eval-devops-repl
+  "Pure Grant-gated `:devops/sci-eval` reducer: verifies `grant` via `bitecho.primitive.grant/authorized?`
+   and evaluates `code` via metered `(schema/dispatch-sci-op :eval-repl ...)`."
+  [state {:keys [req-id grant parent-chain sender subnet code max-steps]}]
+  (let [auth (grant/authorized?
+              {:grant grant
+               :parent-chain (or parent-chain [])
+               :request {:op :devops/sci-eval :actor sender :subnet subnet}
+               :policy {:current-epoch (long (get-in state [:durable :epoch] 0))
+                        :revocations (or (get-in state [:durable :revocations]) #{})
+                        :trust-anchors (or (:trusted-grant-anchors state) #{})}})]
+    (if-not (:ok? auth)
+      [state [{:fx/type :fx/diagnose
+               :code :unauthorized-devops-repl
+               :reason (:error auth)
+               :req-id req-id}]]
+      (let [res (schema/dispatch-sci-op :eval-repl
+                                        [{:expr code
+                                          :tier :devops-ro
+                                          :snapshot (:durable state)
+                                          :bounds {:max-steps (or max-steps 10000)}}])]
+        [state [{:fx/type :fx/emit
+                 :op :reply
+                 :req-id req-id
+                 :payload res}]]))))
+
+(defmethod kernel/handle-event :devops/sci-eval
+  [state event]
+  (eval-devops-repl state event))

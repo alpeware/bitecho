@@ -3,7 +3,6 @@
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Reused across S6-1 (`hub/storage`), S6-2 (`hub/messaging`), and S6-3 (`hub/sync`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.economy.burn :as burn]
@@ -1200,12 +1199,12 @@
   [state]
   (let [expected-subnet (str (or (:subnet-id state) "global"))
         active-net-uri (or (:network-uri state)
-                           (config/resolve-network-uri (:bootstrap state))
+                           (schema/resolve-network-uri (:bootstrap state))
                            "devnet.bitecho.org")
         explicit (into #{} (map str (or (:subscribed-subnets state) #{})))]
     (cond-> explicit
       expected-subnet (conj expected-subnet)
-      (config/equivalent-subnet-id? "global" expected-subnet active-net-uri) (conj "global"))))
+      (schema/equivalent-subnet-id? "global" expected-subnet active-net-uri) (conj "global"))))
 
 (defn state-default-now-ms
   "Returns a monotonic logical timestamp fallback derived purely from `state`."

@@ -2,7 +2,6 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -1211,7 +1210,7 @@
                                                    {:subnet-id "devnet.bitecho.org"})
                         (assoc :account {:balance 0 :spendable 0 :seq 0 :deps [] :finalized-epoch 100}))
           sm0 (-> (sm/init-state [v1p v2p] v1p
-                                 (assoc config/devnet-config
+                                 (assoc puzzle/devnet-config
                                         :keypair v1
                                         :network :devnet
                                         :network-uri "devnet.bitecho.org"

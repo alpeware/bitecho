@@ -2,8 +2,8 @@
   "Canonical domain test suite: browser YubiKey ML-DSA-65 upgrade, directory HTTP parity, CLI onboarding, DX followups, and shared helpers."
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.cap.updater :as app-rel]
             [bitecho.codec.webauthn :as webauthn]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -21,7 +21,6 @@
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
@@ -1621,7 +1620,7 @@
                          (= (:petnames st0) (:petnames st1))
                          (= (:sessions st0) (:sessions st1))
                          (contains? (:subscribed-subnets st1) extra-sub)
-                         (= config/version (get resp "version"))
+                         (= schema/version (get resp "version"))
                          (if override?
                            (and (true? (:reconciled? res))
                                 (= trimmed (:subnet-id st1))
@@ -1776,8 +1775,8 @@
       (is (some #(= :light-update-non-monotonic-version (:reason %)) effs-down)))))
 
 (deftest v02322-version-and-persistence-whitelist-test
-  (testing "config/version is bumped to 0.23.28"
-    (is (= "0.23.28" config/version)))
+  (testing "schema/version is bumped to 0.23.28"
+    (is (= "0.23.28" schema/version)))
   (testing "browser persistence sanitizer preserves :subnet-id-startup-override diagnostic"
     (let [sanitized (browser/sanitize-state-for-persistence
                      {:subnet-id "devnet.bitecho.org"

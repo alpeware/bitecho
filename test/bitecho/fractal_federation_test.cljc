@@ -6,7 +6,6 @@
    - Rule 5: Zero silent failures on unroutable or mismatched subnets."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.codec.bootstrap :as boot-codec]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
@@ -18,6 +17,7 @@
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -814,7 +814,7 @@
           kp2 (crypto/generate-keypair)
           pub1 (basalt/bytes->hex (:public kp1))
           pub2 (basalt/bytes->hex (:public kp2))
-          cfg-min-burn (assoc config/default-config
+          cfg-min-burn (assoc schema/default-config
                               :economy-enabled? true
                               :min-signaling-burn 200
                               :genesis-ledger {pub1 {:balance 100000 :seq 0 :deps []}
@@ -831,7 +831,7 @@
                      (basalt/bytes->hex (crypto/sha256 (:payload msg-ok)))))
 
       ;; Test :burn-floor 200 on default-config (without :min-signaling-burn)
-      (let [cfg-burn-floor (assoc config/default-config
+      (let [cfg-burn-floor (assoc schema/default-config
                                   :economy-enabled? true
                                   :burn-floor 200
                                   :genesis-ledger {pub1 {:balance 100000 :seq 0 :deps []}
@@ -846,7 +846,7 @@
             ":burn-floor 200 must accept burn 200 on default-config"))
 
       ;; Test :economy-enabled? false allows 0-burn
-      (let [cfg-no-econ (assoc config/default-config
+      (let [cfg-no-econ (assoc schema/default-config
                                :economy-enabled? false
                                :genesis-ledger {})
             s-no-econ (sm/init-state [] pub1 (assoc cfg-no-econ :keypair kp1))

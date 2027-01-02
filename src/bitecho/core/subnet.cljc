@@ -12,7 +12,6 @@
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
             [bitecho.economy.rollup :as rollup]
@@ -126,7 +125,7 @@
 
         (and (= econ-mode :full-settlement)
              (nil? parent-id)
-             (not (config/root-subnet-id? sid)))
+             (not (schema/root-subnet-id? sid)))
         {:ok? false
          :error :full-settlement-requires-anchor
          :effects [{:fx/type :fx/diagnose :reason :full-settlement-requires-anchor :subnet sid}]}

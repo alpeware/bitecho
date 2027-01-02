@@ -6,7 +6,8 @@
    - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-ops-hub`, `mount-ops-hub`) with
      subtracted `diag-delta-effects` (`M1`) and shared `common/strip-secret-keys` (`Lumen 464 L1`)."
   (:require [bitecho.cap.datalog :as cap-dl]
-            [bitecho.config :as config]
+            [bitecho.cap.status :as obs]
+            [bitecho.cap.vcs :as vcs]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
@@ -15,15 +16,11 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.observability.core :as obs]
-            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
-            [bitecho.status.core :as status-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
-            [bitecho.vcs.checkout :as vcs-checkout]
-            [bitecho.vcs.patch :as vcs-patch]
+            [bitecho.util.window :as window]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -121,7 +118,7 @@
         (and (some? target-subnet)
              (not (and (some? ev-subnet)
                        (or (= (str ev-subnet) (str target-subnet))
-                           (config/equivalent-subnet-id? (str ev-subnet) (str target-subnet) net-uri)))))
+                           (schema/equivalent-subnet-id? (str ev-subnet) (str target-subnet) net-uri)))))
         :subnet-mismatch
 
         (and (some? min-seq)
@@ -153,7 +150,7 @@
              (or m {})))
 
 (defn exec-status
-  "Pure status query returning canonical `bitecho.status/v1` fields via `bitecho.status.core/render-status`
+  "Pure status query returning canonical `bitecho.status/v1` fields via `bitecho.cap.status/render-status`
    plus backwards-compatible light-node fields (balances, inbox counts, sessions, merged diagnostics,
    kernel diagnostics, and BIP-020 Pillars 1-3 delivery telemetry)."
   ([state] (exec-status state nil nil))
@@ -206,13 +203,13 @@
                      "last_unsupported_format" (:last-unsupported-format wvd)}
          eff-rctx (merge {:runtime #?(:clj :jvm :cljs :nodejs)
                           :now-ms eff-now
-                          :version config/version
+                          :version schema/version
                           :wire-protocol wire-proto}
                          (:runtime-ctx state)
                          runtime-ctx)
-         canonical (status-core/render-status state eff-rctx)
+         canonical (obs/render-status state eff-rctx)
          combined-diags (merge merged-diags (get canonical "diagnostics"))
-         recent-k-dropped (obs/count-recent-drops (:recent-drop-timestamps kdiag) eff-now)
+         recent-k-dropped (window/count-recent-drops (:recent-drop-timestamps kdiag) eff-now)
          sleep-wake-gap? (boolean (get-in canonical ["sync" "sleep_wake_gap_detected"]))
          last-sleep-wake-gap-ms (get-in canonical ["sync" "last_sleep_wake_gap_ms"])
          resp (cond-> (merge canonical
@@ -292,7 +289,7 @@
         until-ev (when-let [ue (schema/kget cmd-map "until_event" "until-event" :until-event)]
                    (when (schema/non-blank-str? ue) (str/trim ue)))
         net-uri (or (:network-uri state)
-                    (config/resolve-network-uri (:bootstrap state))
+                    (schema/resolve-network-uri (:bootstrap state))
                     "devnet.bitecho.org")
         filter-opts {:enforce-waitable-type? false
                      :cursor req-cursor
@@ -578,7 +575,7 @@
         caps (:rows (common/query-capabilities-for state (cond-> {} sub-filter (assoc :subnet (str sub-filter)))))
         b-cid (or (schema/normalize-cid64 (:behavior-cid state))
                   (schema/compute-behavior-cid {:runtime-role :light-node
-                                                :version config/version
+                                                :version schema/version
                                                 :verbs schema/supported-cli-verbs}))]
     (common/hub-ok state
                    {"ok" true
@@ -728,7 +725,7 @@
 
 (defn hydrate-telemetry-into-read-index
   "Wave 11C (`BIP-050-DATALOG-TELEMETRY-HYDRATION`): Purely projects reconstructed archival
-   telemetry snapshot maps into `(:read-index state)` using `tarchive/digest->telemetry-facts`
+   telemetry snapshot maps into `(:read-index state)` using `obs/digest->telemetry-facts`
    and `read-index/hydrate-telemetry-digests`. Skips hydration on ephemeral nodes.
    Returns `{:state next-state :indexed-count n :skipped-count m}`."
   [state norm-sub snapshots]
@@ -737,7 +734,7 @@
     (let [{:keys [bundles skipped]}
           (reduce (fn [acc s]
                     (let [raw-digest (if (map? (:digest s)) (:digest s) s)
-                          res (tarchive/digest->telemetry-facts
+                          res (obs/digest->telemetry-facts
                                raw-digest
                                {:snapshot-cid (:snapshot-cid s)
                                 :subnet-id norm-sub
@@ -775,8 +772,8 @@
         proof (schema/kget cmd-map "archival_proof" :archival-proof)
         ep-raw (or (schema/kget cmd-map "key_epoch" :key-epoch) (get-in proof [:epoch-keybox :key-epoch]) 1)
         ep (if (integer? ep-raw) (long ep-raw) 1)
-        max-raw (or (schema/kget cmd-map "max_snapshots" :max-snapshots) tarchive/max-range-snapshots)
-        max-snaps (if (integer? max-raw) (long max-raw) tarchive/max-range-snapshots)
+        max-raw (or (schema/kget cmd-map "max_snapshots" :max-snapshots) obs/max-range-snapshots)
+        max-snaps (if (integer? max-raw) (long max-raw) obs/max-range-snapshots)
         skip-w? (true? (schema/kget cmd-map "skip_witness_verify" :skip-witness-verify))
         ephemeral? (true? (:ephemeral-node? state))
         arch-kboxes (when-not ephemeral? (:archival-keyboxes state))
@@ -797,7 +794,7 @@
       (nil? norm-sub)
       (fail-res :invalid-subnet-id nil)
 
-      (or (<= max-snaps 0) (> max-snaps tarchive/max-range-snapshots))
+      (or (<= max-snaps 0) (> max-snaps obs/max-range-snapshots))
       (fail-res :telemetry-range-cap-exceeded nil)
 
       (or (nil? head-cid) (str/blank? (str head-cid)))
@@ -826,7 +823,7 @@
         (if-not (:ok? k-res)
           (fail-res (or (:error k-res) :forbidden-archival-keybox) (:detail k-res))
           (let [store (or (:telemetry-snapshot-store state) {})
-                rec (tarchive/reconstruct-range
+                rec (obs/reconstruct-range
                      head-cid store reader
                      (cond-> {:max-range-snapshots max-snaps
                               :skip-witness-verify? skip-w?}
@@ -886,7 +883,7 @@
 
 (defn vcs-cmd-tokens
   "Purely normalizes a `vcs` command map into the canonical token vector expected by
-   `bitecho.vcs.checkout/parse-vcs-ctl-command`."
+   `bitecho.cap.vcs/parse-vcs-ctl-command`."
   [cmd-map]
   (or (when-let [t (schema/kget cmd-map "tokens" :tokens)]
         (when (sequential? t) (mapv str t)))
@@ -927,7 +924,7 @@
     (if-not (:ok? burn-chk)
       (vcs-fail-response state (or (:error burn-chk) :insufficient-spendable-balance)
                          {:burn burn-amt} op-name)
-      (let [subnet (str (or (:subnet-id parsed) default-sub (:subnet-id state) config/default-network-uri))
+      (let [subnet (str (or (:subnet-id parsed) default-sub (:subnet-id state) schema/default-network-uri))
             ptr-path (:path parsed)
             local-only? (boolean (:local-only? parsed))
             file-blob-vec (->> (sort-by key (or file-blobs {}))
@@ -1067,7 +1064,7 @@
          fail! (fn [err-k detail]
                  (let [r (vcs-fail-response state err-k detail)]
                    [(:state r) (:effects r)]))
-         parsed (vcs-checkout/parse-vcs-ctl-command tokens)
+         parsed (vcs/parse-vcs-ctl-command tokens)
          now-ms (common/parse-long-safe (schema/kget cmd-map "now_ms" :now-ms) nil)]
      (if-not (:ok? parsed)
        (fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
@@ -1078,7 +1075,7 @@
                  tree-bytes (vcs-blob-bytes state tree-cid)]
              (if-not tree-bytes
                (fail! :vcs-missing-tree-blob {:tree-cid tree-cid})
-               (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree
+               (let [tree-res (vcs/decode-and-validate-vcs-tree
                                tree-bytes {:max-checkout-bytes max-checkout-bytes})]
                  (if-not (:ok? tree-res)
                    (fail! (or (:error tree-res) :vcs-invalid-tree-blob)
@@ -1087,7 +1084,7 @@
                          blob-lookup (fn [cid] (vcs-blob-bytes state cid))]
                      (case op
                        :vcs/checkout
-                       (let [plan (vcs-checkout/plan-checkout tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
+                       (let [plan (vcs/plan-checkout tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
                          (if-not (:ok? plan)
                            (fail! (or (:error plan) :vcs-checkout-failed) (:detail plan))
                            (common/hub-ok state
@@ -1104,7 +1101,7 @@
                                             :dest-dir out-dir}])))
 
                        :vcs/export-git
-                       (let [exp (vcs-checkout/plan-export-git tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
+                       (let [exp (vcs/plan-export-git tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
                          (if-not (:ok? exp)
                            (fail! (or (:error exp) :vcs-export-git-failed) (:detail exp))
                            (common/hub-ok state
@@ -1134,9 +1131,9 @@
                                              (nil? bs)
                                              {:ok? false :error :vcs-missing-blob :detail {:path path :cid cid}}
 
-                                             (not= cid (vcs-patch/blob-cid bs))
+                                             (not= cid (vcs/blob-cid bs))
                                              {:ok? false :error :vcs-blob-hash-mismatch
-                                              :detail {:path path :expected cid :actual (vcs-patch/blob-cid bs)}}
+                                              :detail {:path path :expected cid :actual (vcs/blob-cid bs)}}
 
                                              :else
                                              (recur (rest rem)
@@ -1164,12 +1161,12 @@
                (fail! :vcs-missing-tree-blob {:tree-cid base-tree-cid})
 
                :else
-               (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree tree-bytes)]
+               (let [tree-res (vcs/decode-and-validate-vcs-tree tree-bytes)]
                  (if-not (:ok? tree-res)
                    (fail! (or (:error tree-res) :vcs-invalid-tree-blob)
                           (merge {:tree-cid base-tree-cid} (:detail tree-res)))
                    (let [blob-lookup (fn [cid] (vcs-blob-bytes state cid))
-                         applied (vcs-patch/apply-patch
+                         applied (vcs/apply-patch
                                   (:tree tree-res)
                                   blob-lookup
                                   {:format :unified-diff
@@ -1177,7 +1174,7 @@
                                    :expected-result-tree-cid expected-result-tree-cid})]
                      (if-not (:ok? applied)
                        (fail! (or (:error applied) :vcs-patch-failed) (:detail applied))
-                       (let [enc (vcs-patch/encode-tree-blob (:tree applied))]
+                       (let [enc (vcs/encode-tree-blob (:tree applied))]
                          (if-not (:ok? enc)
                            (fail! (or (:error enc) :vcs-invalid-tree-schema) (:detail enc))
                            (let [prep (prepare-vcs-write

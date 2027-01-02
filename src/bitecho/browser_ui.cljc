@@ -2,8 +2,8 @@
   "BIP-081 W7: Pure Sans-IO browser UI projection, view-spec, and response formatting layer.
    Zero atoms, zero host interop (`js/*`), zero `bitecho.shell.*` requires — portable across
    JVM and ClojureScript for direct generative `clojure.test.check` verification."
-  (:require [bitecho.crypto.key-provider :as kp]
-            [bitecho.errors.core :as errors]
+  (:require [bitecho.cap.status :as errors]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
             [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.pointer :as data]

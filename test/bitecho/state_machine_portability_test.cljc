@@ -3,10 +3,9 @@
    initializes, transitions, and preserves invariants identically on both JVM and Node/CLJS."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
             [bitecho.economy.burn :as burn]
@@ -23,9 +22,9 @@
             [bitecho.primitive.envelope :as envelope]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.streamlet.core :as streamlet]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -59,7 +58,7 @@
     (let [kp (crypto/generate-keypair)
           pub-hex (basalt/bytes->hex (:public kp))
           peers [(make-peer 1) (make-peer 2) (make-peer 3)]
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :genesis-ledger {pub-hex {:balance 1000 :seq 0 :deps []}}
                      :epoch-entropy "genesis-entropy-test")
           state (sm/init-state peers pub-hex cfg)]
@@ -77,7 +76,7 @@
   (testing "handle-tick executes deterministic transitions and command generation"
     (let [kp (crypto/generate-keypair)
           pub-hex (basalt/bytes->hex (:public kp))
-          state (sm/init-state [] pub-hex config/default-config)
+          state (sm/init-state [] pub-hex schema/default-config)
           res (sm/handle-event state {:type :tick})]
       (is (and (map? res)
                (contains? res :state)
@@ -92,7 +91,7 @@
           alice-pub (basalt/bytes->hex (:public alice-kp))
           bob-pub (basalt/bytes->hex (:public bob-kp))
           alice-priv (:private alice-kp)
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :genesis-ledger {alice-pub {:balance 500 :seq 0 :deps []}
                                       bob-pub   {:balance 100 :seq 0 :deps []}})
           state (sm/init-state [] alice-pub cfg)
@@ -126,7 +125,7 @@
                       initial-alice 500
                       initial-bob 200
                       total-initial (+ initial-alice initial-bob)
-                      cfg (assoc config/default-config
+                      cfg (assoc schema/default-config
                                  :genesis-ledger {alice-pub {:balance initial-alice :seq 0 :deps []}
                                                   bob-pub   {:balance initial-bob :seq 0 :deps []}})
                       state0 (sm/init-state [] alice-pub cfg)
@@ -413,7 +412,7 @@
           _ (is (= :pre-verify-failed (get-in pre-res [:diagnose :reason])))
 
           ;; 11. state-machine/handle-event rejects forged gossip
-          sm-st (sm/init-state [] pub-hex config/default-config)
+          sm-st (sm/init-state [] pub-hex schema/default-config)
           gossip-event {:type :receive-gossip
                         :message {:payload (fressian/utf8->bytes "forged-gossip")
                                   :sender pub-hex
@@ -601,11 +600,11 @@
         draft (merge {:network "devnet"
                       :seq 10
                       :activate-at-epoch 120
-                      :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
+                      :code-target-cid (app-rel/sha256-hex "dist/bitecho-full-node.cjs")
                       :author-pubkey ms-id}
                      fields)
         canon (app-rel/canonical-config-pointer-map draft)
-        cfg-hash (deploy/sha256-hex canon)
+        cfg-hash (app-rel/sha256-hex canon)
         base (assoc canon :config-hash cfg-hash)
         payload-bytes (crypto/canonical-signing-bytes (app-rel/canonical-config-pointer-signing-payload base))
         proofs (mapv (fn [kp]
@@ -634,7 +633,7 @@
         val2-pk (fressian/bytes->hex (:public val2-kp))
         peers-map {val-pk {:host "127.0.0.1" :port 5010}
                    val2-pk {:host "127.0.0.1" :port 5011}}
-        cfg (assoc (config/devnet-6-config)
+        cfg (assoc (schema/devnet-6-config)
                    :trusted-deploy-authorities #{ms-id}
                    :require-pqc-identity? true
                    :enforce-deploy-quorum? true
@@ -671,9 +670,9 @@
   prop-bip058-devnet-cutover-domains-exact-and-non-destructive 60
   (prop/for-all [override-min-burn (gen/elements [nil 100 250 500])]
                 (let [opts (when override-min-burn {:min-signaling-burn override-min-burn})
-                      dom (deploy/build-bip058-devnet-cutover-domains opts)
+                      dom (app-rel/build-bip058-devnet-cutover-domains opts)
                       econ (:economy dom)
-                      defs config/bip058-testnet-genesis-defaults]
+                      defs schema/bip058-testnet-genesis-defaults]
                   (and (map? dom)
                        (= #{:economy} (set (keys dom)))
                        (= :v3 (:tokenomics-version econ))
@@ -718,26 +717,26 @@
                       base-ep (max cur-ep fin-ep)
                       act-ep (+ base-ep lead-margin)
                       st0 (make-bft-node-state cur-ep fin-ep {"acct-a" 1000000})
-                      dom (deploy/build-bip058-devnet-cutover-domains)
+                      dom (app-rel/build-bip058-devnet-cutover-domains)
                       ptr1 (sign-w4-config-pointer {:seq seq1 :activate-at-epoch act-ep :domains dom} [k1 k2])
                       ;; 1. Valid 2-of-3 W4_MS stage succeeds
-                      r1 (deploy/stage-config-pointer st0 ptr1 {:bft? true})
+                      r1 (app-rel/stage-config-pointer st0 ptr1 {:bft? true})
                       st1 (:state r1)
                       ;; 2. Exact duplicate is idempotent (no state change, no extra audit record)
-                      r-dup (deploy/stage-config-pointer st1 ptr1 {:bft? true})
+                      r-dup (app-rel/stage-config-pointer st1 ptr1 {:bft? true})
                       ;; 3. Stale or equal seq against already-staged pointer (different payload/epoch) fails closed
                       stale-seq (max 1 (- seq1 stale-delta))
                       ptr-stale (sign-w4-config-pointer {:seq stale-seq :activate-at-epoch (+ act-ep 5) :domains dom} [k1 k2])
-                      r-stale (deploy/stage-config-pointer st1 ptr-stale {:bft? true})
+                      r-stale (app-rel/stage-config-pointer st1 ptr-stale {:bft? true})
                       ;; 4. Past or equal activate-at-epoch <= max(epoch, finalized-epoch) fails closed
                       ptr-past (sign-w4-config-pointer {:seq (+ seq1 1) :activate-at-epoch base-ep :domains dom} [k1 k2])
-                      r-past (deploy/stage-config-pointer st1 ptr-past {:bft? true})
+                      r-past (app-rel/stage-config-pointer st1 ptr-past {:bft? true})
                       ;; 5. Insufficient quorum (1-of-3) fails closed
                       ptr-1of3 (sign-w4-config-pointer {:seq (+ seq1 2) :activate-at-epoch (+ act-ep 10) :domains dom} [k1])
-                      r-1of3 (deploy/stage-config-pointer st1 ptr-1of3 {:bft? true})
+                      r-1of3 (app-rel/stage-config-pointer st1 ptr-1of3 {:bft? true})
                       ;; 6. Rogue signer fails closed
                       ptr-rogue (sign-w4-config-pointer {:seq (+ seq1 3) :activate-at-epoch (+ act-ep 10) :domains dom} [k1 k4])
-                      r-rogue (deploy/stage-config-pointer st1 ptr-rogue {:bft? true})]
+                      r-rogue (app-rel/stage-config-pointer st1 ptr-rogue {:bft? true})]
                   (and (true? (:ok? r1))
                        (true? (get-in st1 [:staged-config-pointers act-ep :staged-by-bft?]))
                        (true? (:ok? r-dup))
@@ -762,7 +761,7 @@
                       e1 (+ e0 lead)
                       balances {"acct-a" bal-a "acct-b" bal-b}
                       st-init (make-bft-node-state e0 e0 balances)
-                      dom (deploy/build-bip058-devnet-cutover-domains)
+                      dom (app-rel/build-bip058-devnet-cutover-domains)
                       ptr (sign-w4-config-pointer {:seq 42 :activate-at-epoch e1 :domains dom} [k1 k2])
                       ;; Step 1: Submit :stage-config-pointer into consensus-mode state machine -> stages BFT receipt + gossip
                       sub-res (sm/handle-event st-init {:type :stage-config-pointer :pointer ptr})
@@ -827,16 +826,16 @@
   prop-statusz-config-pointer-summary-zero-raw-keys 50
   (prop/for-all [ep (gen/choose 100 500)]
                 (let [{:keys [id1 id2 id3 ms-id k1 k2]} @w4-fixture
-                      dom (deploy/build-bip058-devnet-cutover-domains)
+                      dom (app-rel/build-bip058-devnet-cutover-domains)
                       ptr (sign-w4-config-pointer {:seq 77 :activate-at-epoch (+ ep 20) :domains dom} [k1 k2])
                       st-a (-> (make-bft-node-state ep ep {"acct-a" 1000})
                                (assoc :trusted-deploy-authorities #{id1 id2 id3 ms-id}))
                       st-b (-> (make-bft-node-state ep ep {"acct-a" 1000})
                                (assoc :trusted-deploy-authorities #{ms-id id3 id1 id2}))
-                      st-a1 (:state (deploy/stage-config-pointer st-a ptr {:bft? true}))
-                      st-b1 (:state (deploy/stage-config-pointer st-b ptr {:bft? true}))
-                      sum-a (deploy/statusz-config-pointer-summary st-a1)
-                      sum-b (deploy/statusz-config-pointer-summary st-b1)
+                      st-a1 (:state (app-rel/stage-config-pointer st-a ptr {:bft? true}))
+                      st-b1 (:state (app-rel/stage-config-pointer st-b ptr {:bft? true}))
+                      sum-a (app-rel/statusz-config-pointer-summary st-a1)
+                      sum-b (app-rel/statusz-config-pointer-summary st-b1)
                       serialized (pr-str sum-a)]
                   (and (= sum-a sum-b)
                        (= 4 (:trusted-deploy-authorities-count sum-a))
@@ -856,7 +855,7 @@
   (testing "Peer gossip :receive-receipt rejects 1-of-3 / rogue :config-pointer-stage before mempool admission"
     (let [{:keys [k1 k4]} @w4-fixture
           st0 (make-bft-node-state 200 200 {"acct-a" 100000})
-          dom (deploy/build-bip058-devnet-cutover-domains)
+          dom (app-rel/build-bip058-devnet-cutover-domains)
           bad-ptr (sign-w4-config-pointer {:seq 99 :activate-at-epoch 250 :domains dom} [k1 k4])
           bad-rcpt {:type :config-pointer-stage
                     :receipt-id "bad-cfg-rcpt-1"

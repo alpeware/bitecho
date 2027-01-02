@@ -6,14 +6,14 @@
    - Strictly closed over the 10 registered `:fx/*` families (`bitecho.schema/effect-families`).
    - Zero silent drops: every unknown effect, throwing handler, stale callback,
      barrier failure, or inbound-queue overflow emits a counted `:fx/diagnose`."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.cap.updater :as app-rel]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.primitive.envelope :as env2]
             [bitecho.schema :as schema]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))

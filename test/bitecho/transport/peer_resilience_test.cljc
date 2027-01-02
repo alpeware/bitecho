@@ -1,6 +1,7 @@
 (ns bitecho.transport.peer-resilience-test
   "Canonical P2P transport routing, redial, STUN/UDP taxonomy, DataChannel keepalive, DTLS flood defense, browser disconnect backoff, and micro-CPU resilience test suite (graduated from D67–D69 & Waves 11a, 12a, 12c, 13a, 13b, 37)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as status-core]
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.stun :as stun]
             [bitecho.core.infra :as core-infra]
@@ -26,7 +27,6 @@
             #?(:clj [bitecho.shell.infra :as infra-shell])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
-            [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]

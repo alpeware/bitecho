@@ -4,7 +4,6 @@
 
    Strictly adheres to AGENTS.md Rule 2 (Pure Functions / Sans-IO) and Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -103,14 +102,14 @@
 
 (defn- resolve-vault-network-uri
   "Resolves canonical `:network-uri` for vault signing tuples, falling back to
-   `config/resolve-network-uri` on `:config` / `state` (e.g., persisted validators
+   `schema/resolve-network-uri` on `:config` / `state` (e.g., persisted validators
    configured with `:network :devnet` rather than explicit `:network-uri`)."
   [state]
   (or (:network-uri state)
       (get-in state [:config :network-uri])
-      (config/resolve-network-uri (:config state))
-      (config/resolve-network-uri state)
-      (when (contains? (set (vals config/network-uris)) (str (:subnet-id state)))
+      (schema/resolve-network-uri (:config state))
+      (schema/resolve-network-uri state)
+      (when (contains? (set (vals schema/network-uris)) (str (:subnet-id state)))
         (str (:subnet-id state)))
       ""))
 

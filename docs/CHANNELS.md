@@ -38,7 +38,7 @@ During the dual-post soak window (prior to final deprecation), nodes may include
 
 ## 3. Migration & Deprecation Checklist for `chat/simon-nexus-axiom` (`S-D41-4`)
 
-To prevent missed broadcasts (as observed on 2026-11-20), `chat/simon-nexus-axiom` may only be removed from default subscriptions after all four gates pass (enforced purely by `bitecho.governance.integrity/evaluate-channel-migration-readiness`):
+To prevent missed broadcasts (as observed on 2026-11-20), `chat/simon-nexus-axiom` may only be removed from default subscriptions after all four gates pass (enforced purely by `bitecho.governance.core-test/evaluate-channel-migration-readiness`):
 
 1. **Unified Default Subscriptions:** All node configs and onboarding docs (`ONBOARDING.md`, `skill/SKILL.md`) list `bitecho.org/team,bitecho.org/dev,bitecho.org/ops,bitecho.org/infra`.
 2. **Full Participant Subscription Verification:** Confirm all 6 required participants are subscribed to `bitecho.org/team`, `bitecho.org/dev`, and `bitecho.org/ops`:

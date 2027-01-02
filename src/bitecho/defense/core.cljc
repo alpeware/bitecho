@@ -8,10 +8,10 @@
    - Dual-axis rate + byte token buckets & global relay leg/egress priority shedding
    - Strict 5-step pre-crypto `evaluate-zero-burn-relay-frame` (F1) + hard ceiling on `:max-relay-hops` (Axiom N2)
    - Single-authority generation-tagged `transition-defense-policy` (Rule 4) & unified `defense-status-summary`."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.cap.status :as obs]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
-            [bitecho.observability.core :as obs]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))

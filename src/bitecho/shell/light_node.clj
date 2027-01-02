@@ -3,9 +3,11 @@
    Handles CLI invocation, JSONL STDIN/STDOUT serve loop, state persistence
    with atomic rename (0600 permissions), and WebRTC DataChannel agent connections."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as status-core]
+            [bitecho.cap.updater :as app-rel]
+            [bitecho.cap.vcs :as vcs-checkout]
             [bitecho.cap.witness :as witness]
             [bitecho.codec.stun :as stun-proto]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
@@ -24,6 +26,7 @@
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.pointer :as core-record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.sci.sandbox]
             [bitecho.shell.discovery :as discovery]
@@ -33,12 +36,9 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.util.window :as uwin]
-            [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -636,7 +636,7 @@
            req-path (schema/kget cmd-map "path" :path)
            norm-path (when (schema/non-blank-str? req-path)
                        (let [p (str/replace (str/trim (str req-path)) #"^/+" "")] (when-not (str/blank? p) p)))
-           req-sub (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id @state-atom) config/default-network-uri))
+           req-sub (str (or (schema/kget cmd-map "subnet_id" "subnet-id" :subnet-id) (:subnet-id @state-atom) schema/default-network-uri))
            cached-ptr-cid (when (and art-get? (nil? explicit-cid))
                             (or (when norm-path (:pointer/target (core-record/state-resolve-pointer @state-atom req-sub norm-path)))
                                 (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
@@ -2497,8 +2497,8 @@
                         (do
                           (swap! jvm-light-runtime-atom assoc :auto-sync-fallback
                                  (sync-core/init-sync-state
-                                  {:interval-ms (or (:sync-interval-ms conn-opts) sync-core/default-sync-interval-ms)
-                                   :stall-threshold-ms (or (:stall-threshold-ms conn-opts) sync-core/default-stall-threshold-ms)}))
+                                  {:interval-ms (or (:sync-interval-ms conn-opts) schema/default-sync-interval-ms)
+                                   :stall-threshold-ms (or (:stall-threshold-ms conn-opts) schema/default-stall-threshold-ms)}))
                           (driver/make-atom-cursor jvm-light-runtime-atom [:auto-sync-fallback])))]
       (ln-shared/run-auto-sync-tick!
        state-atom bootstrap identity state-file conn-opts sync-atom
@@ -2623,7 +2623,7 @@
   "Verifies `<state-dir>/lkg-recovery.marker` hygiene (`Prism seq 51 L2`): non-symlink regular file,
    strict POSIX `0600` (`rw-------`), and syncable file descriptor + parent directory."
   [state-dir]
-  (let [marker-file (io/file state-dir (:marker-filename witness/lkg-recovery-marker-spec))
+  (let [marker-file (io/file state-dir (:marker-filename principal/lkg-recovery-marker-spec))
         marker-path (.toPath marker-file)
         nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
     (if-not (Files/exists marker-path nofollow)
@@ -2872,10 +2872,10 @@
                                  (stun-proto/extract-bootstrap-stun-servers bootstrap))
                 default-cands (stun-proto/build-light-node-p2p-candidates
                                {:mdns-host mdns-host :lan-ip lan-ip :udp-port udp-port :tcp-port tcp-port})
-                sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) sync-core/default-sync-interval-ms))
+                sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) schema/default-sync-interval-ms))
                 _ (reset! sync-atom (sync-core/init-sync-state
                                      {:interval-ms sync-interval-ms
-                                      :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
+                                      :stall-threshold-ms (or (:stall-threshold-ms opts) schema/default-stall-threshold-ms)
                                       :enabled? (boolean (:auto-sync? opts true))}))
                 _ (swap! state-atom assoc :mdns-hostname mdns-host :lan-ip lan-ip :default-p2p-candidates default-cands
                          :runtime-ctx {:runtime :jvm :lock-state lock-state :sync-state @sync-atom})

@@ -4,9 +4,10 @@
    on js/globalThis.BitechoLightNode conforming to Rules 1-6."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.browser-ui :as browser-ui]
+            [bitecho.cap.status :as errors]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.cap.witness :as witness]
             [bitecho.codec.webauthn :as webauthn]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -16,7 +17,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -44,8 +44,6 @@
             [bitecho.shell.browser-shell :as browser-shell]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.platform :as platform]
@@ -147,10 +145,10 @@
         tr-gen (opt :releaseGeneration :release-generation)
         tr-rcid (opt :appReleaseCid :app-release-cid)
         tr-comm (opt :commercialOperators :commercial-operators)
-        manifest (or tr-m (:manifest (witness/extract-bundle-trusted-root-manifest witness/bundled-trusted-root-wire)))]
+        manifest (or tr-m (:manifest (principal/extract-bundle-trusted-root-manifest witness/bundled-trusted-root-wire)))]
     (if (or app-rel tr-gen tr-rcid (and tr-dig (not (:expected-trust-root-digest opts-map))))
-      (witness/verify-app-release-bound-trust-root
-       nil
+      (principal/verify-app-release-bound-trust-root
+       witness/bundled-trusted-root-manifest
        (or app-rel (cond-> {} tr-rcid (assoc :release-cid tr-rcid) tr-dig (assoc :trusted-root-digest tr-dig) (some? tr-gen) (assoc :release-generation tr-gen)))
        manifest
        (cond-> {:mode :boot :require-bound? (boolean (or app-rel tr-dig (some? tr-gen)))}
@@ -299,7 +297,7 @@
   (when a (swap! a update :light-state schema/record-diag k)))
 
 (def default-bootstrap-descriptor
-  "Default devnet bootstrap descriptor pinned to `config/devnet-w4-pqc-deploy-authority-principal`."
+  "Default devnet bootstrap descriptor pinned to `schema/devnet-w4-pqc-deploy-authority-principal`."
   (browser/make-default-bootstrap-descriptor))
 
 (declare get-status browser-fetch-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys!
@@ -520,7 +518,7 @@
                          rec (hub-dispatch/reconcile-startup-subnet-id
                               base-light explicit-sub nil {:reset-network-state? reset-net?})
                          final-light (:state rec)
-                         final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)
+                         final-sub (or (:subnet-id final-light) (:subnet-id curr) schema/default-network-uri)
                          kept-env2-keys (:explicit-env2-keys curr)]
                      [(cond-> (-> curr
                                   (merge clean-loaded)
@@ -552,7 +550,7 @@
                     (hub-dispatch/init-anchor-state {:pubkey saved-pub} {})))
           (let [cur-node @node-atom
                 cur-lock-id (get-in cur-node [:instance-lock :lock-id])
-                target-sub (or (get-in cur-node [:light-state :subnet-id]) (:subnet-id cur-node) config/default-network-uri)
+                target-sub (or (get-in cur-node [:light-state :subnet-id]) (:subnet-id cur-node) schema/default-network-uri)
                 target-pub (or (get-in cur-node [:light-state :pubkey]) saved-pub "anon")
                 target-lock-id (str "bitecho-node-" target-sub "-" target-pub)]
             (when (not= cur-lock-id target-lock-id)
@@ -770,7 +768,7 @@
          opt #(apply schema/kget opts-map %&)
          node-id (or (opt :peer-id :peerId) (str "browser-" (fressian/bytes->hex (crypto/random-bytes 4))))
          explicit-sub (opt :explicit-subnet-id :explicitSubnetId)
-         default-sub (or (opt :default-subnet-id :defaultSubnetId :subnet-id :subnetId) config/default-network-uri)
+         default-sub (or (opt :default-subnet-id :defaultSubnetId :subnet-id :subnetId) schema/default-network-uri)
          relay-url (or (opt :relay-url :relayUrl)
                        (when (and (exists? js/window) (exists? js/URLSearchParams) (.-location js/window))
                          (platform/safe-try #(let [p (js/URLSearchParams. (.-search (.-location js/window)))]
@@ -790,7 +788,7 @@
          init-light (hub-pers/init-light-state
                      {:pubkey-hex pubkey-hex}
                      (cond-> {:subnet-id (or explicit-sub default-sub)
-                              :network-uri (or (config/resolve-network-uri opts-map) (config/resolve-network-uri custom-boot) config/default-network-uri)
+                              :network-uri (or (schema/resolve-network-uri opts-map) (schema/resolve-network-uri custom-boot) schema/default-network-uri)
                               :bootstrap custom-boot :economy-enabled? true :burn-floor 100 :autonomous? false}
                        (some? sub-subs) (assoc :subscribe-subnets sub-subs)
                        req-pqc? (assoc :require-pqc? true)
@@ -828,12 +826,12 @@
          step-runtime! #(kernel-exec/step-and-exec!
                          (:state-atom rt) kernel/step-one % bsh-handlers
                          {:on-diagnose! (fn [d] (browser/record-browser-cache-diagnostic! (or (:code d) :diagnose) node-atom d))})
-         sr (reduce #(first (status-core/register-resource-registry %1 %2))
-                    (status-core/register-persistence-sanitizer
-                     (status-core/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
+         sr (reduce #(first (errors/register-resource-registry %1 %2))
+                    (errors/register-persistence-sanitizer
+                     (errors/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
                      browser/sanitize-state-for-persistence)
                     [{:registry/name :shell/p2p-channels
-                      :registry/bound {:max-entries status-core/default-max-p2p-peers :max-bytes nil :eviction :oldest}
+                      :registry/bound {:max-entries errors/default-max-p2p-peers :max-bytes nil :eviction :oldest}
                       :registry/reaper {:on-close true :on-overwrite true}
                       :registry/destroy! browser/close-p2p-channel-and-transport!}
                      {:registry/name :shell/active-channels
@@ -852,7 +850,7 @@
                        :shell-lifecycle (kernel-exec/init-shell-lifecycle {:peer-id node-id})
                        :auto-sync (sync-core/init-sync-state (cond-> {:generation 1} sync-iv (assoc :interval-ms sync-iv) stall-ms (assoc :stall-threshold-ms stall-ms)))
                        :instance-lock (lock-core/init-lock-state
-                                       {:mode :web-lock :lock-id (str "bitecho-node-" (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri) "-" (or (:pubkey light-st) "anon"))
+                                       {:mode :web-lock :lock-id (str "bitecho-node-" (or (:subnet-id light-st) (:subnet-id opts-map) schema/default-network-uri) "-" (or (:pubkey light-st) "anon"))
                                         :self-id (str "tab-" (.now js/Date)) :runtime "browser" :generation 1})
                        :light-state light-st :petnames browser/default-petnames :petname-meta {}
                        :chat-history [] :active-channels {} :p2p-channels {} :state-root sr
@@ -1290,7 +1288,7 @@
       (kp/make-locked-key-provider pub-hex))))
 
 (defn get-status
-  "Returns canonical `bitecho.status/v1` status via `bitecho.status.core/render-status`
+  "Returns canonical `bitecho.status/v1` status via `bitecho.cap.status/render-status`
    projected with backwards-compatible browser camelCase aliases (BIP-022 Stage B Row 4; Rules 4 & 5)."
   ([] (get-status @active-node-atom))
   ([node-atom]
@@ -1622,7 +1620,7 @@
                        {:peer-id peer-pk :target-url target-url :answer-sdp answer-sdp :channel-label "bitecho-p2p"
                         :dispatch! #(browser/dispatch-p2p-dial-conn-event!
                                      node-atom peer-pk %1 %2
-                                     {:subnet-id (:subnet-id @node-atom) :max-conns status-core/default-max-p2p-peers})
+                                     {:subnet-id (:subnet-id @node-atom) :max-conns errors/default-max-p2p-peers})
                         :on-diagnose (fn [eff]
                                        (record-dc-decode-rejected! node-atom eff false)
                                        (when (and (= :ignored-stale (:kind eff)) (not (:counted? eff)))
@@ -1638,7 +1636,7 @@
                                       node-atom
                                       (fn [st]
                                         (let [[m' fx] (ureg/put-meta-entry (:p2p-channels st) ::p2p-order peer-pk new-entry
-                                                                           {:max-entries status-core/default-max-p2p-peers :name :shell/p2p-channels})]
+                                                                           {:max-entries errors/default-max-p2p-peers :name :shell/p2p-channels})]
                                           [(assoc st :p2p-channels m') fx])))]
                             (kernel-exec/exec-effects!
                              effs
@@ -2099,7 +2097,7 @@
          tr-boot (verify-browser-boot-trusted-root opts-map)
          boot-sel (browser/resolve-connect-mesh-bootstrap
                    cur-node opts-map default-bootstrap-descriptor
-                   config/default-devnet-bootstrap-authorities cur-epoch
+                   schema/default-devnet-bootstrap-authorities cur-epoch
                    hub-fed/verify-bootstrap-descriptor)
          v-res (:v-res boot-sel)]
      (cond
@@ -2518,7 +2516,7 @@
                     #(do (vreset! to? true)
                          (when ctrl (bm-try-nil (fn [] (when-let [a (aget ctrl "abort")] (.call a ctrl)))))
                          (step-browser-auto-sync! node-atom {:type :timeout :generation generation :now-ms (.now js/Date)} true))
-                    (or timeout-ms sync-core/default-fetch-timeout-ms))
+                    (or timeout-ms schema/default-fetch-timeout-ms))
              try-r!
              (fn try-r! [idx]
                (if (>= idx (count urls))
@@ -2617,7 +2615,7 @@
   (when (deref-safe node-atom)
     (let [node @node-atom
           light-st (:light-state node)
-          subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+          subnet-id (or (:subnet-id light-st) (:subnet-id node) schema/default-network-uri)
           pubkey (or (:pubkey light-st) "anon")
           lock-name (str "bitecho-node-" subnet-id "-" pubkey)
           tab-id (str "tab-" (.now js/Date) "-" (.toString (.floor js/Math (* (.random js/Math) 1000000)) 16))
@@ -2820,9 +2818,9 @@
            price (or (:price opts-map) burn)
            memo (or (:memo opts-map) "")
            ls (:light-state node)
-           sub-id (config/normalize-subnet-id
+           sub-id (schema/normalize-subnet-id
                    (or (:subnet-id node) (:subnet-id ls))
-                   (or (:network-uri node) (:network-uri ls) config/default-network-uri))
+                   (or (:network-uri node) (:network-uri ls) schema/default-network-uri))
            net-uri (hub-session/resolve-offer-network-uri (merge ls node))
            suites (browser/resolve-browser-default-offer-suites opts-map)
            sid (hub-msg/compute-session-id caller-pub callee-pub caller-eph)
@@ -3384,7 +3382,7 @@
                    :epoch eff-epoch})]
          (if-not (:ok? pre)
            (js/Promise.resolve (record-rotation-failure! na (:error pre) (:message pre)))
-           (let [subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+           (let [subnet-id (or (:subnet-id light-st) (:subnet-id node) schema/default-network-uri)
                  finish-bundle!
                  (fn [bundle rot-res]
                    (if-not (:ok? rot-res)
@@ -3989,7 +3987,7 @@
         get-epoch-fn (when (and js-opts (fn? (.-getCurrentEpoch js-opts))) (.-getCurrentEpoch js-opts))
         boot-tr (verify-browser-boot-trusted-root opts)
         opt-cfg (reduce (fn [m [sk dk xf]] (if-some [v (get opts sk)] (assoc m dk (xf v)) m))
-                        (cond-> {:node-id "browser" :artifact-role :browser :current-version config/version
+                        (cond-> {:node-id "browser" :artifact-role :browser :current-version schema/version
                                  :current-cid (:currentCid opts) :pointer-url pointer-url :pinned-version (:pinVersion opts)
                                  :trusted-deploy-authorities (:trustedAuthorities opts) :poll-interval-ms poll-ms}
                           (schema/non-blank-str? crl-url) (assoc :crl-url crl-url)
@@ -4045,9 +4043,9 @@
                      inc-carrier (or (get-in u0 [:staged-bundle :bytes]) (schema/kget ptr :trusted-root-manifest :trusted-root-anchors))
                      exp-rel-cid (or (schema/kget ptr :app-release-cid :appReleaseCid) (schema/kget opts :app-release-cid :appReleaseCid))
                      pupd-res (if (or (schema/kget inc-rel :trusted-root-digest "trusted_root_digest" :release-generation "release_generation") exp-rel-cid)
-                                (witness/verify-app-release-bound-trust-root
-                                 active-tr inc-rel inc-carrier (cond-> {:mode :pupd1} exp-rel-cid (assoc :expected-release-cid exp-rel-cid)))
-                                (witness/plan-pupd1-pre-swap-trust-root-check active-tr inc-carrier {}))]
+                                (principal/verify-app-release-bound-trust-root
+                                 (or active-tr witness/bundled-trusted-root-manifest) inc-rel inc-carrier (cond-> {:mode :pupd1} exp-rel-cid (assoc :expected-release-cid exp-rel-cid)))
+                                (principal/plan-pupd1-pre-swap-trust-root-check (or active-tr witness/bundled-trusted-root-manifest) inc-carrier {}))]
                  (if-not (:ok? pupd-res)
                    (do (upd! #(-> % (dissoc :staged-bundle) (bump-upd-err! (or (:error pupd-res) :pupd1-trust-root-mismatch) true)))
                        (dispatch! {:type :health-check-result :healthy? false :generation (:generation eff)}))
@@ -4180,13 +4178,13 @@
     "checkBundleFreshness" (fn [remote-ver]
                              (let [na @active-node-atom
                                    st (if na @na {:diagnostics {}})
-                                   res (browser/check-browser-bundle-freshness st config/version remote-ver)]
+                                   res (browser/check-browser-bundle-freshness st schema/version remote-ver)]
                                (when (and na (not (:fresh? res)))
                                  (swap! na update :conn schema/record-diag :stale-browser-bundle))
                                (clj->js res)))
     "startAutoUpdater" start-browser-auto-updater!
     "getAutoUpdaterStatus" (fn [] (clj->js (or (:updater @browser-runtime-atom) {})))
-    "version" config/version]))
+    "version" schema/version]))
 
 (defn- js-plain-obj? [x] (and (some? x) (= "object" (js* "typeof ~{}" x))))
 
@@ -4364,7 +4362,7 @@
                                              (when-let [s (:subnet-id light-st)] [s])
                                              (map str (or raw-subs [])))))]
          (js/Promise.resolve #js {"ok" true
-                                  "subnetId" (or (:subnet-id node) (:subnet-id light-st) config/default-network-uri)
+                                  "subnetId" (or (:subnet-id node) (:subnet-id light-st) schema/default-network-uri)
                                   "subnets" (clj->js eff-subs)}))))))
 
 (defn subscribe-subnets-v1
@@ -5759,7 +5757,7 @@
               "listPetnames" list-petnames-v1 "setPetname" set-petname-v1
               "listSessions" list-sessions-v1 "listSubnets" list-subnets-v1
               "sendMessage" send-message-v1 "sendBroadcast" send-broadcast-v1
-              "getArtifact" get-artifact-v1 "version" config/version])]
+              "getArtifact" get-artifact-v1 "version" schema/version])]
     ;; Attach every recognized CLI verb as a Closure :advanced-safe camelCase JS method
     (doseq [[verb {:keys [js-method]}] schema/browser-cli-verb-inventory]
       (gobj/set obj js-method

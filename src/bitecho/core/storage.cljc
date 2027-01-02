@@ -547,30 +547,6 @@
   [s]
   (principal/canonical-principal-id s {:allow-v0? true}))
 
-(defn- normalize-cap-spki-hex
-  [s]
-  (normalize-capability-id s))
-
-(defn- extract-capability-path-pk
-  "Extracts `<node-pk>` from `capability/<node-pk>/<cap-id>` or `subnet/<sid>/capability/<node-pk>/<cap-id>`.
-   Supports multi-segment `<sid>` and `<cap-id>` paths containing `/`."
-  [path]
-  (when (string? path)
-    (let [parts (str/split path #"/")
-          n (count parts)]
-      (cond
-        (and (>= n 3) (= "capability" (first parts)))
-        (second parts)
-
-        (and (>= n 5) (= "subnet" (first parts)))
-        (when-let [cap-idx (some (fn [idx]
-                                   (when (= "capability" (nth parts idx))
-                                     idx))
-                                 (range 2 (- n 2)))]
-          (nth parts (inc cap-idx)))
-
-        :else nil))))
-
 (defn pack-capability-descriptor
   "Creates a canonical capability descriptor Blob and signed Pointer.
    BIP-042 §2.1: actively enforces `supported-capability-types` membership."
@@ -627,95 +603,7 @@
              :subnet-id sub-id
              :seq seq-num}))))))
 
-(def default-transport-skew-epochs
-  "Wave 10C (BIP-EPOCH-AUTH Site #4): Default epoch skew tolerance (60 epochs ~= 120s at
-   devnet ~2s/epoch cadence, per Axiom 2922 L1 / Lumen 487) for `:network/transport`
-   capability descriptor `:expires-epoch` expiry checks."
-  (:storage/transport-skew-epochs crypto/protocol-skew-policy))
-
-(defn transport-entry-expired?
-  "Pure Sans-IO transport entry expiry check (`BIP-082` W1 R3):
-   Validates strictly by consensus epoch (`current-epoch > expires-epoch + skew-epochs`)
-   when `:expires-epoch` and positive `current-epoch` are provided; never rejects on wall-clock `now-ms`."
-  ([t current-epoch skew-epochs]
-   (let [exp-ep (:expires-epoch t)]
-     (boolean
-      (and (integer? exp-ep)
-           (integer? current-epoch)
-           (pos? (long current-epoch))
-           (> (long current-epoch)
-              (+ (long exp-ep) (max 0 (long (or skew-epochs default-transport-skew-epochs)))))))))
-  ([t current-epoch skew-epochs _now-ms _skew-tolerance-ms]
-   (transport-entry-expired? t current-epoch skew-epochs)))
-
 (defn unpack-capability-descriptor
-  "Verifies Blob and Pointer, checks size cap (`<= 192 KiB`), anti-rollback, active `supported-capability-types`,
-   3-way authority/path/provider binding (`expected-path`), same-seq equivocation (`hwm-entry`),
-   and pure consensus-epoch transport expiry (`:expires-epoch` with `default-transport-skew-epochs` = 60;
-   never rejects on wall-clock `now-ms`)."
-  [{:keys [blob pointer min-expected-seq expected-path hwm-entry current-epoch skew-epochs]
-    :or {skew-epochs default-transport-skew-epochs}}]
-  (let [fail (fn ([err] {:ok? false :error err :diagnose {:fx/type :fx/diagnose :reason err}})
-               ([err extra] {:ok? false :error err :diagnose (merge {:fx/type :fx/diagnose :reason err} extra)}))]
-    (cond
-      (and (map? blob) (some? (:blob/bytes blob))
-           (> (fressian/count-bytes (:blob/bytes blob)) max-capability-descriptor-bytes))
-      (fail :capability-descriptor-too-large
-            {:size-bytes (fressian/count-bytes (:blob/bytes blob)) :max-bytes max-capability-descriptor-bytes})
-
-      (not (delta/verify-blob blob)) (fail :invalid-blob-cid)
-      (not (:ok? (rc/verify-pointer pointer))) (fail :invalid-pointer-signature)
-      (not= (:pointer/target pointer) (:blob/cid blob)) (fail :pointer-target-mismatch)
-
-      (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
-      (fail :stale-pointer-rollback {:seq (:pointer/seq pointer) :min-expected-seq min-expected-seq})
-
-      (and (map? hwm-entry) (integer? (:seq hwm-entry))
-           (= (long (:pointer/seq pointer 0)) (long (:seq hwm-entry)))
-           (some? (:cid hwm-entry)) (not= (:blob/cid blob) (:cid hwm-entry)))
-      (fail :capability-equivocation
-            {:seq (:pointer/seq pointer) :expected-cid (:cid hwm-entry) :incoming-cid (:blob/cid blob)})
-
-      :else
-      (let [decoded (:value (fressian/decode-wire-bounded (:blob/bytes blob) :large))
-            cap-type (:capability/type decoded)
-            ptr-path (:pointer/path pointer)
-            path-pk (extract-capability-path-pk (or expected-path ptr-path))
-            norm-auth (normalize-cap-spki-hex (:pointer/authority pointer))
-            norm-path-pk (normalize-cap-spki-hex path-pk)
-            norm-prov (normalize-cap-spki-hex (:capability/provider decoded))
-            transports (get-in decoded [:capability/metadata :transports])
-            expired-transport? (and (= :network/transport cap-type)
-                                    (seq transports)
-                                    (every? #(transport-entry-expired? % current-epoch skew-epochs)
-                                            transports))]
-        (cond
-          (not (contains? supported-capability-types cap-type))
-          (fail :unsupported-capability-type {:capability-type cap-type})
-
-          (and (some? expected-path) (not= expected-path ptr-path))
-          (fail :capability-authority-mismatch {:expected-path expected-path :pointer-path ptr-path})
-
-          (or (nil? norm-auth) (nil? norm-prov) (not= norm-auth norm-prov)
-              (and (some? norm-path-pk) (not= norm-auth norm-path-pk)))
-          (fail :capability-authority-mismatch {:authority norm-auth :path-pk norm-path-pk :provider norm-prov})
-
-          (and (some? expected-path)
-               (nil? norm-path-pk)
-               (not (and (= :governance/bounty cap-type)
-                         (string? ptr-path)
-                         (str/starts-with? ptr-path "bounty/")
-                         (let [bid (subs ptr-path 7)]
-                           (and (pos? (count bid))
-                                (not (re-find #"[/\|\s\r\n\x00-\x1f]" bid)))))))
-          (fail :capability-authority-mismatch {:expected-path expected-path :pointer-path ptr-path})
-
-          expired-transport?
-          (fail :expired-transport-descriptor
-                {:path ptr-path :current-epoch current-epoch :skew-epochs skew-epochs})
-
-          :else
-          {:ok? true
-           :capability decoded
-           :cid (:blob/cid blob)
-           :seq (:pointer/seq pointer)})))))
+  "Delegates capability descriptor verification to `bitecho.primitive.pointer/verify-capability-descriptor`."
+  [opts]
+  (rc/verify-capability-descriptor opts))

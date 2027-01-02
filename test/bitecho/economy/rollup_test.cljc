@@ -1,22 +1,22 @@
 (ns bitecho.economy.rollup-test
   "Canonical receipt rollup, subnet manifest, physics storage/stream, and kernel/RPC metering
    test suite (graduated from BIP-049 Waves 1A, 1B, 2A, 2B)."
-  (:require [bitecho.config :as config]
-            [bitecho.core.subnet :as subnet]
-            [bitecho.crypto :as crypto]
-            [bitecho.economy.rollup :as rollup]
-            [bitecho.fressian :as fressian]
-            [bitecho.kernel :as kernel]
-            [bitecho.primitive.pointer :as data]
-            [bitecho.schema :as schema]
-            [bitecho.state-machine :as sm]
-            [bitecho.subnet.manifest :as manifest]
-            [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require
+   [bitecho.core.subnet :as subnet]
+   [bitecho.crypto :as crypto]
+   [bitecho.economy.rollup :as rollup]
+   [bitecho.fressian :as fressian]
+   [bitecho.kernel :as kernel]
+   [bitecho.primitive.pointer :as data]
+   [bitecho.schema :as schema]
+   [bitecho.state-machine :as sm]
+   [bitecho.subnet.manifest :as manifest]
+   [bitecho.transport.rpc :as rpc]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing]]
+   [clojure.test.check.clojure-test :refer [defspec]]
+   [clojure.test.check.generators :as gen]
+   [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Shared Fixtures & Generators
@@ -283,7 +283,7 @@
     (let [attacker-t (sample-pid "8")
           attacker-b (sample-pid "9")
           st0 (sm/init-state [] "n1"
-                             (merge config/default-config
+                             (merge schema/default-config
                                     {:w4-ms-members [w4-s1 w4-s2 w4-s3]
                                      :default-split-policy default-split
                                      :genesis-ledger {p-payer {:balance 1000 :seq 0 :deps []}

@@ -8,6 +8,7 @@
    - `/statusz` metering telemetry projection, CLI flag parsing, HTTP `/artifact/v1/blob` enforcement gate,
      public-web & authenticated keybox pointer targets, and browser auto-voucher provisioning."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as status-core]
             [bitecho.core.infra :as infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
@@ -16,7 +17,6 @@
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as shared]
-            [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]

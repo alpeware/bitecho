@@ -7,6 +7,7 @@
    - Unified `bitecho/entity-envelope-v1` folding, authority pinning, bounded query caps, & multi-ref sub-entities
    - Hard secrets boundary (`0` forbidden persistence/session secret keys ever transacted into `clj-datalog`)."
   (:require [bitecho.cap.datalog :as cap-dl]
+            [bitecho.cap.status :as status-core]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -16,7 +17,6 @@
             [bitecho.kernel :as kernel]
             [bitecho.primitive.pointer :as record]
             [bitecho.schema :as schema]
-            [bitecho.status.core :as status-core]
             [clojure.set :as set]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]

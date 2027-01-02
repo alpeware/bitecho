@@ -92,7 +92,7 @@
 (defn init-htlc-ledger
   "Initializes a pure HTLC ledger `{:balances {[principal asset] amt} :contracts {} :used-hashlocks #{}}`
    with lowercase hex-normalized principal keys and merge-summed case collisions (`Axiom L1/L3`)."
-  ([] (init-htlc-ledger {}))
+  ([] schema/empty-htlc-ledger)
   ([initial-balances]
    {:balances (htlc-norm-balances initial-balances)
     :contracts {}

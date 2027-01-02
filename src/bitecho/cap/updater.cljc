@@ -1,23 +1,17 @@
-(ns bitecho.storage.app-release
-  "Pure Sans-IO core for BIP-017b Atomic `web/app/release` Pointer Resolution,
-   detached 2-of-3 quorum signature verification, CID-pinned genesis anchor
-   enforcement (zero TOFU), generalized SHA-384 SRI verification, strict `/app/*`
-   CSP + COOP/COEP headers validation, LKG retention pinning, and single-authority
-   generation-tagged release lifecycle reducer (Rules 1, 2, 4, 5)."
-  (:require [bitecho.cap.witness :as witness]
-            [bitecho.config :as config]
-            [bitecho.crypto :as crypto]
+(ns bitecho.cap.updater
+  "Layer-4 Pure Base Capability: Atomic `web/app/release` Quorum Resolver, P-UPD-1 Multi-Chunk
+   Light Updater, Config-as-Pointers Epoch-Boundary Activation, Hash-Chained Deployment Audit Trail,
+   Gentoo On-Network Binhost Verification, and 3-Layer System Merkle Attestation (`BIP-009`, `BIP-011`, `BIP-017b`, `BIP-082-W4a`).
+   - 0 atoms/volatiles, 0 wall-clock/RNG, 0 I/O, 0 host interop."
+  (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.blob :as cc]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
-
-;; =============================================================================
-;; 1. Domain Tag, Canonicalization, Release CID, & SHA-384 SRI
-;; =============================================================================
 
 (def release-domain-tag
   "Domain separation tag prefixed to RFC 8785 JCS release bytes before SHA-256."
@@ -419,7 +413,7 @@
                                                                    (:trusted-root-manifest opts) (:active-trust-root-manifest opts) exp-rel-cid]))
                                 browser-js-bytes (some-> (get norm-assets "bitecho-browser.js") :cid blobs-by-cid)
                                 tr-res (when (or trust-bound? require-bound?)
-                                         (witness/verify-app-release-bound-trust-root
+                                         (principal/verify-app-release-bound-trust-root
                                           (:active-trust-root-manifest opts)
                                           release
                                           (or (:trusted-root-manifest opts) decl-manifest browser-js-bytes)
@@ -703,7 +697,7 @@
 
 ;; =============================================================================
 ;; Light Updater, Mesh Chunk Assembly & Control-Plane Router
-;; (Extracted from `bitecho.deploy.core` in BIP-060 Wave 1B)
+;; (Consolidated into `bitecho.cap.updater` in BIP-082 Wave 4a)
 ;; =============================================================================
 
 (defn- norm-cid-val [v] (or (schema/normalize-hex v) (str v)))
@@ -742,8 +736,8 @@
   [pointer-map]
   ["bitecho-config-pointer-v1" (canonical-config-pointer-map pointer-map)])
 
-(def ^:private min-safe-long #?(:clj Long/MIN_VALUE :cljs -9007199254740991))
-(def ^:private max-safe-long #?(:clj Long/MAX_VALUE :cljs 9007199254740991))
+(def ^:private min-safe-long #?(:clj -9223372036854775808 :cljs -9007199254740991))
+(def ^:private max-safe-long #?(:clj 9223372036854775807 :cljs 9007199254740991))
 
 (defn valid-long?
   "Returns true iff `x` is an integer within cross-runtime safe long bounds."
@@ -1339,8 +1333,9 @@
   "Slices `[offset, end)` from `bs` as an exact-sized compact byte array
    (`byte[]` on JVM, exact-sized `Uint8Array` via `crypto/compact-u8` on CLJS)."
   [bs ^long offset ^long end]
-  #?(:clj (java.util.Arrays/copyOfRange ^bytes bs (int offset) (int end))
-     :cljs (crypto/compact-u8 (.subarray bs offset end))))
+  (let [sub (fressian/slice-bytes bs offset end)]
+    #?(:clj sub
+       :cljs (crypto/compact-u8 sub))))
 
 (defn- concat-byte-chunks
   "Concatenates a vector of byte-array chunks into a single exact-sized compact byte array."
@@ -1373,8 +1368,7 @@
                :error :not-found
                :cid cid}
         req-id (assoc :req-id req-id))
-      (let [total-len #?(:clj (long (alength ^bytes blob-bytes))
-                         :cljs (long (.-byteLength blob-bytes)))]
+      (let [total-len (long (fressian/count-bytes blob-bytes))]
         (if (or (neg? offset) (and (pos? total-len) (>= offset total-len)))
           (cond-> {:type :artifact-blob-chunk-res
                    :ok? false
@@ -1432,8 +1426,7 @@
             total (long (or (:total-bytes resp) -1))
             chunk-bs (:bytes resp)
             chunk-len (if (and chunk-bs (fressian/bytes? chunk-bs))
-                        #?(:clj (long (alength ^bytes chunk-bs))
-                           :cljs (long (.-byteLength chunk-bs)))
+                        (long (fressian/count-bytes chunk-bs))
                         -1)
             prev-total (:total-bytes asm)]
         (cond
@@ -1546,9 +1539,9 @@
              :artifact-role (keyword (or artifact-role :light-node))
              :phase :watching
              :generation 1
-             :current-version (str (or current-version config/version))
+             :current-version (str (or current-version schema/version))
              :current-cid (schema/normalize-hex current-cid)
-             :lkg-version (str (or current-version config/version))
+             :lkg-version (str (or current-version schema/version))
              :lkg-cid (schema/normalize-hex current-cid)
              :pinned-version (when (schema/non-blank-str? pinned-version)
                                (str/trim pinned-version))
@@ -2157,8 +2150,7 @@
                                         (pos? received-bytes)
                                         total-bytes
                                         (< received-bytes total-bytes)
-                                        (= received-bytes #?(:clj (long (alength ^bytes partial-bs))
-                                                             :cljs (long (.-byteLength partial-bs)))))
+                                        (= received-bytes (long (fressian/count-bytes partial-bs))))
                     next-attempt (inc attempt)
                     delay-ms (compute-http-backoff-ms next-attempt base-ms max-ms)
                     fb' (assoc fb
@@ -2268,8 +2260,7 @@
                     total (long (or (:total-bytes event) -1))
                     chunk-bs (:bytes event)
                     chunk-len (if (and chunk-bs (fressian/bytes? chunk-bs))
-                                #?(:clj (long (alength ^bytes chunk-bs))
-                                   :cljs (long (.-byteLength chunk-bs)))
+                                (long (fressian/count-bytes chunk-bs))
                                 -1)
                     expected-off (long (:range-offset fb 0))
                     prev-total (:total-bytes fb)
@@ -2582,7 +2573,7 @@
       (seq deploy-authority-revocations) (assoc :deploy-authority-revocations (set deploy-authority-revocations)))))
 
 (defn build-updater-init-config-from-opts
-  "Extracts updater config keys directly from a node config/CLI `opts` map merged with `overrides`."
+  "Extracts updater config keys directly from a node schema/CLI `opts` map merged with `overrides`."
   [opts overrides]
   (build-updater-init-config
    (merge
@@ -2724,3 +2715,1379 @@
               (:total-bytes res) (assoc :total-bytes (:total-bytes res))
               (:partial-bytes res) (assoc :partial-bytes (:partial-bytes res))
               (:etag res) (assoc :etag (:etag res)))}))
+
+(defn sign-config-pointer
+  "Signs a canonical config pointer map under `:context :pointer` using either a single
+   PQC signer map (`{:signer-alg :mldsa65 :signer-pk ... :signer-sk ...}`) or a `k-of-n`
+   multisig map (`{:principal-id ... :multisig-descriptor ... :members [...]}`)."
+  [signer pointer-map]
+  (let [pid (or (:principal-id signer) (:author-pubkey pointer-map))
+        ptr (cond-> pointer-map pid (assoc :author-pubkey pid))
+        canon (canonical-config-pointer-map ptr)
+        payload (canonical-config-pointer-signing-payload canon)]
+    (if (:multisig-descriptor signer)
+      (let [mps (mapv #(:proof (principal/prove {:signer-alg :mldsa65
+                                                 :signer-pk (or (:signer-pk %) (:pk %))
+                                                 :signer-sk (or (:signer-sk %) (:sk %))}
+                                                payload {:context :pointer}))
+                      (:members signer))]
+        (assoc ptr :principal-proof {:principal-id pid
+                                     :signer-alg :multisig-mldsa65
+                                     :multisig-descriptor (:multisig-descriptor signer)
+                                     :member-proofs mps}))
+      (let [res (principal/prove signer payload {:context :pointer})]
+        (assoc ptr :principal-proof (:proof res))))))
+
+(def genesis-prev-hash
+  "Canonical 64-zero hex prev-hash for the first record in a hash-chained audit trail."
+  "0000000000000000000000000000000000000000000000000000000000000000")
+
+(defn sha256-hex "Computes lowercase 64-hex SHA-256 digest." [x] (crypto/sha256-hex x))
+
+;; =============================================================================
+;; 1. P-DEPLOY-5: Full Hash-Chained On-Network Audit Trail
+;; =============================================================================
+
+(defn canonical-audit-record-payload
+  "Returns the canonical vector signed and hashed for an audit record."
+  [{:keys [seq epoch timestamp-ms event-type prev-hash payload signer]}]
+  ["bitecho-deploy-audit-v1"
+   (schema/long0 seq)
+   (schema/long0 epoch)
+   (schema/long0 timestamp-ms)
+   (if (keyword? event-type) (name event-type) (str event-type))
+   (str (or prev-hash genesis-prev-hash))
+   (or payload {})
+   (str signer)])
+
+(defn make-audit-record
+  "Constructs a signed (when `privkey` is provided) hash-chained deployment audit record."
+  [{:keys [seq epoch timestamp-ms event-type prev-hash payload signer privkey]}]
+  (let [norm-prev (or (schema/normalize-hex prev-hash) genesis-prev-hash)
+        norm-signer (or (schema/normalize-hex signer) "system")
+        base {:seq (long (or seq 1))
+              :epoch (schema/long0 epoch)
+              :timestamp-ms (long (or timestamp-ms (* (schema/long0 epoch) 10000)))
+              :event-type (keyword event-type)
+              :prev-hash norm-prev
+              :payload (or payload {})
+              :signer norm-signer}
+        canon-vec (canonical-audit-record-payload base)
+        rec-hash (sha256-hex canon-vec)
+        sig-hex (if privkey
+                  (:sig (principal/prove privkey canon-vec))
+                  (sha256-hex ["system-audit-sig" rec-hash]))]
+    (assoc base
+           :record-hash rec-hash
+           :signature sig-hex)))
+
+(defn append-audit-record
+  "Appends a new hash-chained audit record to `(:audit-trail state)`."
+  [state {:keys [epoch timestamp-ms event-type payload signer privkey]}]
+  (let [trail (vec (or (:audit-trail state) []))
+        last-rec (peek trail)
+        next-seq (inc (schema/long0 (:seq last-rec)))
+        prev-hash (or (:record-hash last-rec) genesis-prev-hash)
+        eff-epoch (long (or epoch (:epoch state) 0))
+        rec (make-audit-record {:seq next-seq
+                                :epoch eff-epoch
+                                :timestamp-ms (or timestamp-ms (* eff-epoch 10000))
+                                :event-type event-type
+                                :prev-hash prev-hash
+                                :payload payload
+                                :signer (or signer (:node-pubkey state) (:pubkey state) "system")
+                                :privkey (or privkey (:node-private-key state))})]
+    {:state (assoc state :audit-trail (conj trail rec))
+     :record rec}))
+
+(defn verify-audit-record
+  "Verifies hash integrity and (when signer is a valid hex pubkey and signature is Ed25519) signature of a single audit record."
+  [record expected-prev-hash]
+  (let [prev-ok? (= (or expected-prev-hash genesis-prev-hash)
+                    (:prev-hash record))
+        canon-vec (canonical-audit-record-payload record)
+        expected-hash (sha256-hex canon-vec)
+        hash-ok? (= expected-hash (:record-hash record))
+        signer (:signer record)
+        sig (:signature record)
+        sig-ok? (cond
+                  (or (nil? sig) (str/blank? (str sig)))
+                  false
+
+                  (= sig (sha256-hex ["system-audit-sig" expected-hash]))
+                  true
+
+                  (and (string? signer)
+                       (str/starts-with? (schema/lower-trim signer) "echp1")
+                       (map? (:principal-proof record)))
+                  (platform/safe-try #(true? (:ok? (principal/verify-principal-proof
+                                                    signer
+                                                    (fressian/encode-canonical canon-vec)
+                                                    (:principal-proof record)
+                                                    (pqc/default-mldsa65-provider)
+                                                    {:context :pointer :allow-v0? false}))) false)
+
+                  (and (string? signer)
+                       (or (= 64 (count signer)) (= 88 (count signer)))
+                       (re-matches #"^[0-9a-fA-F]+$" signer))
+                  (platform/safe-try #(boolean (:ok? (principal/verify signer canon-vec sig))) false)
+
+                  :else
+                  false)]
+    {:valid? (and prev-ok? hash-ok? sig-ok?)
+     :prev-ok? prev-ok?
+     :hash-ok? hash-ok?
+     :sig-ok? sig-ok?}))
+
+(defn reconstruct-cluster-history-from-audit-trail
+  "Pure auditor function (`P-DEPLOY-5`) that verifies hash-chain & signature integrity across
+   `audit-records` and reconstructs the exact `:active-code-cid`, `:active-config-hash`,
+   `:authorizing-bip-cid`, and `:stage` status of every node at `query-epoch` from audit records alone."
+  [audit-records query-epoch]
+  (let [q-ep (schema/long0 query-epoch)]
+    (loop [rem-recs (vec audit-records)
+           expected-prev genesis-prev-hash
+           expected-seq 1
+           chain-valid? true
+           sigs-valid? true
+           auth-bip-cid nil
+           active-stage :idle
+           nodes-map {}]
+      (if (empty? rem-recs)
+        {:chain-valid? chain-valid?
+         :signatures-valid? sigs-valid?
+         :query-epoch q-ep
+         :authorizing-bip-cid auth-bip-cid
+         :stage-at-epoch active-stage
+         :nodes-at-epoch nodes-map}
+        (let [rec (first rem-recs)
+              v (verify-audit-record rec expected-prev)
+              seq-ok? (= expected-seq (long (or (:seq rec) -1)))
+              next-chain-valid? (and chain-valid? seq-ok? (:prev-ok? v) (:hash-ok? v))
+              next-sigs-valid? (and sigs-valid? (:sig-ok? v))
+              rec-ep (schema/long0 (:epoch rec))
+              apply-to-view? (<= rec-ep q-ep)
+              ev-type (:event-type rec)
+              p (:payload rec)
+              next-bip (if (and apply-to-view? (:ratified-bip-cid p))
+                         (:ratified-bip-cid p)
+                         auth-bip-cid)
+              next-stage (if (and apply-to-view? (:stage p))
+                           (:stage p)
+                           active-stage)
+              upd-node (fn [f]
+                         (if-let [nid (:node-id p)]
+                           (update nodes-map nid #(merge {:node-id nid} % (f %)))
+                           nodes-map))
+              next-nodes
+              (if-not apply-to-view?
+                nodes-map
+                (case ev-type
+                  :bip-ratified
+                  (reduce-kv (fn [acc nid ninfo]
+                               (assoc acc nid
+                                      {:node-id nid :runtime (:runtime ninfo :jvm)
+                                       :active-code-cid (:active-code-cid ninfo)
+                                       :active-config-hash (:active-config-hash ninfo)
+                                       :authorizing-bip-cid (or (:ratified-bip-cid p) next-bip)
+                                       :stage :baseline}))
+                             nodes-map (or (:initial-nodes p) {}))
+
+                  :node-switched
+                  (upd-node #(do {:active-code-cid (or (:code-cid p) (:active-code-cid %))
+                                  :active-config-hash (or (:config-hash p) (:active-config-hash %))
+                                  :authorizing-bip-cid (or (:ratified-bip-cid p) next-bip (:authorizing-bip-cid %))
+                                  :stage (or (:stage p) next-stage)}))
+
+                  :config-activated
+                  (let [cfg-h (:active-config-hash p)]
+                    (if-let [nid (:node-id p)]
+                      (assoc-in nodes-map [nid :active-config-hash] cfg-h)
+                      (update-vals nodes-map #(assoc % :active-config-hash cfg-h))))
+
+                  :auto-rollback
+                  (update-vals nodes-map
+                               #(assoc %
+                                       :active-code-cid (or (:last-known-good-code-cid p) (:active-code-cid %))
+                                       :active-config-hash (or (:last-known-good-config-hash p) (:active-config-hash %))
+                                       :stage :rolled-back))
+
+                  :unified-rollout-applied
+                  (upd-node #(do {:active-code-cid (or (:code-cid p) (:active-code-cid %))
+                                  :system-merkle-root (or (:system-merkle-root p) (:system-merkle-root %))
+                                  :stage (or (:stage p) next-stage)}))
+
+                  :unified-rollout-rolled-back
+                  (upd-node #(do {:active-code-cid (or (:last-known-good-code-cid p) (:active-code-cid %))
+                                  :system-merkle-root (or (:last-known-good-merkle-root p) (:system-merkle-root %))
+                                  :stage :rolled-back}))
+
+                  nodes-map))]
+          (recur (subvec rem-recs 1)
+                 (:record-hash rec)
+                 (inc expected-seq)
+                 next-chain-valid?
+                 next-sigs-valid?
+                 next-bip
+                 next-stage
+                 next-nodes))))))
+
+;; =============================================================================
+;; 2. P-DEPLOY-1: Config-as-Pointers with Atomic Epoch-Boundary Activation
+;; =============================================================================
+
+(def bip058-devnet-cutover-economy-keys
+  "Exact ratified BIP-058 §3-§5 equilibrium parameter keys promoted on zero-reset devnet cutover
+   (Wave 16A). Never includes genesis supply caps, custody allocations, or S5/defense hard holds."
+  [:tokenomics-version
+   :k-base-bps
+   :k-max-bps
+   :supply-floor-ech
+   :supply-ramp-upper-ech
+   :treasury-trailing-epochs
+   :exclude-custody-from-s-circ?
+   :fee-controller-target-annual-bps
+   :fee-controller-max-step-bps
+   :fee-controller-deadband-bps
+   :active-duty-only?
+   :active-duty-weight-fn
+   :validator-stake-saturation-bps
+   :paid-rpc-split
+   :faucet-min-claim-ech
+   :faucet-default-claim-ech
+   :faucet-max-claim-ech
+   :faucet-daily-cap-ech
+   :faucet-epochs-per-day])
+
+(defn build-bip058-devnet-cutover-domains
+  "Pure Wave 16A builder returning the exact ratified BIP-058 §3-§5 `:domains {:economy {...}}`
+   map for zero-reset live devnet cutover via in-band BFT `:config-pointer-stage`.
+   Never widens S5/defense hard holds and never mutates genesis supply/custody or balances.
+   Optional `opts` supports `:min-signaling-burn` (positive integer)."
+  ([]
+   (build-bip058-devnet-cutover-domains nil))
+  ([opts]
+   (let [base (select-keys schema/bip058-testnet-genesis-defaults bip058-devnet-cutover-economy-keys)
+         min-burn (when (and (map? opts) (valid-long? (:min-signaling-burn opts))
+                             (pos? (long (:min-signaling-burn opts))))
+                    (long (:min-signaling-burn opts)))]
+     {:economy (cond-> base
+                 min-burn (assoc :min-signaling-burn min-burn))})))
+
+(defn- inc-deploy-diag
+  [state k]
+  (update state :diagnostics (fn [d] (assoc (or d {}) k (inc (long (get d k 0)))))))
+
+(defn deploy-audit-fx
+  "Builds an `:audit-record` `:fx/emit` effect map from `audit-res`."
+  [audit-res]
+  {:fx/type :fx/emit :op :event :kind :audit-record :record (:record audit-res)})
+
+(defn stage-config-pointer
+  "Pure function (`P-DEPLOY-1` + Wave 16A): validates authority/2-of-3 quorum/CRL/floor and stages
+   pending config for `:activate-at-epoch` without mutating active config mid-epoch.
+   - Exact duplicate (`same :config-hash` AND `same :seq`, whether active or already staged) is
+     strictly idempotent (`{:ok? true :duplicate? true :idempotent? true}`) after proof verification.
+   - Enforces strict monotonic `:seq` against BOTH `:active-config-seq` and all already-staged
+     pointers in `:staged-config-pointers`.
+   - Enforces strict future `:activate-at-epoch > max(epoch, finalized-epoch)`.
+   - Optional `opts` supports `:bft? true` to tag BFT-finalized staged pointers so local wall-clock
+     ticks cannot prematurely activate ahead of finalized consensus.
+   - Emits a counted `:diagnose` effect if validation fails (Rule 5)."
+  ([state pointer-map]
+   (stage-config-pointer state pointer-map nil))
+  ([state pointer-map opts]
+   (let [has-block-ep? (and (map? opts) (some? (:block-epoch opts)))
+         effective-ep (if has-block-ep?
+                        ;; Deterministic BFT finalized-block execution: ignore local wall-clock
+                        ;; :epoch and chain-tip [:streamlet :finalized-epoch] so lagged/replaying
+                        ;; nodes and clock-skewed validators compute identical state & :audit-head.
+                        (schema/safe-long (:block-epoch opts) 0)
+                        (let [cur-ep (schema/safe-long (or (:current-epoch opts) (:current-epoch state) (:epoch state)) 0)
+                              fin-ep (schema/safe-long (or (:last-executed-finalized-epoch state)
+                                                           (get-in state [:streamlet :finalized-epoch]))
+                                                       0)]
+                          (max cur-ep fin-ep)))
+         ;; Verify signature, quorum, CRL, and monotonic floor FIRST (fail-closed before duplicate check)
+         v (verify-config-pointer state pointer-map {:check-seq? false :current-epoch effective-ep})]
+     (if-not (:ok? v)
+       (let [diag {:fx/type :fx/diagnose
+                   :reason :config-pointer-rejected
+                   :error (:error v)}
+             st' (inc-deploy-diag state :config-pointer-rejected)]
+         {:ok? false
+          :error (:error v)
+          :state st'
+          :effects [diag]})
+       (let [ptr (:pointer v)
+             ptr-hash (:config-hash ptr)
+             ptr-seq (schema/safe-long (:seq ptr) 0)
+             act-ep (schema/safe-long (:activate-at-epoch ptr) 0)
+             staged-map (or (:staged-config-pointers state) {})
+             active-seq (schema/safe-long (:active-config-seq state) 0)
+             active-dup? (and (some? (:active-config-hash state))
+                              (= ptr-hash (:active-config-hash state))
+                              (= ptr-seq active-seq))
+             staged-dup? (boolean
+                          (some (fn [p]
+                                  (and (= ptr-hash (:config-hash p))
+                                       (= ptr-seq (schema/safe-long (:seq p) 0))))
+                                (vals staged-map)))
+             max-known-seq (reduce max
+                                   active-seq
+                                   (map #(schema/safe-long (:seq %) 0) (vals staged-map)))]
+         (cond
+           (or active-dup? staged-dup?)
+           {:ok? true
+            :duplicate? true
+            :idempotent? true
+            :pointer ptr
+            :state state
+            :effects []}
+
+           (<= ptr-seq max-known-seq)
+           (let [diag {:fx/type :fx/diagnose
+                       :reason :config-pointer-rejected
+                       :error :stale-config-pointer-seq
+                       :seq ptr-seq
+                       :max-known-seq max-known-seq}
+                 st' (inc-deploy-diag state :config-pointer-rejected)]
+             {:ok? false
+              :error :stale-config-pointer-seq
+              :state st'
+              :effects [diag]})
+
+           (<= act-ep effective-ep)
+           (let [diag {:fx/type :fx/diagnose
+                       :reason :config-pointer-past-epoch
+                       :activate-at-epoch act-ep
+                       :current-epoch effective-ep}
+                 st' (inc-deploy-diag state :config-pointer-rejected)]
+             {:ok? false
+              :error :config-pointer-past-epoch
+              :state st'
+              :effects [diag]})
+
+           :else
+           (let [stored-ptr (cond-> ptr
+                              (true? (:bft? opts)) (assoc :staged-by-bft? true))
+                 audit-res (append-audit-record
+                            state
+                            {:epoch effective-ep
+                             :event-type :config-pointer-updated
+                             :payload {:seq ptr-seq
+                                       :activate-at-epoch act-ep
+                                       :config-hash ptr-hash
+                                       :code-target-cid (:code-target-cid ptr)}
+                             :signer (:author-pubkey ptr)})
+                 st' (assoc-in (:state audit-res) [:staged-config-pointers act-ep] stored-ptr)]
+             {:ok? true
+              :pointer stored-ptr
+              :state st'
+              :effects [(deploy-audit-fx audit-res)]})))))))
+
+(defn- merge-config-pointer-into-config
+  "Merges a staged config pointer's `:domains` and `:policy-theta` parameters into `cfg`."
+  [cfg ptr]
+  (let [domains (:domains ptr)
+        theta (:policy-theta ptr)
+        consensus-cfg (when (map? (:consensus domains)) (:consensus domains))
+        economy-cfg (when (map? (:economy domains)) (:economy domains))
+        transport-cfg (when (map? (:transport domains)) (:transport domains))
+        storage-cfg (when (map? (:storage domains)) (:storage domains))
+        merged (merge (or cfg {})
+                      consensus-cfg
+                      economy-cfg
+                      transport-cfg
+                      storage-cfg
+                      theta
+                      (when (seq theta) {:policy-theta theta})
+                      (when (not (str/blank? (str (:code-target-cid ptr))))
+                        {:code-target-cid (:code-target-cid ptr)})
+                      (when (map? (:host-target ptr))
+                        {:host-target (:host-target ptr)})
+                      (when (not (str/blank? (str (:system-merkle-root ptr))))
+                        {:system-merkle-root (:system-merkle-root ptr)}))]
+    (cond-> merged
+      (:min-signaling-burn merged)
+      (assoc :burn-floor (long (:min-signaling-burn merged))))))
+
+(defn- activate-staged-config-pointer
+  [st due-ptr ep target-ep extra-payload effects]
+  (let [new-cfg (merge-config-pointer-into-config (:config st) due-ptr)
+        cfg-hash (or (:config-hash due-ptr) (sha256-hex (canonical-config-pointer-map due-ptr)))
+        audit-res (append-audit-record
+                   st
+                   {:epoch ep
+                    :event-type :config-activated
+                    :payload (merge {:seq (:seq due-ptr) :activate-at-epoch (long target-ep)
+                                     :active-config-hash cfg-hash :code-target-cid (:code-target-cid due-ptr)
+                                     :policy-theta (:policy-theta due-ptr)}
+                                    extra-payload)
+                    :signer (:author-pubkey due-ptr)})
+        st' (-> (:state audit-res)
+                (assoc :config new-cfg :active-config-hash cfg-hash :active-config-seq (:seq due-ptr)
+                       :burn-floor (long (or (:min-signaling-burn new-cfg) (:burn-floor new-cfg) 100)))
+                (update :staged-config-pointers dissoc target-ep))]
+    {:state st' :activated? true :active-config-hash cfg-hash
+     :effects (conj effects (deploy-audit-fx audit-res))}))
+
+(defn apply-epoch-boundary-configs
+  "Pure function (`P-DEPLOY-1`): at the exact epoch boundary (`new-epoch == :activate-at-epoch`),
+   atomically activates staged config parameters, records `:active-config-hash`, and emits a
+   hash-chained `:config-activated` audit record.
+   BFT-staged pointers (`:staged-by-bft? true`, Wave 16A) are skipped on local wall-clock ticks so
+   activation happens strictly at consensus-finalized block boundaries (`apply-finalized-epoch-configs`).
+   If any non-BFT staged config has `activate-at-epoch + delta < new-epoch` without having been applied,
+   emits a counted `:diagnose` (`:reason :config-activation-missed`, Rule 5)."
+  ([state new-epoch]
+   (apply-epoch-boundary-configs state new-epoch 1))
+  ([state new-epoch delta-epochs]
+   (let [ep (long new-epoch)
+         delta (max 0 (long (or delta-epochs 1)))
+         staged-map (or (:staged-config-pointers state) {})
+         raw-due (get staged-map ep)
+         due-ptr (when (and raw-due (not (true? (:staged-by-bft? raw-due)))) raw-due)
+         missed-eps (filterv (fn [target-ep]
+                               (let [p (get staged-map target-ep)]
+                                 (and (not (true? (:staged-by-bft? p)))
+                                      (< (+ (long target-ep) delta) ep))))
+                             (keys staged-map))
+         [st-after-missed missed-effects]
+         (reduce (fn [[st effs] missed-ep]
+                   (let [m-ptr (get staged-map missed-ep)
+                         diag {:fx/type :fx/diagnose :reason :config-activation-missed
+                               :activate-at-epoch missed-ep :current-epoch ep :config-hash (:config-hash m-ptr)}
+                         audit-res (append-audit-record
+                                    st {:epoch ep :event-type :config-activation-missed
+                                        :payload {:activate-at-epoch missed-ep :current-epoch ep
+                                                  :config-hash (:config-hash m-ptr)}})
+                         st' (-> (:state audit-res)
+                                 (update :staged-config-pointers dissoc missed-ep)
+                                 (schema/record-diag :config-activation-missed))]
+                     [st' (conj effs diag (deploy-audit-fx audit-res))]))
+                 [(assoc state :epoch ep) []]
+                 missed-eps)]
+     (if-not due-ptr
+       {:state st-after-missed :activated? false :effects missed-effects}
+       (activate-staged-config-pointer st-after-missed due-ptr ep ep nil missed-effects)))))
+
+(defn apply-finalized-epoch-configs
+  "Pure Wave 16A finalized-boundary activation: deterministically activates any staged config
+   pointers due at or before `finalized-epoch` (in ascending `:activate-at-epoch` order) WITHOUT
+   rolling back local `:epoch`, guaranteeing identical state digests across live and lagged/replaying
+   nodes (including across skipped Streamlet rounds)."
+  [state finalized-epoch]
+  (let [fin-ep (long finalized-epoch)
+        staged-map (or (:staged-config-pointers state) {})
+        due-eps (vec (sort (filter #(<= (long %) fin-ep) (keys staged-map))))]
+    (if (empty? due-eps)
+      {:state state :activated? false :effects []}
+      (reduce
+       (fn [{:keys [state effects]} target-ep]
+         (if-let [due-ptr (get-in state [:staged-config-pointers target-ep])]
+           (activate-staged-config-pointer state due-ptr fin-ep target-ep {:finalized-epoch fin-ep} effects)
+           {:state state :activated? true :effects effects}))
+       {:state state :activated? false :effects []}
+       due-eps))))
+
+(defn statusz-config-pointer-summary
+  "Pure Wave 16A summary-only projection for `/statusz`: exposes active config hash/seq, staged
+   count/epochs, order-independent trusted-deploy-authorities count & SHA-256 digest (for pre-Stage-B
+   6/6 fleet parity verification), and active BIP-058 tokenomics telemetry. Never exposes raw
+   authority pubkeys, principal IDs, signatures, or full pointer blobs."
+  [state]
+  (let [cfg (or (:config state) {})
+        tr (:treasury state)
+        trusted (vec (sort (set (keep schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                               (:trusted-deploy-authorities cfg))))))
+        staged-eps (vec (sort (map #(schema/safe-long % 0) (keys (:staged-config-pointers state)))))]
+    {:active-config-hash (:active-config-hash state)
+     :active-config-seq (schema/safe-long (:active-config-seq state) 0)
+     :staged-count (count staged-eps)
+     :staged-epochs staged-eps
+     :trusted-deploy-authorities-count (count trusted)
+     :trusted-deploy-authorities-digest (when (seq trusted) (sha256-hex (str/join "," trusted)))
+     :tokenomics-version (or (:tokenomics-version cfg) :v2.1)
+     :k-bps (schema/safe-long (or (:last-k-bps tr) (:k-bps state) (:k-base-bps cfg)) 5000)
+     :fee-scale-bps (schema/safe-long (or (:fee-scale-bps tr) (:fee-scale-bps state) (:fee-scale-bps cfg)) 10000)}))
+
+;; =============================================================================
+
+(def supported-architectures
+  "Architectures supported by the BIP-011 Gentoo profile family (`P-HOST-1`)."
+  #{"amd64" "arm64"})
+
+(def disallowed-production-packages
+  "Compiler toolchain packages excluded from minimal production Gentoo images (`P-HOST-1`)."
+  #{"sys-devel/gcc" "sys-devel/clang" "sys-devel/binutils"})
+
+(defn binhost-channel-path
+  "Returns the on-network binhost channel prefix for `arch` (`P-HOST-2`)."
+  [arch]
+  (let [a (str/lower-case (str/trim (str (or arch "amd64"))))]
+    (str "host/gentoo/binpkgs/" a "/")))
+
+(defn binhost-package-path
+  "Returns the full on-network binhost artifact path for `arch` and `pkg-filename` (`P-HOST-2`)."
+  [arch pkg-filename]
+  (str (binhost-channel-path arch) (str/replace (str pkg-filename) #"^/+" "")))
+
+(defn gentoo-profile-spec
+  "Returns the canonical P-HOST-1 minimal hardened Gentoo profile specification for `arch`."
+  ([arch]
+   (gentoo-profile-spec arch nil))
+  ([arch opts]
+   (let [a (str/lower-case (str/trim (str (or arch "amd64"))))]
+     (merge
+      {:arch a
+       :profile (str "default/linux/" a "/23.0/no-multilib/hardened")
+       :init :openrc
+       :supervisor :supervise-daemon
+       :zram {:enabled? true
+              :algo "zstd"
+              :percent 100
+              :priority 100}
+       :subvolumes {:rootfs "@rootfs"
+                    :state "@bitecho-state"
+                    :state-isolated? true}
+       :use-flags ["-X" "-wayland" "-gtk" "-qt5" "-qt6" "-alsa" "-pulseaudio"
+                   "-bluetooth" "-cups" "-nls" "-doc" "-examples"
+                   "hardened" "pie" "ssp" "zstd"]
+       :exclude-packages disallowed-production-packages
+       :core-packages ["sys-kernel/gentoo-kernel-bin"
+                       "dev-java/openjdk-bin:25"
+                       "net-libs/nodejs:22"
+                       "sys-apps/openrc"
+                       "net-misc/openssh"
+                       "sys-fs/btrfs-progs"
+                       "sys-apps/kexec-tools"]
+       :binhost-channel (binhost-channel-path a)}
+      opts))))
+
+(defn validate-profile-spec
+  "Validates a P-HOST-1 Gentoo profile specification."
+  [profile-spec]
+  (let [arch (:arch profile-spec)
+        profile (str (:profile profile-spec))
+        core-pkgs (set (:core-packages profile-spec))
+        has-compiler? (boolean (some disallowed-production-packages core-pkgs))
+        errors
+        (cond-> []
+          (not (contains? supported-architectures arch))
+          (conj :unsupported-architecture)
+
+          (not (str/ends-with? profile "/23.0/no-multilib/hardened"))
+          (conj :non-hardened-profile)
+
+          (not= :openrc (:init profile-spec))
+          (conj :init-must-be-openrc)
+
+          (not= :supervise-daemon (:supervisor profile-spec))
+          (conj :supervisor-must-be-supervise-daemon)
+
+          (not (true? (get-in profile-spec [:zram :enabled?])))
+          (conj :zram-must-be-enabled)
+
+          (not (and (= "@rootfs" (get-in profile-spec [:subvolumes :rootfs]))
+                    (= "@bitecho-state" (get-in profile-spec [:subvolumes :state]))
+                    (true? (get-in profile-spec [:subvolumes :state-isolated?]))))
+          (conj :state-subvolume-not-isolated)
+
+          has-compiler?
+          (conj :compiler-toolchain-in-production-image))]
+    {:ok? (empty? errors)
+     :errors errors}))
+
+;; =============================================================================
+;; 2. P-HOST-2: On-Network Binhost & :host-target Validation
+;; =============================================================================
+
+(defn canonical-binpkg-signing-payload
+  "Canonical domain-separated signing payload for a `.gpkg.tar` binhost package (`P-HOST-2`)."
+  [{:keys [arch version filename sha256-cid signer-pubkey] pkg-atom :atom}]
+  ["bitecho-gentoo-binpkg-v1"
+   (str/lower-case (str/trim (str (or arch "amd64"))))
+   (str pkg-atom)
+   (str version)
+   (str filename)
+   (or (schema/normalize-hex sha256-cid) "")
+   (or (schema/normalize-hex signer-pubkey) "")])
+
+(defn sign-binpkg-artifact
+  "Signs a binpkg metadata map with `authority-privkey` (`P-HOST-2`)."
+  [authority-privkey pkg-meta]
+  (assoc pkg-meta
+         :sha256-cid (schema/normalize-hex (:sha256-cid pkg-meta))
+         :signer-pubkey (schema/normalize-hex (:signer-pubkey pkg-meta))
+         :signature (:sig (principal/prove authority-privkey (canonical-binpkg-signing-payload pkg-meta)))))
+
+(defn verify-binpkg-artifact
+  "Fail-closed `.gpkg.tar` package verifier (`P-HOST-2`, `Rule 5`):
+   Verifies SHA-256 content digest, trusted authority membership, and Ed25519 signature.
+   Emits a counted `:diagnose` (`:reason :binpkg-verification-failed`) on any failure."
+  [state pkg-meta pkg-bytes]
+  (let [expected-cid (schema/normalize-hex (:sha256-cid pkg-meta))
+        actual-cid (when (and pkg-bytes (fressian/bytes? pkg-bytes))
+                     (sha256-hex pkg-bytes))
+        hash-ok? (and (some? expected-cid)
+                      (some? actual-cid)
+                      (= expected-cid actual-cid))
+        signer (schema/normalize-hex (:signer-pubkey pkg-meta))
+        sig (schema/normalize-hex (:signature pkg-meta))
+        trusted (set (map schema/normalize-hex (or (:trusted-deploy-authorities state)
+                                                   (get-in state [:config :trusted-deploy-authorities])
+                                                   [])))
+        auth-ok? (and (some? signer)
+                      (or (empty? trusted) (contains? trusted signer)))
+        sig-ok? (boolean (and signer sig (:ok? (principal/verify signer (canonical-binpkg-signing-payload pkg-meta) sig))))]
+    (if (and hash-ok? auth-ok? sig-ok?)
+      {:ok? true
+       :cid actual-cid
+       :path (binhost-package-path (:arch pkg-meta) (:filename pkg-meta))
+       :state state
+       :effects []}
+      (let [cause (cond
+                    (not hash-ok?) :binpkg-hash-mismatch
+                    (not (some? sig)) :binpkg-unsigned
+                    (not auth-ok?) :binpkg-untrusted-signer
+                    (not sig-ok?) :binpkg-invalid-signature
+                    :else :binpkg-verification-failed)
+            diag {:fx/type :fx/diagnose
+                  :reason :binpkg-verification-failed
+                  :cause cause
+                  :atom (:atom pkg-meta)
+                  :filename (:filename pkg-meta)
+                  :expected-cid expected-cid
+                  :actual-cid actual-cid}
+            st' (update-in (or state {:diagnostics {}})
+                           [:diagnostics :binpkg-verification-failed]
+                           schema/inc0)]
+        {:ok? false
+         :error :binpkg-verification-failed
+         :cause cause
+         :state st'
+         :effects [diag]}))))
+
+(defn validate-host-target
+  "Validates the `:host-target` schema in `config/<network>/active.edn` (`P-HOST-2`)."
+  [host-target]
+  (if-not (map? host-target)
+    {:ok? false :errors [:host-target-not-a-map]}
+    (let [arch (str/lower-case (str/trim (str (or (:arch host-target) "amd64"))))
+          errors
+          (cond-> []
+            (not (contains? supported-architectures arch))
+            (conj :unsupported-arch)
+
+            (not (schema/valid-cid64? (:profile-cid host-target)))
+            (conj :invalid-profile-cid)
+
+            (not (schema/valid-cid64? (:packages-manifest-cid host-target)))
+            (conj :invalid-packages-manifest-cid)
+
+            (str/blank? (str (:kernel-version host-target)))
+            (conj :missing-kernel-version)
+
+            (str/blank? (str (:jdk-version host-target)))
+            (conj :missing-jdk-version)
+
+            (str/blank? (str (:node-version host-target)))
+            (conj :missing-node-version)
+
+            (not (boolean? (:reboot-required? host-target)))
+            (conj :reboot-required-must-be-boolean)
+
+            (and (contains? host-target :system-merkle-root)
+                 (some? (:system-merkle-root host-target))
+                 (not (schema/valid-cid64? (:system-merkle-root host-target))))
+            (conj :invalid-system-merkle-root))]
+      {:ok? (empty? errors)
+       :errors errors})))
+
+(defn verify-host-target
+  "Verifies `:host-target` schema and every binpkg artifact `{:meta ... :bytes ...}` (`P-HOST-2`, `Rule 5`)."
+  ([state host-target]
+   (verify-host-target state host-target nil))
+  ([state host-target binpkg-artifacts]
+   (let [schema-res (validate-host-target host-target)]
+     (if-not (:ok? schema-res)
+       (let [diag {:fx/type :fx/diagnose
+                   :reason :invalid-host-target-schema
+                   :errors (:errors schema-res)}
+             st' (update-in (or state {:diagnostics {}})
+                            [:diagnostics :invalid-host-target-schema]
+                            schema/inc0)]
+         {:ok? false
+          :error :invalid-host-target-schema
+          :errors (:errors schema-res)
+          :state st'
+          :effects [diag]})
+       (loop [rem (vec (or binpkg-artifacts []))
+              st (or state {:diagnostics {}})
+              effs []]
+         (if (empty? rem)
+           {:ok? true
+            :host-target host-target
+            :state st
+            :effects effs}
+           (let [{pkg-meta :meta pkg-bytes :bytes} (first rem)
+                 v (verify-binpkg-artifact st pkg-meta pkg-bytes)]
+             (if-not (:ok? v)
+               {:ok? false
+                :error (:error v)
+                :cause (:cause v)
+                :state (:state v)
+                :effects (into effs (:effects v))}
+               (recur (subvec rem 1)
+                      (:state v)
+                      (into effs (:effects v)))))))))))
+
+;; =============================================================================
+;; 3. P-HOST-5: 3-Subtree Merkle Root-Hash Attestation
+;; =============================================================================
+
+(def merkle-layer-order
+  "Canonical 3-subtree layering for system root-hash attestation (`P-HOST-5`)."
+  [:os-subtree :runtime-subtree :app-subtree])
+
+(defn- normalize-os-entry
+  [e]
+  {:kind :os
+   :atom (str (:atom e))
+   :version (str (:version e))
+   :cid (or (schema/normalize-hex (:cid e)) "")})
+
+(defn- normalize-runtime-entry
+  [e]
+  {:kind :runtime
+   :name (str (:name e))
+   :version (str (:version e))
+   :cid (or (schema/normalize-hex (:cid e)) "")})
+
+(defn- normalize-app-entry
+  [e]
+  {:kind :app
+   :artifact (str (:artifact e))
+   :version (str (:version e))
+   :cid (or (schema/normalize-hex (:cid e)) "")})
+
+(defn- compute-layer-subtree-root
+  "Computes the RFC 6962 Merkle root over a layer's deterministically sorted entries."
+  [layer-kw entries]
+  (if (empty? entries)
+    (sha256-hex ["bitecho-system-merkle-empty-layer-v1" (name layer-kw)])
+    (pointer/compute-rfc6962-merkle-root
+     (mapv (fn [entry] ["bitecho-system-merkle-entry-v1" (name layer-kw) entry])
+           entries))))
+
+(defn- combine-three-subtrees
+  "Combines the 3 layer subtree roots into one canonical binary Merkle root:
+   `left = branch(os, runtime)`, `root = branch(left, app)`."
+  [os-root runtime-root app-root]
+  (let [left (pointer/merkle-branch-hash os-root runtime-root)]
+    (pointer/merkle-branch-hash left app-root)))
+
+(defn validate-attestation-manifest
+  "Fail-closed P-HOST-5 / F-SADV1-1 attestation manifest validator:
+   Requires `(map? manifest)`, `(map? (:layers manifest))`, and non-empty sequential
+   `:os-subtree`, `:runtime-subtree`, and `:app-subtree`.
+   Returns `{:ok? true :manifest manifest}` or `{:ok? false :error \"invalid-manifest-missing-layers\" :missing-layers [...]}`."
+  [manifest]
+  (if-not (and (map? manifest) (map? (:layers manifest)))
+    {:ok? false
+     :error "invalid-manifest-missing-layers"
+     :missing-layers [:layers]}
+    (let [layers (:layers manifest)
+          missing (filterv (fn [k]
+                             (let [v (get layers k)]
+                               (not (and (sequential? v) (seq v)))))
+                           merkle-layer-order)]
+      (if (seq missing)
+        {:ok? false
+         :error "invalid-manifest-missing-layers"
+         :missing-layers missing}
+        {:ok? true
+         :manifest manifest}))))
+
+(defn compute-system-merkle-root
+  "Pure external-verifier recomputation (`P-HOST-5`): given a manifest containing `:layers`
+   (`:os-subtree`, `:runtime-subtree`, `:app-subtree`), recomputes `:subtree-roots` and
+   `:system-merkle-root` from the manifest alone."
+  [manifest]
+  (let [layers (:layers manifest)
+        os-entries (vec (sort-by (juxt :atom :version :cid)
+                                 (map normalize-os-entry (or (:os-subtree layers) []))))
+        rt-entries (vec (sort-by (juxt :name :version :cid)
+                                 (map normalize-runtime-entry (or (:runtime-subtree layers) []))))
+        app-entries (vec (sort-by (juxt :artifact :version :cid)
+                                  (map normalize-app-entry (or (:app-subtree layers) []))))
+        os-root (compute-layer-subtree-root :os-subtree os-entries)
+        rt-root (compute-layer-subtree-root :runtime-subtree rt-entries)
+        app-root (compute-layer-subtree-root :app-subtree app-entries)
+        sys-root (combine-three-subtrees os-root rt-root app-root)]
+    {:subtree-roots {:os-subtree os-root
+                     :runtime-subtree rt-root
+                     :app-subtree app-root}
+     :system-merkle-root sys-root}))
+
+(defn build-system-merkle-manifest
+  "Constructs a canonical 3-subtree Merkle attestation manifest (`P-HOST-5`)."
+  [{:keys [arch stage3-cid profile-cid os-packages runtimes app-artifacts]}]
+  (let [a (str/lower-case (str/trim (str (or arch "amd64"))))
+        s3 (or (schema/normalize-hex stage3-cid) (sha256-hex (str "stage3-" a)))
+        prof (or (schema/normalize-hex profile-cid) (sha256-hex (str "profile-" a)))
+        os-entries (vec (sort-by (juxt :atom :version :cid)
+                                 (into [{:kind :os :atom "gentoo/stage3-seed" :version a :cid s3}
+                                        {:kind :os :atom "gentoo/profile" :version a :cid prof}]
+                                       (map normalize-os-entry (or os-packages [])))))
+        rt-entries (vec (sort-by (juxt :name :version :cid)
+                                 (map normalize-runtime-entry (or runtimes []))))
+        app-entries (vec (sort-by (juxt :artifact :version :cid)
+                                  (map normalize-app-entry (or app-artifacts []))))
+        base {:schema "bitecho-system-merkle-v1"
+              :arch a
+              :stage3-cid s3
+              :profile-cid prof
+              :layers {:os-subtree os-entries
+                       :runtime-subtree rt-entries
+                       :app-subtree app-entries}}
+        computed (compute-system-merkle-root base)]
+    (merge base computed)))
+
+(defn generate-layer-proof
+  "Generates a compact per-layer Merkle proof for `layer-kw` (`:os-subtree`, `:runtime-subtree`,
+   or `:app-subtree`) allowing an external verifier to verify ONE layer without the full manifest (`P-HOST-5`)."
+  [manifest layer-kw]
+  (let [roots (or (:subtree-roots manifest)
+                  (:subtree-roots (compute-system-merkle-root manifest)))
+        os-root (:os-subtree roots)
+        rt-root (:runtime-subtree roots)
+        app-root (:app-subtree roots)
+        sys-root (combine-three-subtrees os-root rt-root app-root)]
+    (case layer-kw
+      :os-subtree
+      {:layer :os-subtree
+       :layer-root os-root
+       :siblings [{:side :right :hash rt-root}
+                  {:side :right :hash app-root}]
+       :system-merkle-root sys-root}
+
+      :runtime-subtree
+      {:layer :runtime-subtree
+       :layer-root rt-root
+       :siblings [{:side :left :hash os-root}
+                  {:side :right :hash app-root}]
+       :system-merkle-root sys-root}
+
+      :app-subtree
+      {:layer :app-subtree
+       :layer-root app-root
+       :siblings [{:side :left :hash (pointer/merkle-branch-hash os-root rt-root)}]
+       :system-merkle-root sys-root}
+
+      nil)))
+
+(defn verify-layer-proof
+  "Verifies a per-layer Merkle inclusion proof against `expected-root` (`P-HOST-5`)."
+  [proof expected-root]
+  (if-not (and (map? proof) (schema/valid-cid64? (:layer-root proof)) (schema/valid-cid64? expected-root))
+    {:valid? false :error :malformed-layer-proof}
+    (let [computed (reduce (fn [acc {:keys [side hash]}]
+                             (if (= side :left)
+                               (pointer/merkle-branch-hash hash acc)
+                               (pointer/merkle-branch-hash acc hash)))
+                           (schema/normalize-hex (:layer-root proof))
+                           (or (:siblings proof) []))
+          norm-exp (schema/normalize-hex expected-root)]
+      {:valid? (= computed norm-exp)
+       :layer (:layer proof)
+       :computed-root computed
+       :expected-root norm-exp})))
+
+(defn localize-merkle-divergence
+  "Compares `expected-manifest` and `actual-manifest` and localizes any root mismatch to the
+   exact divergent subtree(s) (`:os-subtree`, `:runtime-subtree`, `:app-subtree`) (`P-HOST-5`)."
+  [expected-manifest actual-manifest]
+  (let [exp-comp (compute-system-merkle-root expected-manifest)
+        act-comp (compute-system-merkle-root actual-manifest)
+        exp-roots (:subtree-roots exp-comp)
+        act-roots (:subtree-roots act-comp)
+        divergent (filterv (fn [layer-kw]
+                             (not= (get exp-roots layer-kw)
+                                   (get act-roots layer-kw)))
+                           merkle-layer-order)
+        match? (and (= (:system-merkle-root exp-comp) (:system-merkle-root act-comp))
+                    (empty? divergent))]
+    {:match? match?
+     :expected-root (:system-merkle-root exp-comp)
+     :actual-root (:system-merkle-root act-comp)
+     :divergent-subtrees divergent}))
+
+(defn verify-reproducible-builds
+  "Verifies two independent P-HOST-1 builds from pinned inputs produce identical subtree hashes (`P-HOST-1`, `P-HOST-5`).
+   Emits a counted `:diagnose` (`:reason :non-reproducible-image-build`) if any subtree diverges."
+  [build-a-manifest build-b-manifest]
+  (let [div (localize-merkle-divergence build-a-manifest build-b-manifest)]
+    (if (:match? div)
+      {:reproducible? true
+       :system-merkle-root (:expected-root div)
+       :divergent-subtrees []
+       :effects []}
+      {:reproducible? false
+       :expected-root (:expected-root div)
+       :actual-root (:actual-root div)
+       :divergent-subtrees (:divergent-subtrees div)
+       :effects [{:fx/type :fx/diagnose
+                  :reason :non-reproducible-image-build
+                  :divergent-subtrees (:divergent-subtrees div)}]})))
+
+;; =============================================================================
+;; 4. P-HOST-3 & P-HOST-4: Host Rollback & kexec Transition Reducers
+;; =============================================================================
+
+(defn- host-audit-fx [audit-res]
+  {:fx/type :fx/emit :op :event :kind :audit-record :record (:record audit-res)})
+
+(defn- host-fx [op action extra]
+  (assoc extra :fx/type :fx/host :op op :action action))
+
+(defn init-host-state
+  "Initializes single-authority generation-tagged host lifecycle state (`Rule 4`)."
+  [{:keys [node-id arch os-id kernel-version pubkey balance epoch ips
+           bootstrap-descriptors home-sets rootfs-snapshot state-subvolume kexec-budget-ms]}]
+  {:node-id (keyword (or node-id :ns3))
+   :arch (str/lower-case (str (or arch "amd64")))
+   :os-id (str (or os-id "gentoo"))
+   :kernel-version (str (or kernel-version "6.1.0-56"))
+   :pubkey pubkey
+   :balance (schema/long0 balance)
+   :state-epoch (schema/long0 epoch)
+   :ips (or ips {})
+   :bootstrap-descriptors (vec (or bootstrap-descriptors []))
+   :home-sets (set (or home-sets #{}))
+   :phase :steady
+   :generation 1
+   :active-rootfs-snapshot (or rootfs-snapshot "rootfs-baseline")
+   :pre-update-rootfs-snapshot (or rootfs-snapshot "rootfs-baseline")
+   :state-subvolume (or state-subvolume "@bitecho-state")
+   :kexec-budget-ms (long (or kexec-budget-ms 10000))
+   :kexec-consecutive-failures 0
+   :stage-gate-tripped? false
+   :dropped 0
+   :last-error nil
+   :diagnostics {}
+   :audit-trail []})
+
+(defn reduce-host-update
+  "Pure host update & rollback reducer (`P-HOST-3`, `P-HOST-4`, `Rule 4`, `Rule 5`):
+   `(reduce-host-update host-state event) -> [new-host-state effects]`.
+   Restoring `@rootfs` NEVER rolls back `@bitecho-state` or node identity."
+  [host-state event]
+  (let [cur-gen (long (:generation host-state 1))
+        ev-gen (:generation event)
+        ep (long (or (:epoch event) (:state-epoch host-state) 0))]
+    (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
+      (let [diag {:fx/type :fx/diagnose
+                  :reason :stale-generation-callback
+                  :event-generation (long ev-gen)
+                  :current-generation cur-gen}
+            st' (-> host-state
+                    (update :dropped schema/inc0)
+                    (schema/record-diag :stale-generation-callback))]
+        [st' [diag]])
+      (case (:type event)
+        :take-rootfs-snapshot
+        (let [snap-id (str (or (:snapshot-id event) (str "rootfs-snap-ep-" ep)))
+              st' (assoc host-state
+                         :pre-update-rootfs-snapshot snap-id
+                         :active-rootfs-snapshot snap-id)]
+          [st' [{:fx/type :fx/host :op :snapshot-fs :action :create-btrfs-snapshot
+                 :subvolume "@rootfs" :snapshot-id snap-id :state-subvolume (:state-subvolume host-state)}]])
+
+        :apply-host-update
+        (let [st' (assoc host-state
+                         :phase :updating
+                         :pending-packages-cid (:target-packages-cid event))]
+          [st' [(host-fx :spawn :apply-binpkgs {:packages-cid (:target-packages-cid event)})]])
+
+        (:gate-failed :host-update-failed)
+        (let [snap-id (:pre-update-rootfs-snapshot host-state)
+              reason (or (:reason event) :host-update-failed)
+              audit-res (append-audit-record
+                         host-state
+                         {:epoch ep
+                          :event-type :host-rolled-back
+                          :payload {:node-id (:node-id host-state)
+                                    :restored-snapshot snap-id
+                                    :state-subvolume-untouched? true
+                                    :reason reason}})
+              diag {:fx/type :fx/diagnose
+                    :reason :host-update-rolled-back
+                    :cause reason
+                    :restored-snapshot snap-id}
+              st' (-> (:state audit-res)
+                      (assoc :phase :rolled-back
+                             :active-rootfs-snapshot snap-id
+                             :last-error reason)
+                      (dissoc :pending-packages-cid)
+                      (update :generation inc)
+                      (schema/record-diag :host-update-rolled-back))]
+          [st' [(host-fx :snapshot-fs :restore-rootfs-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})
+                diag
+                (host-audit-fx audit-res)]])
+
+        :stage3-pivot-abort
+        (let [snap-id (or (:pre-migration-snapshot event)
+                          (:pre-update-rootfs-snapshot host-state))
+              reason (or (:reason event) :stage3-pivot-abort)
+              audit-res (append-audit-record
+                         host-state
+                         {:epoch ep
+                          :event-type :stage3-pivot-aborted
+                          :payload {:node-id (:node-id host-state)
+                                    :restored-snapshot snap-id
+                                    :os-id (:os-id host-state)
+                                    :state-subvolume-untouched? true
+                                    :reason reason}})
+              diag {:fx/type :fx/diagnose
+                    :reason :stage3-pivot-aborted-rollback
+                    :cause reason
+                    :restored-snapshot snap-id}
+              st' (-> (:state audit-res)
+                      (assoc :phase :rolled-back
+                             :active-rootfs-snapshot snap-id
+                             :last-error reason)
+                      (update :generation inc)
+                      (schema/record-diag :stage3-pivot-aborted-rollback))]
+          [st' [(host-fx :snapshot-fs :restore-pre-migration-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})
+                diag
+                (host-audit-fx audit-res)]])
+
+        :stage3-live-migrate
+        (let [target-os (str (or (:target-os event) "gentoo-2.18-hardened-openrc"))
+              audit-res (append-audit-record
+                         host-state
+                         {:epoch ep
+                          :event-type :stage3-live-migrated
+                          :payload {:node-id (:node-id host-state)
+                                    :from-os (:os-id host-state)
+                                    :to-os target-os
+                                    :stage3-cid (:stage3-cid event)
+                                    :peak-ram-mib (:peak-ram-mib event)
+                                    :peak-disk-mib (:peak-disk-mib event)
+                                    :reboot-downtime-s (:reboot-downtime-s event)
+                                    :pubkey (:pubkey host-state)
+                                    :state-epoch (:state-epoch host-state)}})
+              st' (-> (:state audit-res)
+                      (assoc :os-id target-os
+                             :phase :steady
+                             :last-error nil)
+                      (update :generation inc))]
+          [st' [(host-audit-fx audit-res)]])
+
+        [host-state []]))))
+
+(defn reduce-kexec-update
+  "Pure `kexec` kernel update transition reducer (`P-HOST-4`, `Rule 5`):
+   `(reduce-kexec-update host-state event) -> [new-host-state effects]`.
+   - When `:reboot-required? true` and `:kexec-ok? true` within `:kexec-budget-ms`, completes via `:kexec-reboot`.
+   - On failure or budget overrun, falls back to `:cold-reboot`, emits counted `:diagnose`,
+     and trips the stage gate on 2 consecutive failures."
+  [host-state {:keys [epoch kernel-version reboot-required? kexec-ok? downtime-ms]}]
+  (let [ep (long (or epoch (:state-epoch host-state) 0))
+        budget (long (:kexec-budget-ms host-state 10000))
+        dt (schema/long0 downtime-ms)]
+    (if-not reboot-required?
+      [(assoc host-state :kernel-version (or kernel-version (:kernel-version host-state)))
+       []]
+      (if (and (true? kexec-ok?) (<= dt budget))
+        (let [audit-res (append-audit-record
+                         host-state
+                         {:epoch ep
+                          :event-type :host-kexec-completed
+                          :payload {:node-id (:node-id host-state)
+                                    :kernel-version kernel-version
+                                    :downtime-ms dt
+                                    :budget-ms budget}})
+              st' (assoc (:state audit-res)
+                         :kernel-version kernel-version
+                         :kexec-consecutive-failures 0
+                         :stage-gate-tripped? false
+                         :phase :steady
+                         :last-error nil)]
+          [st' [(host-fx :kill :kexec-reboot {:kernel-version kernel-version :downtime-ms dt})
+                (host-audit-fx audit-res)]])
+        (let [fails (inc (long (:kexec-consecutive-failures host-state 0)))
+              tripped? (>= fails 2)
+              fallback-diag {:fx/type :fx/diagnose
+                             :reason :kexec-fallback-cold-reboot
+                             :kernel-version kernel-version
+                             :downtime-ms dt
+                             :budget-ms budget
+                             :consecutive-failures fails}
+              gate-diag (when tripped?
+                          {:fx/type :fx/diagnose
+                           :reason :kexec-consecutive-failures-gate-tripped
+                           :consecutive-failures fails})
+              audit-res (append-audit-record
+                         host-state
+                         {:epoch ep
+                          :event-type (if tripped? :kexec-gate-tripped :kexec-fallback-cold-reboot)
+                          :payload {:node-id (:node-id host-state)
+                                    :kernel-version kernel-version
+                                    :downtime-ms dt
+                                    :consecutive-failures fails
+                                    :stage-gate-tripped? tripped?}})
+              st' (-> (:state audit-res)
+                      (assoc :kexec-consecutive-failures fails
+                             :stage-gate-tripped? tripped?
+                             :phase (if tripped? :gate-tripped :steady)
+                             :last-error (if tripped?
+                                           :kexec-consecutive-failures-gate-tripped
+                                           :kexec-fallback-cold-reboot))
+                      (schema/record-diag :kexec-fallback-cold-reboot)
+                      (cond-> tripped?
+                        (schema/record-diag :kexec-consecutive-failures-gate-tripped)))]
+          [st' (cond-> [(host-fx :kill :cold-reboot {:kernel-version kernel-version})
+                        fallback-diag]
+                 gate-diag (conj gate-diag)
+                 true (conj (host-audit-fx audit-res)))])))))
+
+;; =============================================================================
+;; 5. P-HOST-6: Unified Dynamic Rolling Upgrade Pure Reducer
+;; =============================================================================
+
+(defn init-unified-watcher-state
+  "Initializes the single-authority generation-tagged unified pointer watcher state (`P-HOST-6`, `Rule 4`)."
+  [{:keys [node-id stage arch current-pointer current-host-target current-code-cid
+           current-merkle-root rootfs-snapshot state-subvolume trusted-deploy-authorities
+           ratified-bip-cids]}]
+  (let [lkg {:pointer current-pointer
+             :host-target current-host-target
+             :code-cid (schema/normalize-hex current-code-cid)
+             :merkle-root (schema/normalize-hex current-merkle-root)
+             :rootfs-snapshot (or rootfs-snapshot "rootfs-lkg")}]
+    {:node-id (keyword (or node-id :ns3))
+     :stage (keyword (or stage :canary))
+     :arch (str/lower-case (str (or arch "amd64")))
+     :phase :watching
+     :generation 1
+     :active-config-seq (schema/long0 (:seq current-pointer))
+     :current-pointer current-pointer
+     :current-host-target current-host-target
+     :current-code-cid (schema/normalize-hex current-code-cid)
+     :current-merkle-root (schema/normalize-hex current-merkle-root)
+     :rootfs-snapshot (or rootfs-snapshot "rootfs-lkg")
+     :state-subvolume (or state-subvolume "@bitecho-state")
+     :last-known-good lkg
+     :pending-rollout nil
+     :trusted-deploy-authorities (set (map schema/normalize-hex (or trusted-deploy-authorities #{})))
+     :ratified-bip-cids (set (map schema/normalize-hex (or ratified-bip-cids #{})))
+     :dropped 0
+     :last-error nil
+     :diagnostics {}
+     :audit-trail []}))
+
+(defn verify-unified-pointer-advance
+  "Fail-closed verifier for a unified P-HOST-6 pointer advance carrying BOTH `:host-target`
+   and full-node `:code-target-cid`. Verifies pointer signature/seq, `:host-target` + binpkg
+   signatures/hashes, full-node bundle SHA-256, and optional `:system-merkle-root` manifest match."
+  [watcher-state pointer-map {:keys [binpkg-artifacts code-artifact-bytes expected-manifest]}]
+  (let [ptr-check (verify-config-pointer watcher-state pointer-map)]
+    (if-not (:ok? ptr-check)
+      {:ok? false :cause (:error ptr-check)}
+      (let [ptr (:pointer ptr-check)
+            host-target (:host-target pointer-map)
+            host-check (verify-host-target watcher-state host-target binpkg-artifacts)]
+        (if-not (:ok? host-check)
+          {:ok? false :cause (schema/kget host-check :cause :error)}
+          (let [expected-code-cid (schema/normalize-hex (:code-target-cid ptr))
+                actual-code-cid (when (and code-artifact-bytes (fressian/bytes? code-artifact-bytes))
+                                  (sha256-hex code-artifact-bytes))
+                code-ok? (and (some? expected-code-cid)
+                              (some? actual-code-cid)
+                              (= expected-code-cid actual-code-cid))
+                expected-root (schema/normalize-hex (or (:system-merkle-root pointer-map)
+                                                        (:system-merkle-root host-target)))
+                manifest-ok? (if (and expected-manifest expected-root)
+                               (= expected-root (:system-merkle-root (compute-system-merkle-root expected-manifest)))
+                               true)]
+            (cond
+              (not code-ok?)
+              {:ok? false :cause :code-artifact-hash-mismatch}
+
+              (not manifest-ok?)
+              {:ok? false :cause :system-merkle-root-mismatch}
+
+              :else
+              {:ok? true
+               :pointer ptr
+               :host-target host-target
+               :code-cid expected-code-cid
+               :merkle-root expected-root})))))))
+
+(defn- execute-combined-rollback
+  [watcher-state ep cause restore-node-bundle?]
+  (let [lkg (:last-known-good watcher-state)
+        snap-id (:rootfs-snapshot lkg)
+        audit-res (append-audit-record
+                   watcher-state
+                   {:epoch ep
+                    :event-type :unified-rollout-rolled-back
+                    :payload {:node-id (:node-id watcher-state)
+                              :stage (:stage watcher-state)
+                              :cause cause
+                              :reverted-pointer-seq (:seq (:pointer lkg))
+                              :last-known-good-code-cid (:code-cid lkg)
+                              :last-known-good-merkle-root (:merkle-root lkg)
+                              :restored-rootfs-snapshot snap-id
+                              :state-subvolume-untouched? true}})
+        diag {:fx/type :fx/diagnose
+              :reason :unified-rollout-combined-rollback
+              :cause cause
+              :node-id (:node-id watcher-state)
+              :stage (:stage watcher-state)
+              :restored-rootfs-snapshot snap-id}
+        st' (-> (:state audit-res)
+                (assoc :phase :rolled-back
+                       :current-pointer (:pointer lkg)
+                       :current-host-target (:host-target lkg)
+                       :current-code-cid (:code-cid lkg)
+                       :current-merkle-root (:merkle-root lkg)
+                       :active-config-seq (schema/long0 (:seq (:pointer lkg)))
+                       :rootfs-snapshot snap-id
+                       :pending-rollout nil
+                       :last-error cause)
+                (update :generation inc)
+                (schema/record-diag :unified-rollout-combined-rollback))
+        effs (cond-> [(host-fx :spawn :revert-config-pointer {:pointer (:pointer lkg)})
+                      (host-fx :snapshot-fs :restore-rootfs-snapshot {:snapshot-id snap-id :rollback-state-subvolume? false})]
+               restore-node-bundle?
+               (conj (host-fx :activate-bundle :restore-lkg-node-bundle {:code-cid (:code-cid lkg)}))
+               true
+               (conj diag (host-audit-fx audit-res)))]
+    [st' effs]))
+
+(defn reduce-unified-rollout-tick
+  "Pure unified dynamic rolling upgrade reducer (`P-HOST-6`, `Rule 4`, `Rule 5`):
+   `(reduce-unified-rollout-tick watcher-state event) -> [new-state effects]`.
+   Executes a single config-pointer advance in strict **host-then-node** order; any verification
+   failure refuses the advance, and any execution failure in EITHER layer triggers an atomic
+   combined mechanical rollback leaving host + node consistent on `:last-known-good` while
+   never rolling back `@bitecho-state`."
+  [watcher-state event]
+  (let [cur-gen (long (:generation watcher-state 1))
+        ev-gen (:generation event)
+        ep (schema/long0 (:epoch event))]
+    (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
+      (let [diag {:fx/type :fx/diagnose
+                  :reason :stale-generation-callback
+                  :event-generation (long ev-gen)
+                  :current-generation cur-gen}
+            st' (-> watcher-state
+                    (update :dropped schema/inc0)
+                    (schema/record-diag :stale-generation-callback))]
+        [st' [diag]])
+      (case (:type event)
+        :pointer-advance
+        (let [v (verify-unified-pointer-advance
+                 watcher-state
+                 (:pointer event)
+                 {:binpkg-artifacts (:binpkg-artifacts event)
+                  :code-artifact-bytes (:code-artifact-bytes event)
+                  :expected-manifest (:expected-manifest event)})]
+          (if-not (:ok? v)
+            (let [diag {:fx/type :fx/diagnose
+                        :reason :unified-pointer-verification-failed
+                        :cause (:cause v)
+                        :node-id (:node-id watcher-state)}
+                  audit-res (append-audit-record
+                             watcher-state
+                             {:epoch ep
+                              :event-type :unified-pointer-rejected
+                              :payload {:node-id (:node-id watcher-state)
+                                        :cause (:cause v)}})
+                  st' (-> (:state audit-res)
+                          (assoc :last-error (:cause v))
+                          (schema/record-diag :unified-pointer-verification-failed))]
+              [st' [diag (host-audit-fx audit-res)]])
+            (let [snap-id (str "rootfs-pre-seq-" (:seq (:pointer v)))
+                  lkg (assoc (:last-known-good watcher-state) :rootfs-snapshot snap-id)
+                  pending {:pointer (:pointer v)
+                           :host-target (:host-target v)
+                           :code-cid (:code-cid v)
+                           :merkle-root (:merkle-root v)
+                           :pre-update-snapshot snap-id}
+                  st' (assoc watcher-state
+                             :phase :applying-host
+                             :last-known-good lkg
+                             :pending-rollout pending)]
+              [st' [(host-fx :snapshot-fs :take-rootfs-snapshot
+                             {:subvolume "@rootfs" :snapshot-id snap-id :state-subvolume (:state-subvolume watcher-state)})
+                    (host-fx :spawn :apply-host-binpkgs
+                             {:host-target (:host-target v) :binhost-channel (binhost-channel-path (:arch watcher-state))})]])))
+
+        :host-layer-applied
+        (let [pending (:pending-rollout watcher-state)
+              expected-root (:merkle-root pending)
+              actual-root (schema/normalize-hex (:actual-merkle-root event))
+              root-ok? (or (nil? expected-root) (nil? actual-root) (= expected-root actual-root))]
+          (if (and (true? (:ok? event)) root-ok? (some? pending))
+            (let [reboot? (true? (get-in pending [:host-target :reboot-required?]))
+                  st' (assoc watcher-state
+                             :phase :applying-node
+                             :current-host-target (:host-target pending))]
+              [st' [(host-fx :activate-bundle :swap-full-node-bundle {:code-cid (:code-cid pending)})
+                    (if reboot?
+                      (host-fx :kill :kexec-reboot {:kernel-version (get-in pending [:host-target :kernel-version])})
+                      (host-fx :kill :exit-75-respawn {:node-id (:node-id watcher-state)}))]])
+            (execute-combined-rollback
+             watcher-state
+             ep
+             (or (:error event) (when-not root-ok? :post-host-merkle-root-mismatch) :host-layer-apply-failed)
+             false)))
+
+        :node-layer-applied
+        (let [pending (:pending-rollout watcher-state)
+              expected-seq (long (or (get-in pending [:pointer :seq]) -1))
+              att-seq (schema/long0 (:attested-pointer-seq event) expected-seq)
+              expected-root (:merkle-root pending)
+              att-root (schema/normalize-hex (or (:attested-merkle-root event) expected-root))
+              attest-ok? (and (= expected-seq att-seq)
+                              (or (nil? expected-root) (= expected-root att-root)))]
+          (if (and (true? (:ok? event)) attest-ok? (some? pending))
+            (let [new-lkg {:pointer (:pointer pending)
+                           :host-target (:host-target pending)
+                           :code-cid (:code-cid pending)
+                           :merkle-root (:merkle-root pending)
+                           :rootfs-snapshot (str "rootfs-seq-" expected-seq)}
+                  audit-res (append-audit-record
+                             watcher-state
+                             {:epoch ep
+                              :event-type :unified-rollout-applied
+                              :payload {:node-id (:node-id watcher-state)
+                                        :stage (:stage watcher-state)
+                                        :pointer-seq expected-seq
+                                        :code-cid (:code-cid pending)
+                                        :packages-manifest-cid (get-in pending [:host-target :packages-manifest-cid])
+                                        :system-merkle-root (:merkle-root pending)}})
+                  st' (assoc (:state audit-res)
+                             :phase :watching
+                             :active-config-seq expected-seq
+                             :current-pointer (:pointer pending)
+                             :current-host-target (:host-target pending)
+                             :current-code-cid (:code-cid pending)
+                             :current-merkle-root (:merkle-root pending)
+                             :rootfs-snapshot (:rootfs-snapshot new-lkg)
+                             :last-known-good new-lkg
+                             :pending-rollout nil
+                             :last-error nil)]
+              [st' [(host-audit-fx audit-res)]])
+            (execute-combined-rollback
+             watcher-state
+             ep
+             (or (:error event) (when-not attest-ok? :post-node-attestation-mismatch) :node-layer-apply-failed)
+             true)))
+
+        [watcher-state []]))))

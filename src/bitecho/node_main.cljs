@@ -5,17 +5,19 @@
    with the JVM `bitecho.shell.light-node` shell, backed by `bitecho.light-node.core`,
    `bitecho.fressian`, and `datachannel.api`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.devops-repl :as mealy-rpc]
+            [bitecho.cap.status :as errors]
+            [bitecho.cap.updater :as app-rel]
+            [bitecho.cap.vcs :as vcs-checkout]
             [bitecho.cap.witness :as witness]
             [bitecho.codec.bootstrap :as boot-codec]
             [bitecho.codec.stun :as stun-proto]
-            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -41,15 +43,11 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
             [bitecho.snapshot.core :as snap]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.sync.core :as sync-core]
-            [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.platform :as platform]
-            [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.string :as str]
             [datachannel.api :as api]
             [datachannel.dtls :as dtls]
@@ -81,9 +79,9 @@
      {:telemetry {:ab-baseline nil
                   :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
                   :attr-gap-hysteresis-high? false
-                  :runtime (status-core/init-light-runtime-telemetry
+                  :runtime (errors/init-light-runtime-telemetry
                             (cache/init-cache-index) cache/default-max-cache-bytes schema/default-max-events-log-bytes)
-                  :scratch-guard (status-core/init-scratch-buffer-guard)
+                  :scratch-guard (errors/init-scratch-buffer-guard)
                   :events-out-errors 0
                   :last-load-diagnostics []}
       :writers {}
@@ -114,7 +112,7 @@
   ([current-ab app-buckets-bytes post-gc?]
    (kernel-exec/swap-transition!
     light-runtime-baseline-ab-atom
-    #(status-core/sample-runtime-baseline-ab % current-ab app-buckets-bytes 393216 (.now js/Date) post-gc?))))
+    #(errors/sample-runtime-baseline-ab % current-ab app-buckets-bytes 393216 (.now js/Date) post-gc?))))
 
 (defn- sample-light-heap-spaces [] (kernel-exec/sample-v8-heap-spaces node-v8 true))
 
@@ -478,7 +476,7 @@
                                                      (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
                            (when must-verify?
                              (let [auth-pk (or expected-pk
-                                               config/default-devnet-bootstrap-authorities)
+                                               schema/default-devnet-bootstrap-authorities)
                                    v-res (hub-fed/verify-bootstrap-descriptor
                                           auth-pk desc current-epoch
                                           (cond-> {}
@@ -557,15 +555,15 @@
   [warn-ms]
   (when-not (:loop-sampler-started? @light-runtime-telemetry-atom)
     (swap! light-runtime-telemetry-atom assoc :loop-sampler-started? true :loop-expected-ms (+ (.now js/Date) 1000))
-    (let [thr (schema/long0 warn-ms (:event-loop-lag-ms status-core/default-latency-thresholds))
+    (let [thr (schema/long0 warn-ms (:event-loop-lag-ms errors/default-latency-thresholds))
           iv (js/setInterval
               (fn []
                 (let [now (.now js/Date)
                       lag (max 0 (- now (or (:loop-expected-ms @light-runtime-telemetry-atom) now)))
-                      [next-ring effs] (status-core/record-latency-sample
+                      [next-ring effs] (errors/record-latency-sample
                                         (:event-loop-lag-ms @light-runtime-telemetry-atom)
                                         lag
-                                        {:max-samples status-core/default-latency-ring-max
+                                        {:max-samples errors/default-latency-ring-max
                                          :warn-ms thr
                                          :diag-reason :event-loop-lag-high})]
                   (swap! light-runtime-telemetry-atom
@@ -630,8 +628,8 @@
   []
   (let [open-fds (try (alength (.readdirSync nm-fs "/proc/self/fd")) (catch :default _ nil))
         limits-txt (try (.readFileSync nm-fs "/proc/self/limits" "utf8") (catch :default _ nil))
-        fd-limit-soft (:soft (status-core/parse-proc-self-limits-nofile limits-txt))
-        fd-util (status-core/compute-fd-utilization-pct open-fds fd-limit-soft)]
+        fd-limit-soft (:soft (errors/parse-proc-self-limits-nofile limits-txt))
+        fd-util (errors/compute-fd-utilization-pct open-fds fd-limit-soft)]
     (when (or (number? open-fds) (number? fd-limit-soft))
       {:open_fds open-fds
        :fd_limit_soft fd-limit-soft
@@ -653,7 +651,7 @@
 (def build-light-runtime-ctx
   "BIP-025 §5.3 (F3) / BIP-026 S6.1 (B11) / BIP-028 Phase 4: Builds the live `:storage`,
    `:latency`, `:memory`, and `:off-heap-attribution` runtime-ctx map for
-   `bitecho.status.core/render-status` (`bitecho.status/v1`)."
+   `bitecho.cap.status/render-status` (`bitecho.status/v1`)."
   (fn
     ([] (build-light-runtime-ctx nil))
     ([live-state]
@@ -696,7 +694,7 @@
                       (:array-buffers-bytes mem-raw0))
            mem-raw (or (read-mem) mem-raw0)
            {:keys [mem-acct memory off-heap-attribution]}
-           (status-core/build-v8-memory-attribution
+           (errors/build-v8-memory-attribution
             {:mem-raw mem-raw
              :gc-anchor gc-anchor
              :gc-attr-mode gc-attr-mode
@@ -711,7 +709,7 @@
                                                         app-buckets-sum
                                                         (true? (:just-ran-gc? gc-anchor)))}})
            _ (when mem-acct
-               (let [hyst (status-core/evaluate-attribution-gap-hysteresis
+               (let [hyst (errors/evaluate-attribution-gap-hysteresis
                            @light-attr-gap-hysteresis-high-atom
                            (:unattributed-ab-pct mem-acct))]
                  (reset! light-attr-gap-hysteresis-high-atom (:high? hyst))
@@ -750,7 +748,7 @@
                        (js/setImmediate
                         (fn []
                           (let [acq (kernel-exec/swap-transition! light-snapshot-scratch-guard-atom
-                                                                  #(let [[g' r _] (status-core/transition-scratch-buffer-guard % {:type :acquire-scratch})] [g' r]))
+                                                                  #(let [[g' r _] (errors/transition-scratch-buffer-guard % {:type :acquire-scratch})] [g' r]))
                                 use-s? (boolean (:acquired? acq)) sgen (:generation acq)
                                 rel! (fn []
                                        (when (and use-s?
@@ -758,7 +756,7 @@
                                                     (and (:in-use? g) (= sgen (:generation g)))))
                                          (kernel-exec/exec-effects!
                                           (kernel-exec/swap-transition! light-snapshot-scratch-guard-atom
-                                                                        #(status-core/transition-scratch-buffer-guard % {:type :release-scratch :generation sgen}))
+                                                                        #(errors/transition-scratch-buffer-guard % {:type :release-scratch :generation sgen}))
                                           nil {:on-diagnose! emit-stderr-diagnose!})))
                                 fail! (fn [e] (rel!) (run! (step! {:type :write-failed :generation generation :epoch epoch :error (schema/err-msg e)})))]
                             (try
@@ -772,8 +770,8 @@
                                              (rel!)
                                              (let [ms (monotonic-elapsed-ms t0)
                                                    tel @light-runtime-telemetry-atom
-                                                   wm (schema/long0 (get-in tel [:warn-thresholds :state-save-ms]) (:state-save-ms status-core/default-latency-thresholds))
-                                                   [nr sf] (status-core/record-latency-sample (:state-save-ms tel) ms {:max-samples status-core/default-latency-ring-max :warn-ms wm :diag-reason :state-save-slow})]
+                                                   wm (schema/long0 (get-in tel [:warn-thresholds :state-save-ms]) (:state-save-ms errors/default-latency-thresholds))
+                                                   [nr sf] (errors/record-latency-sample (:state-save-ms tel) ms {:max-samples errors/default-latency-ring-max :warn-ms wm :diag-reason :state-save-slow})]
                                                (swap! light-runtime-telemetry-atom #(cond-> (assoc % :state-save-ms nr :state-bytes elen) (seq sf) (schema/record-diag :state-save-slow)))
                                                (run! (step! {:type :write-succeeded :generation generation :epoch epoch})))))
                                     (.catch fail!)))
@@ -1521,7 +1519,7 @@
     (ln-shared/sync-conn-diagnostics!
      state-atom conn-atom
      {:runtime :nodejs
-      :mesh-summary-fn (fn [c] (status-core/derive-node-mesh-summary {:conn c}))})))
+      :mesh-summary-fn (fn [c] (errors/derive-node-mesh-summary {:conn c}))})))
 
 ;; =============================================================================
 ;; 5. Async DataChannel Dialing, Validator Quorum Sync, & Directory Fetching
@@ -1899,7 +1897,7 @@
        (let [p (str events-out-path)
              parent (.dirname nm-path p)
              _ (when parent (.mkdirSync nm-fs parent #js {:recursive true}))
-             safe-data (status-core/sanitize-log-payload data log-sanitize-opts)
+             safe-data (errors/sanitize-log-payload data log-sanitize-opts)
              enriched (ln-shared/enrich-event-jsonl-record safe-data (js/Date.now))
              line (str (write-json-str enriched) "\n")
              line-bytes (.-length (js/Buffer.from line "utf8"))
@@ -1931,7 +1929,7 @@
     ([data] (emit-json-line! data nil nil))
     ([data events-out-path] (emit-json-line! data events-out-path nil))
     ([data events-out-path state-atom]
-     (let [safe-data (status-core/sanitize-log-payload data log-sanitize-opts)]
+     (let [safe-data (errors/sanitize-log-payload data log-sanitize-opts)]
        (.write (.-stdout js/process) (str (write-json-str safe-data) "\n"))
        (ln-shared/emit-events-out-with-diagnostics!
         events-out-path safe-data nm-append-event-jsonl!
@@ -2704,7 +2702,7 @@
   [line ctx done-cb]
   (let [{:keys [events-out state-file]} ctx
         emit! (fn [payload]
-                (emit-json-line! payload (when (status-core/mirror-to-events-log? payload) events-out)))]
+                (emit-json-line! payload (when (errors/mirror-to-events-log? payload) events-out)))]
     (ln-shared/handle-serve-line!
      line
      ctx
@@ -2732,7 +2730,7 @@
                               (if-let [ra (:runtime-atom ctx)]
                                 (let [rt-val @ra
                                       c (:conn rt-val)
-                                      mesh-summary (status-core/derive-node-mesh-summary
+                                      mesh-summary (errors/derive-node-mesh-summary
                                                     {:conn c
                                                      :p2p-peers (get-in rt-val [:p2p :peers])
                                                      :ingress-peers (get-in rt-val [:p2p :ingress])})]
@@ -2849,7 +2847,7 @@
                                        (let [cmd-name (get cmd-map "cmd")
                                              ctl-t0-ns (monotonic-now-ns)
                                              done-fn (fn [result]
-                                                       (when-not (status-core/ctl-latency-excluded-cmd? cmd-name)
+                                                       (when-not (errors/ctl-latency-excluded-cmd? cmd-name)
                                                          (record-ctl-latency! (monotonic-elapsed-ms ctl-t0-ns) (:state-atom ctx)))
                                                        (safe-send-json! res 200 (or result {"ok" true})))]
                                          (cond
@@ -2942,8 +2940,8 @@
     (let [sync-atom (or (:sync-atom conn-opts)
                         (do (swap! process-runtime-atom assoc :sync-fallback
                                    (sync-core/init-sync-state
-                                    {:interval-ms (or (:sync-interval-ms conn-opts) sync-core/default-sync-interval-ms)
-                                     :stall-threshold-ms (or (:stall-threshold-ms conn-opts) sync-core/default-stall-threshold-ms)}))
+                                    {:interval-ms (or (:sync-interval-ms conn-opts) schema/default-sync-interval-ms)
+                                     :stall-threshold-ms (or (:stall-threshold-ms conn-opts) schema/default-stall-threshold-ms)}))
                             (cursor process-runtime-atom [:sync-fallback])))]
       (ln-shared/run-auto-sync-tick!
        state-atom bootstrap identity state-file conn-opts sync-atom
@@ -2986,7 +2984,7 @@
            current-cid (try (when (and bundle-path (.existsSync nm-fs bundle-path))
                               (.digest (.update (.createHash nm-crypto "sha256") (.readFileSync nm-fs bundle-path)) "hex")) (catch :default _ nil))
            poll-ms (max 5000 (schema/long0 (:auto-update-interval-ms opts) 60000))
-           trusted-auths (if (contains? opts :trusted-deploy-authorities) (:trusted-deploy-authorities opts) config/default-trusted-deploy-authorities)
+           trusted-auths (if (contains? opts :trusted-deploy-authorities) (:trusted-deploy-authorities opts) schema/default-trusted-deploy-authorities)
            policy-path (when (schema/non-blank-str? (:state-dir opts)) (.join nm-path (:state-dir opts) "updater-policy.edn"))
            persisted-pol (when (and policy-path (.existsSync nm-fs policy-path))
                            (app-rel/parse-persisted-updater-policy-str (try (.readFileSync nm-fs policy-path "utf8") (catch :default _ "{:unclosed"))))
@@ -2996,7 +2994,7 @@
                      :last-check-ms (.now js/Date) :last-error nil :disabled-reason nil})
            init-cfg (app-rel/build-updater-init-config-from-opts
                      opts (cond-> {:node-id (or (:peer-id identity) "light-node") :artifact-role :light-node
-                                   :current-version config/version :current-cid current-cid :pointer-url pointer-url
+                                   :current-version schema/version :current-cid current-cid :pointer-url pointer-url
                                    :trusted-deploy-authorities trusted-auths :proxy-url (schema/resolve-proxy-url (:proxy opts) platform/env-get)
                                    :poll-interval-ms poll-ms :persisted-policy persisted-pol}
                             (not (contains? opts :prefer-manifest-first?)) (assoc :prefer-manifest-first? true)))
@@ -3011,7 +3009,7 @@
             :fetch-http! #(http-get-bytes! %1 (:proxy-url %2) (:timeout-ms %2) {:range (:range %2) :total-timeout-ms (:timeout-ms %2)} %3)
             :on-pointer-ok! (fn [{:keys [pointer verified-config-pointer?]}]
                               (let [now (.now js/Date)]
-                                (swap! light-runtime-telemetry-atom update :auto-update status-core/record-auto-update-check now nil)
+                                (swap! light-runtime-telemetry-atom update :auto-update errors/record-auto-update-check now nil)
                                 (when (and (:state-atom opts) verified-config-pointer?)
                                   (ln-shared/apply-config-pointer-env2-override! (:state-atom opts) pointer)
                                   (when-let [rurl (:relay-url opts)]
@@ -3019,7 +3017,7 @@
                                      (:state-atom opts) opts rurl now
                                      #(query-statusz! (:state-atom opts) {:relay-url %1 :relay-only? (boolean (:relay-only? opts))} %2))))))
             :on-pointer-error! (fn [{:keys [reason error-str status error url]}]
-                                 (swap! light-runtime-telemetry-atom update :auto-update status-core/record-auto-update-check (.now js/Date) error-str)
+                                 (swap! light-runtime-telemetry-atom update :auto-update errors/record-auto-update-check (.now js/Date) error-str)
                                  (if (= :malformed-pointer-edn reason)
                                    (upd-diag! "malformed-pointer-edn" {"url" url})
                                    (upd-diag! "fetch-pointer-failed" {"status" status "error" error})))
@@ -3119,7 +3117,7 @@
   "Verifies `<state-dir>/lkg-recovery.marker` hygiene (`Prism seq 51 L2`): non-symlink regular file,
    strict POSIX `0600` (`rw-------`), and `fsyncSync` before floor reset."
   [state-dir]
-  (let [marker-path (.join ^js nm-path state-dir (:marker-filename witness/lkg-recovery-marker-spec))]
+  (let [marker-path (.join ^js nm-path state-dir (:marker-filename principal/lkg-recovery-marker-spec))]
     (if-not (.existsSync ^js nm-fs marker-path)
       {:present? false :marker-mode nil :marker-fsynced? false :marker-path marker-path}
       (let [st (try (.lstatSync ^js nm-fs marker-path) (catch :default _ nil))
@@ -3375,7 +3373,7 @@
                                          pack-fn (:service-gateway-pack-cap-fn rt1) cap-pk (:provider-principal gw1) core (:core rt1)
                                          pack? (and ok-ev? (#{:enable-plugin :disable-plugin :rollback-plugin :remove-plugin} ev-t) (fn? pack-fn) cap-pk)
                                          meta-m (when pack? (pipeline/build-rpc-service-capability-metadata (vals (get-in gw1 [:registry :services]))))
-                                         cap-sub (config/normalize-subnet-id (or (get cmd-map "subnet_id") (:subnet-id core)) (or (:network-uri core) config/default-network-uri))
+                                         cap-sub (schema/normalize-subnet-id (or (get cmd-map "subnet_id") (:subnet-id core)) (or (:network-uri core) schema/default-network-uri))
                                          prev-cap (when pack? (core-record/state-resolve-capability core cap-sub (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")))
                                          pr (when (and pack? (or (seq (:rpc-services meta-m)) prev-cap))
                                               (pack-fn {:pubkey cap-pk :subnet-id cap-sub :capability-id "rpc-services" :capability-type :capability/rpc-service
@@ -3810,7 +3808,7 @@
                 (emit-json-line! {"event" "stale-serve-lock-reclaimed" "stale_pid" (:stale-pid lock-res) "pid" my-lock-pid} events-out))
             state-file (.join nm-path state-dir "state.fressian")
             _ (ln-shared/try-nil
-               #(let [orphans (status-core/classify-orphan-state-tmps "state.fressian" (js->clj (.readdirSync nm-fs state-dir)))
+               #(let [orphans (errors/classify-orphan-state-tmps "state.fressian" (js->clj (.readdirSync nm-fs state-dir)))
                       reclaimed (reduce (fn [acc f]
                                           (let [fp (.join nm-path state-dir f)
                                                 sz (or (ln-shared/try-nil (fn [] (schema/long0 (.-size (.statSync nm-fs fp))))) 0)]
@@ -3853,9 +3851,9 @@
                        ingress-port (int (or (:ingress-tcp-port opts) 0))
                        p2p-udp-port (int (or (:p2p-udp-port opts) ingress-port 0))
                        stun-servers (or (stun-proto/parse-stun-server-list (:stun-servers opts)) (stun-proto/extract-bootstrap-stun-servers bootstrap))
-                       sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) sync-core/default-sync-interval-ms))
+                       sync-interval-ms (max 1000 (schema/long0 (:sync-interval-ms opts) schema/default-sync-interval-ms))
                        init-sync (sync-core/init-sync-state {:interval-ms sync-interval-ms
-                                                             :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
+                                                             :stall-threshold-ms (or (:stall-threshold-ms opts) schema/default-stall-threshold-ms)
                                                              :enabled? (boolean (:auto-sync? opts true))})
                        nsh (node-shell/create-node-shell
                             {:allow-memory-only? true

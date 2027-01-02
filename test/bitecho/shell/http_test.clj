@@ -4,6 +4,7 @@
    are rejected with 403 Forbidden and counted in :unauthorized-replication diagnostics,
    while legitimately authenticated requests with HMAC-SHA256 are accepted."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.updater :as app-release]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -14,7 +15,6 @@
             [bitecho.primitive.pointer :as pointer]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.infra :as infra]
-            [bitecho.storage.app-release :as app-release]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]])

@@ -2,6 +2,7 @@
   "Canonical relay defense, shell wiring, FD diagnostics, vault CTL, pointer readthrough, persistence resilience, delta storage pointers, and chain-state VDAC snapshot test suite (graduated from D61, D63–D66, D70, D72, D87)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as read-index]
+            [bitecho.cap.status :as status]
             [bitecho.circles.vault :as vault]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -22,7 +23,6 @@
             [bitecho.schema :as schema]
             [bitecho.sci.sandbox]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
-            [bitecho.status.core :as status]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]

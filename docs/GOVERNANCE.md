@@ -80,7 +80,7 @@ When an urgent operational fix or hotfix implements explicit pre-approved guidan
 
 ## 3. Receipt & Record Integrity (`S-D41-1`)
 
-All committed BIP EDN documents in `docs/bips/` are validated automatically by `bitecho.governance.integrity/validate-bip-receipt` (`test/bitecho/d41_bip015_governance_and_docs_test.clj`):
+All committed BIP EDN documents in `docs/bips/` are validated automatically by `bitecho.governance.core-test/validate-bip-receipt` (`test/bitecho/governance/core_test.clj`):
 
 1. **Full 64-Char SHA-256 CIDs Everywhere (`BIP-014 F-2`):** Every `:bip/parent-bip-cid`, `:patch-cid`, `:parent-documents` entry, and `:deterministic-bundle-sha256` MUST be an exact 64-character lowercase hexadecimal SHA-256 digest. Truncated 8-char prefixes are rejected.
 2. **Zero `:pending` Placeholders in Committed BIP Docs (`BIP-014 F-3`):** All final `:consent-records` entries (at least 5 for historical pre-2026-12-16 receipts; all 6 active seats for new BIPs) must be populated before committing a consented BIP receipt to git.

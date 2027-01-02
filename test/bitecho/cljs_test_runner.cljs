@@ -9,7 +9,10 @@
             [bitecho.browser-multichunk-reassembly-test]
             [bitecho.cap.datalog-mode-b-test]
             [bitecho.cap.datalog-test]
-            [bitecho.cap.telemetry-hydration-test]
+            [bitecho.cap.devops-repl-test]
+            [bitecho.cap.status-test]
+            [bitecho.cap.updater-test]
+            [bitecho.cap.vcs-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
             [bitecho.chunked-artifact-put-get-fix-test]
             [bitecho.cold-start-keybox-hydration-test]
@@ -70,17 +73,14 @@
             [bitecho.state-machine-portability-test]
             [bitecho.storage-pr4-client-voucher-test]
             [bitecho.storage-rpc-multichunk-put-test]
-            [bitecho.storage.app-release-test]
             [bitecho.storage.rpc-test]
             [bitecho.storage.sync-and-pinning-regressions-test]
             [bitecho.streamlet.core-test]
             [bitecho.track1b-agent-conns-tombstone-reap-test]
-            [bitecho.transport.mealy-rpc-test]
             [bitecho.transport.peer-resilience-test]
             [bitecho.transport.peer-rpc-test]
             [bitecho.transport.plugin-rpc-test]
             [bitecho.transport.rpc-unification-test]
-            [bitecho.vcs.core-test]
             [bitecho.wire-negotiation-test]
             [cljs.test :as test :refer-macros [run-tests]]))
 
@@ -144,7 +144,7 @@
                'bitecho.shell.browser-test
                'bitecho.shell.server-shared-test
                'bitecho.state-machine-portability-test
-               'bitecho.storage.app-release-test
+               'bitecho.cap.updater-test
                'bitecho.wire-negotiation-test
                'bitecho.fractal-federation-test
                'bitecho.core.anchoring-test
@@ -177,9 +177,9 @@
                'bitecho.capability-publish-and-cross-subnet-query-test
                'bitecho.cold-start-keybox-hydration-test
                'bitecho.mcp-bridge-test
-               'bitecho.vcs.core-test
+               'bitecho.cap.vcs-test
                'bitecho.transport.peer-rpc-test
-               'bitecho.transport.mealy-rpc-test
+               'bitecho.cap.devops-repl-test
                'bitecho.rpc.paid-service-test
                'bitecho.transport.plugin-rpc-test
                'bitecho.hub-persistence-test
@@ -194,7 +194,7 @@
                'bitecho.economy.cell-cutover-test
                'bitecho.economy.cell-shadow-test
                'bitecho.cap.datalog-mode-b-test
-               'bitecho.cap.telemetry-hydration-test
+               'bitecho.cap.status-test
                'bitecho.rpc.envelope-pipeline-test
                'bitecho.rpc.epoch-auth-test
                'bitecho.shell.relay-defense-and-pointers-test

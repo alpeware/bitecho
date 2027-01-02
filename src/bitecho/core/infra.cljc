@@ -7,7 +7,6 @@
    - Artifact pointer/blob normalization (`normalize-artifact-pointer`, `normalize-artifact-blob`)
    - RFC 5321 `Received:` header builder for SMTP mail delivery."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
@@ -203,7 +202,7 @@
 
 (def k-prism-agent-pubkey
   "Tier-1 Prism Agent Key (K_prism) for bitecho.org/dev & bitecho.org/infra docs/plans/patches/reviews streams."
-  (:prism config/default-circle-member-pubkeys))
+  (:prism schema/default-circle-member-pubkeys))
 
 (def K_prism
   "Alias for `k-prism-agent-pubkey`."
@@ -2200,7 +2199,7 @@
            clean (sanitize-web-subpath artifact-path)]
        (and (some? clean)
             (or (= norm-sub "bitecho.org/infra")
-                (and (some? norm-sub) (not (config/private-by-default-subnet? norm-sub))))
+                (and (some? norm-sub) (not (schema/private-by-default-subnet? norm-sub))))
             (or (contains? public-web-artifact-exact-paths clean)
                 (boolean (some #(str/starts-with? clean %) public-web-artifact-prefixes))))))))
 
@@ -2587,7 +2586,7 @@
    - Public web artifact paths (`web/app/*`, `config/*`, `web/SKILL.md`, `dist/*`, `docs/*`,
      `incidents/*`, `devnet/*`, `anchor/*` on `bitecho.org/infra`) and CIDs in `public-blob-cids`
      are admitted without authentication.
-   - Public subnets (`:read-policy :public` and not `config/private-by-default-subnet?`) are admitted.
+   - Public subnets (`:read-policy :public` and not `schema/private-by-default-subnet?`) are admitted.
    - Private subnets (`bitecho.org/dev`, `bitecho.org/team`, `bitecho.org/ops`, `bitecho.org/observability`,
      `chat/*`, or any subnet with `:read-policy :allowlist`/`:dac`) require verified `read-auth-ok?`
      AND `relay/check-subnet-read-admission` admission; otherwise returns uniform `403`

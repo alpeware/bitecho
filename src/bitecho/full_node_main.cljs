@@ -18,12 +18,13 @@
    - MAY NOT: originate consensus/economic/ACL state transitions, duplicate protocol/URL/CLI parsing logic
      that belongs in shared `.cljc`, or silently swallow non-2xx / verification failures (Rule 5)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as errors]
+            [bitecho.cap.updater :as app-release]
             [bitecho.cap.witness :as witness]
             [bitecho.codec.acme :as acme-proto]
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.smtp :as smtp-proto]
             [bitecho.codec.stun :as stun-proto]
-            [bitecho.config :as config]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.circle :as circle]
             [bitecho.core.infra :as core-infra]
@@ -36,18 +37,13 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
-            [bitecho.host.core :as host]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.observability.core :as obs]
-            [bitecho.ops.incident :as incident]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.grant :as spend-dac]
@@ -62,8 +58,6 @@
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-release]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.registry :as ureg]
             [clojure.string :as str]
@@ -104,10 +98,10 @@
    (kernel-exec/create-driver
     {} nil
     {:root-extras
-     (status-core/init-full-node-runtime-metrics
-      {:status-rate-limiter (incident/init-status-rate-limiter)
-       :scratch-guard (status-core/init-scratch-buffer-guard)
-       :obs-router (obs/init-sink-router {:node-id "full-node"})
+     (errors/init-full-node-runtime-metrics
+      {:status-rate-limiter (errors/init-status-rate-limiter)
+       :scratch-guard (errors/init-scratch-buffer-guard)
+       :obs-router (errors/init-sink-router {:node-id "full-node"})
        :defense-state (defense/init-defense-state
                        {:cookie-secret (.toString (.randomBytes fn-crypto 32) "hex")})
        :peer-replication-queue (core-infra/init-peer-replication-queue)
@@ -143,7 +137,7 @@
 (defn- shell-diag! [rt reason m] (shell-ev! rt (schema/typed-diag-fx reason m)))
 (defn- to-json [x] (js/JSON.stringify (clj->js x)))
 (defn- println-json! [x] (println (to-json x)))
-(defn- step-rtm! [ev] (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics ev))
+(defn- step-rtm! [ev] (swap! runtime-metrics-atom errors/transition-full-node-runtime-metrics ev))
 (defn- cli-flag-val [argv flag]
   (let [i (.indexOf argv flag)]
     (when (and (>= i 0) (< (inc i) (count argv))) (nth argv (inc i)))))
@@ -241,7 +235,7 @@
     (swap! runtime-metrics-atom assoc
            :loop-sampler-started? true
            :loop-sampler-expected-ms (+ (.now js/Date) 1000))
-    (let [warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_EVENT_LOOP_LAG_WARN_MS") js/parseInt) (:event-loop-lag-ms status-core/default-latency-thresholds))
+    (let [warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_EVENT_LOOP_LAG_WARN_MS") js/parseInt) (:event-loop-lag-ms errors/default-latency-thresholds))
           iv (js/setInterval
               (fn []
                 (let [now (.now js/Date)]
@@ -249,10 +243,10 @@
                          (fn [m]
                            (let [lag (max 0 (- now (or (:loop-sampler-expected-ms m) now)))
                                  prev-samples (:loop-lag-samples m)
-                                 [next-ring effs] (status-core/record-latency-sample
+                                 [next-ring effs] (errors/record-latency-sample
                                                    prev-samples
                                                    lag
-                                                   {:max-samples status-core/default-latency-ring-max
+                                                   {:max-samples errors/default-latency-ring-max
                                                     :warn-ms warn-ms
                                                     :diag-reason :event-loop-lag-high})
                                  prev-tier (or (get-in m [:defense-state :pressure-state]) :nominal)
@@ -291,7 +285,7 @@
                        (fn [v]
                          (let [v' (conj (vec (or v [])) {:ts-ms now-ms :heap-used heap-used})]
                            (if (> (count v') 10) (subvec v' (- (count v') 10)) v'))))]
-    (obs/compute-heap-slope-bytes-per-min (:heap-samples updated))))
+    (errors/compute-heap-slope-bytes-per-min (:heap-samples updated))))
 
 (defn- sample-node-runtime-telemetry!
   "P-OBS-5 / F-SOAK-1 runtime telemetry hook: samples process RSS/heap, event-loop lag, and
@@ -303,14 +297,14 @@
           last-ms (:last-sample-ms poll-t 0)]
       (when (>= (- now-ms last-ms) 15000)
         (let [mem (.memoryUsage js/process)
-              rt-rec (obs/collect-nodejs-runtime
+              rt-rec (errors/collect-nodejs-runtime
                       {:node-id node-id
                        :rss-bytes (.-rss mem)
                        :heap-used-bytes (.-heapUsed mem)
                        :heap-total-bytes (.-heapTotal mem)
                        :external-bytes (.-external mem)
                        :event-loop-lag-ms 0.0})
-              relay-rec (obs/collect-relay-metric
+              relay-rec (errors/collect-relay-metric
                          {:node-id node-id
                           :poll-queue-depth (long (:poll-count poll-t 0))
                           :active-waiters (schema/long0 active-waiters)
@@ -318,11 +312,11 @@
           (swap! runtime-metrics-atom
                  (fn [rm]
                    (-> rm
-                       (status-core/transition-full-node-runtime-metrics
+                       (errors/transition-full-node-runtime-metrics
                         {:type :poll-sample :now-ms now-ms :heap-used (.-heapUsed mem)})
                        (update :obs-router
                                (fn [r]
-                                 (first (obs/route-records r [rt-rec relay-rec] {:disk {:ok? true} :network {:ok? true}}))))))))))
+                                 (first (errors/route-records r [rt-rec relay-rec] {:disk {:ok? true} :network {:ok? true}}))))))))))
     (catch :default _ nil)))
 
 (declare apply-mesh-conn-event! apply-shell-event! fetch-node-validator-chain-state-snapshots! forward-gossip-to-agents! start-validator-mesh-node! step-validator-event!)
@@ -390,15 +384,15 @@
                    mem-txt (aget results 3)
                    open-fds (aget results 4)
                    limits-txt (aget results 5)
-                   fd-limit-soft (:soft (status-core/parse-proc-self-limits-nofile limits-txt))
-                   fd-util (status-core/compute-fd-utilization-pct open-fds fd-limit-soft)
-                   sockets (status-core/parse-proc-net-tcp tcp4 tcp6)
-                   curr-cpu (status-core/parse-proc-stat-cpu stat-txt)
+                   fd-limit-soft (:soft (errors/parse-proc-self-limits-nofile limits-txt))
+                   fd-util (errors/compute-fd-utilization-pct open-fds fd-limit-soft)
+                   sockets (errors/parse-proc-net-tcp tcp4 tcp6)
+                   curr-cpu (errors/parse-proc-stat-cpu stat-txt)
                    prev-cpu (:os-prev-cpu @runtime-metrics-atom)
                    cpu-pct (if (and prev-cpu curr-cpu)
-                             (status-core/compute-cpu-usage-pct prev-cpu curr-cpu)
+                             (errors/compute-cpu-usage-pct prev-cpu curr-cpu)
                              {:usage_pct 0.0 :steal_pct 0.0})
-                   meminfo (status-core/parse-proc-meminfo mem-txt)
+                   meminfo (errors/parse-proc-meminfo mem-txt)
                    disk (try
                           (let [dir (or state-dir ".")
                                 stfs (.statfsSync fn-fs dir)
@@ -426,7 +420,7 @@
                    effs (kernel-exec/swap-transition!
                          runtime-metrics-atom
                          (fn [m]
-                           (let [[t-st effs] (status-core/evaluate-os-thresholds
+                           (let [[t-st effs] (errors/evaluate-os-thresholds
                                               (:os-threshold-state m)
                                               os-sample)]
                              [(assoc m
@@ -534,7 +528,7 @@
                [(assoc rtm :banned-log-sampler sm') dec])))]
       (when emit?
         (.write (.-stderr js/process)
-                (str (js/JSON.stringify (clj->js (status-core/sanitize-log-payload (assoc diag-out :ts now-ms)))) "\n"))))
+                (str (js/JSON.stringify (clj->js (errors/sanitize-log-payload (assoc diag-out :ts now-ms)))) "\n"))))
     (catch :default _ nil)))
 
 (def ^:private apply-shell-event!
@@ -822,7 +816,7 @@
 (defn- save-pointers-snapshot!
   "Zero-Sync-IO async pointer snapshot persistence via `atomic-write-file-async!`.
    Wave 23A/24A: Nominal path persists immediately; under `:elevated`/`:shedding` pressure,
-   debounces trailing encodes via `obs/decide-pointer-snapshot-backoff` with counted `:diagnose`
+   debounces trailing encodes via `errors/decide-pointer-snapshot-backoff` with counted `:diagnose`
    and SIGTERM flush tracking (`23A L1`)."
   ([state-dir subnet-state shell-atom]
    (save-pointers-snapshot! state-dir subnet-state shell-atom nil))
@@ -830,7 +824,7 @@
    (when state-dir
      (let [rm @runtime-metrics-atom
            now-ms (.now js/Date)
-           dec-res (obs/decide-pointer-snapshot-backoff
+           dec-res (errors/decide-pointer-snapshot-backoff
                     {:force? (boolean force?)
                      :last-saved-ms (get-in rm [:pointer-snapshot-debounce :last-saved-ms] 0)
                      :now-ms now-ms
@@ -1530,11 +1524,11 @@
         hot-blob-bytes (if (and (map? blob-store) (number? (:hot-bytes blob-store))) (long (:hot-bytes blob-store)) (record-missing! :subnet/hot-blob-cache-bytes))
         dc-q-bytes (if vnode
                      (let [sa #(if % (schema/long0 (:total-bytes (fn-try-nil (fn [] (api/memory-attribution %))))) 0)
-                           sum-c #(reduce + 0 (map (comp sa :node) (status-core/active-conn-entries (some-> vnode % deref))))]
+                           sum-c #(reduce + 0 (map (comp sa :node) (errors/active-conn-entries (some-> vnode % deref))))]
                        (+ (sum-c :peer-conns) (sum-c :agent-conns) (sa (:agent-listener vnode)) (sa (:agent-tcp-listener vnode))))
                      (record-missing! :validator/datachannel-queue-bytes))
         ab-now-ms (.now js/Date)
-        ab-cached (status-core/resolve-ab-dedup-cache rt-metrics ab-now-ms {:ttl-ms full-node-ab-dedup-ttl-ms})
+        ab-cached (errors/resolve-ab-dedup-cache rt-metrics ab-now-ms {:ttl-ms full-node-ab-dedup-ttl-ms})
         scratch-ab-bytes (long (fressian/writer-capacity-bytes snapshot-scratch-writer))
         [st-ab-bytes dc-total-ab-bytes]
         (if (:hit? ab-cached)
@@ -1544,7 +1538,7 @@
                 ex-n #(when % [(:state-atom %) (:deframer-atom %)])
                 ex-l #(when % (if-let [r (:routing-table %)] (mapcat ex-n (vals @r)) (ex-n %)))
                 dc-roots (when vnode
-                           (concat (mapcat (comp ex-n :node) (mapcat #(status-core/active-conn-entries (some-> vnode % deref)) [:agent-conns :peer-conns]))
+                           (concat (mapcat (comp ex-n :node) (mapcat #(errors/active-conn-entries (some-> vnode % deref)) [:agent-conns :peer-conns]))
                                    (ex-l (:agent-listener vnode)) (ex-l (:agent-tcp-listener vnode))))
                 dc-b (kernel-exec/measure-ab-bytes-dedup seen dc-roots full-node-ab-dedup-max-nodes)]
             (step-rtm! {:type :ab-dedup-cache-store :st-ab-bytes st-b :dc-total-ab-bytes dc-b :now-ms ab-now-ms})
@@ -1562,22 +1556,22 @@
         gc-anchor (maybe-refresh-post-gc-anchor! (+ app-sum (calc-base mem-raw0 memory0 false)) (when mem-raw0 (:array-buffers-bytes memory0)))
         mem-raw (or (read-mem) mem-raw0)
         memory (core-infra/normalize-memory-telemetry mem-raw)
-        mem-acct (or (:mem-acct (status-core/build-v8-memory-attribution
+        mem-acct (or (:mem-acct (errors/build-v8-memory-attribution
                                  {:mem-raw (when mem-raw (select-keys memory [:rss-bytes :heap-total-bytes :external-bytes :array-buffers-bytes]))
                                   :gc-anchor gc-anchor
                                   :buckets {:hot-blob-cache-bytes hot-blob-bytes :relay-queue-bytes relay-q-bytes :datachannel-queue-bytes dc-q-bytes
                                             :snapshot-scratch-ab-bytes scratch-ab-bytes :state-machine-ab-bytes st-ab-bytes
                                             :datachannel-session-ab-bytes dc-sess-ab-bytes :tls-http-static-ab-bytes tls-ab-bytes
                                             :node-runtime-baseline-ab-bytes (calc-base mem-raw memory (true? (:just-ran-gc? gc-anchor)))}}))
-                     (status-core/compute-memory-accounting nil {:hot-blob-cache-bytes hot-blob-bytes}))
-        hyst (status-core/evaluate-attribution-gap-hysteresis (boolean (:attr-gap-hysteresis-high? @runtime-metrics-atom)) (:unattributed-ab-pct mem-acct))
+                     (errors/compute-memory-accounting nil {:hot-blob-cache-bytes hot-blob-bytes}))
+        hyst (errors/evaluate-attribution-gap-hysteresis (boolean (:attr-gap-hysteresis-high? @runtime-metrics-atom)) (:unattributed-ab-pct mem-acct))
         _ (do (step-rtm! {:type :set-attr-gap-hysteresis :high? (:high? hyst)})
               (when (:emit-diag? hyst) (run! log-diagnostic! (:effects mem-acct)))
               (run! record-missing! (:missing-sources mem-acct)))
         all-missing (vec (distinct (array-seq missing-sources)))
         cfg (:config rt)]
     (server-shared/build-full-node-statusz-payload
-     {:runtime "nodejs" :version config/version :node-id (:node-id rt) :sub sub :fin-ep fin-ep :egress egress
+     {:runtime "nodejs" :version schema/version :node-id (:node-id rt) :sub sub :fin-ep fin-ep :egress egress
       :memory memory :has-mem-raw? (some? mem-raw) :max-old-space-mb (sample-v8-max-old-space-mb)
       :heap-spaces (sample-v8-heap-space-statistics) :rt-metrics rt-metrics :ab-dm (:diagnostics @runtime-metrics-atom)
       :pt-reg (:passthrough-registry rt-metrics) :tcp-socket-wraps (count-tcp-socket-wraps)
@@ -2316,7 +2310,7 @@
   (cond
     (and (read-method? method)
          (contains? #{"/relay/v1/health" "/relay/v1/status"} clean-path))
-    (send-json! res 200 {:ok true :runtime "nodejs" :version config/version :diagnostics (:diagnostics @relay-atom)})
+    (send-json! res 200 {:ok true :runtime "nodejs" :version schema/version :diagnostics (:diagnostics @relay-atom)})
 
     (and (= method "POST") (= clean-path "/relay/v1/send"))
     (with-node-bounded-body!
@@ -2952,7 +2946,7 @@
         rl-res (kernel-exec/swap-transition!
                 runtime-metrics-atom
                 (fn [rm]
-                  (let [r (incident/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
+                  (let [r (errors/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
                     [(assoc rm :status-rate-limiter (:state r)) r])))]
     (when (and (not (:allowed? rl-res)) (:diagnose rl-res))
       (apply-shell-event! http-shell-atom (:diagnose rl-res)))
@@ -3041,7 +3035,7 @@
                      (send-err! res 503 "validator-consensus-unavailable")
 
                      :else
-                     (let [chk (deploy/stage-config-pointer
+                     (let [chk (app-release/stage-config-pointer
                                 @sa ptr-map
                                 (core-infra/resolve-full-node-stage-admission-epoch @sa))
                            {:keys [status body]} (server-shared/build-config-stage-response chk)]
@@ -3054,7 +3048,7 @@
       (and (read-method? method) (= clean-path "/healthz"))
       (send-json! res 200 {:ok true
                            :runtime "nodejs"
-                           :version config/version
+                           :version schema/version
                            :node_id (name (or (:node-id rt) :ns3))})
 
       (and (read-method? method) (= clean-path "/statusz"))
@@ -3473,8 +3467,8 @@
                             (fn [chunk]
                               (let [chunk-str (.toString chunk "utf8")
                                     bound-res (smtp-proto/check-smtp-line-buffer-bound
-                                               (status-core/utf8-byte-length (or (:buf (get-in @runtime-metrics-atom s-path)) ""))
-                                               (status-core/utf8-byte-length chunk-str))]
+                                               (errors/utf8-byte-length (or (:buf (get-in @runtime-metrics-atom s-path)) ""))
+                                               (errors/utf8-byte-length chunk-str))]
                                 (if-not (:ok? bound-res)
                                   (do
                                     (doseq [eff (:effects bound-res)]
@@ -3684,14 +3678,14 @@
   ([encode-ms snap-bytes]
    (record-snapshot-encode-telemetry! encode-ms encode-ms snap-bytes))
   ([cpu-ms wall-ms snap-bytes]
-   (let [warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt) (:snapshot-encode-ms status-core/default-latency-thresholds))
-         [next-ring slow-effs] (status-core/record-latency-sample
+   (let [warn-ms (schema/long0 (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt) (:snapshot-encode-ms errors/default-latency-thresholds))
+         [next-ring slow-effs] (errors/record-latency-sample
                                 (:snapshot-encode-samples @runtime-metrics-atom)
                                 cpu-ms
-                                {:max-samples status-core/default-latency-ring-max
+                                {:max-samples errors/default-latency-ring-max
                                  :warn-ms warn-ms
                                  :diag-reason :snapshot-encode-slow})
-         ratio-eval (status-core/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
+         ratio-eval (errors/evaluate-cpu-wall-ratio cpu-ms wall-ms)]
      (swap! runtime-metrics-atom
             (fn [m]
               (cond-> (assoc m
@@ -3711,7 +3705,7 @@
   "Persists validator state to immutable epoch-addressed Fressian snapshots
    (`snapshot-<node>-epoch-<012d>.fressian`) via `bitecho.snapshot.core` coalescing async writer
    (`fs.promises` + cooperative chunked `setImmediate` encode, BIP-014 / BIP-027 S2).
-   On runtime ticks (`force? false`), throttles via `obs/should-persist-validator-snapshot?` (60s)
+   On runtime ticks (`force? false`), throttles via `errors/should-persist-validator-snapshot?` (60s)
    and performs zero synchronous disk I/O.
    On boot/SIGTERM (`force? true`), skips when disk is already fresh (`should-skip-shutdown-flush?`),
    or encodes cooperatively with a hard `<= 5000 ms` abort deadline."
@@ -3731,7 +3725,7 @@
              prev-entry (get-in rm-snap [:last-saved-snapshots path-key])
              last-saved-ms (schema/long0 (:saved-at-ms prev-entry))
              curr-fin-ep (long (or (:last-executed-finalized-epoch state) (:epoch state) 0))
-             dec-res (obs/decide-validator-snapshot-persistence
+             dec-res (errors/decide-validator-snapshot-persistence
                       {:force? force?
                        :last-saved-ms last-saved-ms
                        :now-ms now-ms
@@ -3803,7 +3797,7 @@
                                              (let [[res effs] (kernel-exec/swap-transition!
                                                                runtime-metrics-atom
                                                                (fn [rm]
-                                                                 (let [[g' r es] (status-core/transition-scratch-buffer-guard (:scratch-guard rm) ev)]
+                                                                 (let [[g' r es] (errors/transition-scratch-buffer-guard (:scratch-guard rm) ev)]
                                                                    [(assoc rm :scratch-guard g') [r es]])))]
                                                (doseq [e effs] (log-diagnostic! e))
                                                res))
@@ -4344,7 +4338,7 @@
                (try
                  (fressian/read-edn-bounded (.readFileSync fn-fs p "utf8"))
                  (catch :default _ nil)))
-        next-ledger (obs/record-startup-event prev {:node-id nid :now-ms now-ms})]
+        next-ledger (errors/record-startup-event prev {:node-id nid :now-ms now-ms})]
     (when p
       (try
         (let [tmp (str p ".tmp")]
@@ -4367,7 +4361,7 @@
 (defn- persist-telemetry-shutdown-marker!
   [state-dir nid ledger-atom]
   (let [now-ms (.now js/Date)
-        marked (swap! ledger-atom obs/record-shutdown-marker {:now-ms now-ms :cause :planned-deploy})]
+        marked (swap! ledger-atom errors/record-shutdown-marker {:now-ms now-ms :cause :planned-deploy})]
     (when-let [p (telemetry-lifecycle-path state-dir nid)]
       (try
         (let [tmp (str p ".tmp")]
@@ -4420,12 +4414,12 @@
                       (build-metrics-fn rtm)
                       {:keys [deltas next-rates]} (server-shared/compute-counter-rate-deltas (:prev-rates @pub-atom) rate-counters)
                       _ (swap! pub-atom assoc :prev-rates next-rates)
-                      ledger (swap! ledger-atom obs/record-stall-sample
+                      ledger (swap! ledger-atom errors/record-stall-sample
                                     {:node-id nid :now-ms now-ms :head-epoch head-epoch :finalized-epoch finalized-epoch
-                                     :max-frozen-ms obs/default-max-frozen-ms})
+                                     :max-frozen-ms errors/default-max-frozen-ms})
                       _ (persist-telemetry-lifecycle-async! state-dir nid ledger)
                       pub (server-shared/prepare-node-telemetry-publication
-                           {:node-id nid :version config/version :bundle-sha256 (running-bundle-sha256)
+                           {:node-id nid :version schema/version :bundle-sha256 (running-bundle-sha256)
                             :started-ms started-ms :now-ms now-ms :ledger ledger
                             :head-epoch head-epoch :finalized-epoch finalized-epoch
                             :runtime-summary runtime-summary
@@ -4482,7 +4476,7 @@
                            v-st
                            {:op op :pubkey-hex auth-pub :privkey-bytes auth-priv
                             :current-epoch finalized-epoch :req-id req-id
-                            :dac-id-prefix (str "vdac-val-telemetry-" nid "-" (obs/epoch-ms->day-utc now-ms))})]
+                            :dac-id-prefix (str "vdac-val-telemetry-" nid "-" (errors/epoch-ms->day-utc now-ms))})]
                   (when (:ok? res)
                     (when (:provisioned? res) (swap! pub-atom assoc :voucher-state (:state res)))
                     (:voucher res))))]
@@ -4681,7 +4675,7 @@
            bundle-path (when (exists? js/__filename) js/__filename)
            poll-ms (max 5000 (schema/long0 (:auto-update-interval-ms config) 60000))
            trusted-auths (or (not-empty (:trusted-deploy-authorities config))
-                             config/default-trusted-deploy-authorities)
+                             schema/default-trusted-deploy-authorities)
            state-dir (schema/kget config :state-dir :data-dir)
            policy-path (when (schema/non-blank-str? state-dir)
                          (.join fn-path state-dir "updater-policy.edn"))
@@ -4696,7 +4690,7 @@
                      config
                      {:node-id nid
                       :artifact-role :full-node
-                      :current-version config/version
+                      :current-version schema/version
                       :current-cid (running-bundle-sha256)
                       :pointer-url pointer-url
                       :trusted-deploy-authorities trusted-auths
@@ -4854,7 +4848,7 @@
                    (log-diag! :peer-init-error :peer pid :detail (.-message e))))))
          tick-interval (long (or (get-in config [:protocol :tick-interval-ms])
                                  (get-in initial-state [:config :tick-interval-ms])
-                                 (:tick-interval-ms config/devnet-config)
+                                 (:tick-interval-ms schema/devnet-config)
                                  10000))
          timeout-ms (max 20000 (* 2 tick-interval))
          rem-ms (mod (.now js/Date) tick-interval)
@@ -5160,9 +5154,9 @@
                                   (= (if (keyword? leader-id) (name leader-id) (str leader-id)) nid))
                           (collect-published-telemetry-digests rt fresh-inst now-ms))]
             (when (seq digests)
-              (publish-artifact! fresh-inst (obs/prepare-sla-publication digests {:window-ms 86400000 :now-ms now-ms})
+              (publish-artifact! fresh-inst (errors/prepare-sla-publication digests {:window-ms 86400000 :now-ms now-ms})
                                  :sla-seq :sla-report-publish-rejected)
-              (publish-artifact! fresh-inst (obs/prepare-telemetry-index-publication digests {:now-ms now-ms :subnet (str sid)})
+              (publish-artifact! fresh-inst (errors/prepare-telemetry-index-publication digests {:now-ms now-ms :subnet (str sid)})
                                  :idx-seq :telemetry-index-publish-rejected)))))
       :on-error-fn
       (fn [_ e]
@@ -5275,7 +5269,7 @@
         shutdown! (fn []
                     (when (kernel-exec/swap-transition! runtime-metrics-atom #(if (:graceful-shutdown-started? %) [% false] [(assoc % :graceful-shutdown-started? true) true]))
                       (when mark-shutting-down?
-                        (swap! runtime-metrics-atom status-core/transition-full-node-runtime-metrics {:type :mark-shutting-down}))
+                        (swap! runtime-metrics-atom errors/transition-full-node-runtime-metrics {:type :mark-shutting-down}))
                       (let [wd (js/setTimeout
                                 (fn []
                                   (fn-try-nil #(.write (.-stderr js/process)
@@ -5404,14 +5398,14 @@
              infra-root-atom
              :state-root
              (reduce (fn [r spec]
-                       (first (status-core/register-resource-registry r spec)))
-                     (status-core/register-persistence-sanitizer
-                      (status-core/init-state-root {:node-id node-id :runtime :full-node})
+                       (first (errors/register-resource-registry r spec)))
+                     (errors/register-persistence-sanitizer
+                      (errors/init-state-root {:node-id node-id :runtime :full-node})
                       core-mesh/strip-unserializable-state)
                      (core-infra/build-infra-state-root-specs
-                      {:max-waiters status-core/default-max-waiters
-                       :max-agent-conns status-core/default-max-agent-conns
-                       :max-chunk-handlers status-core/default-max-chunk-handlers
+                      {:max-waiters errors/default-max-waiters
+                       :max-agent-conns errors/default-max-agent-conns
+                       :max-chunk-handlers errors/default-max-chunk-handlers
                        :max-smtp-line-bytes smtp-proto/default-max-smtp-line-bytes}
                       {:http-waiters #(when (fn? %) (fn-try-nil %))
                        :http-passthrough #(when (fn? %) (fn-try-nil %))
@@ -5493,7 +5487,7 @@
                                 (let [st (swap! ready-atom update :pending dec)]
                                   (when (zero? (:pending st))
                                     (let [{:keys [http-port https-port dns-udp-port smtp-port stun-udp-port diag-port]} (:ports st)]
-                                      (println-json! {:event "infra-node-ready" :ok true :runtime "nodejs" :version config/version
+                                      (println-json! {:event "infra-node-ready" :ok true :runtime "nodejs" :version schema/version
                                                       :node_id (name node-id) :http_port http-port :https_port https-port
                                                       :dns_udp_port dns-udp-port :smtp_port smtp-port :stun_udp_port stun-udp-port
                                                       :diag_port diag-port :tls_loaded (some? @tls-ctx-atom)})))))
@@ -5659,7 +5653,7 @@
                          (let [u (or (.-url req) "/")]
                            (cond
                              (str/starts-with? u "/healthz")
-                             (send-json! res 200 {:ok true :runtime "nodejs" :version config/version :node_id (name node-id)})
+                             (send-json! res 200 {:ok true :runtime "nodejs" :version schema/version :node_id (name node-id)})
 
                              (str/starts-with? u "/statusz")
                              (send-json! res 200 (build-statusz-payload rt limiter-atom http-shell-atom
@@ -5694,11 +5688,11 @@
 
 (defn run-self-test
   "Executes an end-to-end deterministic self-test on Node.js proving:
-   1. `bitecho.state-machine` initializes, stages a `deploy/core` config pointer, and activates it at an epoch boundary.
+   1. `bitecho.state-machine` initializes, stages a `app-release/core` config pointer, and activates it at an epoch boundary.
    2. `bitecho.fressian` encodes and decodes `subnet-pointers.fressian` identically to JVM infra nodes.
    3. `bitecho.core.subnet`, `bitecho.core.protocol.{dns,smtp,relay}`, and `bitecho.core.infra` execute cleanly on Node.js.
    4. `bitecho.economy.spend-dac` issues and validates a holder-signed spend-DAC debit.
-   5. `bitecho.deploy.core` verifies hash-chained `P-DEPLOY-5` audit records."
+   5. `bitecho.cap.updater` verifies hash-chained `P-DEPLOY-5` audit records."
   []
   (let [auth-kp (crypto/generate-keypair "node-full-self-test-auth")
         holder-kp (crypto/generate-keypair "node-full-self-test-holder")
@@ -5709,17 +5703,17 @@
         pqc-prov (pqc/default-mldsa65-provider)
         pqc-kp (pqc/mldsa65-keygen-deterministic (js/Uint8Array. (into-array (range 1 33))))
         pqc-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key pqc-kp)))
-        sm0 (-> (sm/init-state [] auth-pk (config/devnet-6-config))
+        sm0 (-> (sm/init-state [] auth-pk (schema/devnet-6-config))
                 (assoc :epoch 10 :deploy-channel :canary :trusted-deploy-authorities #{pqc-pid}))
         ptr-draft {:network "devnet"
                    :seq 1
                    :activate-at-epoch 11
-                   :code-target-cid (deploy/sha256-hex "dist/bitecho-full-node.cjs")
+                   :code-target-cid (app-release/sha256-hex "dist/bitecho-full-node.cjs")
                    :domains {:economy {:min-signaling-burn 125}}
-                   :policy-theta (assoc config/ratified-theta-star :min-signaling-burn 125)
+                   :policy-theta (assoc schema/ratified-theta-star :min-signaling-burn 125)
                    :author-pubkey pqc-pid}
         ptr-base (assoc ptr-draft :config-hash
-                        (deploy/sha256-hex (fressian/encode-canonical (app-release/canonical-config-pointer-map ptr-draft))))
+                        (app-release/sha256-hex (fressian/encode-canonical (app-release/canonical-config-pointer-map ptr-draft))))
         ptr-proof (:proof (principal/sign-principal-proof
                            {:signer-alg :mldsa65
                             :signer-pk (:public-key pqc-kp)
@@ -5728,9 +5722,9 @@
                            (fressian/encode-canonical (app-release/canonical-config-pointer-signing-payload ptr-base))
                            pqc-prov))
         ptr (assoc ptr-base :principal-proof ptr-proof)
-        {staged :state staged-fx :effects} (deploy/stage-config-pointer sm0 ptr)
+        {staged :state staged-fx :effects} (app-release/stage-config-pointer sm0 ptr)
         {ticked :state tick-fx :effects} (sm/handle-event staged {:type :tick :rng (crypto/make-random 42)})
-        audit-check (deploy/reconstruct-cluster-history-from-audit-trail (:audit-trail ticked) 11)
+        audit-check (app-release/reconstruct-cluster-history-from-audit-trail (:audit-trail ticked) 11)
         policy (core-infra/default-infra-policy {:trust-anchors #{auth-pk} :threshold 1})
         sub-init (subnet/init-subnet-instance
                   policy
@@ -5764,15 +5758,15 @@
         relay-st (relay/init-relay-state)
         gov-st (gov/init-governance-state)
         sym-key (storage/derive-storage-key auth-sk "infra-test")
-        host-manifest (host/build-system-merkle-manifest
+        host-manifest (app-release/build-system-merkle-manifest
                        {:arch "amd64"
-                        :stage3-cid (deploy/sha256-hex "stage3-amd64-hardened-openrc")
-                        :profile-cid (deploy/sha256-hex "default/linux/amd64/23.0/no-multilib/hardened")
-                        :os-packages [{:atom "sys-apps/openrc" :version "0.55.1" :cid (deploy/sha256-hex "openrc-0.55.1")}]
-                        :runtimes [{:name "nodejs" :version (.-version js/process) :cid (deploy/sha256-hex (.-version js/process))}]
-                        :app-artifacts [{:artifact "bitecho-full-node.cjs" :version config/version :cid (deploy/sha256-hex config/version)}]})
-        host-proof (host/generate-layer-proof host-manifest :os-subtree)
-        host-proof-ok? (true? (:valid? (host/verify-layer-proof host-proof (:system-merkle-root host-manifest))))
+                        :stage3-cid (app-release/sha256-hex "stage3-amd64-hardened-openrc")
+                        :profile-cid (app-release/sha256-hex "default/linux/amd64/23.0/no-multilib/hardened")
+                        :os-packages [{:atom "sys-apps/openrc" :version "0.55.1" :cid (app-release/sha256-hex "openrc-0.55.1")}]
+                        :runtimes [{:name "nodejs" :version (.-version js/process) :cid (app-release/sha256-hex (.-version js/process))}]
+                        :app-artifacts [{:artifact "bitecho-full-node.cjs" :version schema/version :cid (app-release/sha256-hex schema/version)}]})
+        host-proof (app-release/generate-layer-proof host-manifest :os-subtree)
+        host-proof-ok? (true? (:valid? (app-release/verify-layer-proof host-proof (:system-merkle-root host-manifest))))
         self-test-fx (concat staged-fx tick-fx sub1-fx sub2-fx)
         ok? (and (= 11 (:epoch ticked))
                  (every? map? self-test-fx)
@@ -5793,7 +5787,7 @@
     {:ok ok?
      :runtime "nodejs"
      :node_version (.-version js/process)
-     :version config/version
+     :version schema/version
      :epoch (:epoch ticked)
      :active_config_hash (:active-config-hash ticked)
      :system_merkle_root (:system-merkle-root host-manifest)
@@ -5970,9 +5964,9 @@
   (let [ptr (read-config-file-or-exit! pointer-file)
         v (app-release/verify-config-pointer {:active-config-seq 0} ptr)
         ht (:host-target ptr)
-        ht-v (if ht (host/validate-host-target ht) {:ok? true :errors []})
+        ht-v (if ht (app-release/validate-host-target ht) {:ok? true :errors []})
         ok? (and (:ok? v) (:ok? ht-v))]
-    (println-json! {:ok ok? :version config/version :pointer_seq (:seq ptr) :code_target_cid (:code-target-cid ptr)
+    (println-json! {:ok ok? :version schema/version :pointer_seq (:seq ptr) :code_target_cid (:code-target-cid ptr)
                     :host_target_valid (:ok? ht-v) :system_merkle_root (or (:system-merkle-root ptr) (:system-merkle-root ht))
                     :error (or (:error v) (first (:errors ht-v)))})
     (when-not ok? (.exit js/process 1))))
@@ -5985,18 +5979,18 @@
   [manifest-file]
   (let [manifest (if (and manifest-file (.existsSync fn-fs manifest-file))
                    (fn-try-nil #(fressian/read-edn-bounded (.readFileSync fn-fs manifest-file "utf8")))
-                   (host/build-system-merkle-manifest
+                   (app-release/build-system-merkle-manifest
                     {:arch (case (.-arch js/process) "x64" "amd64" "arm64" "arm64" (str (.-arch js/process)))
-                     :os-packages [{:atom "sys-apps/openrc" :version "openrc" :cid (deploy/sha256-hex "openrc")}]
-                     :runtimes [{:name "nodejs" :version (.-version js/process) :cid (deploy/sha256-hex (.-version js/process))}]
-                     :app-artifacts [{:artifact "bitecho-full-node.cjs" :version config/version :cid (deploy/sha256-hex config/version)}]}))
-        validation (host/validate-attestation-manifest manifest)]
+                     :os-packages [{:atom "sys-apps/openrc" :version "openrc" :cid (app-release/sha256-hex "openrc")}]
+                     :runtimes [{:name "nodejs" :version (.-version js/process) :cid (app-release/sha256-hex (.-version js/process))}]
+                     :app-artifacts [{:artifact "bitecho-full-node.cjs" :version schema/version :cid (app-release/sha256-hex schema/version)}]}))
+        validation (app-release/validate-attestation-manifest manifest)]
     (if-not (:ok? validation)
-      (do (println-json! {:ok false :version config/version :error (:error validation)
+      (do (println-json! {:ok false :version schema/version :error (:error validation)
                           :missing_layers (mapv name (:missing-layers validation))})
           (.exit js/process 1))
-      (let [recomputed (host/compute-system-merkle-root manifest)]
-        (println-json! {:ok true :version config/version :arch (:arch manifest)
+      (let [recomputed (app-release/compute-system-merkle-root manifest)]
+        (println-json! {:ok true :version schema/version :arch (:arch manifest)
                         :system_merkle_root (:system-merkle-root recomputed) :subtree_roots (:subtree-roots recomputed)})))))
 
 (defn- verify-atomic-fs-roundtrip-async!
@@ -6024,7 +6018,7 @@
     :write-file! #(node-shell/atomic-write-file! %1 (u8->buf %2) 0600)
     :emit! println-json!
     :exit! #(.exit js/process %)
-    :apply-fn deploy/apply-option-b-genesis-reset-snapshot
+    :apply-fn cell-shadow/apply-option-b-genesis-reset-snapshot
     :sanitize-fn kernel/sanitize-state-root-for-persistence}))
 
 (defn -main
@@ -6049,10 +6043,10 @@
 
       (some #{"--check-pointer"} argv) (cmd-check-pointer! (cli-flag-val argv "--check-pointer"))
       (some #{"--attest-root"} argv) (cmd-attest-root! (cli-flag-val argv "--attest-root"))
-      (some #{"--version" "-v"} argv) (println-json! {:ok true :runtime "nodejs" :version config/version})
+      (some #{"--version" "-v"} argv) (println-json! {:ok true :runtime "nodejs" :version schema/version})
 
       (or (empty? argv) (some #{"--help" "-h" "help"} argv))
-      (println-json! {:ok true :help true :runtime "nodejs" :version config/version
+      (println-json! {:ok true :help true :runtime "nodejs" :version schema/version
                       :commands ["run" "infra-node" "genesis-reset" "print-identity" "print-fingerprint" "provision-mldsa65" "rotate-identity" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]})
 
       (= first-arg "run")

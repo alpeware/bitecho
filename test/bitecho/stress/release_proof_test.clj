@@ -6,7 +6,6 @@
    - Mainnet hot :custody-privkey config rejection (A-D23-4)
    - Full in-memory release proof suite (A-CARB-D23-4)"
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -15,6 +14,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.stress.release-proof :as release-proof]
             [clojure.test :refer [deftest is testing]]
@@ -33,38 +33,38 @@
 (defspec prop-network-uri-and-root-subnet-equivalence 50
   (prop/for-all [[net1 net2] gen-distinct-network-pair
                  child-subnet (gen/elements ["new-alexandria" "bitecho-dev" "homebrew-cafe" "chat/agents"])]
-                (let [uri1 (config/resolve-network-uri net1)
-                      uri2 (config/resolve-network-uri net2)]
+                (let [uri1 (schema/resolve-network-uri net1)
+                      uri2 (schema/resolve-network-uri net2)]
                   (and (string? uri1)
                        (string? uri2)
                        (not= uri1 uri2)
-                       (config/root-subnet-id? uri1)
-                       (config/root-subnet-id? uri2)
-                       (config/root-subnet-id? "global")
-                       (config/root-subnet-id? "bitecho.org")
-                       (config/root-subnet-id? "validator-core")
-                       (not (config/root-subnet-id? child-subnet))
+                       (schema/root-subnet-id? uri1)
+                       (schema/root-subnet-id? uri2)
+                       (schema/root-subnet-id? "global")
+                       (schema/root-subnet-id? "bitecho.org")
+                       (schema/root-subnet-id? "validator-core")
+                       (not (schema/root-subnet-id? child-subnet))
                        ;; Distinct explicit network URIs are NEVER equivalent
-                       (not (config/equivalent-subnet-id? uri1 uri2 uri1))
-                       (not (config/equivalent-subnet-id? uri1 uri2 uri2))
+                       (not (schema/equivalent-subnet-id? uri1 uri2 uri1))
+                       (not (schema/equivalent-subnet-id? uri1 uri2 uri2))
                        ;; "global" is equivalent to the active network's root URI
-                       (config/equivalent-subnet-id? "global" uri1 uri1)
-                       (config/equivalent-subnet-id? uri1 "global" uri1)
+                       (schema/equivalent-subnet-id? "global" uri1 uri1)
+                       (schema/equivalent-subnet-id? uri1 "global" uri1)
                        ;; Wildcard "*" matches any subnet
-                       (config/equivalent-subnet-id? "*" uri1 uri1)
-                       (config/equivalent-subnet-id? uri1 "*" uri1)
+                       (schema/equivalent-subnet-id? "*" uri1 uri1)
+                       (schema/equivalent-subnet-id? uri1 "*" uri1)
                        ;; Child subnet is only equivalent to itself or "*"
-                       (config/equivalent-subnet-id? child-subnet child-subnet uri1)
-                       (not (config/equivalent-subnet-id? child-subnet uri1 uri1))
-                       (not (config/equivalent-subnet-id? child-subnet "global" uri1))))))
+                       (schema/equivalent-subnet-id? child-subnet child-subnet uri1)
+                       (not (schema/equivalent-subnet-id? child-subnet uri1 uri1))
+                       (not (schema/equivalent-subnet-id? child-subnet "global" uri1))))))
 
 #_{:clj-kondo/ignore [:missing-docstring]}
 (defspec prop-cross-network-transfer-replay-protection 50
   (prop/for-all [[source-net target-net] gen-distinct-network-pair
                  amount (gen/choose 10 5000)
                  init-extra (gen/choose 1000 10000)]
-                (let [source-uri (config/resolve-network-uri source-net)
-                      target-uri (config/resolve-network-uri target-net)
+                (let [source-uri (schema/resolve-network-uri source-net)
+                      target-uri (schema/resolve-network-uri target-net)
                       alice-kp (crypto/generate-keypair)
                       bob-kp (crypto/generate-keypair)
                       alice-pub (basalt/bytes->hex (:public alice-kp))
@@ -91,9 +91,9 @@
                                     :deps []})
                       ;; Target state machine configured for target-net
                       target-cfg (case target-net
-                                   :devnet config/devnet-config
-                                   :testnet config/testnet-config
-                                   :mainnet config/mainnet-config)
+                                   :devnet schema/devnet-config
+                                   :testnet schema/testnet-config
+                                   :mainnet schema/mainnet-config)
                       st0 (sm/init-state [] alice-pub
                                          (assoc target-cfg
                                                 :genesis-ledger {alice-pub acct
@@ -122,8 +122,8 @@
 (defspec prop-cross-network-escrow-replay-protection 40
   (prop/for-all [[source-net target-net] gen-distinct-network-pair
                  amount (gen/choose 50 2000)]
-                (let [source-uri (config/resolve-network-uri source-net)
-                      target-uri (config/resolve-network-uri target-net)
+                (let [source-uri (schema/resolve-network-uri source-net)
+                      target-uri (schema/resolve-network-uri target-net)
                       alice-kp (crypto/generate-keypair)
                       bob-kp (crypto/generate-keypair)
                       alice-pub (basalt/bytes->hex (:public alice-kp))
@@ -132,9 +132,9 @@
                       eid-source (escrow/compute-escrow-id alice-pub bob-pub amount d-hash 1 10 "1" source-uri)
                       eid-target (escrow/compute-escrow-id alice-pub bob-pub amount d-hash 1 10 "1" target-uri)
                       target-cfg (case target-net
-                                   :devnet config/devnet-config
-                                   :testnet config/testnet-config
-                                   :mainnet config/mainnet-config)
+                                   :devnet schema/devnet-config
+                                   :testnet schema/testnet-config
+                                   :mainnet schema/mainnet-config)
                       st0 (sm/init-state [] alice-pub
                                          (assoc target-cfg
                                                 :genesis-ledger {alice-pub {:balance 100000 :seq 0 :deps []}

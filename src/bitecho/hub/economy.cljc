@@ -5,7 +5,6 @@
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
    - Mounted into `bitecho.kernel` at `[:durable :hub/economy]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.bundle :as bundle]
@@ -63,11 +62,11 @@
 
 (defn- effective-network-domain
   "Resolves `{:network-uri ... :network-genesis-cid ...}` for domain-separated Spend-DAC
-   signatures via `config/resolve-network-uri`."
+   signatures via `schema/resolve-network-uri`."
   [state]
   (let [net-uri (or (:network-uri state)
-                    (config/resolve-network-uri (:bootstrap state))
-                    (when (contains? (set (vals config/network-uris)) (str (:subnet-id state)))
+                    (schema/resolve-network-uri (:bootstrap state))
+                    (when (contains? (set (vals schema/network-uris)) (str (:subnet-id state)))
                       (str (:subnet-id state)))
                     "devnet.bitecho.org")
         gen-cid (or (:network-genesis-cid state)
@@ -314,7 +313,7 @@
                            net-uri (or (schema/kget cmd-map "network_uri" :network-uri)
                                        (:network-uri state)
                                        (get-in state [:bootstrap :network-uri])
-                                       (config/resolve-network-uri (:subnet-id state)))
+                                       (schema/resolve-network-uri (:subnet-id state)))
                            pqc-opts (when rotated?
                                       (cond-> {:principal-id principal-id
                                                :mldsa65-pk-hex (:mldsa65-pk-hex opts)

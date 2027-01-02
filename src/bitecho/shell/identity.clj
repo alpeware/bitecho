@@ -3,10 +3,10 @@
    Maintains deterministic ICE credentials, DTLS certificates for WebRTC DataChannel,
    and Ed25519 node signing keypairs."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as tarchive]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
-            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [clojure.java.io :as io]

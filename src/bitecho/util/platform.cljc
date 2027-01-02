@@ -9,7 +9,7 @@
   #?(:clj (:import [java.net URLDecoder]
                    [java.nio.charset StandardCharsets]
                    [java.time ZoneOffset ZonedDateTime]
-                   [java.util Base64])))
+                   [java.util Base64 HexFormat])))
 
 ;; =============================================================================
 ;; 1. Bytes, Buffers & Encoding (UTF-8, Base64, Big-Endian Integers)
@@ -515,5 +515,59 @@
              (or (when-let [ctor (gobj/get _obj "constructor")]
                    (gobj/get ctor "name"))
                  "Object"))))
+
+#?(:cljs
+   (def ^:private hex-lut
+     (let [arr (make-array 256)
+           chars "0123456789abcdef"]
+       (dotimes [i 256]
+         (aset arr i (str (.charAt chars (unsigned-bit-shift-right i 4))
+                          (.charAt chars (bit-and i 0x0f)))))
+       arr)))
+
+(defn fast-bytes->hex
+  "Allocation-frugal lowercase hex encoder (`HexFormat` on JVM, 256-entry LUT on CLJS)."
+  [bs]
+  #?(:clj (.formatHex (HexFormat/of) ^bytes bs)
+     :cljs (let [n (.-length bs)
+                 parts (make-array n)]
+             (loop [i 0]
+               (if (< i n)
+                 (do (aset parts i (aget hex-lut (aget bs i)))
+                     (recur (inc i)))
+                 (.join parts ""))))))
+
+(def ^:private merkle-branch-prefix-bytes
+  (bytes-from [0x01 0xe7 0xe3 0x18 0x62 0x69 0x74 0x65 0x63 0x68 0x6f 0x2d
+               0x6d 0x65 0x72 0x6b 0x6c 0x65 0x2d 0x62 0x72 0x61 0x6e 0x63 0x68 0x2d
+               0x76 0x31 0xe3 0x50 0x40]))
+
+(def ^:private merkle-branch-mid-bytes
+  (bytes-from [0xe3 0x50 0x40]))
+
+(defn merkle-branch-162-bytes
+  "Packs exact 162-byte `0x01 || fressian([\"bitecho-merkle-branch-v1\" left-hash right-hash])`
+   when `left-hash` and `right-hash` are 64-char lowercase ASCII hex strings; returns nil otherwise."
+  [left-hash right-hash]
+  (let [ok64? (fn [s]
+                (and (string? s) (= 64 (count s))
+                     (loop [i 0]
+                       (if (>= i 64)
+                         true
+                         (let [c (char-code-at s i)]
+                           (if (or (<= 48 c 57) (<= 97 c 102)) (recur (inc i)) false))))))]
+    (when (and (ok64? left-hash) (ok64? right-hash))
+      (let [buf (make-bytes 162)]
+        #?(:clj (do (System/arraycopy ^bytes merkle-branch-prefix-bytes 0 buf 0 31)
+                    (dotimes [i 64]
+                      (aset-byte buf (+ 31 i) (unchecked-byte (int (.charAt ^String left-hash i))))
+                      (aset-byte buf (+ 98 i) (unchecked-byte (int (.charAt ^String right-hash i)))))
+                    (System/arraycopy ^bytes merkle-branch-mid-bytes 0 buf 95 3))
+           :cljs (do (.set buf merkle-branch-prefix-bytes 0)
+                     (dotimes [i 64]
+                       (aset buf (+ 31 i) (.charCodeAt left-hash i))
+                       (aset buf (+ 98 i) (.charCodeAt right-hash i)))
+                     (.set buf merkle-branch-mid-bytes 95)))
+        buf))))
 
 

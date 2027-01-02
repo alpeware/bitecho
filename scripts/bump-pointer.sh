@@ -145,7 +145,7 @@ ACTIVATE_EPOCH="$ACTIVATE_EPOCH" \
 TMP_PTR_FILE="$TMP_PTR_FILE" \
 clojure -M -e '
   (require (quote [clojure.edn :as edn])
-           (quote [bitecho.deploy.core :as deploy])
+           (quote [bitecho.cap.updater :as updater])
            (quote [bitecho.fressian :as fressian]))
   (let [id (edn/read-string (slurp (System/getenv "IDENTITY_FILE")))
         live (try (edn/read-string (System/getenv "LIVE_PTR_EDN")) (catch Exception _ {}))
@@ -166,8 +166,8 @@ clojure -M -e '
                      :policy-theta {}}
               b-cid (assoc :browser-cid b-cid)
               sz (assoc :artifact-size-bytes sz))
-        signed (deploy/sign-config-pointer priv raw)
-        check (deploy/verify-config-pointer {:trusted-deploy-authorities #{pub}} signed {:check-seq? false})]
+        signed (updater/sign-config-pointer priv raw)
+        check (updater/verify-config-pointer {:trusted-deploy-authorities #{pub}} signed {:check-seq? false})]
     (when-not (:ok? check)
       (binding [*out* *err*]
         (println "ERROR: local verify-config-pointer failed:" check))

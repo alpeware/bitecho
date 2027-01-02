@@ -9,7 +9,6 @@
    - Single-authority generation-tagged mesh connection lifecycle reducer (`transition-mesh-conn`, Rules 4 & 5)
    - Validator `/statusz` rendering & parsing (`render-statusz`, `parse-statusz-line`, `mesh-conn-diagnostics-summary`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
@@ -647,12 +646,12 @@
          configured-validator-count (max (count nodes-cfg) (count validators))
          base-proto-cfg (case explicit-network
                           :devnet (if (>= configured-validator-count 6)
-                                    (config/devnet-6-config)
-                                    config/devnet-config)
-                          :testnet config/testnet-config
-                          :mainnet config/mainnet-config
-                          config/default-config)
-         net-uri (or (config/resolve-network-uri cfg)
+                                    (schema/devnet-6-config)
+                                    schema/devnet-config)
+                          :testnet schema/testnet-config
+                          :mainnet schema/mainnet-config
+                          schema/default-config)
+         net-uri (or (schema/resolve-network-uri cfg)
                      (:network-uri base-proto-cfg)
                      "devnet.bitecho.org")
          proto-cfg-raw (merge base-proto-cfg
@@ -754,7 +753,7 @@
         legacy-wire-budget? (= 32768 (get-in loaded-state [:config :max-propose-wire-bytes]))
         base-loaded-config (cond-> (or (:config loaded-state) {})
                              upgrade-devnet-6?
-                             (merge (select-keys (config/devnet-6-config)
+                             (merge (select-keys (schema/devnet-6-config)
                                                  [:murmur-k :echo-sample-size :echo-threshold
                                                   :ready-sample-size :ready-threshold
                                                   :delivery-sample-size :delivery-threshold]))
@@ -861,7 +860,7 @@
       (and (contains? cfg :cluster) (not (map? (:cluster cfg)))) (err "Cluster configuration must be a map")
       (and (contains? (:cluster cfg) :nodes) (not (map? (get-in cfg [:cluster :nodes])))) (err "[:cluster :nodes] must be a map")
       (and (or (= (:network cfg) :mainnet) (= (get-in cfg [:cluster :network]) :mainnet)
-               (= (config/resolve-network-uri cfg) "mainnet.bitecho.org"))
+               (= (schema/resolve-network-uri cfg) "mainnet.bitecho.org"))
            (some? (or (:custody-privkey cfg) (get-in cfg [:protocol :custody-privkey]) (get-in cfg [:cluster :custody-privkey]))))
       (err "Mainnet configuration must not contain hot :custody-privkey (A-D23-4)")
       :else
@@ -1490,7 +1489,7 @@
    1. Explicit `:subscribed-subnets` filtering when the peer connection has announced subscriptions
       (peer must include normalized `subnet-id` or `\"*\"`).
    2. `:read-policy` admission via `relay/check-subnet-read-admission` (cold-boot fail-closed
-      for `config/private-by-default-subnet?`). Anonymous connections are never admitted on private subnets.
+      for `schema/private-by-default-subnet?`). Anonymous connections are never admitted on private subnets.
    Returns `{:admitted? true}` or `{:admitted? false :reason :not-subscribed | :subnet-read-denied}`."
   ([pk conn subnet-id]
    (agent-conn-admitted-for-broadcast? pk conn subnet-id nil))

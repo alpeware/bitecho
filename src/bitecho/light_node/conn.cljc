@@ -3,10 +3,11 @@
    Consumed identically by Node.js (`node_main.cljs`), JVM (`shell/light_node.clj`),
    and browser/sim shells so zero connection state-machine logic is duplicated across shells."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as errors]
+            [bitecho.cap.vcs :as vcs-patch]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -18,7 +19,6 @@
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
             [bitecho.util.platform :as platform]
-            [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]))
 

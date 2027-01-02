@@ -1,14 +1,14 @@
 (ns bitecho.shell.operator-safety-and-updater-test
   "Canonical domain test suite: subnet session updater, operator safety, contracts, and state identity."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.status :as errors]
+            [bitecho.cap.updater :as app-rel]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -28,8 +28,6 @@
             #?(:clj [bitecho.shell.identity :as shell-identity])
             #?(:clj [bitecho.shell.infra :as shell-infra])
             #?(:clj [bitecho.shell.light-node :as shell-light])
-            [bitecho.status.core :as status-core]
-            [bitecho.storage.app-release :as app-rel]
             [bitecho.sync.core :as sync-core]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.data.json :as json])
@@ -574,7 +572,7 @@
           ptr ((:sign signer)
                {:seq 1
                 :target-version "0.23.22"
-                :light-node-cid (deploy/sha256-hex (fressian/utf8->bytes "bundle"))})
+                :light-node-cid (app-rel/sha256-hex (fressian/utf8->bytes "bundle"))})
           v-empty (app-rel/verify-config-pointer {:trusted-deploy-authorities #{} :deploy-channel :canary} ptr)
           v-trusted (app-rel/verify-config-pointer {:trusted-deploy-authorities #{(:pid signer)} :deploy-channel :canary} ptr)]
       (is (false? (:ok? v-empty)) "Empty :trusted-deploy-authorities MUST fail closed")
@@ -584,7 +582,7 @@
   (testing "Chunked mesh-first waterfall, :phase == :watching livelock guard, HTTPS fallback, and failed-CID quarantine"
     (let [signer (make-pqc-deploy-signer "bip021-602")
           payload (fressian/utf8->bytes "new-light-node-bundle-v22")
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           ptr ((:sign signer)
                {:seq 2
                 :target-version "0.23.22"
@@ -594,7 +592,7 @@
                                                  :artifact-role :light-node
                                                  :deploy-channel :canary
                                                  :current-version "0.23.21"
-                                                 :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
+                                                 :current-cid (app-rel/sha256-hex (fressian/utf8->bytes "old"))
                                                  :trusted-deploy-authorities #{(:pid signer)}})
           ;; 1. Pointer seen while mesh connected -> :fetching-mesh with chunked BIP-017a params
           [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
@@ -651,7 +649,7 @@
           chunk-sz app-rel/default-mesh-chunk-size-bytes
           payload-len (+ (* 2 chunk-sz) 12345)
           payload (fressian/utf8->bytes (apply str (repeat payload-len "A")))
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           https-calls (atom 0)
           ptr ((:sign signer)
                {:seq 5
@@ -662,7 +660,7 @@
                                                  :artifact-role :light-node
                                                  :deploy-channel :canary
                                                  :current-version "0.23.21"
-                                                 :current-cid (deploy/sha256-hex (fressian/utf8->bytes "old"))
+                                                 :current-cid (app-rel/sha256-hex (fressian/utf8->bytes "old"))
                                                  :trusted-deploy-authorities #{(:pid signer)}})
           [st1 effs1] (app-rel/reduce-light-update-tick st0 {:type :pointer-seen
                                                              :pointer ptr
@@ -685,7 +683,7 @@
       (is (= :fetching-mesh (:phase st1)))
       (is (true? (:ok? loop-res)))
       (is (= 3 (:chunks-served loop-res)) "400+ KiB blob must be fetched in 3 chunks <= 192 KiB each")
-      (is (= target-cid (deploy/sha256-hex (:bytes loop-res))))
+      (is (= target-cid (app-rel/sha256-hex (:bytes loop-res))))
       (is (zero? @https-calls) "Gate 5(a): 0 HTTPS requests when mesh peer serves the blob")
       (is (and (not-any? #(= :fetch-bundle-blob (:action %)) effs1)
                (= :health-checking (:phase st2))
@@ -694,7 +692,7 @@
 
   (testing "Gate 5(b): mesh peer missing/Byzantine corruption -> emits :auto-update-mesh-fallback and falls back to HTTPS"
     (let [payload (fressian/utf8->bytes "real-bundle-content")
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           req (app-rel/build-mesh-chunk-request target-cid 0 app-rel/default-mesh-chunk-size-bytes "req-miss")
           miss-resp (app-rel/serve-mesh-blob-chunk nil req)
           miss-step (app-rel/reduce-mesh-chunk-response (app-rel/init-mesh-chunk-assembly target-cid) miss-resp)
@@ -711,7 +709,7 @@
   (testing "Gate 5(a) exact return-map shape of app-rel/reduce-mesh-chunk-response (:done?/:ok?/:state/:next-req/:bytes/:error)"
     (let [chunk-sz 64
           payload (fressian/utf8->bytes (apply str (repeat 150 "Z")))
-          target-cid (deploy/sha256-hex payload)
+          target-cid (app-rel/sha256-hex payload)
           asm0 (app-rel/init-mesh-chunk-assembly target-cid chunk-sz)
           req0 (app-rel/build-mesh-chunk-request target-cid 0 chunk-sz "shape-0")
           step0 (app-rel/reduce-mesh-chunk-response asm0 (app-rel/serve-mesh-blob-chunk payload req0))
@@ -728,18 +726,18 @@
                (= 128 (get-in step1 [:next-req :offset]))
                (true? (:done? step2))
                (true? (:ok? step2))
-               (= target-cid (deploy/sha256-hex (:bytes step2)))
+               (= target-cid (app-rel/sha256-hex (:bytes step2)))
                (true? (:done? err-step))
                (false? (:ok? err-step))))
       (is (= :not-found (:error err-step)))))
 
   (testing "Gate 5 rollback does NOT wedge :phase — quarantines bad CID A, rejects A, then cleanly applies fixed CID B"
     (let [signer (make-pqc-deploy-signer "bip021-612")
-          old-cid (deploy/sha256-hex (fressian/utf8->bytes "v0.23.21"))
+          old-cid (app-rel/sha256-hex (fressian/utf8->bytes "v0.23.21"))
           bad-bytes (fressian/utf8->bytes "broken-v0.23.22")
-          bad-cid (deploy/sha256-hex bad-bytes)
+          bad-cid (app-rel/sha256-hex bad-bytes)
           good-bytes (fressian/utf8->bytes "fixed-v0.23.23")
-          good-cid (deploy/sha256-hex good-bytes)
+          good-cid (app-rel/sha256-hex good-bytes)
           ptr-bad ((:sign signer)
                    {:seq 2
                     :target-version "0.23.22"
@@ -1125,7 +1123,7 @@
                        (has-diag? (:effects res) :storage-put-local-only)))))
 
 ;; =============================================================================
-;; ROW 9: Canonical Send-Path Error Taxonomy (bitecho.errors.core)
+;; ROW 9: Canonical Send-Path Error Taxonomy (bitecho.cap.status)
 ;; =============================================================================
 
 (defspec ^{:doc "Row 9 Property: Every canonical error code constructs a valid structured error envelope, wire map, and Rule 5 :diagnose effect."}
@@ -1220,8 +1218,8 @@
                (= #{:node-light :jvm-light} (:shells (get reg "--plugin-allow-describe")))
                (= #{:node-light :jvm-light} (:shells (get reg "--enable-peer-devops-admin"))))))
     (testing "Nexus 2914 obs-1: status/core security_flags projects :enable-peer-devops-admin?"
-      (let [st-off (status-core/render-status {:enable-peer-devops-admin? false} {})
-            st-on (status-core/render-status {:enable-peer-devops-admin? true} {})]
+      (let [st-off (errors/render-status {:enable-peer-devops-admin? false} {})
+            st-on (errors/render-status {:enable-peer-devops-admin? true} {})]
         (is (false? (get-in st-off ["security_flags" "peer_devops_admin_enabled"])))
         (is (true? (get-in st-on ["security_flags" "peer_devops_admin_enabled"])))))
     (testing "N4 (Simon Decision 2): --envelope-v2-emit is removed from registry/CLI and rejected fail-closed; maybe-upgrade-command-envelopes is unconditional"
@@ -1250,7 +1248,7 @@
                           "src/bitecho/economy/cell_shadow.cljc"
                           "src/bitecho/economy/treasury.cljc"
                           "src/bitecho/core/mesh.cljc"
-                          "src/bitecho/deploy/core.cljc"
+                          "src/bitecho/cap/updater.cljc"
                           "src/bitecho/rpc/service_gateway.cljc"
                           "src/bitecho/crypto/key_provider.cljc"
                           "src/bitecho/shell/identity.clj"
@@ -1290,7 +1288,7 @@
 ;; =============================================================================
 
 ;; =============================================================================
-;; Row 4: `bitecho.status.core` Generative Invariants
+;; Row 4: `bitecho.cap.status` Generative Invariants
 ;; =============================================================================
 
 (def ^:private required-canonical-status-keys
@@ -1440,13 +1438,13 @@
   status-schema-completeness-prop 60
   (prop/for-all [state gen-light-state
                  rctx gen-runtime-ctx]
-                (let [rendered (status-core/render-status state rctx)
+                (let [rendered (errors/render-status state rctx)
                       diag (get rendered "diagnostics")
                       sync-map (get rendered "sync")
                       lock-map (get rendered "instance_lock")
                       peers-map (get rendered "peers")]
                   (and (true? (get rendered "ok"))
-                       (= status-core/status-schema-version (get rendered "schema_version"))
+                       (= errors/status-schema-version (get rendered "schema_version"))
                        (set/subset? required-canonical-status-keys (set (keys rendered)))
                        (map? diag)
                        (set/subset? required-diagnostics-keys (set (keys diag)))
@@ -1470,9 +1468,9 @@
   status-cross-shell-key-parity-prop 40
   (prop/for-all [state gen-light-state
                  rctx gen-runtime-ctx]
-                (let [k-browser (set (keys (status-core/render-status state (assoc rctx :runtime :browser))))
-                      k-node (set (keys (status-core/render-status state (assoc rctx :runtime :nodejs))))
-                      k-jvm (set (keys (status-core/render-status state (assoc rctx :runtime :jvm))))]
+                (let [k-browser (set (keys (errors/render-status state (assoc rctx :runtime :browser))))
+                      k-node (set (keys (errors/render-status state (assoc rctx :runtime :nodejs))))
+                      k-jvm (set (keys (errors/render-status state (assoc rctx :runtime :jvm))))]
                   (and (= k-browser k-node)
                        (= k-node k-jvm)))))
 
@@ -1480,8 +1478,8 @@
   browser-status-projection-preserves-canonical-keys-prop 40
   (prop/for-all [state gen-light-state
                  rctx gen-runtime-ctx]
-                (let [canon (status-core/render-status state (assoc rctx :runtime :browser))
-                      proj (status-core/project-browser-status canon {"peerId" "peer-abc" "hardwareLocked" false})]
+                (let [canon (errors/render-status state (assoc rctx :runtime :browser))
+                      proj (errors/project-browser-status canon {"peerId" "peer-abc" "hardwareLocked" false})]
                   (and (every? (fn [[k v]] (= v (get proj k))) canon)
                        (= (get canon "subnet_id") (get proj "subnetId"))
                        (= (get canon "transport_healthy") (get proj "transportHealthy"))
@@ -1503,7 +1501,7 @@
                            :connected? true
                            :connection-error "stale-disk-error"
                            :petnames (sorted-map "alice" "1111")}
-          rendered (status-core/render-status
+          rendered (errors/render-status
                     persisted-stale
                     {:runtime :nodejs
                      :now-ms 5000
@@ -1525,7 +1523,7 @@
                 :finalized_epoch 420
                 :memory {:rss_bytes 1024}
                 :passthrough {:active_pairs 2}}
-          merged (status-core/merge-full-node-statusz-contract
+          merged (errors/merge-full-node-statusz-contract
                   base
                   {:runtime :full-node
                    :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file :lock-id "/var/lib/bitecho/serve.lock" :self-id 1234})
@@ -1533,7 +1531,7 @@
       (is (and (= "ns1" (:node_id merged))
                (= "leader" (:role merged))
                (= 420 (:finalized_epoch merged))
-               (= status-core/status-schema-version (:schema_version merged))
+               (= errors/status-schema-version (:schema_version merged))
                (map? (:security_flags merged))
                (map? (:instance_lock merged))
                (= "single" (get-in merged [:instance_lock "role"]))))
@@ -2155,7 +2153,7 @@
                   :encrypted-keystore-0600
                   :ephemeral-memory
                   :webauthn-locked]]
-      (let [st (status-core/render-status
+      (let [st (errors/render-status
                 {:pubkey "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                  :keystore-security-tier tier}
                 {:runtime :nodejs :now-ms 1700000005000})]

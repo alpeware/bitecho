@@ -7,7 +7,6 @@
    Strictly additive pure `.cljc` portable across JVM and ClojureScript (Node/Browser).
    Zero enforcement flip, zero side effects."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
@@ -304,7 +303,7 @@
 
 (defn validate-confidentiality-policy
   "Pure BIP B §2.1 policy validator (`T-ENC-3`).
-   - Private/Circle subnets (`config/private-by-default-subnet?` or `:permissioned? true`) cannot declare
+   - Private/Circle subnets (`schema/private-by-default-subnet?` or `:permissioned? true`) cannot declare
      `:public-cleartext` without explicit `:confidentiality/governance-override? true`.
    - `:encrypted-members` requires a supported BIP-047 hybrid PQC suite (`supported-hybrid-suites`)
      and positive `:confidentiality/min-key-epoch` -> `:pqc-suite-required`."
@@ -316,7 +315,7 @@
        (schema/fail-diag :invalid-confidentiality-policy {:subnet-id (normalize-subnet-id subnet-id)})
        (let [norm-sub (normalize-subnet-id subnet-id)
              permissioned? (boolean (safe-get opts :permissioned?))
-             private-sub? (boolean (or permissioned? (and norm-sub (config/private-by-default-subnet? norm-sub))))
+             private-sub? (boolean (or permissioned? (and norm-sub (schema/private-by-default-subnet? norm-sub))))
              raw-mode (safe-get policy :confidentiality/mode)
              mode (if (contains? (or policy {}) :confidentiality/mode)
                     raw-mode
@@ -1211,7 +1210,7 @@
                                    (= :owner-key stewards-mode)
                                    (empty? norm-stewards))
             private-sub? (boolean (or permissioned?
-                                      (when norm-sub (config/private-by-default-subnet? norm-sub))))
+                                      (when norm-sub (schema/private-by-default-subnet? norm-sub))))
             auth-set (cond
                        (seq norm-stewards) (set norm-stewards)
                        (and single-owner-req? (or (not private-sub?) allow-single-owner?)) #{norm-owner}

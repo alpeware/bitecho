@@ -1,13 +1,11 @@
 (ns bitecho.shell.jvm-state-and-rollout-test
   "Canonical domain test suite: JVM state diet, Gentoo host and unified rollout, and storage/state wave regressions."
-  (:require [bitecho.config :as config]
+  (:require [bitecho.cap.updater :as deploy]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
-            [bitecho.host.core :as host]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
@@ -281,7 +279,7 @@
 
 (defn- sample-manifest
   [arch os-pkgs runtimes apps]
-  (host/build-system-merkle-manifest
+  (deploy/build-system-merkle-manifest
    {:arch arch
     :stage3-cid (deploy/sha256-hex (str "stage3-" arch "-20261115"))
     :profile-cid (deploy/sha256-hex (str "default/linux/" arch "/23.0/no-multilib/hardened"))
@@ -336,21 +334,21 @@
                  apps (gen/not-empty (gen/vector gen-app-entry 1 2))]
                 (let [m1 (sample-manifest arch os-pkgs runtimes apps)
                       m2 (sample-manifest arch (reverse os-pkgs) (reverse runtimes) (reverse apps))
-                      recomputed (host/compute-system-merkle-root m1)
-                      os-proof (host/generate-layer-proof m1 :os-subtree)
-                      rt-proof (host/generate-layer-proof m1 :runtime-subtree)
-                      app-proof (host/generate-layer-proof m1 :app-subtree)
-                      repro (host/verify-reproducible-builds m1 m2)
-                      profile (host/gentoo-profile-spec arch)]
+                      recomputed (deploy/compute-system-merkle-root m1)
+                      os-proof (deploy/generate-layer-proof m1 :os-subtree)
+                      rt-proof (deploy/generate-layer-proof m1 :runtime-subtree)
+                      app-proof (deploy/generate-layer-proof m1 :app-subtree)
+                      repro (deploy/verify-reproducible-builds m1 m2)
+                      profile (deploy/gentoo-profile-spec arch)]
                   (and (= (:system-merkle-root m1) (:system-merkle-root m2))
                        (= (:subtree-roots m1) (:subtree-roots m2))
                        (= (:system-merkle-root m1) (:system-merkle-root recomputed))
                        (true? (:reproducible? repro))
-                       (true? (:valid? (host/verify-layer-proof os-proof (:system-merkle-root m1))))
-                       (true? (:valid? (host/verify-layer-proof rt-proof (:system-merkle-root m1))))
-                       (true? (:valid? (host/verify-layer-proof app-proof (:system-merkle-root m1))))
-                       (false? (:valid? (host/verify-layer-proof os-proof (deploy/sha256-hex "wrong-root"))))
-                       (true? (:ok? (host/validate-profile-spec profile)))))))
+                       (true? (:valid? (deploy/verify-layer-proof os-proof (:system-merkle-root m1))))
+                       (true? (:valid? (deploy/verify-layer-proof rt-proof (:system-merkle-root m1))))
+                       (true? (:valid? (deploy/verify-layer-proof app-proof (:system-merkle-root m1))))
+                       (false? (:valid? (deploy/verify-layer-proof os-proof (deploy/sha256-hex "wrong-root"))))
+                       (true? (:ok? (deploy/validate-profile-spec profile)))))))
 
 (defspec ^{:doc "BIP-011 Prop 2 (P-HOST-5): A single-package change in any layer flips only that exact subtree root and localizes cleanly to the divergent subtree."}
   prop-single-package-change-localizes-to-exact-subtree 30
@@ -391,7 +389,7 @@
                                      {:artifact "bitecho-patch.cjs"
                                       :version "0.23.16"
                                       :cid (deploy/sha256-hex (str "app-bump-" bump-salt))})))
-                      diff (host/localize-merkle-divergence m-base m-mut)
+                      diff (deploy/localize-merkle-divergence m-base m-mut)
                       unchanged-layers (remove #{target-layer} [:os-subtree :runtime-subtree :app-subtree])]
                   (and (false? (:match? diff))
                        (= [target-layer] (:divergent-subtrees diff))
@@ -418,22 +416,22 @@
                                  :filename "openssh-9.9_p1.gpkg.tar"
                                  :sha256-cid cid
                                  :signer-pubkey auth-pk}
-                      signed-meta (host/sign-binpkg-artifact (:private auth-kp) base-meta)
+                      signed-meta (deploy/sign-binpkg-artifact (:private auth-kp) base-meta)
                       st {:trusted-deploy-authorities #{auth-pk} :diagnostics {}}
                       [test-meta test-bytes]
                       (case tamper-mode
                         :valid [signed-meta raw-bytes]
                         :tampered-bytes [signed-meta (fressian/utf8->bytes (str pkg-body "-corrupted"))]
                         :unsigned [(dissoc signed-meta :signature) raw-bytes]
-                        :untrusted-signer [(host/sign-binpkg-artifact
+                        :untrusted-signer [(deploy/sign-binpkg-artifact
                                             (:private rogue-kp)
                                             (assoc base-meta :signer-pubkey rogue-pk))
                                            raw-bytes])
-                      res (host/verify-binpkg-artifact st test-meta test-bytes)]
+                      res (deploy/verify-binpkg-artifact st test-meta test-bytes)]
                   (if (= tamper-mode :valid)
                     (and (true? (:ok? res))
                          (= (str "host/gentoo/binpkgs/" arch "/openssh-9.9_p1.gpkg.tar")
-                            (host/binhost-package-path arch (:filename test-meta))))
+                            (deploy/binhost-package-path arch (:filename test-meta))))
                     (and (false? (:ok? res))
                          (some #(= :binpkg-verification-failed (:reason %)) (:effects res))
                          (= 1 (get-in res [:state :diagnostics :binpkg-verification-failed])))))))
@@ -472,7 +470,7 @@
                                 :code-target-cid lkg-code-cid
                                 :host-target lkg-host-target
                                 :system-merkle-root (:system-merkle-root lkg-manifest)})
-                      st0 (host/init-unified-watcher-state
+                      st0 (deploy/init-unified-watcher-state
                            {:node-id :ns3
                             :stage :canary
                             :arch "amd64"
@@ -494,7 +492,7 @@
                             lkg-before (:last-known-good st)
                             pkg-bytes (fressian/utf8->bytes (str "openssh-pkg-seq-" next-seq))
                             pkg-cid (deploy/sha256-hex pkg-bytes)
-                            pkg-meta (host/sign-binpkg-artifact
+                            pkg-meta (deploy/sign-binpkg-artifact
                                       auth-sk
                                       {:arch "amd64"
                                        :atom "net-misc/openssh"
@@ -526,7 +524,7 @@
                                       :system-merkle-root (:system-merkle-root new-manifest)})]
                         (case cmd
                           :stale-callback
-                          (let [[st' effs] (host/reduce-unified-rollout-tick
+                          (let [[st' effs] (deploy/reduce-unified-rollout-tick
                                             st
                                             {:type :host-layer-applied
                                              :generation (dec cur-gen)
@@ -539,7 +537,7 @@
                                         (= (:state-subvolume st) "@bitecho-state"))))
 
                           :advance-tampered-code
-                          (let [[st' effs] (host/reduce-unified-rollout-tick
+                          (let [[st' effs] (deploy/reduce-unified-rollout-tick
                                             st
                                             {:type :pointer-advance
                                              :epoch (+ 10 next-seq)
@@ -555,7 +553,7 @@
                                         (some #(= :fx/diagnose (:fx/type %)) effs))))
 
                           :advance-fail-at-host
-                          (let [[st1 _] (host/reduce-unified-rollout-tick
+                          (let [[st1 _] (deploy/reduce-unified-rollout-tick
                                          st
                                          {:type :pointer-advance
                                           :epoch (+ 10 next-seq)
@@ -563,7 +561,7 @@
                                           :binpkg-artifacts [{:meta pkg-meta :bytes pkg-bytes}]
                                           :code-artifact-bytes new-code-bytes
                                           :expected-manifest new-manifest})
-                                [st2 effs2] (host/reduce-unified-rollout-tick
+                                [st2 effs2] (deploy/reduce-unified-rollout-tick
                                              st1
                                              {:type :host-layer-applied
                                               :epoch (+ 10 next-seq)
@@ -580,7 +578,7 @@
                                         (some #(= :unified-rollout-combined-rollback (:reason %)) effs2))))
 
                           :advance-fail-at-node
-                          (let [[st1 _] (host/reduce-unified-rollout-tick
+                          (let [[st1 _] (deploy/reduce-unified-rollout-tick
                                          st
                                          {:type :pointer-advance
                                           :epoch (+ 10 next-seq)
@@ -588,13 +586,13 @@
                                           :binpkg-artifacts [{:meta pkg-meta :bytes pkg-bytes}]
                                           :code-artifact-bytes new-code-bytes
                                           :expected-manifest new-manifest})
-                                [st2 _] (host/reduce-unified-rollout-tick
+                                [st2 _] (deploy/reduce-unified-rollout-tick
                                          st1
                                          {:type :host-layer-applied
                                           :epoch (+ 10 next-seq)
                                           :ok? true
                                           :actual-merkle-root (:system-merkle-root new-manifest)})
-                                [st3 effs3] (host/reduce-unified-rollout-tick
+                                [st3 effs3] (deploy/reduce-unified-rollout-tick
                                              st2
                                              {:type :node-layer-applied
                                               :epoch (+ 10 next-seq)
@@ -612,7 +610,7 @@
                                         (some #(= :unified-rollout-combined-rollback (:reason %)) effs3))))
 
                           :valid-advance-and-succeed
-                          (let [[st1 effs1] (host/reduce-unified-rollout-tick
+                          (let [[st1 effs1] (deploy/reduce-unified-rollout-tick
                                              st
                                              {:type :pointer-advance
                                               :epoch (+ 10 next-seq)
@@ -620,13 +618,13 @@
                                               :binpkg-artifacts [{:meta pkg-meta :bytes pkg-bytes}]
                                               :code-artifact-bytes new-code-bytes
                                               :expected-manifest new-manifest})
-                                [st2 effs2] (host/reduce-unified-rollout-tick
+                                [st2 effs2] (deploy/reduce-unified-rollout-tick
                                              st1
                                              {:type :host-layer-applied
                                               :epoch (+ 10 next-seq)
                                               :ok? true
                                               :actual-merkle-root (:system-merkle-root new-manifest)})
-                                [st3 effs3] (host/reduce-unified-rollout-tick
+                                [st3 effs3] (deploy/reduce-unified-rollout-tick
                                              st2
                                              {:type :node-layer-applied
                                               :epoch (+ 10 next-seq)
@@ -650,8 +648,8 @@
 
 (deftest s-d37-1-reproducible-image-test
   (testing "S-D37-1: Two independent builds of P-HOST-1 from pinned inputs produce identical OS & runtime subtree hashes"
-    (let [profile-amd64 (host/gentoo-profile-spec "amd64")
-          profile-arm64 (host/gentoo-profile-spec "arm64")
+    (let [profile-amd64 (deploy/gentoo-profile-spec "amd64")
+          profile-arm64 (deploy/gentoo-profile-spec "arm64")
           os-pkgs [{:atom "sys-kernel/gentoo-kernel-bin" :version "6.1.0-56" :cid (deploy/sha256-hex "kernel-6.1.0-56")}
                    {:atom "sys-apps/openrc" :version "0.55.1" :cid (deploy/sha256-hex "openrc-0.55.1")}
                    {:atom "net-misc/openssh" :version "9.9_p1" :cid (deploy/sha256-hex "openssh-9.9_p1")}
@@ -661,14 +659,14 @@
           apps [{:artifact "bitecho-full-node.cjs" :version "0.23.15" :cid (deploy/sha256-hex "full-node-0.23.15")}]
           build-1 (sample-manifest "amd64" os-pkgs runtimes apps)
           build-2 (sample-manifest "amd64" (reverse os-pkgs) (reverse runtimes) apps)
-          repro (host/verify-reproducible-builds build-1 build-2)
+          repro (deploy/verify-reproducible-builds build-1 build-2)
           non-repro-build (sample-manifest "amd64"
                                            (conj os-pkgs {:atom "app-misc/nondet" :version "1.0" :cid (deploy/sha256-hex "ts-999")})
                                            runtimes
                                            apps)
-          non-repro-res (host/verify-reproducible-builds build-1 non-repro-build)]
-      (is (and (and (true? (:ok? (host/validate-profile-spec profile-amd64)))
-                    (true? (:ok? (host/validate-profile-spec profile-arm64)))
+          non-repro-res (deploy/verify-reproducible-builds build-1 non-repro-build)]
+      (is (and (and (true? (:ok? (deploy/validate-profile-spec profile-amd64)))
+                    (true? (:ok? (deploy/validate-profile-spec profile-arm64)))
                     (= "default/linux/amd64/23.0/no-multilib/hardened" (:profile profile-amd64))
                     (= "default/linux/arm64/23.0/no-multilib/hardened" (:profile profile-arm64))
                     (= :openrc (:init profile-amd64))
@@ -691,7 +689,7 @@
           auth-sk (:private auth-kp)
           pkg-bytes (fressian/utf8->bytes "openssh-9.9_p2-gpkg-tar-content")
           pkg-cid (deploy/sha256-hex pkg-bytes)
-          signed-pkg (host/sign-binpkg-artifact
+          signed-pkg (deploy/sign-binpkg-artifact
                       auth-sk
                       {:arch "amd64"
                        :atom "net-misc/openssh"
@@ -716,14 +714,14 @@
           node-st {:epoch 19
                    :node-id :ns3
                    :trusted-deploy-authorities #{auth-pk (:ms-pid @d37-pqc-deploy-auth)}
-                   :config (config/devnet-6-config)
+                   :config (schema/devnet-6-config)
                    :audit-trail []
                    :diagnostics {}}
           ;; Refuses tampered bytes & unsigned package
-          tampered-res (host/verify-host-target node-st host-target [{:meta signed-pkg :bytes (fressian/utf8->bytes "tampered")}])
-          unsigned-res (host/verify-host-target node-st host-target [{:meta unsigned-pkg :bytes pkg-bytes}])
+          tampered-res (deploy/verify-host-target node-st host-target [{:meta signed-pkg :bytes (fressian/utf8->bytes "tampered")}])
+          unsigned-res (deploy/verify-host-target node-st host-target [{:meta unsigned-pkg :bytes pkg-bytes}])
           ;; Valid package succeeds
-          valid-res (host/verify-host-target node-st host-target [{:meta signed-pkg :bytes pkg-bytes}])
+          valid-res (deploy/verify-host-target node-st host-target [{:meta signed-pkg :bytes pkg-bytes}])
           ;; Stage & activate config pointer at epoch 20
           staged (deploy/stage-config-pointer node-st cfg-ptr)
           activated (deploy/apply-epoch-boundary-configs (:state staged) 20)
@@ -742,7 +740,7 @@
 (deftest s-d37-3-host-rollback-preserves-state-subvolume-test
   (testing "S-D37-3: Failed host update gate restores pre-update @rootfs snapshot while @bitecho-state and node identity remain untouched"
     (let [node-pk (env2-h/kp->pk-hex (crypto/generate-keypair "s-d37-3-ns3"))
-          h0 (host/init-host-state
+          h0 (deploy/init-host-state
               {:node-id :ns3
                :arch "amd64"
                :os-id "gentoo"
@@ -754,15 +752,15 @@
                :home-sets #{:home-a :home-b}
                :rootfs-snapshot "rootfs-snap-pre-update"
                :state-subvolume "@bitecho-state"})
-          [h1 effs1] (host/reduce-host-update h0 {:type :take-rootfs-snapshot
-                                                  :snapshot-id "rootfs-snap-ep-34329"
-                                                  :epoch 34329})
-          [h2 _] (host/reduce-host-update h1 {:type :apply-host-update
-                                              :epoch 34330
-                                              :target-packages-cid (deploy/sha256-hex "bad-pkg-set")})
-          [h3 effs3] (host/reduce-host-update h2 {:type :gate-failed
-                                                  :epoch 34331
-                                                  :reason :post-update-health-check-failed})]
+          [h1 effs1] (deploy/reduce-host-update h0 {:type :take-rootfs-snapshot
+                                                    :snapshot-id "rootfs-snap-ep-34329"
+                                                    :epoch 34329})
+          [h2 _] (deploy/reduce-host-update h1 {:type :apply-host-update
+                                                :epoch 34330
+                                                :target-packages-cid (deploy/sha256-hex "bad-pkg-set")})
+          [h3 effs3] (deploy/reduce-host-update h2 {:type :gate-failed
+                                                    :epoch 34331
+                                                    :reason :post-update-health-check-failed})]
       (is (and (some #(= :create-btrfs-snapshot (:action %)) effs1)
                (= :rolled-back (:phase h3))
                (= "rootfs-snap-ep-34329" (:active-rootfs-snapshot h3))))
@@ -781,7 +779,7 @@
 (deftest s-d37-4-transition-continuity-and-pivot-abort-rollback-test
   (testing "S-D37-4: P-HOST-3 live migration preserves pubkey, balance, epoch, IPs, bootstrap descriptors, and home sets; pivot abort rolls back cleanly to Debian"
     (let [node-pk (env2-h/kp->pk-hex (crypto/generate-keypair "s-d37-4-ns3"))
-          debian-state (host/init-host-state
+          debian-state (deploy/init-host-state
                         {:node-id :ns3
                          :arch "amd64"
                          :os-id "debian-12"
@@ -794,14 +792,14 @@
                          :rootfs-snapshot "debian-pre-migration-snap"
                          :state-subvolume "@bitecho-state"})
           ;; Path A: Deliberate abort at pivot step rolls back to Debian
-          [aborted abort-effs] (host/reduce-host-update
+          [aborted abort-effs] (deploy/reduce-host-update
                                 debian-state
                                 {:type :stage3-pivot-abort
                                  :epoch 34329
                                  :pre-migration-snapshot "debian-pre-migration-snap"
                                  :reason :deliberate-pivot-abort})
           ;; Path B: Successful Stage3 live migration to Gentoo
-          [migrated mig-effs] (host/reduce-host-update
+          [migrated mig-effs] (deploy/reduce-host-update
                                aborted
                                {:type :stage3-live-migrate
                                 :epoch 34330
@@ -840,10 +838,10 @@
           claimed-root (:system-merkle-root expected-manifest)
           ;; External verifier receives only the manifest (stripped of precomputed roots) and recomputes
           external-view (dissoc expected-manifest :system-merkle-root :subtree-roots)
-          recomputed (host/compute-system-merkle-root external-view)
-          os-proof (host/generate-layer-proof expected-manifest :os-subtree)
-          rt-proof (host/generate-layer-proof expected-manifest :runtime-subtree)
-          app-proof (host/generate-layer-proof expected-manifest :app-subtree)
+          recomputed (deploy/compute-system-merkle-root external-view)
+          os-proof (deploy/generate-layer-proof expected-manifest :os-subtree)
+          rt-proof (deploy/generate-layer-proof expected-manifest :runtime-subtree)
+          app-proof (deploy/generate-layer-proof expected-manifest :app-subtree)
           ;; Single OS package change flips ONLY :os-subtree and the root
           drifted-manifest (sample-manifest
                             "amd64"
@@ -851,11 +849,11 @@
                              {:atom "net-misc/openssh" :version "9.9_p2" :cid (deploy/sha256-hex "openssh-9.9_p2")}]
                             runtimes
                             apps)
-          div (host/localize-merkle-divergence expected-manifest drifted-manifest)]
+          div (deploy/localize-merkle-divergence expected-manifest drifted-manifest)]
       (is (and (and (= claimed-root (:system-merkle-root recomputed))
-                    (true? (:valid? (host/verify-layer-proof os-proof claimed-root)))
-                    (true? (:valid? (host/verify-layer-proof rt-proof claimed-root)))
-                    (true? (:valid? (host/verify-layer-proof app-proof claimed-root)))
+                    (true? (:valid? (deploy/verify-layer-proof os-proof claimed-root)))
+                    (true? (:valid? (deploy/verify-layer-proof rt-proof claimed-root)))
+                    (true? (:valid? (deploy/verify-layer-proof app-proof claimed-root)))
                     (false? (:match? div))
                     (= [:os-subtree] (:divergent-subtrees div)))
                (= (get-in expected-manifest [:subtree-roots :runtime-subtree])
@@ -865,14 +863,14 @@
 
 (deftest s-d37-6-kexec-kernel-update-and-fallback-gate-test
   (testing "S-D37-6: Kernel bump with :reboot-required? true completes via kexec inside downtime budget; failure falls back to cold reboot and two consecutive failures trip stage gate"
-    (let [h0 (host/init-host-state
+    (let [h0 (deploy/init-host-state
               {:node-id :ns3
                :arch "amd64"
                :os-id "gentoo"
                :kernel-version "6.1.0-56"
                :kexec-budget-ms 10000})
           ;; 1. Successful kexec kernel bump inside downtime budget (4200ms <= 10000ms)
-          [h-ok effs-ok] (host/reduce-kexec-update
+          [h-ok effs-ok] (deploy/reduce-kexec-update
                           h0
                           {:epoch 40
                            :kernel-version "6.6.62-gentoo"
@@ -880,7 +878,7 @@
                            :kexec-ok? true
                            :downtime-ms 4200})
           ;; 2. First kexec failure falls back to cold reboot (gate NOT tripped yet)
-          [h-fail1 effs-fail1] (host/reduce-kexec-update
+          [h-fail1 effs-fail1] (deploy/reduce-kexec-update
                                 h-ok
                                 {:epoch 41
                                  :kernel-version "6.6.63-gentoo"
@@ -888,7 +886,7 @@
                                  :kexec-ok? false
                                  :downtime-ms 45000})
           ;; 3. Second consecutive kexec failure trips the stage gate
-          [h-fail2 effs-fail2] (host/reduce-kexec-update
+          [h-fail2 effs-fail2] (deploy/reduce-kexec-update
                                 h-fail1
                                 {:epoch 42
                                  :kernel-version "6.6.64-gentoo"
@@ -937,7 +935,7 @@
           ;; Prepare v15 unified advance (binpkg + full-node release)
           pkg-v15-bytes (fressian/utf8->bytes "openssh-9.9_p2.gpkg.tar")
           pkg-v15-cid (deploy/sha256-hex pkg-v15-bytes)
-          pkg-v15-meta (host/sign-binpkg-artifact
+          pkg-v15-meta (deploy/sign-binpkg-artifact
                         auth-sk
                         {:arch "amd64"
                          :atom "net-misc/openssh"
@@ -967,7 +965,7 @@
                     :code-target-cid v15-cid
                     :host-target v15-host
                     :system-merkle-root (:system-merkle-root v15-manifest)})
-          w0 (host/init-unified-watcher-state
+          w0 (deploy/init-unified-watcher-state
               {:node-id :ns3
                :stage :canary
                :arch "amd64"
@@ -979,7 +977,7 @@
                :state-subvolume "@bitecho-state"
                :trusted-deploy-authorities #{auth-pk (:ms-pid @d37-pqc-deploy-auth)}})
           ;; A. Happy path: host-then-node succeeds atomically
-          [w1 effs1] (host/reduce-unified-rollout-tick
+          [w1 effs1] (deploy/reduce-unified-rollout-tick
                       w0
                       {:type :pointer-advance
                        :epoch 58
@@ -987,13 +985,13 @@
                        :binpkg-artifacts [{:meta pkg-v15-meta :bytes pkg-v15-bytes}]
                        :code-artifact-bytes v15-bytes
                        :expected-manifest v15-manifest})
-          [w2 effs2] (host/reduce-unified-rollout-tick
+          [w2 effs2] (deploy/reduce-unified-rollout-tick
                       w1
                       {:type :host-layer-applied
                        :epoch 58
                        :ok? true
                        :actual-merkle-root (:system-merkle-root v15-manifest)})
-          [w3 effs3] (host/reduce-unified-rollout-tick
+          [w3 effs3] (deploy/reduce-unified-rollout-tick
                       w2
                       {:type :node-layer-applied
                        :epoch 58
@@ -1001,14 +999,14 @@
                        :attested-pointer-seq 2
                        :attested-merkle-root (:system-merkle-root v15-manifest)})
           ;; B. Second-layer failure after first layer applied -> combined mechanical rollback!
-          [w-rb-final effs-rb] (host/reduce-unified-rollout-tick
+          [w-rb-final effs-rb] (deploy/reduce-unified-rollout-tick
                                 w2
                                 {:type :node-layer-applied
                                  :epoch 58
                                  :ok? false
                                  :error :full-node-self-test-failed})
           ;; C. Tampered binpkg rejected before anything is applied
-          [w-tamp effs-tamp] (host/reduce-unified-rollout-tick
+          [w-tamp effs-tamp] (deploy/reduce-unified-rollout-tick
                               w0
                               {:type :pointer-advance
                                :epoch 58
@@ -1046,7 +1044,7 @@
 
 (deftest s-d37-8-ops-scripts-runbook-and-bip011-receipt-test
   (testing "Rule 6: Co-committed ops scripts, OpenRC init scripts, provider-agnostic runbook, version bump, and BIP-011 8-gate receipt"
-    (is (some? (re-matches #"^\d+\.\d+\.\d+$" config/version)))
+    (is (some? (re-matches #"^\d+\.\d+\.\d+$" schema/version)))
     (is (not (.exists (io/file "scripts/gentoo-stage3-live-migrate.sh")))
         "One-time Debian->Gentoo migration script retired by BIP-046 W1c 5.2")
     (doseq [path ["docs/runbooks/gentoo-stage3-live-migration.md"
@@ -1095,7 +1093,7 @@
    (simulate-devnet-epochs total-epochs receipts-per-epoch {}))
   ([total-epochs receipts-per-epoch cfg-overrides]
    (let [voters (mapv #(make-hex-id "" (+ 100 %)) (range 6))
-         cfg (merge config/default-config
+         cfg (merge schema/default-config
                     {:validators voters
                      :max-tracked-receipts 10000}
                     cfg-overrides)
@@ -1244,7 +1242,7 @@
                       rid-newer (str "rcpt-newer-" newer-ep)
                       rid-boundary (str "rcpt-boundary-" boundary-ep)
                       rid-older (str "rcpt-older-" older-ep)
-                      cfg (assoc config/default-config
+                      cfg (assoc schema/default-config
                                  :receipt-replay-safety-epochs safety
                                  :max-tracked-receipts 10000)
                       base-st (-> (sm/init-state [] "node-a" cfg)
@@ -1313,7 +1311,7 @@
                  safety (gen/choose 20 80)
                  n-legacy (gen/choose 1 15)]
                 (let [legacy-rids (mapv #(str "legacy-rcpt-" %) (range n-legacy))
-                      cfg (assoc config/default-config
+                      cfg (assoc schema/default-config
                                  :receipt-replay-safety-epochs safety
                                  :max-tracked-receipts 10000)
                       ;; Simulate a v0.23.24 legacy snapshot: bare-string orders, NO :receipt-epochs
@@ -1478,7 +1476,7 @@
                                              (let [ep (:epoch (get blocks h))]
                                                [h (make-vote-map h ep voters)]))
                                            hashes))
-                      state (-> (sm/init-state [] "v1" (assoc config/default-config :validators voters))
+                      state (-> (sm/init-state [] "v1" (assoc schema/default-config :validators voters))
                                 (assoc :epoch total
                                        :blocks blocks
                                        :notarized-blocks (set hashes)
@@ -1527,7 +1525,7 @@
   (prop/for-all [fin-epoch (gen/choose 100 1000)
                  n-rcpts (gen/choose 1 20)]
                 (let [rids (mapv #(str "rcpt-" fin-epoch "-" %) (range n-rcpts))
-                      state (-> (sm/init-state [] "v1" config/default-config)
+                      state (-> (sm/init-state [] "v1" schema/default-config)
                                 (assoc :epoch (+ fin-epoch 2)
                                        :last-executed-finalized-epoch fin-epoch
                                        :known-receipt-ids (set rids)

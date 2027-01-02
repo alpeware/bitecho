@@ -3,7 +3,6 @@
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -760,7 +759,7 @@
 
 (deftest fix-browser-backup-restore-raw64-spki88-and-self-path-owner-test
   (testing "FIX-BROWSER-BACKUP-RESTORE-WAVE2B: 64-char raw hex <-> 88-char SPKI hex allowlist admission, echp1 Circle admission, and authenticated :self-path-owner storage/<pk>/* read ACL"
-    (let [simon-pid (:simon config/default-circle-member-pubkeys)
+    (let [simon-pid (:simon puzzle/default-circle-member-pubkeys)
           member-raw64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           member-spki (str "302a300506032b6570032100" member-raw64)
           st-hex-allow {:subnet-policies {"bitecho.org/infra" {:read-policy :allowlist
@@ -831,7 +830,7 @@
 
 (deftest fix-wave2b-colocated-bridge-private-broadcast-test
   (testing "FIX-WAVE2B-COLOCATED-BRIDGE-PRIVATE-BROADCAST: internal colocated-bridge-* forwards DC private broadcasts to relay while :anon/strangers remain denied and :from-validator? still enforces speak-admission"
-    (let [simon-pid (:simon config/default-circle-member-pubkeys)
+    (let [simon-pid (:simon puzzle/default-circle-member-pubkeys)
           stranger-kp (crypto/generate-keypair)
           stranger-spki (basalt/bytes->hex (:public-key stranger-kp))
           stranger-sk (:private-key stranger-kp)
@@ -908,7 +907,7 @@
                              kp/IAsyncKeyProvider
                              (sign-async [_ msg-bytes]
                                (js/Promise.resolve (crypto/sign priv-u8 msg-bytes))))
-                  pet-pk (:nexus config/default-circle-member-pubkeys)
+                  pet-pk (:nexus puzzle/default-circle-member-pubkeys)
                   na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
                             :session-synced-epoch 336000
                             :key-provider async-kp
@@ -1297,13 +1296,13 @@
 
 (deftest test-config-zero-burn-subnet-explicit-override-not-unioned
   (testing "U4 (Lane 4 catch): explicit configured-subnets overrides default-zero-burn-subnets exclusively"
-    (is (false? (config/zero-burn-subnet? "bitecho.org/dev" #{"bitecho.org/welcome-01"}))
+    (is (false? (puzzle/zero-burn-subnet? "bitecho.org/dev" #{"bitecho.org/welcome-01"}))
         "Operator narrowing zero-burn to welcome-01 must NOT still exempt bitecho.org/dev")
-    (is (false? (config/zero-burn-subnet? "chat/simon-nexus-axiom" #{"bitecho.org/welcome-01"})))
-    (is (true? (config/zero-burn-subnet? "bitecho.org/welcome-01" #{"bitecho.org/welcome-01"})))
-    (is (false? (config/zero-burn-subnet? "bitecho.org/welcome-01" #{}))
+    (is (false? (puzzle/zero-burn-subnet? "chat/simon-nexus-axiom" #{"bitecho.org/welcome-01"})))
+    (is (true? (puzzle/zero-burn-subnet? "bitecho.org/welcome-01" #{"bitecho.org/welcome-01"})))
+    (is (false? (puzzle/zero-burn-subnet? "bitecho.org/welcome-01" #{}))
         "Empty explicit set #{} must disable zero-burn completely")
-    (is (true? (config/zero-burn-subnet? "bitecho.org/welcome-01" nil))
+    (is (true? (puzzle/zero-burn-subnet? "bitecho.org/welcome-01" nil))
         "nil falls back to default-zero-burn-subnets")))
 
 (deftest test-relay-private-subnet-speak-gating-cold-boot-and-positive-controls
@@ -1343,8 +1342,8 @@
         (is (= 1 (count (get-in (:state r) [:broadcasts]))))))
 
     (testing "Positive control 2: all 6 live Circle seats are pre-admitted on cold-boot defaults"
-      (is (= 6 (count (set (keys config/default-circle-member-pubkeys)))))
-      (doseq [[seat pk] config/default-circle-member-pubkeys]
+      (is (= 6 (count (set (keys puzzle/default-circle-member-pubkeys)))))
+      (doseq [[seat pk] puzzle/default-circle-member-pubkeys]
         (let [adm (relay/check-subnet-speak-admission st-cold "chat/simon-nexus-axiom" pk nil 10)]
           (is (true? (:admitted? adm)) (str "Circle seat blocked on chat/simon-nexus-axiom: " seat)))))
 
@@ -1363,7 +1362,7 @@
         (is (= :subnet-speak-denied (:error r-bad)))))
 
     (testing "Axiom 1a M1: stranger signing outer envelope with spoofed Circle member inner :sender is rejected fail-closed"
-      (let [circle-pk (:nexus config/default-circle-member-pubkeys)
+      (let [circle-pk (:nexus puzzle/default-circle-member-pubkeys)
             spoof-inner (fressian/encode-canonical {:bitecho/type :p2p-broadcast
                                                     :type :p2p-broadcast
                                                     :sender circle-pk
@@ -2237,11 +2236,11 @@
                       net-main "bitecho.org"
                       net-main-legacy "mainnet.bitecho.org"
                       ;; Blocker 1: devnet <-> bitecho.org MUST NEVER be equivalent
-                      dev-main-isolated? (and (not (config/equivalent-subnet-id? net-dev net-main net-dev))
-                                              (not (config/equivalent-subnet-id? net-dev net-main net-main))
-                                              (not (config/equivalent-subnet-id? net-main net-dev net-dev))
-                                              (config/equivalent-subnet-id? net-main net-main-legacy net-main)
-                                              (config/equivalent-subnet-id? net-main-legacy net-main net-main-legacy))
+                      dev-main-isolated? (and (not (puzzle/equivalent-subnet-id? net-dev net-main net-dev))
+                                              (not (puzzle/equivalent-subnet-id? net-dev net-main net-main))
+                                              (not (puzzle/equivalent-subnet-id? net-main net-dev net-dev))
+                                              (puzzle/equivalent-subnet-id? net-main net-main-legacy net-main)
+                                              (puzzle/equivalent-subnet-id? net-main-legacy net-main net-main-legacy))
                       ;; Blocker 2: :pointer/expires-epoch compared strictly against :current-epoch, NEVER :now-ms
                       kp (gen-kp)
                       auth-kp (gen-kp)
@@ -2306,13 +2305,13 @@
 
 (deftest test-blocker1-and-blocker2-directory-acl-spki-and-discipline
   (testing "MUT-09: devnet <-> bitecho.org alias is deleted and :strict-network-uri? is true on all networks"
-    (is (and (false? (config/equivalent-subnet-id? "devnet.bitecho.org" "bitecho.org" "devnet.bitecho.org"))
-             (false? (config/equivalent-subnet-id? "bitecho.org" "devnet.bitecho.org" "bitecho.org"))
-             (true? (config/equivalent-subnet-id? "bitecho.org" "mainnet.bitecho.org" "bitecho.org"))
-             (true? (:strict-network-uri? config/devnet-config))
-             (true? (:strict-network-uri? (config/devnet-6-config)))
-             (true? (:strict-network-uri? config/testnet-config))))
-    (is (true? (:strict-network-uri? config/mainnet-config))))
+    (is (and (false? (puzzle/equivalent-subnet-id? "devnet.bitecho.org" "bitecho.org" "devnet.bitecho.org"))
+             (false? (puzzle/equivalent-subnet-id? "bitecho.org" "devnet.bitecho.org" "bitecho.org"))
+             (true? (puzzle/equivalent-subnet-id? "bitecho.org" "mainnet.bitecho.org" "bitecho.org"))
+             (true? (:strict-network-uri? puzzle/devnet-config))
+             (true? (:strict-network-uri? (puzzle/devnet-6-config)))
+             (true? (:strict-network-uri? puzzle/testnet-config))))
+    (is (true? (:strict-network-uri? puzzle/mainnet-config))))
 
   (testing "Blocker 2: 64-hex and 88-hex SPKI DER pubkeys canonicalize & dedup to a single signer"
     (let [kp (gen-kp)
@@ -2886,9 +2885,9 @@
 
 (deftest test-section8-fractal-isolation
   (testing "§8 Fractal Isolation: generalized root-subnet-id?, epoch-anchored Merkle root, and G4 bridge cap"
-    (is (and (true? (config/root-subnet-id? "acme.example.org"))
-             (false? (config/root-subnet-id? "acme.example.org/child"))
-             (false? (config/root-subnet-id? "child-subnet"))))
+    (is (and (true? (puzzle/root-subnet-id? "acme.example.org"))
+             (false? (puzzle/root-subnet-id? "acme.example.org/child"))
+             (false? (puzzle/root-subnet-id? "child-subnet"))))
     (let [bridge0 {:asset-id "bitecho.org/ECHO"
                    :origin-root "bitecho.org"
                    :locked-escrow 10000
@@ -2948,10 +2947,10 @@
 ;; =============================================================================
 
 (deftest test-axiom-f2-f6-f7-f8-f9-f13-f14-f15-and-mut12
-  (testing "F8 & F13: config/ratified-theta-star exists and mainnet-config enforces :strict-network-uri? true"
-    (is (and (map? config/ratified-theta-star)
-             (= 26280 (:bootstrap-sunset-epoch config/ratified-theta-star))
-             (true? (:strict-network-uri? config/mainnet-config)))))
+  (testing "F8 & F13: puzzle/ratified-theta-star exists and mainnet-config enforces :strict-network-uri? true"
+    (is (and (map? puzzle/ratified-theta-star)
+             (= 26280 (:bootstrap-sunset-epoch puzzle/ratified-theta-star))
+             (true? (:strict-network-uri? puzzle/mainnet-config)))))
 
   (testing "F2: Live streamlet/valid-block-proposal? and verify-ancestor-quorum reject static fallback once last-finalized-epoch >= 1"
     (let [v1 (gen-kp)

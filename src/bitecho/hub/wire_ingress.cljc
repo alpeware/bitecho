@@ -3,7 +3,6 @@
    - Pure Sans-IO extraction: 0 atoms, 0 I/O, 0 wall-clock calls, 0 circular requires.
    - All diagnostic counters flow exclusively through `bitecho.hub.common/bump-diag`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as hub-common]
@@ -676,8 +675,8 @@
                                     [(hub-common/stdout-fx diag-event)]))
                (let [expected-subnet (str (or (:subnet-id state) "global"))
                      active-net-uri (or (:network-uri state)
-                                        (config/resolve-network-uri (:bootstrap state))
-                                        (when (contains? (set (vals config/network-uris)) expected-subnet)
+                                        (schema/resolve-network-uri (:bootstrap state))
+                                        (when (contains? (set (vals schema/network-uris)) expected-subnet)
                                           expected-subnet)
                                         "devnet.bitecho.org")
                      outer-subnet (when-let [s (when (map? raw-payload-or-event)
@@ -710,7 +709,7 @@
                      admitted-subnet? (fn [s]
                                         (or sub-wildcard?
                                             (contains? sub-set s)
-                                            (boolean (some #(config/equivalent-subnet-id? s % active-net-uri) sub-set))))
+                                            (boolean (some #(schema/equivalent-subnet-id? s % active-net-uri) sub-set))))
                      bcast-type? (contains? #{:p2p-broadcast :p2p-encrypted-broadcast} msg-type)
                      sub-bcast? (when bcast-type?
                                   (admitted-subnet? eff-inner))
@@ -726,7 +725,7 @@
                                                    (nil? inner-subnet)
                                                    (not= expected-subnet "global"))))
                      subnet-mismatch? (or (and outer-subnet inner-subnet (not= outer-subnet "*") (not= inner-subnet "*")
-                                               (not (config/equivalent-subnet-id? outer-subnet inner-subnet active-net-uri)))
+                                               (not (schema/equivalent-subnet-id? outer-subnet inner-subnet active-net-uri)))
                                           spoofed-direct?
                                           (if bcast-type?
                                             (not sub-bcast?)

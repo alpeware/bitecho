@@ -7,7 +7,7 @@
       for Node.js Light, JVM Light, and Full Node shells.
    2. Two-phase Browser `navigator.locks` + `BroadcastChannel` multi-tab leader election
       and automatic leader handoff."
-  (:require [bitecho.errors.core :as errors]
+  (:require [bitecho.cap.status :as errors]
             [bitecho.schema :as schema]))
 
 (def default-max-reclaim-retries

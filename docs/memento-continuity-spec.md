@@ -74,4 +74,4 @@
 ## Promotion-Gate Boundary (Hive vs. Bitecho)
 
 - **Simulation-to-live promotion gate:** Enforced fail-closed in Hive (`bitecho.hive.top-loop`, `:sim-promotion-gate-fail-closed? true`, verified in `88c8c21e...` & `b96f2f68...`), keeping the `bitecho` repository minimal (primitives only).
-- **Live Bitecho landing & pointer promotion gate:** Enforced by the real two-gate Sociocratic consent process (`docs/GOVERNANCE.md` + `bitecho.governance.integrity/validate-bip-receipt` + `scripts/cluster.sh bump-pointers`).
+- **Live Bitecho landing & pointer promotion gate:** Enforced by the real two-gate Sociocratic consent process (`docs/GOVERNANCE.md` + `bitecho.governance.core-test/validate-bip-receipt` + `scripts/cluster.sh bump-pointers`).

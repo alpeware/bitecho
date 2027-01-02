@@ -1,7 +1,6 @@
 (ns bitecho.e2e.remediation-and-tokenomics-test
   "Canonical domain test suite: end-to-end remediation and tokenomics scenarios."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
@@ -54,7 +53,7 @@
   (testing "Receipt carrying :epoch older than max-receipt-age-epochs (64) is rejected as stale"
     (let [kp (test-keypair)
           pk (env2-h/kp->pk-hex kp)
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :genesis-ledger {pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
           st0 (assoc (sm/init-state [] pk cfg) :epoch 100 :last-executed-finalized-epoch 99)
           stale-burn (sign-receipt-helper (env2-h/kp->sk kp)
@@ -80,7 +79,7 @@
   (testing "Receipt within 64-epoch window executes, and cannot double-execute after 10,000 other receipts evict from FIFO queue"
     (let [kp (test-keypair)
           pk (env2-h/kp->pk-hex kp)
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :max-tracked-receipts 10
                      :genesis-ledger {pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
           st0 (assoc (sm/init-state [] pk cfg) :epoch 50 :last-executed-finalized-epoch 49)
@@ -125,7 +124,7 @@
   (testing "validate-gossiped-receipt? rejects unsigned receipts when require-signed-receipts? is true"
     (let [kp (test-keypair)
           pk (env2-h/kp->pk-hex kp)
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :genesis-ledger {pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})})
           st (assoc (sm/init-state [] pk cfg) :epoch 10 :require-signed-receipts? true)
           unsigned-burn {:type :burn :receipt-id "burn-unsigned" :sender pk :amount 100 :epoch 10}
@@ -148,7 +147,7 @@
     (let [m-kp (test-keypair) m-pk (env2-h/kp->pk-hex m-kp)
           b-kp (test-keypair) b-pk (env2-h/kp->pk-hex b-kp)
           a-kp (test-keypair) a-pk (env2-h/kp->pk-hex a-kp)
-          cfg (assoc config/default-config
+          cfg (assoc schema/default-config
                      :genesis-ledger {m-pk (account/map->AccountState {:balance 10000 :seq 0 :deps []})
                                       b-pk (account/map->AccountState {:balance 1000 :seq 0 :deps []})
                                       a-pk (account/map->AccountState {:balance 1000 :seq 0 :deps []})})
@@ -577,7 +576,7 @@
                 (let [receipt-ep (- (dec closing-ep) delta-ep)
                       stale? (> delta-ep 64)
                       kp (test-keypair) pk (env2-h/kp->pk-hex kp)
-                      cfg (assoc config/default-config
+                      cfg (assoc schema/default-config
                                  :genesis-ledger {pk (account/map->AccountState {:balance 50000 :seq 0 :deps []})})
                       st0 (assoc (sm/init-state [] pk cfg) :epoch closing-ep :last-executed-finalized-epoch (dec closing-ep))
                       burn-rcpt (sign-receipt-helper (env2-h/kp->sk kp)
@@ -710,7 +709,7 @@
                               caller-hex (account/map->AccountState {:balance caller-bal :seq 0 :deps []})
                               callee-hex (account/map->AccountState {:balance callee-bal :seq 0 :deps []}))
         home-peer (basalt/make-peer "127.0.0.1" 8000 (:pubkey-bytes (:home actors)))
-        cfg (assoc config/default-config
+        cfg (assoc schema/default-config
                    :genesis-ledger genesis-ledger
                    :custody-pubkey (:pubkey-hex (:bootstrap actors))
                    :custody-privkey (:privkey (:bootstrap actors))

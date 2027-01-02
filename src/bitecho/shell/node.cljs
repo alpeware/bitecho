@@ -8,12 +8,13 @@
      exclusive `\"wx\"` (`O_EXCL`, `0600`) sibling temp file with EEXIST retry
      and full write loop (`M2`), `fs.fsyncSync`, `fs.renameSync`, and parent-dir
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
-  (:require [bitecho.cap.witness :as witness]
+  (:require [bitecho.cap.updater :as app-rel]
+            [bitecho.cap.witness :as witness]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
-            [bitecho.storage.app-release :as app-rel]
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
@@ -324,7 +325,7 @@
           (contains? opts :trusted-root-manifest) {:source :config :manifest (:trusted-root-manifest opts)}
           (schema/non-blank-str? explicit-path) {:source :override :manifest (read-edn-file explicit-path)}
           (.existsSync ^js node-fs "resources/trusted-root-anchors.edn") {:source :disk :manifest (read-edn-file "resources/trusted-root-anchors.edn")}
-          :else (let [ext (witness/extract-bundle-trusted-root-manifest witness/bundled-trusted-root-wire)]
+          :else (let [ext (principal/extract-bundle-trusted-root-manifest witness/bundled-trusted-root-wire)]
                   {:source :bundled :manifest (when (:ok? ext) (:manifest ext))}))
         ev (aget env "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")
         exp-dig (or (:expected-trust-root-digest opts) (:expected-digest opts) (when (schema/non-blank-str? ev) ev))
@@ -384,7 +385,7 @@
           (.then
            (fn [_]
              (let [staged-str (try (.readFileSync ^js node-fs tmp-p "utf8") (catch :default _ nil))
-                   pupd-res (witness/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
+                   pupd-res (principal/plan-pupd1-pre-swap-trust-root-check (or active-tr witness/bundled-trusted-root-manifest) staged-str {})]
                (if-not (:ok? pupd-res)
                  (do (when on-trust-fail! (on-trust-fail! (or (:error pupd-res) :pupd1-trust-root-mismatch)))
                      (fail-hc!))

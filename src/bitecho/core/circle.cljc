@@ -4,7 +4,6 @@
 
    Strictly adheres to AGENTS.md Rule 2 (Pure Functions / Sans-IO) and Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
@@ -838,7 +837,7 @@
     false
     (let [[root-uri sym & extra] (str/split asset-id #"/")]
       (boolean (and (nil? extra)
-                    (config/root-subnet-id? root-uri)
+                    (schema/root-subnet-id? root-uri)
                     (string? sym)
                     (re-matches #"[A-Z0-9]{2,16}" sym))))))
 

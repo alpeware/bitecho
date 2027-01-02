@@ -6,10 +6,7 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded randomness, 0 `bitecho.plugin.*` requires.
    - Hard secrets boundary: never transacts private keys, session crypto secrets, or group keys.
    - All `:fx/diagnose` rejections carry counted diagnostic metadata."
-  (:require [bitecho.cap.witness :as witness]
-            [bitecho.core.storage :as storage]
-            [bitecho.crypto :as crypto]
-            [bitecho.defense.core :as defense]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.pointer :as core-record]
             [bitecho.primitive.principal :as principal]
@@ -308,7 +305,7 @@
         {:ok? false :error :mode-b-witness-pin-sunset-expired}
 
         (canonical-anchors? anchors)
-        (let [res (witness/verify-trusted-root-manifest
+        (let [res (principal/verify-trusted-root-manifest
                    anchors
                    {:expected-digest expected-trust-root-digest
                     :active-generation release-generation
@@ -415,7 +412,7 @@
                           :elapsed-days-since-pin elapsed-days-since-pin
                           :elapsed-epochs-since-pin elapsed-epochs-since-pin
                           :wave1b-descriptor-active? has-w1b-chain?})
-            floor-res (witness/check-floor-release-generation floors active-gen {:lkg-recovery? false})
+            floor-res (principal/check-floor-release-generation floors active-gen {:lkg-recovery? false})
             act-epoch (when (and (map? witness-election-params)
                                  (integer? (:wave1b-election-activation-epoch witness-election-params)))
                         (long (:wave1b-election-activation-epoch witness-election-params)))]
@@ -462,7 +459,7 @@
                   (mode-b-fail :chain-state-quorum-epoch-missing :mode-b-verify generation
                                {:valid-qc valid-qc :required-qc req-qc :network-uri net-uri})
                   (let [wchain-res (when has-w1b-chain?
-                                     (witness/verify-committee-descriptor-chain
+                                     (principal/verify-committee-descriptor-chain
                                       witness-descriptor-chain
                                       {:validator-committee val-comm
                                        :final-qc chain-state-qc
@@ -506,10 +503,10 @@
                                                                     verified-wchain)))
                                        w-batch-res (when (and (integer? w-ep) (string? w-root))
                                                      (if need-w1b?
-                                                       (let [cad (witness/check-witness-cadence (:buckets acc) subnet-id w-ep w-root interval-epochs)]
+                                                       (let [cad (principal/check-witness-cadence (:buckets acc) subnet-id w-ep w-root interval-epochs)]
                                                          (if-not (:ok? cad)
                                                            cad
-                                                           (let [vres (witness/verify-witness-batch-quorum
+                                                           (let [vres (principal/verify-witness-batch-quorum
                                                                        subnet-id w-ep w-root w-sigs active-desc
                                                                        {:require-pqc-identity? require-pqc-identity?
                                                                         :dsa-provider dsa-provider})]
@@ -1043,11 +1040,11 @@
   [conn-st defense-st {:keys [node-role verified-sender trusted-socket-addr query datoms
                               proofs-by-cid basis chain-state-qc paid? voucher-balance
                               now-ms now-ms-fn hmac-salt limits on-eval-timeout? ech-cost-opts
-                              require-paid?]}]
+                              require-paid? evaluate-defense-fn]}]
   (let [eff-conn (if (and (map? conn-st) (map? (:datalog conn-st)) (map? (:limits conn-st)))
                    conn-st
                    (init-datalog-conn {:limits (or limits default-datalog-limits)}))
-        eff-def (if (map? defense-st) defense-st (defense/init-defense-state))
+        eff-def (if (map? defense-st) defense-st {:diagnostics {}})
         cur-now (long (or now-ms (:now-ms eff-conn) 0))
         role-chk (validate-capability-mount (or node-role :relay) :protocol/datalog)]
     (if-not (:ok? role-chk)
@@ -1065,9 +1062,12 @@
             missing-ip? (and (= :anon principal-kind)
                              (not (schema/non-blank-string? trusted-socket-addr)))
             [def1 def-dec def-effs]
-            (if missing-ip?
+            (cond
+              missing-ip?
               [(update-in eff-def [:diagnostics :missing-trusted-socket-addr] schema/inc0) nil nil]
-              (defense/evaluate-request
+
+              (fn? evaluate-defense-fn)
+              (evaluate-defense-fn
                eff-def
                {:source-id (if (= :authenticated principal-kind)
                              verified-sender
@@ -1077,7 +1077,10 @@
                                  :unauthenticated-ingress)
                 :authenticated? (= :authenticated principal-kind)
                 :route "/rpc/datalog-query"
-                :now-ms cur-now}))]
+                :now-ms cur-now})
+
+              :else
+              [eff-def {:action :allow} []])]
         (cond
           missing-ip?
           {:ok? false
@@ -1538,8 +1541,8 @@
          c-eid (pair-eid :capability/key sub-s path-s)
          blob-cid (schema/norm-str (schema/kget ptr :pointer/target :pointer/target-cid))
          verified (if (and (map? ptr) (map? blob))
-                    (storage/unpack-capability-descriptor (cond-> {:blob blob :pointer ptr :min-expected-seq 0 :expected-path path-s}
-                                                            (integer? now-ms) (assoc :now-ms now-ms)))
+                    (core-record/verify-capability-descriptor (cond-> {:blob blob :pointer ptr :min-expected-seq 0 :expected-path path-s}
+                                                                (integer? now-ms) (assoc :now-ms now-ms)))
                     {:ok? false :error :missing-capability-blob})]
      (if-not (:ok? verified)
        (revoke-capability ri0 sub-s path-s)

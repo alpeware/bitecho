@@ -5,12 +5,11 @@
    - 0 inline diagnostic map updates (all diagnostic counters route through `hub.common/bump-diag`).
    - Mounted into `bitecho.kernel` at `[:durable :hub/session]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+            [bitecho.cap.status :as errors]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
@@ -94,10 +93,10 @@
 (defn resolve-offer-network-uri
   "Pure BIP-040 Wave B2 (`F-D26-2`) helper ensuring newly constructed offers NEVER omit `:network-uri`."
   [state]
-  (or (config/resolve-network-uri (:network-uri state))
-      (config/resolve-network-uri (:bootstrap state))
-      (config/resolve-network-uri (:subnet-id state))
-      config/default-network-uri))
+  (or (schema/resolve-network-uri (:network-uri state))
+      (schema/resolve-network-uri (:bootstrap state))
+      (schema/resolve-network-uri (:subnet-id state))
+      schema/default-network-uri))
 
 (defn compute-offer-hash
   "Computes deterministic offer-hash binding session-id, caller, callee, ephemeral key, epoch, price, home-node,
@@ -139,8 +138,8 @@
   [offer-map state expected-offer-hash]
   (let [st-sub (or (:subnet-id state) "global")
         candidate-subnets (distinct (remove nil? [(:subnet-id offer-map) (:subnet-id state)
-                                                  (when (config/equivalent-subnet-id? st-sub (or (:subnet-id offer-map) "global")) "global")
-                                                  (when (config/equivalent-subnet-id? st-sub "devnet.bitecho.org") "devnet.bitecho.org")
+                                                  (when (schema/equivalent-subnet-id? st-sub (or (:subnet-id offer-map) "global")) "global")
+                                                  (when (schema/equivalent-subnet-id? st-sub "devnet.bitecho.org") "devnet.bitecho.org")
                                                   "global"]))
         has-net? (some offer-map [:network-uri "network_uri" "network-uri"])
         candidate-offers (cond-> [offer-map]
@@ -266,7 +265,7 @@
                                d))
                 dac-id (when active-dac (or (:dac-id active-dac) (get active-dac "dac_id")))
                 suites (rendezvous-classical-suites (:crypto-suites state))
-                sub-id (str (or (:subnet-id state) config/default-network-uri))
+                sub-id (str (or (:subnet-id state) schema/default-network-uri))
                 net-uri (resolve-offer-network-uri state)
                 offer-hash (compute-offer-hash (cond-> {:session-id session-id
                                                         :caller caller
@@ -562,7 +561,7 @@
                                   (if prf-root
                                     (sealed/derive-offer-mlkem768-keypair prf-root offer-nonce caller callee)
                                     (pqc/mlkem768-keygen (pqc/default-mlkem768-provider))))
-                         sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) config/default-network-uri))
+                         sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) schema/default-network-uri))
                          net-uri (resolve-offer-network-uri state)
                          offer-hash (compute-offer-hash (cond-> {:session-id session-id
                                                                  :caller caller
@@ -746,7 +745,7 @@
                                       has-caller-suites? (assoc :selected-suite selected-suite)
                                       callee-mlkem-ct (assoc :callee-mlkem-ct callee-mlkem-ct))
                                     :defer-crypto (:pubkey state) (fressian/utf8->bytes sig-input) :signature)
-                    outer-sub (if (and (pos? (long burn-amt)) (config/root-subnet-id? sub-id)) "*" sub-id)
+                    outer-sub (if (and (pos? (long burn-amt)) (schema/root-subnet-id? sub-id)) "*" sub-id)
                     gossip-env (common/build-gossip-envelope (:pubkey state) :defer-crypto accept-payload burn-amt outer-sub)
                     session-entry {:session-id session-id
                                    :subnet-id sub-id
@@ -1407,7 +1406,7 @@
                                                           (get entry "subnet_id") (get entry "subnet-id")
                                                           ""))]
                                    (or (= subnet-filter entry-sub)
-                                       (config/equivalent-subnet-id? subnet-filter entry-sub (:active-network-uri state))))))
+                                       (schema/equivalent-subnet-id? subnet-filter entry-sub (:active-network-uri state))))))
              matches-seq? (fn [entry]
                             (if (nil? eff-since)
                               true
@@ -1515,7 +1514,7 @@
   ([state msg crypto-mode]
    (try
      (let [msg-net (or (:network-uri msg) (get msg "network_uri") (get msg "network-uri"))
-           st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
+           st-net (or (:network-uri state) (schema/resolve-network-uri (:subnet-id state)))
            network-mismatch? (or (and (string? msg-net) (string? st-net)
                                       (not= (str/trim msg-net) (str/trim st-net))
                                       (not (and (= (str/trim msg-net) "global") (true? (:allow-legacy-global-offers? state)))))
@@ -1636,7 +1635,7 @@
   ([state msg _crypto-mode opts]
    (try
      (let [msg-net (some msg [:network-uri "network_uri" "network-uri"])
-           st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
+           st-net (or (:network-uri state) (schema/resolve-network-uri (:subnet-id state)))
            session-id (when (map? msg) (:session-id msg))
            session (when (string? session-id) (get-in state [:sessions session-id]))]
        (cond
@@ -2045,7 +2044,7 @@
 (defn- wire-network-mismatch?
   [state msg]
   (let [msg-net (or (:network-uri msg) (get msg "network_uri") (get msg "network-uri"))
-        st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))]
+        st-net (or (:network-uri state) (schema/resolve-network-uri (:subnet-id state)))]
     (or (and (string? msg-net) (string? st-net) (not= (str/trim msg-net) (str/trim st-net)))
         (and (= st-net "mainnet.bitecho.org") (str/blank? (str msg-net))))))
 
@@ -2222,7 +2221,7 @@
                   (integer? (:epoch msg)))
        [state []]
        (let [msg-net (or (:network-uri msg) (get msg "network_uri") (get msg "network-uri"))
-             st-net (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
+             st-net (or (:network-uri state) (schema/resolve-network-uri (:subnet-id state)))
              network-mismatch? (or (and (string? msg-net) (string? st-net)
                                         (not= (str/trim msg-net) (str/trim st-net)))
                                    (and (= st-net "mainnet.bitecho.org") (str/blank? (str msg-net))))]

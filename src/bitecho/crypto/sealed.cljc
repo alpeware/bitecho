@@ -1112,3 +1112,60 @@
 
       :else
       {:accepted? false :error :stale-seq :window window})))
+
+;; -----------------------------------------------------------------------------
+;; Hybrid Suite-v2 (X25519 + ML-KEM-768) Telemetry Snapshot DEK Box (BIP-082-W4a)
+;; -----------------------------------------------------------------------------
+
+(defn seal-hybrid-dek-box
+  "Seals `pt-bytes` under ChaCha20-Poly1305 with a 32-byte `dek` (generated when nil)
+   and wraps `dek` to `x25519-pub-bytes` + `mlkem768-ek-bytes` using hybrid HKDF-SHA256."
+  [{:keys [pt-bytes aad dek x25519-pub-bytes mlkem768-ek-bytes norm-sub key-epoch epoch-finalized suite kem-provider]}]
+  (let [snap-dek (if (and (fressian/bytes? dek) (= 32 (fressian/count-bytes dek))) dek (crypto/random-bytes 32))
+        nonce (crypto/random-bytes 12)
+        ct (chacha-poly-seal snap-dek nonce pt-bytes aad)
+        eph (generate-x25519-keypair)
+        x-ss (x25519-shared-secret (:private eph) x25519-pub-bytes)
+        enc (pqc/mlkem768-encapsulate (or kem-provider (pqc/default-mlkem768-provider)) mlkem768-ek-bytes)
+        ctx (str "bitecho-snap-dek-wrap-v1|" norm-sub "|" (long key-epoch) "|" (long epoch-finalized))
+        comb (when (:ok? enc) (pqc/combine-hybrid-shared-secret x-ss (:shared-secret enc) ctx hkdf-sha256))]
+    (if-not (and (:ok? enc) (:ok? comb))
+      {:ok? false}
+      (let [wrap-salt (crypto/random-bytes 16)
+            kn (hkdf-expand (hkdf-extract wrap-salt (:shared-secret comb))
+                            (fressian/utf8->bytes "bitecho-snap-dek-v1") 44)]
+        {:ok? true
+         :dek snap-dek
+         :nonce nonce
+         :ciphertext ct
+         :wrapped-dek {:suite suite
+                       :eph-x25519-pub (:public eph)
+                       :mlkem768-ct (:ciphertext enc)
+                       :wrap-salt wrap-salt
+                       :wrapped-key (chacha-poly-seal (fressian/slice-bytes kn 0 32)
+                                                      (fressian/slice-bytes kn 32 44)
+                                                      snap-dek aad)}}))))
+
+(defn open-hybrid-dek-box
+  "Opens a hybrid `suite-v2` wrapped DEK box and decrypts ChaCha20-Poly1305 `ciphertext`."
+  [{:keys [nonce ciphertext aad explicit-dek wrapped-dek reader norm-sub key-epoch epoch-finalized kem-provider]}]
+  (let [snap-dek
+        (cond
+          (and (fressian/bytes? explicit-dek) (= 32 (fressian/count-bytes explicit-dek)))
+          explicit-dek
+
+          (and (map? reader) (:x25519-priv reader) (:mlkem768-dk reader) (map? wrapped-dek))
+          (let [x-ss (x25519-shared-secret (:x25519-priv reader) (:eph-x25519-pub wrapped-dek))
+                dec-res (pqc/mlkem768-decapsulate (or kem-provider (pqc/default-mlkem768-provider))
+                                                  (:mlkem768-dk reader) (:mlkem768-ct wrapped-dek))
+                ctx (str "bitecho-snap-dek-wrap-v1|" norm-sub "|" (long key-epoch) "|" (long epoch-finalized))
+                comb (when (:ok? dec-res) (pqc/combine-hybrid-shared-secret x-ss (:shared-secret dec-res) ctx hkdf-sha256))]
+            (when (and (:ok? dec-res) (:ok? comb))
+              (let [kn (hkdf-expand (hkdf-extract (:wrap-salt wrapped-dek) (:shared-secret comb))
+                                    (fressian/utf8->bytes "bitecho-snap-dek-v1") 44)]
+                (chacha-poly-open (fressian/slice-bytes kn 0 32)
+                                  (fressian/slice-bytes kn 32 44)
+                                  (:wrapped-key wrapped-dek) aad))))
+          :else nil)]
+    (when (fressian/bytes? snap-dek)
+      (chacha-poly-open snap-dek nonce ciphertext aad))))
