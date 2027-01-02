@@ -1,15 +1,12 @@
 (ns bitecho.shell.browser-and-cli-ux-test
   "Canonical domain test suite: browser YubiKey ML-DSA-65 upgrade, directory HTTP parity, CLI onboarding, DX followups, and shared helpers."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
-            [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -21,6 +18,8 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.principal :as principal]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.storage.app-release :as app-rel]
@@ -262,7 +261,7 @@
                        (true? (:ok? b-raw))
                        (true? (:ok? b-async))
                        (str/starts-with? (:principal-id b-raw) "echp1")
-                       (true? (:ok? (bech32m/bech32m->principal (:principal-id b-raw))))
+                       (true? (:ok? (crypto/bech32m->principal (:principal-id b-raw))))
                        (= (:principal-id prf-derived) (:principal-id b-raw))
                        (= (:principal-id b-raw) (:principal-id b-async))
                        (= ed-spki-hex (:prev-principal-id b-raw))

@@ -2,12 +2,11 @@
   "Streamlet core data structures and pure functions.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]
@@ -232,7 +231,7 @@
 
                             (and (string? v-id)
                                  (str/starts-with? (str/lower-case v-id) "echp1")
-                                 (:ok? (bech32m/bech32m->principal (str/lower-case v-id)))
+                                 (:ok? (crypto/bech32m->principal (str/lower-case v-id)))
                                  (map? (:validator-keys opts)))
                             (lookup-validator-kdesc v-id opts)
 
@@ -959,7 +958,7 @@
           low (str/lower-case s)]
       (cond
         (str/starts-with? low "echp1")
-        (when (:ok? (bech32m/bech32m->principal low)) low)
+        (when (:ok? (crypto/bech32m->principal low)) low)
 
         (and (= 64 (count low)) (re-matches #"[0-9a-f]{64}" low))
         (str principal/ed25519-spki-prefix-hex low)

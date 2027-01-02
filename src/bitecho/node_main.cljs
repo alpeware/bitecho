@@ -6,22 +6,16 @@
    `bitecho.fressian`, and `datachannel.api`."
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
-            [bitecho.cache.core :as cache]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
-            [bitecho.core.admit :as admit]
             [bitecho.core.bootstrap-codec :as boot-codec]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
-            [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -38,7 +32,11 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as core-record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
@@ -48,7 +46,6 @@
             [bitecho.snapshot.core :as snap]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -388,7 +385,7 @@
           relay-url envelope opts
           {:bytes-pred fressian/bytes?
            :bytes->hex fressian/bytes->hex
-           :encode-map env2/encode-agent-envelope-wire
+           :encode-map admit/encode-agent-envelope-wire
            :post-json! (fn [spec timeout-ms on-res]
                          (http-post-json!
                           (:url spec) (js/JSON.stringify (clj->js (:body-map spec))) timeout-ms
@@ -1281,7 +1278,7 @@
                 {:ensure-dir! #(.mkdirSync nm-fs identity-dir #js {:recursive true})
                  :read-encrypted-keystore! #(read-edn enc-file)
                  :write-encrypted-keystore! #(node-shell/atomic-write-file! enc-file (pr-str %) 0600)
-                 :normalize-fingerprint boot-codec/normalize-fingerprint
+                 :normalize-fingerprint crypto/normalize-fingerprint
                  :generate-cert! dtls/generate-cert
                  :generate-ice-creds! #(crypto/generate-random-ice-creds :light-node %)})]
        (build-node-light-identity-map
@@ -1503,8 +1500,8 @@
          has-rpc? (boolean (seq (:rpc-wire-callbacks @process-runtime-atom)))]
      (when (or has-chunk? has-rpc?)
        (let [decoded (try (hub-pers/thaw-payload payload) (catch :default _ nil))
-             rpc-res (when has-rpc? (env2/extract-wire-rpc-res decoded))
-             chunk-res (when (and has-chunk? (not rpc-res)) (env2/extract-wire-typed-reply decoded :artifact-blob-chunk-res))
+             rpc-res (when has-rpc? (admit/extract-wire-rpc-res decoded))
+             chunk-res (when (and has-chunk? (not rpc-res)) (admit/extract-wire-typed-reply decoded :artifact-blob-chunk-res))
              run-handler! (fn [h arg diag-kw ev-name extra]
                             (try (h arg)
                                  (catch :default e
@@ -1582,7 +1579,7 @@
                       (cb (light-rt/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
           callbacks (make-client-callbacks client-node channel-id settle! send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
-          remote-sdp (light-rt/build-validator-remote-sdp node opts boot-codec/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
+          remote-sdp (light-rt/build-validator-remote-sdp node opts crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
       (set-rt-slot! d-path :timer (js/setTimeout #(settle! :timeout) (schema/long0 (:timeout-ms opts) 8000)))
       (try
         (if (or (= transport :tcp) (= transport :connect))
@@ -1635,7 +1632,7 @@
   [make-callbacks-fn]
   {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (crypto/generate-random-ice-creds)))
    :create-node api/create-node
-   :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o boot-codec/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
+   :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
    :make-callbacks make-callbacks-fn
    :start-tcp! api/start-tcp!
    :start-udp! api/start!
@@ -1779,7 +1776,7 @@
 (defn- wrap-v2-detailed-or-diag!
   [req pk priv sa ident opts]
   (let [r (hub-dispatch/wrap-agent-event-with-opts
-           env2/wrap-agent-event-detailed req pk priv nil
+           admit/wrap-agent-event-detailed req pk priv nil
            (ln-shared/build-outbound-env2-opts sa ident opts opts))]
     (when-not (:ok? r)
       (let [d (or (:diagnose r) {:fx/type :fx/diagnose :reason (or (:error r) :env2-sign-failed)})]
@@ -1835,7 +1832,7 @@
             (if-not (:ok? w-res)
               (settle-cb! sent-gen (err-res (or (:error w-res) :env2-sign-failed)))
               (http-post-json!
-               (:endpoint route-info) (.from (.-Buffer js/globalThis) (env2/encode-agent-envelope-wire (:envelope w-res)))
+               (:endpoint route-info) (.from (.-Buffer js/globalThis) (admit/encode-agent-envelope-wire (:envelope w-res)))
                {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
                (fn [resp-body]
                  (settle-cb!
@@ -2120,7 +2117,7 @@
                {:state-atom state-atom :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
                 :peer-pk peer-pk :sid sid :privkey-bytes privkey-bytes :emit-event! emit-event!
                 :send-routed-envelopes! ln-shared/send-routed-envelopes! :state-file state-file :save-state-async! save-light-state-async!
-                :cand cand :dial-info dial-info :normalize-fingerprint boot-codec/normalize-fingerprint :proxy-url proxy-url
+                :cand cand :dial-info dial-info :normalize-fingerprint crypto/normalize-fingerprint :proxy-url proxy-url
                 :client-node client-node :get-channel-id #(:channel-id (get-in @process-runtime-atom d-path))
                 :assigned-gen assigned-gen :on-close-fired? on-close-fired?
                 :bytes-pred #(instance? js/Uint8Array %) :api-send! api/send! :api-close! api/close!})
@@ -2388,7 +2385,7 @@
   (ln-shared/handle-artifact-put-chunked!
    cmd-map state-atom identity relay-url
    {:send-http-rpc! node-http-rpc-sender!
-    :resolve-pointer-seq chunk-const/resolve-chunked-pointer-seq
+    :resolve-pointer-seq cache/resolve-chunked-pointer-seq
     :compact-bytes crypto/compact-u8
     :schedule-retry! (fn [ms f] (js/setTimeout f ms))
     :utf8->bytes #(.from js/Buffer % "utf8")
@@ -2506,7 +2503,7 @@
                              (cancelled?) (on-ok!)
                              valid? (do (aset results-arr idx bytes) (on-ok!))
                              (and (not (contains? #{401 402 403} status))
-                                  (< attempt chunk-const/default-max-retries-per-chunk))
+                                  (< attempt cache/default-max-retries-per-chunk))
                              (js/setTimeout #(fetch-one! idx (inc attempt) on-ok! on-fail! cancelled?) (* 250 (inc attempt)))
                              :else (on-fail! #(on-assembled! {:ok? false :error "chunk-fetch-failed"
                                                               :detail (or error (str "http-" status "-cid-" got-cid))
@@ -3976,7 +3973,7 @@
                                                    #(when (claim-w!) (done! %)))
                                             (try
                                               (let [w (wrap-v2-detailed-or-diag! req (schema/kget identity :pubkey-hex :pubkey) sk state-atom identity opts)]
-                                                (if (:ok? w) (send-fn (env2/encode-agent-envelope-wire (:envelope w))) (fail-w! (or (:error w) :env2-sign-failed))))
+                                                (if (:ok? w) (send-fn (admit/encode-agent-envelope-wire (:envelope w))) (fail-w! (or (:error w) :env2-sign-failed))))
                                               (catch :default _ (fail-w! :wire-send-failed)))))))
                        probe-relay-cap-async! #(query-statusz! state-atom (assoc opts :identity identity :relay-url %1 :relay-only? (boolean (:relay-only? opts))) %2)
                        _ (when-let [rurl (or (:relay-url opts) (:relay-url @state-atom))]
@@ -4140,7 +4137,7 @@
                       (commit! {:ok? false :error :keybox-bundle-fetch-failed})
                       (let [u8 (crypto/compact-u8 (:bytes res))
                             stewards (get-in @state-atom [:bootstrap :stewards])]
-                        (if (not= (ln-shared/try-nil data/compute-cid u8) cid)
+                        (if (not= (ln-shared/try-nil cache/compute-cid u8) cid)
                           (commit! {:ok? false :error :keybox-bundle-cid-mismatch})
                           (commit! {:ok? true :body-bytes u8 :member-keys mkeys
                                     :verify-opts (cond-> {:subnet-id subnet-id} (seq stewards) (assoc :trusted-stewards stewards))})))))))))))))))

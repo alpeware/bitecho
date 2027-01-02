@@ -22,7 +22,6 @@
             [bitecho.config :as config]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.acme :as acme-proto]
@@ -31,20 +30,16 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.core.protocol.stun :as stun-proto]
-            [bitecho.core.record :as core-record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
@@ -55,7 +50,11 @@
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as core-record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
@@ -66,7 +65,6 @@
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl]
             [bitecho.util.registry :as ureg]
@@ -628,7 +626,7 @@
        (do
          (apply-shell-event! shell-atom (schema/typed-diag-fx :blob-fs-malformed-write {:cid ncid}))
          (js/Promise.resolve {:ok? false :error :malformed-blob :detail "malformed-blob"}))
-       (let [actual (if (:verified-cid? opts) ncid (data/compute-cid bs))]
+       (let [actual (if (:verified-cid? opts) ncid (chunk-const/compute-cid bs))]
          (if (not= ncid actual)
            (do
              (apply-shell-event! shell-atom (schema/typed-diag-fx :blob-cid-mismatch {:expected ncid :actual actual}))
@@ -734,7 +732,7 @@
       (-> (.readFile fn-fsp fpath)
           (.then (fn [buf]
                    (let [u8 (buf->u8 buf)
-                         actual (data/compute-cid u8)]
+                         actual (chunk-const/compute-cid u8)]
                      (if (not= ncid actual)
                        (do
                          (apply-shell-event! shell-atom (schema/typed-diag-fx :blob-fs-corrupt {:expected ncid :actual actual}))
@@ -769,7 +767,7 @@
       (try
         (let [buf (.readFileSync fn-fs fpath)
               u8 (buf->u8 buf)
-              actual (data/compute-cid u8)]
+              actual (chunk-const/compute-cid u8)]
           (if (not= ncid actual)
             (do
               (apply-shell-event! shell-atom (schema/typed-diag-fx :blob-fs-corrupt {:expected ncid :actual actual}))
@@ -953,7 +951,7 @@
               {:read-encrypted-keystore! #(read-ed-map enc-file)
                :write-encrypted-keystore! #(node-shell/atomic-write-file! enc-file (pr-str %) 0600)
                :on-diag! emit-diag!
-               :normalize-fingerprint env2/normalize-fingerprint
+               :normalize-fingerprint crypto/normalize-fingerprint
                :generate-cert! dtls/generate-cert
                :generate-ice-creds! (fn [_] (crypto/generate-random-ice-creds))})]
      (merge {:node-id node-id
@@ -985,7 +983,7 @@
   (kernel-exec/swap-transition!
    (:subnet-atom rt)
    (fn [cur]
-     (let [r (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms now-ms})]
+     (let [r (chunk-const/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms now-ms})]
        [(assoc-in cur [:data :blobs] (:store r)) r]))))
 
 (defn- resolve-cid-blob-async!
@@ -1985,7 +1983,7 @@
             :read-quota-res! (fn [blob-len]
                                (when staged-atom
                                  (server-shared/evaluate-chunk-store-quota
-                                  {:committed-bytes (data/committed-blob-bytes (get-in (subnet-st rt) [:data :blobs]))
+                                  {:committed-bytes (chunk-const/committed-blob-bytes (get-in (subnet-st rt) [:data :blobs]))
                                    :staged-unhashed-bytes @staged-atom
                                    :incoming-bytes blob-len
                                    :config (:config rt)})))
@@ -2637,7 +2635,7 @@
                         (-> (.readFile fn-fsp p)
                             (.then (fn [buf]
                                      (let [u8 (buf->u8 buf)
-                                           actual (data/compute-cid u8)]
+                                           actual (chunk-const/compute-cid u8)]
                                        (if (and norm-expected (not= norm-expected actual))
                                          (do
                                            (log-diag! :blob-fs-corrupt :expected norm-expected :actual actual :path p)
@@ -2738,7 +2736,7 @@
                                        (let [b (:blob ev)]
                                          (assoc ev
                                                 :type :put-blob
-                                                :blob (data/make-blob (:blob/bytes b) (or (:blob/media-type b) "application/octet-stream"))))
+                                                :blob (chunk-const/make-blob (:blob/bytes b) (or (:blob/media-type b) "application/octet-stream"))))
                                        ev)
                                  res (submit-subnet-event! rt ev')]
                              (assoc res :ok? (boolean (:applied? res)))))
@@ -3418,7 +3416,7 @@
               (.catch (fn [e]
                         (apply-shell-event! (:shell-atom rt)
                                             (schema/typed-diag-fx :smtp-disk-write-failed {:detail (schema/err-msg e)})))))
-        blob (data/make-blob (fressian/utf8->bytes full-eml) "message/rfc822")
+        blob (chunk-const/make-blob (fressian/utf8->bytes full-eml) "message/rfc822")
         cid8 (subs (:blob/cid blob) 0 8)
         auth-pub (:default-sender rt)
         auth-priv (:node-privkey rt)]
@@ -3427,13 +3425,13 @@
       (doseq [rcpt (:to deliver-eff)]
         (let [path (str "mail/" rcpt "/" now-ms "-" cid8)
               s (inc (long @seq-counter))
-              ptr-res (rc/sign-record-pointer auth-priv {:pointer/authority auth-pub
-                                                         :pointer/subnet (:subnet-id (subnet-st rt))
-                                                         :pointer/path path
-                                                         :pointer/seq s
-                                                         :pointer/target (:blob/cid blob)
-                                                         :pointer/leader-term 1
-                                                         :pointer/proof {:proof/type :self}})]
+              ptr-res (core-record/sign-record-pointer auth-priv {:pointer/authority auth-pub
+                                                                  :pointer/subnet (:subnet-id (subnet-st rt))
+                                                                  :pointer/path path
+                                                                  :pointer/seq s
+                                                                  :pointer/target (:blob/cid blob)
+                                                                  :pointer/leader-term 1
+                                                                  :pointer/proof {:proof/type :self}})]
           (if-not (:ok? ptr-res)
             (apply-shell-event! (:shell-atom rt)
                                 {:fx/type :fx/diagnose
@@ -5740,15 +5738,15 @@
                   policy
                   {:node-id :ns3
                    :all-nodes #{:ns1 :ns2 :ns3}
-                   :max-hot-bytes data/default-infra-max-hot-bytes
-                   :max-pinned-app-bytes data/default-pinned-app-max-bytes})
-        blob (data/make-blob (pr-str ptr) "application/edn")
-        c-ptr-res (rc/sign-record-pointer auth-sk {:pointer/authority auth-pk
-                                                   :pointer/subnet "bitecho.org/infra"
-                                                   :pointer/path "config/devnet/active.edn"
-                                                   :pointer/seq 1
-                                                   :pointer/target (:blob/cid blob)
-                                                   :pointer/proof {:proof/type :self}})
+                   :max-hot-bytes chunk-const/default-infra-max-hot-bytes
+                   :max-pinned-app-bytes chunk-const/default-pinned-app-max-bytes})
+        blob (chunk-const/make-blob (pr-str ptr) "application/edn")
+        c-ptr-res (core-record/sign-record-pointer auth-sk {:pointer/authority auth-pk
+                                                            :pointer/subnet "bitecho.org/infra"
+                                                            :pointer/path "config/devnet/active.edn"
+                                                            :pointer/seq 1
+                                                            :pointer/target (:blob/cid blob)
+                                                            :pointer/proof {:proof/type :self}})
         c-ptr (when (:ok? c-ptr-res) (:pointer c-ptr-res))
         {sub1 :state sub1-fx :effects} (subnet/reduce-subnet (:instance sub-init) {:type :put-blob :sender auth-pk :blob blob :now-ms 1000})
         {sub2 :state sub2-fx :effects} (subnet/reduce-subnet sub1 {:type :publish-pointer :sender auth-pk :pointer c-ptr :now-ms 1000})

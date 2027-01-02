@@ -5,18 +5,19 @@
    - #6 (B3): Cold-start HTTP pointer-layer read-through for `artifact-list` and `artifact-get`
      (`--path` and `--cid`), fail-closed CID verification, and honest async `:http-relay` send
      outcome (no optimistic `ok: true` when relay rejects with `not-found`)."
-  (:require    [bitecho.core.data :as data]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.shell.light-node-shared :as ln-shared]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (defn- make-node
   [seed & [{:keys [subnet-id subscribed-subnets balance]
@@ -99,7 +100,7 @@
           bs (fressian/utf8->bytes content)
           blob (data/make-blob bs "text/markdown")
           cid (:blob/cid blob)
-          ptr (data/sign-pointer
+          ptr (pointer/sign-pointer
                (:privkey pub-node)
                {:pointer/subnet "bitecho.org/dev"
                 :pointer/path "bip/BIP-033.md"
@@ -204,7 +205,7 @@
                 (let [pub-node (make-node "list-pub")
                       cold-node (make-node "list-cold")
                       mk-ptr (fn [i]
-                               (data/sign-pointer
+                               (pointer/sign-pointer
                                 (:privkey pub-node)
                                 {:pointer/subnet "bitecho.org/dev"
                                  :pointer/path (str "docs/p-" i ".md")

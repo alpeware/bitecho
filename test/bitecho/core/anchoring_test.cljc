@@ -4,24 +4,24 @@
    - Child-Subnet Merkle State-Root Pointer Anchoring into Parent Subnets (`bitecho.core.subnet`).
    - Multi-Subnet Multiplexer Automatic Anchor Propagation & Inclusion Proof Verification (`bitecho.light-node.core`).
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.data :as data]
-               [bitecho.core.record :as record]
-               [bitecho.core.subnet :as subnet]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.federation :as hub-fed]
-               [bitecho.hub.persistence :as hub-pers]
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               #?(:clj [clojure.test.check.properties :refer [for-all]]
-                  :cljs [clojure.test.check.properties :refer-macros [for-all]])))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.subnet :as subnet]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            #?(:clj [clojure.test.check.properties :refer [for-all]]
+               :cljs [clojure.test.check.properties :refer-macros [for-all]])))
 
 ;; -----------------------------------------------------------------------------
 ;; Generators & Test Helpers
@@ -34,13 +34,13 @@
 (defn- make-signed-pointer
   [kp subnet path seq-num target-cid]
   (let [auth (basalt/bytes->hex (:public kp))]
-    (data/sign-pointer (:private kp)
-                       {:pointer/authority auth
-                        :pointer/subnet (str subnet)
-                        :pointer/path (str path)
-                        :pointer/seq (long seq-num)
-                        :pointer/target target-cid
-                        :pointer/proof {:proof/type :self}})))
+    (record/sign-pointer (:private kp)
+                         {:pointer/authority auth
+                          :pointer/subnet (str subnet)
+                          :pointer/path (str path)
+                          :pointer/seq (long seq-num)
+                          :pointer/target target-cid
+                          :pointer/proof {:proof/type :self}})))
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Merkle Tree Determinism & Sensitivity (Property 1)
@@ -76,10 +76,10 @@
                                      order))
                  inst-forward (apply-all ptrs)
                  inst-reverse (apply-all (vec (reverse ptrs)))
-                 root-forward (data/compute-merkle-root inst-forward sid)
-                 root-reverse (data/compute-merkle-root inst-reverse sid)
-                 active-forward (data/active-subnet-pointers inst-forward sid)
-                 active-reverse (data/active-subnet-pointers inst-reverse sid)
+                 root-forward (record/compute-merkle-root inst-forward sid)
+                 root-reverse (record/compute-merkle-root inst-reverse sid)
+                 active-forward (record/active-subnet-pointers inst-forward sid)
+                 active-reverse (record/active-subnet-pointers inst-reverse sid)
                  ;; Target update mutation
                  first-p (:pointer (first ptrs))
                  mut-blob (data/make-blob (fressian/utf8->bytes "mutated") "text/plain")
@@ -88,17 +88,17 @@
                                       (subnet/reduce-subnet {:type :put-blob :blob mut-blob :sender pub})
                                       :state
                                       (subnet/reduce-subnet {:type :publish-pointer :pointer mut-ptr :sender pub})))
-                 root-mut (data/compute-merkle-root inst-mut sid)
+                 root-mut (record/compute-merkle-root inst-mut sid)
                  ;; Tombstone mutation
-                 tomb-ptr (data/sign-pointer (:private kp)
-                                             {:pointer/authority pub
-                                              :pointer/subnet sid
-                                              :pointer/path (:pointer/path first-p)
-                                              :pointer/seq (+ 2 (long (:pointer/seq first-p)))
-                                              :pointer/target nil
-                                              :pointer/proof {:proof/type :self}})
+                 tomb-ptr (record/sign-pointer (:private kp)
+                                               {:pointer/authority pub
+                                                :pointer/subnet sid
+                                                :pointer/path (:pointer/path first-p)
+                                                :pointer/seq (+ 2 (long (:pointer/seq first-p)))
+                                                :pointer/target nil
+                                                :pointer/proof {:proof/type :self}})
                  inst-tomb (:state (subnet/reduce-subnet inst-mut {:type :publish-pointer :pointer tomb-ptr :sender pub}))
-                 root-tomb (data/compute-merkle-root inst-tomb sid)]
+                 root-tomb (record/compute-merkle-root inst-tomb sid)]
              (and (= root-forward root-reverse)
                   (= active-forward active-reverse)
                   (not= root-forward root-mut)
@@ -134,16 +134,16 @@
                                   (:state r2)))
                               (:instance (subnet/init-subnet-instance policy))
                               ptrs)
-                 root (data/compute-merkle-root inst sid)]
+                 root (record/compute-merkle-root inst sid)]
              (every? (fn [p]
-                       (let [proof (data/generate-merkle-proof inst sid p)
-                             v-ok (data/verify-merkle-proof proof root)
+                       (let [proof (record/generate-merkle-proof inst sid p)
+                             v-ok (record/verify-merkle-proof proof root)
                              bad-leaf-hash (assoc proof :leaf-hash "0000000000000000000000000000000000000000000000000000000000000000")
-                             v-bad-leaf (data/verify-merkle-proof bad-leaf-hash root)
+                             v-bad-leaf (record/verify-merkle-proof bad-leaf-hash root)
                              bad-root (assoc proof :root "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
-                             v-bad-root (data/verify-merkle-proof bad-root root)
+                             v-bad-root (record/verify-merkle-proof bad-root root)
                              tampered-ptr (assoc-in proof [:pointer :pointer/target] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                             v-bad-ptr (data/verify-merkle-proof tampered-ptr root)]
+                             v-bad-ptr (record/verify-merkle-proof tampered-ptr root)]
                          (and (:ok? v-ok)
                               (= root (:root v-ok))
                               (false? (:ok? v-bad-leaf))
@@ -298,9 +298,9 @@
           anchor-cid (:pointer/target parent-anchor-ptr)
           anchor-blob-entry (get-in final-parent [:data :blobs :entries anchor-cid])
           anchor-state-root (fressian/decode-wire (:bytes anchor-blob-entry))
-          child-merkle-root (data/compute-merkle-root final-child child-sid)
-          proof (data/generate-merkle-proof final-child child-sid "head/simon")
-          verify-res (data/verify-merkle-proof proof (:merkle-root anchor-state-root))]
+          child-merkle-root (record/compute-merkle-root final-child child-sid)
+          proof (record/generate-merkle-proof final-child child-sid "head/simon")
+          verify-res (record/verify-merkle-proof proof (:merkle-root anchor-state-root))]
       (is (some? parent-anchor-ptr) "Parent subnet contains child anchor Pointer at anchor/<child-sid>")
       (is (= 1 (long (:pointer/seq parent-anchor-ptr))) "Anchor pointer seq is 1")
       (is (some? anchor-blob-entry) "Parent subnet has anchor Blob in its Blob store")
@@ -316,9 +316,9 @@
 
 (deftest test-merkle-cross-runtime-golden-vectors
   (testing "Exact RFC 6962 64-hex SHA-256 Merkle empty-root and branch-hash golden vectors across JVM and Node/CLJS"
-    (let [empty-root (data/merkle-empty-root "chat/simon-nexus-axiom")
-          branch-hash (data/merkle-branch-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                                               "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]
+    (let [empty-root (record/merkle-empty-root "chat/simon-nexus-axiom")
+          branch-hash (record/merkle-branch-hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]
       (is (= "a66d6f365a138370bf7a176e06d090b963674664d36313f42bf20688639b3645" empty-root)
           "Deterministic empty-root matches cross-runtime golden vector")
       (is (= "20c736e1902498770d01fc85f51684e09658b641c586a4fdb7ef26d0361e8fca" branch-hash)
@@ -421,12 +421,12 @@
                    :pointer/seq 1
                    :pointer/target target-cid
                    :pointer/proof proof}
-          ptr (data/sign-pointer (:private kp) raw-ptr)
+          ptr (record/sign-pointer (:private kp) raw-ptr)
           ctx {:subnet "parent-sub"
                :path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub}}}]
                :trust-anchors #{pub}
                :blobs {:entries {}}}
-          res (data/verify-pointer ptr ctx)]
+          res (record/verify-pointer ptr ctx)]
       (is (false? (:ok? res)) "Rejected when blob is missing from context")
       (is (= :missing-anchor-blob (:error res)) "Error is :missing-anchor-blob"))))
 

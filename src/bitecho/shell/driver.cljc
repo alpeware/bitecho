@@ -11,7 +11,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
             [bitecho.util.platform :as platform]

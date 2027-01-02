@@ -2,8 +2,8 @@
   "BIP-040 Wave C — Pure Sans-IO Policy-as-Pointer, Operational Params, and Root Multisig Cutover.
    Strictly adheres to AGENTS.md Rules 2, 4, and 5 (Pure Sans-IO `.cljc`, single generation-tagged
    state, zero silent failures with counted `:diagnose` effects)."
-  (:require [bitecho.core.record :as record]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [clojure.string :as str]))
 
 ;; =============================================================================

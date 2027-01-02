@@ -8,13 +8,14 @@
      cycle & continuity checks, fast SHA-256 `bitecho-merkle-proof-v1` marginal verification).
    - Implements mandatory Keybox-First write planning & non-blocking crash recovery (`Prism seq 43 L3`)."
   (:require [bitecho.cap.witness :as witness]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.observability.core :as obs]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
@@ -114,7 +115,7 @@
                      (aset buf (+ 98 i) (.charCodeAt right-hash i)))
                    (.set buf merkle-branch-mid-bytes 95)))
       (fast-sha256-hex buf))
-    (data/merkle-branch-hash left-hash right-hash)))
+    (pointer/merkle-branch-hash left-hash right-hash)))
 
 (defn- arch-fail
   ([code]
@@ -294,7 +295,7 @@
 
 (defn- fast-merkle-leaf-hash
   [ptr]
-  (let [canon (data/canonical-pointer-map ptr)
+  (let [canon (pointer/canonical-pointer-map ptr)
         sig (when-let [s (:pointer/sig ptr)] (schema/lower-trim (str s)))
         enc (fressian/encode-canonical ["bitecho-merkle-leaf-v1" canon sig])
         prefixed (platform/byte-concat (platform/bytes-from [0]) enc)]
@@ -307,7 +308,7 @@
    Returns updated `branch-cache` map `{[left right] parent}` when valid, or `nil` when invalid."
   [mp expected-root expected-snap-cid verify-pointers? branch-cache]
   (if (true? verify-pointers?)
-    (let [r (data/verify-merkle-proof mp expected-root)]
+    (let [r (pointer/verify-merkle-proof mp expected-root)]
       (when (and (:ok? r)
                  (= (str/lower-case (str expected-snap-cid))
                     (str/lower-case (str (get-in mp [:pointer :pointer/target])))))

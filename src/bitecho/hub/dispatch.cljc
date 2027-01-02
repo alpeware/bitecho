@@ -4,7 +4,6 @@
    reoffer backoff helpers, and peer-RPC correlation helpers so
    `bitecho.light-node.core` is reduced to a zero-logic pure `def` compat shim."
   (:require [bitecho.config :as config]
-            [bitecho.core.admit :as admit]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
@@ -16,7 +15,7 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as admit]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
@@ -63,7 +62,7 @@
       (and (= 2 (:v decoded))
            (= :bitecho.env2/agent-event (get-in decoded [:body :op]))
            (= :p2p-link-bind (get-in decoded [:body :payload :event :type])))
-      (let [u-res (second (admit/admit :wire nil {:raw-bytes decoded :ctx {:mode :agent-event :envelope-v2-read? true}} env2/wire-stages))
+      (let [u-res (second (admit/admit :wire nil {:raw-bytes decoded :ctx {:mode :agent-event :envelope-v2-read? true}} admit/wire-stages))
             u (:event u-res)
             ok? (and (:ok? u-res) (map? u) (= 2 (:envelope-version u)))]
         (cond-> {:v2? true :valid-v2? ok? :event (when ok? u) :effects (:effects u-res)}
@@ -147,7 +146,7 @@
                                   (if (and (or (some? crypto-mode) (some? signer-opt))
                                            (not= :defer-crypto crypto-mode)
                                            (not (true? (:defer-crypto? opts))))
-                                    (env2/fulfill-deferred-value (or crypto-mode signer-opt) deferred opts)
+                                    (admit/fulfill-deferred-value (or crypto-mode signer-opt) deferred opts)
                                     deferred))]))
 
                        :else
@@ -389,13 +388,13 @@
 (defn- fulfill-if-live
   [crypto-mode val opts]
   (if (and (some? crypto-mode) (not= :defer-crypto crypto-mode) (not (true? (:defer-crypto? opts))))
-    (env2/fulfill-deferred-value crypto-mode val opts)
+    (admit/fulfill-deferred-value crypto-mode val opts)
     val))
 
 (defn- offer-prf-root
   [crypto-mode _opts]
   (when (and (some? crypto-mode) (not= :defer-crypto crypto-mode))
-    (env2/derive-domain-key-for-offer crypto-mode)))
+    (admit/derive-domain-key-for-offer crypto-mode)))
 
 (defn- prep-with-ts
   [f state cmd-map crypto-mode default-subnet]

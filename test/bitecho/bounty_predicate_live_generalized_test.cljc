@@ -7,14 +7,10 @@
       burn floor `tau >= configured-bps`, and failing closed on cross-bounty replay).
    2. `light_node/core` generalized `bounty-create` / `bounty-settle`, capability projection
       + `read-index/query-bounties`, CLI (`cli.cljc`/`args.cljc`), and MCP `bitecho_escrow`."
-  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
-               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
+            #?(:clj [bitecho.core.mesh :as mesh])
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
@@ -23,11 +19,16 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as read-index]
-            [bitecho.state-machine :as sm]
-            #?(:clj [bitecho.core.mesh :as mesh])
             #?(:clj [bitecho.light-node.cli :as cli])
             #?(:clj [bitecho.light-node.mcp :as mcp])
+            [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
+            [bitecho.state-machine :as sm]
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -427,7 +428,7 @@
   (prop/for-all
    [idx (gen/choose 1 1000)
     amount-ech (gen/choose 1000 200000)
-    take-bps (gen/choose burn/default-settlement-take-bps burn/max-settlement-take-bps)
+    take-bps (gen/choose burn/default-settlement-take-bps schema/max-settlement-take-bps)
     min-traces (gen/choose 1 3)]
    (let [payer (make-ed-actor (str "prop-payer-" idx))
          claimant (make-ed-actor (str "prop-claim-" idx))

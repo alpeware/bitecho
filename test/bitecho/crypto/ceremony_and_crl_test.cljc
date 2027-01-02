@@ -1,52 +1,52 @@
 (ns bitecho.crypto.ceremony-and-crl-test
   "Canonical PQC key ceremony, ML-DSA-65 fleet rollout, deploy quorum CRL floor, and principal proof test suite (graduated from Windows 1 & 2)."
-  (:require    [bitecho.basalt.core :as basalt]
-               #?(:cljs [bitecho.browser-main :as browser-main])
-               [bitecho.circles.vault :as vault]
-               [bitecho.config :as config]
-               [bitecho.config.flags :as flags]
-               [bitecho.core.bootstrap-codec :as bootstrap-codec]
-               [bitecho.core.circle :as circle]
-               [bitecho.core.data :as data]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.protocol.faucet :as faucet]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.core.subnet :as subnet]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.key-provider :as kp]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.crypto.sealed :as sealed]
-               [bitecho.deploy.core :as deploy]
-               [bitecho.economy.account :as account]
-               [bitecho.economy.cell-shadow :as cell-shadow]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.federation :as hub-fed]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.session :as hub-session]
-               [bitecho.light-node.args :as light-args]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.light-node.conn :as light-rt]
-               [bitecho.shell.browser :as browser]
-               #?(:clj [bitecho.shell.discovery :as discovery])
-               #?(:cljs [bitecho.shell.server-shared :as server-shared])
-               [bitecho.state-machine :as sm]
-               [bitecho.status.core :as status-core]
-               [bitecho.storage.app-release :as app-release]
-               [bitecho.storage.chunk-constants :as cc]
-               [bitecho.streamlet.core :as streamlet]
-               [bitecho.test-envelope-helpers :as env2-h]
-               #?(:clj [clojure.edn :as edn]
-                  :cljs [cljs.reader :as edn])
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.basalt.core :as basalt]
+            #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.circles.vault :as vault]
+            [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.bootstrap-codec :as bootstrap-codec]
+            [bitecho.core.circle :as circle]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.faucet :as faucet]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.subnet :as subnet]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.sealed :as sealed]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.federation :as hub-fed]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.light-node.args :as light-args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as light-rt]
+            [bitecho.primitive.blob :as cc]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
+            [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.discovery :as discovery])
+            #?(:cljs [bitecho.shell.server-shared :as server-shared])
+            [bitecho.state-machine :as sm]
+            [bitecho.status.core :as status-core]
+            [bitecho.storage.app-release :as app-release]
+            [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-envelope-helpers :as env2-h]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Graduated from window1_ceremony_prep_test.cljc
@@ -2957,37 +2957,37 @@
                               :pointer/authority (:principal-id s1)
                               :pointer/timestamp 1796950000000
                               :pointer/sig-alg :mldsa65}
-                      payload03 (data/canonical-pointer-signing-payload (data/canonical-pointer-map base03))
+                      payload03 (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map base03))
                       ptr03 (assoc base03 :pointer/principal-proof (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes payload03)))
                       ;; 0x04 2-of-3 multisig ML-DSA-65 pointer
                       base04 (assoc base03
                                     :pointer/authority (:principal-id ms04)
                                     :pointer/sig-alg :multisig-mldsa65)
-                      payload04 (data/canonical-pointer-signing-payload (data/canonical-pointer-map base04))
+                      payload04 (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map base04))
                       ptr04 (assoc base04 :pointer/principal-proof (sign-0x04-multisig ms04 [s1 s3] :pointer (crypto/canonical-signing-bytes payload04)))
                       tampered04 (assoc-in ptr04 [:pointer/principal-proof :member-proofs 0 :sig] (crypto/random-bytes 3309))
                       ;; Classical Ed25519 pointer rejected under :require-pqc-identity? true
                       ed-kp (crypto/pure-ed25519-keypair (env2-h/det-bytes-32 (str "d-ed-" seq-num)))
                       ed-pk (basalt/bytes->hex (:public ed-kp))
-                      ptr-ed (data/sign-pointer (:private ed-kp)
-                                                {:pointer/subnet "bitecho.org/dev"
-                                                 :pointer/path "releases/window2.edn"
-                                                 :pointer/seq seq-num
-                                                 :pointer/target target-cid
-                                                 :pointer/authority ed-pk
-                                                 :pointer/timestamp 1796950000000})
+                      ptr-ed (pointer/sign-pointer (:private ed-kp)
+                                                   {:pointer/subnet "bitecho.org/dev"
+                                                    :pointer/path "releases/window2.edn"
+                                                    :pointer/seq seq-num
+                                                    :pointer/target target-cid
+                                                    :pointer/authority ed-pk
+                                                    :pointer/timestamp 1796950000000})
                       ctx-03 {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey (:principal-id s1)}}]
                               :require-pqc-identity? true}
                       ctx-04 {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey (:principal-id ms04)}}]
                               :require-pqc-identity? true}
                       ctx-ed {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey ed-pk}}]
                               :require-pqc-identity? true}]
-                  (and (true? (:ok? (data/verify-pointer ptr03 ctx-03)))
-                       (true? (:ok? (data/verify-pointer ptr04 ctx-04)))
-                       (false? (:ok? (data/verify-pointer tampered04 ctx-04)))
-                       (false? (:ok? (data/verify-pointer ptr-ed ctx-ed)))
-                       (= :pqc-identity-required (:error (data/verify-pointer ptr-ed ctx-ed)))
-                       (true? (:ok? (data/verify-pointer ptr-ed (assoc ctx-ed :require-pqc-identity? false))))))))
+                  (and (true? (:ok? (pointer/verify-pointer ptr03 ctx-03)))
+                       (true? (:ok? (pointer/verify-pointer ptr04 ctx-04)))
+                       (false? (:ok? (pointer/verify-pointer tampered04 ctx-04)))
+                       (false? (:ok? (pointer/verify-pointer ptr-ed ctx-ed)))
+                       (= :pqc-identity-required (:error (pointer/verify-pointer ptr-ed ctx-ed)))
+                       (true? (:ok? (pointer/verify-pointer ptr-ed (assoc ctx-ed :require-pqc-identity? false))))))))
 
 (deftest test-window2-r2-h1-h2-h3-m1-security-hardening
   (let [s1 (w2pp-make-mldsa65-signer "r2-s1")
@@ -3007,7 +3007,7 @@
                      :pointer/authority v1-ed-pid
                      :pointer/timestamp 1796950000000
                      :pointer/sig-alg :mldsa65}
-            payload-ed (data/canonical-pointer-signing-payload (data/canonical-pointer-map base-ed))
+            payload-ed (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map base-ed))
             ed-proof (:proof (principal/sign-principal-proof
                               {:signer-alg :ed25519
                                :signer-pk (:public ed-kp)
@@ -3015,17 +3015,17 @@
                                :context :pointer}
                               (crypto/canonical-signing-bytes payload-ed)))
             ptr-forged-alg (assoc base-ed :pointer/principal-proof ed-proof)
-            res-h1 (data/verify-pointer ptr-forged-alg
-                                        {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey v1-ed-pid}}]
-                                         :require-pqc-identity? false})
+            res-h1 (pointer/verify-pointer ptr-forged-alg
+                                           {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey v1-ed-pid}}]
+                                            :require-pqc-identity? false})
             ;; Valid 0x03 ML-DSA-65 pointer with echp1 key in :trusted-mldsa65-pubkeys must NOT hit nil=nil false pin-mismatch
             base-03 (assoc base-ed :pointer/authority (:principal-id s1))
-            payload-03 (data/canonical-pointer-signing-payload (data/canonical-pointer-map base-03))
+            payload-03 (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map base-03))
             ptr-03 (assoc base-03 :pointer/principal-proof (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes payload-03)))
-            res-nil-pin (data/verify-pointer ptr-03
-                                             {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey (:principal-id s1)}}]
-                                              :trusted-mldsa65-pubkeys {(:principal-id s2) "deadbeef"}
-                                              :require-pqc-identity? true})]
+            res-nil-pin (pointer/verify-pointer ptr-03
+                                                {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey (:principal-id s1)}}]
+                                                 :trusted-mldsa65-pubkeys {(:principal-id s2) "deadbeef"}
+                                                 :require-pqc-identity? true})]
         (is (and (false? (:ok? res-h1))
                  (= :invalid-pointer-pqc-signature (:error res-h1))
                  (true? (:ok? res-nil-pin))))))
@@ -3105,13 +3105,13 @@
                     :pointer/authority (:principal-id ms04)
                     :pointer/timestamp 1796950000000
                     :pointer/sig-alg :multisig-mldsa65}
-            payload04 (data/canonical-pointer-signing-payload (data/canonical-pointer-map base04))
+            payload04 (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map base04))
             dup-proof (sign-0x04-multisig ms04 [s1 s1] :pointer (crypto/canonical-signing-bytes payload04))
             nonmem-proof (sign-0x04-multisig ms04 [s1 outsider] :pointer (crypto/canonical-signing-bytes payload04))
             ctx04 {:path-acl [{:pattern "releases/*" :principal {:type :pubkey :pubkey (:principal-id ms04)}}]
                    :require-pqc-identity? true}]
-        (is (false? (:ok? (data/verify-pointer (assoc base04 :pointer/principal-proof dup-proof) ctx04))))
-        (is (false? (:ok? (data/verify-pointer (assoc base04 :pointer/principal-proof nonmem-proof) ctx04))))))))
+        (is (false? (:ok? (pointer/verify-pointer (assoc base04 :pointer/principal-proof dup-proof) ctx04))))
+        (is (false? (:ok? (pointer/verify-pointer (assoc base04 :pointer/principal-proof nonmem-proof) ctx04))))))))
 
 (deftest test-window2-r3-med1-med2-med3-and-low1-hardening
   (let [s1 (w2pp-make-mldsa65-signer "r3-s1")
@@ -3248,7 +3248,7 @@
             dir-proof {:proof/type :directory-entity
                        :signatures {(:principal-id s1) (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes dir-tuple))}}
             ptr-dir (let [p (assoc base-dir :pointer/proof dir-proof)
-                          pl (data/canonical-pointer-signing-payload (data/canonical-pointer-map p))]
+                          pl (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map p))]
                       (assoc p :pointer/principal-proof (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes pl))))
             ctx-dir {:path-acl [{:pattern "dir/*"
                                  :principal {:type :directory-entity
@@ -3267,15 +3267,15 @@
                      :signatures {(:principal-id s1) (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes q-tuple))
                                   (:principal-id s2) (sign-mldsa65 s2 :pointer (crypto/canonical-signing-bytes q-tuple))}}
             ptr-q (let [p (assoc base-q :pointer/proof q-proof)
-                        pl (data/canonical-pointer-signing-payload (data/canonical-pointer-map p))]
+                        pl (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map p))]
                     (assoc p :pointer/principal-proof (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes pl))))
             ctx-q {:path-acl [{:pattern "quorum/*"
                                :principal {:type :quorum
                                            :threshold 2
                                            :signers [(:principal-id s1) (:principal-id s2) (:principal-id s3)]}}]
                    :require-pqc-identity? true}]
-        (is (true? (:ok? (data/verify-pointer ptr-dir ctx-dir))))
-        (is (true? (:ok? (data/verify-pointer ptr-q ctx-q))))))
+        (is (true? (:ok? (pointer/verify-pointer ptr-dir ctx-dir))))
+        (is (true? (:ok? (pointer/verify-pointer ptr-q ctx-q))))))
 
     (testing "MED-3d: subnet/verify-directory-pointer accepts echp1 directory authority + PQC PoP"
       (let [pop-base {:domain "bitecho.org"
@@ -3289,7 +3289,7 @@
                                                           :pubkey (:principal-id s2) :home-set ["node1.bitecho.org"]
                                                           :epoch 100 :prev-pubkey ""}))
             desc (assoc pop-base :principal-proof (sign-mldsa65 s2 :pointer canon-bytes))
-            blob (data/make-blob (fressian/encode-wire desc) "application/fressian")
+            blob (cc/make-blob (fressian/encode-wire desc) "application/fressian")
             dir-tuple ["bitecho-pointer-directory-entity-v2" "bitecho.org/dir" "dir/vector-pqc" 1 (:blob/cid blob)]
             base-ptr {:pointer/subnet "bitecho.org/dir"
                       :pointer/path "dir/vector-pqc"
@@ -3302,7 +3302,7 @@
                                       :signatures {(:principal-id s1) (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes dir-tuple))}}}
             ptr (assoc base-ptr :pointer/principal-proof
                        (sign-mldsa65 s1 :pointer (crypto/canonical-signing-bytes
-                                                  (data/canonical-pointer-signing-payload (data/canonical-pointer-map base-ptr)))))
+                                                  (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map base-ptr)))))
             v-res (subnet/verify-directory-pointer ptr blob (:principal-id s1) 120 {:require-pqc-identity? true})]
         (is (true? (:ok? v-res)))))
 

@@ -1,7 +1,6 @@
 (ns bitecho.economy.cell-cutover-test
   "Canonical Cell cutover, HTLC shadow mirror, 5-ledger deletion, and pre-deletion hardening test suite (graduated from Gates C1b, C2a, C2b2, E)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.circles.vault :as vault]
@@ -13,7 +12,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell]
@@ -27,7 +25,8 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as datalog]
             [bitecho.light-node.cli :as cli]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as driver]
@@ -65,7 +64,7 @@
 
 (defn- sample-pid
   [hex-char]
-  (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-char)))))
+  (:principal-id (crypto/principal->bech32m (apply str (repeat 64 hex-char)))))
 
 (def ^:private p-alice (sample-pid "1"))
 

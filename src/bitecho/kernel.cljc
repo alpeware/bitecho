@@ -6,10 +6,7 @@
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
   #?(:cljs (:require-macros [bitecho.kernel]))
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.economy.rollup :as rollup]
             [bitecho.hub.airgap :as hub-airgap]
             [bitecho.hub.common :as hub-common]
@@ -21,6 +18,9 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.observability.core :as obs]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
@@ -669,7 +669,7 @@
                               {:subnet sub :replication-pin-only? true})
                       (some? cur-ep) (assoc :current-epoch cur-ep)
                       (some? req-pqc?) (assoc :require-pqc-identity? req-pqc?))
-              vres (when (:ok? chk) (data/verify-pointer ptr v-ctx))]
+              vres (when (:ok? chk) (record/verify-pointer ptr v-ctx))]
           (cond
             (not (:ok? chk))
             (fail-put (:error chk) {})

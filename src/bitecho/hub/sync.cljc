@@ -4,19 +4,18 @@
    - Collapses all inline diagnostic map mutations into `common/bump-diag` (`DIAG_UPDATE_IN` ratchet).
    - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-sync-hub`, `mount-sync-hub`) matching
      the locked S6-1 r2 template (ingress guard + subtracted `diag-delta-effects` conservation)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
-            [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as record]
+  (:require [bitecho.core.protocol.relay :as relay]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
             [bitecho.hub.storage :as hub-storage]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -1255,7 +1254,7 @@
         (fail-gen "invalid-expires-epoch")
 
         (or (= take-bps :invalid) (not (integer? take-bps))
-            (< (long take-bps) floor-bps) (> (long take-bps) burn/max-settlement-take-bps))
+            (< (long take-bps) floor-bps) (> (long take-bps) schema/max-settlement-take-bps))
         (fail-gen "invalid-take-bps")
 
         (or (= min-traces :invalid) (not (integer? min-traces)) (<= (long min-traces) 0))
@@ -1314,9 +1313,9 @@
                                                  (common/attach-event-principal-proof base-lock opts)
                                                  base-lock)
                                   active-dac (when-let [d (:dac state)]
-                                               (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
-                                                                               :current-epoch curr-ep
-                                                                               :revocation-ids (grant/revocation-ids-for state :grants)}))
+                                               (when (:ok? (record/verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                                 :current-epoch curr-ep
+                                                                                 :revocation-ids (grant/revocation-ids-for state :grants)}))
                                                  d))
                                   lock-env (common/wrap-agent-event lock-payload (:pubkey state) crypto-mode active-dac opts)
                                   cap-path (str "bounty/" bounty-id)
@@ -1532,9 +1531,9 @@
                                     (common/attach-event-principal-proof base-release opts)
                                     base-release)
                       active-dac (when-let [d (:dac state)]
-                                   (when (:ok? (data/verify-dac d {:expected-agent-pubkey (:pubkey state)
-                                                                   :current-epoch curr-ep
-                                                                   :revocation-ids (grant/revocation-ids-for state :grants)}))
+                                   (when (:ok? (record/verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                                     :current-epoch curr-ep
+                                                                     :revocation-ids (grant/revocation-ids-for state :grants)}))
                                      d))
                       rel-env (common/wrap-agent-event rel-payload (:pubkey state) crypto-mode active-dac opts)
                       cap-path (str "bounty/" bounty-id)

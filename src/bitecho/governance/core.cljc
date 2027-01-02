@@ -7,13 +7,12 @@
    - Layer 3: Capability-Backed Bilateral Builder/Auditor Bounties (`85/15` split, zero-dust conservation, heterogeneous 3-party quorum `A-CARB-D20-1..2`, `A-CARB-D22-2`)
    - Layer 4: Tri-Circle Sociocratic Consent, Reproducible Counterexample Regression Gate, & Deterministic Epoch-Boundary Policy Activation (`INV-D20-3..4`, `A-CARB-D20-3`, `A-D22-1`, `A-CARB-D22-1`)."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
-            [bitecho.core.storage :as storage]
+  (:require [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -113,12 +112,6 @@
             st' (assoc-in state [:lab-subnets subnet-id] desc)]
         {:ok? true :subnet desc :state st' :effects []}))))
 
-(defn compute-rfc6962-merkle-root
-  "Computes the RFC 6962 domain-separated binary Merkle root (64-char lowercase hex)
-   over `leaves` by delegating to `bitecho.core.data/compute-rfc6962-merkle-root` (`BIP-005` / `D31.2`)."
-  [leaves]
-  (data/compute-rfc6962-merkle-root leaves))
-
 (defn anchor-subnet-merkle-root
   "Computes and anchors a child lab subnet's RFC 6962 binary Merkle state root at `epoch` into `:subnet-anchors`."
   [state subnet-id epoch state-leaves]
@@ -126,7 +119,7 @@
     (let [diag {:fx/type :fx/diagnose :reason :invalid-lab-subnet-rejected :subnet-id subnet-id}
           st' (schema/record-diag state :invalid-lab-subnet-rejected)]
       {:ok? false :error :unknown-lab-subnet :state st' :effects [diag]})
-    (let [root (compute-rfc6962-merkle-root state-leaves)
+    (let [root (record/compute-rfc6962-merkle-root state-leaves)
           anchor {:subnet-id subnet-id
                   :epoch (long epoch)
                   :merkle-root root
@@ -200,7 +193,7 @@
             path (str "bip/" bip-id)
             prev-ptr (record/state-resolve-pointer state sub-id path)
             next-seq (inc (long (:pointer/seq prev-ptr 0)))
-            sign-res (rc/sign-record-pointer
+            sign-res (record/sign-record-pointer
                       author-privkey
                       {:pointer/authority (:author-pubkey bip)
                        :pointer/subnet sub-id

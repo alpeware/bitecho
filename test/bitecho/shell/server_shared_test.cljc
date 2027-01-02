@@ -7,11 +7,8 @@
             [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
-            [bitecho.cache.core :as cache]
             [bitecho.config.flags :as flags]
             #?(:cljs [bitecho.core.bootstrap-codec :as boot-codec])
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.p2p-ring :as p2p-ring]
@@ -20,16 +17,13 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.smtp :as smtp]
             [bitecho.core.protocol.stun :as stun-proto]
-            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
             [bitecho.hub.common :as hub-common]
@@ -51,7 +45,11 @@
             #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.schema :as schema]
@@ -68,7 +66,6 @@
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -272,7 +269,7 @@
   (prop/for-all [req-max (gen/one-of [(gen/return nil) (gen/choose 1 (* 64 1024 1024))])]
                 (let [v (server-shared/resolve-max-artifact-blob-bytes
                          (when req-max {:http {:max-artifact-blob-bytes req-max}}))]
-                  (and (pos? v) (<= v chunk-const/max-chunk-bytes)))))
+                  (and (pos? v) (<= v cache/max-chunk-bytes)))))
 
 (deftest ^:fast rpc-config-role-and-telemetry-helpers-test
   (testing "resolve-server-node-role & build-effective-rpc-config"
@@ -3268,7 +3265,7 @@
 (deftest read-verified-disk-cache-blob-and-storage-telemetry-test
   (testing "read-verified-disk-cache-blob verifies SHA-256 == cid and rejects corrupt bytes"
     (let [payload (fressian/utf8->bytes "wave25b-verified-blob")
-          valid-cid (data/compute-cid payload)
+          valid-cid (cache/compute-cid payload)
           corrupt (fressian/utf8->bytes "tampered-bytes")
           ok-res (ln-shared/read-verified-disk-cache-blob
                   "/sd" valid-cid
@@ -3394,7 +3391,7 @@
   prop-write-save-delete-cache-sync-roundtrip 30
   (prop/for-all [payload (gen/not-empty gen/string-alphanumeric)]
                 (let [bs (fressian/utf8->bytes payload)
-                      cid (data/compute-cid bs)
+                      cid (cache/compute-cid bs)
                       store (volatile! {})
                       writes (volatile! 0)
                       io {:join-blob-path (fn [sd shard norm] (str sd "/cache/blobs/" shard "/" norm))
@@ -3682,7 +3679,7 @@
   (prop/for-all [payload (gen/not-empty gen/string-alphanumeric)
                  tamper? gen/boolean]
                 (let [bs (fressian/utf8->bytes payload)
-                      cid (data/compute-cid bs)
+                      cid (cache/compute-cid bs)
                       served (if tamper? (fressian/utf8->bytes (str payload "-tampered")) bs)
                       sa (atom {:subnet-id "devnet.bitecho.org"})
                       out (volatile! nil)]
@@ -4258,12 +4255,12 @@
   prop-plan-chunk-slices-contiguous-and-clamped 100
   (prop/for-all [total-bytes (gen/choose 1 (* 100 1024 1024))
                  req-chunk (gen/elements [nil
-                                          chunk-const/min-chunk-bytes
+                                          cache/min-chunk-bytes
                                           262144
-                                          chunk-const/default-chunk-bytes
-                                          chunk-const/max-chunk-bytes
+                                          cache/default-chunk-bytes
+                                          cache/max-chunk-bytes
                                           (* 8 1024 1024)])]
-                (let [plan (chunk-const/plan-chunk-slices total-bytes req-chunk)]
+                (let [plan (cache/plan-chunk-slices total-bytes req-chunk)]
                   (and (:ok? plan)
                        (let [slices (:slices plan)
                              eff-cs (:chunk-size plan)
@@ -4276,33 +4273,33 @@
                                                          (pos? size)
                                                          (<= size eff-cs)))
                                                   slices))
-                             clamped-expected? (boolean (and req-chunk (> req-chunk chunk-const/max-chunk-bytes)))]
+                             clamped-expected? (boolean (and req-chunk (> req-chunk cache/max-chunk-bytes)))]
                          (and (= total-bytes sum-sz)
                               contiguous?
-                              (<= (count slices) chunk-const/max-chunks-per-manifest)
+                              (<= (count slices) cache/max-chunks-per-manifest)
                               (if clamped-expected?
-                                (and (= eff-cs chunk-const/max-chunk-bytes)
+                                (and (= eff-cs cache/max-chunk-bytes)
                                      (some #(= :cap-ceiling-clamped (:kind %)) (:effects plan)))
                                 (empty? (:effects plan)))))))))
 
 (defspec ^{:doc "Chunked artifact build-chunk-manifest always passes validate-manifest with deterministic JCS + blob-cid + manifest-cid."}
   prop-build-chunk-manifest-validates-deterministically 50
   (prop/for-all [chunk-count (gen/choose 1 12)
-                 last-size (gen/choose 1 chunk-const/default-chunk-bytes)
+                 last-size (gen/choose 1 cache/default-chunk-bytes)
                  cids (gen/vector (gen/fmap #(apply str %)
                                             (gen/vector (gen/elements (vec "0123456789abcdef")) 64))
                                   12)
                  total-sha (gen/fmap #(apply str %)
                                      (gen/vector (gen/elements (vec "0123456789abcdef")) 64))
-                 grace (gen/choose chunk-const/min-grace-epochs 64)]
-                (let [cs chunk-const/default-chunk-bytes
+                 grace (gen/choose cache/min-grace-epochs 64)]
+                (let [cs cache/default-chunk-bytes
                       chunks (vec
                               (for [i (range chunk-count)]
                                 {"index" i
                                  "cid" (nth cids i)
                                  "size" (if (= i (dec chunk-count)) last-size cs)}))
                       total-bytes (reduce + 0 (map #(get % "size") chunks))
-                      built (chunk-const/build-chunk-manifest
+                      built (cache/build-chunk-manifest
                              {:artifact-name "episode.mp3"
                               :content-type "application/octet-stream"
                               :chunk-size cs
@@ -4312,7 +4309,7 @@
                               :grace-epochs grace
                               :chunks chunks})
                       validated (when (:ok? built)
-                                  (chunk-const/validate-manifest (:manifest built)))
+                                  (cache/validate-manifest (:manifest built)))
                       expected-blob-cid (when (:ok? built)
                                           (fressian/bytes->hex
                                            (crypto/sha256 (fressian/utf8->bytes (:jcs-json built)))))]
@@ -4334,10 +4331,10 @@
                           :artifact-pointers {[sub p] {:pointer/seq ptr-s}}
                           :artifact-tombstones {[sub p] {:pointer/seq tomb-s}}}
                       expected-prev (max min-s ptr-s tomb-s rem-s)
-                      auto-res (chunk-const/resolve-chunked-pointer-seq st sub (str "/" p) nil rem-s)
-                      explicit-ok (chunk-const/resolve-chunked-pointer-seq st sub p (+ expected-prev delta) rem-s)
+                      auto-res (cache/resolve-chunked-pointer-seq st sub (str "/" p) nil rem-s)
+                      explicit-ok (cache/resolve-chunked-pointer-seq st sub p (+ expected-prev delta) rem-s)
                       stale-res (when (pos? expected-prev)
-                                  (chunk-const/resolve-chunked-pointer-seq st sub p expected-prev rem-s))]
+                                  (cache/resolve-chunked-pointer-seq st sub p expected-prev rem-s))]
                   (and (:ok? auto-res)
                        (= (inc expected-prev) (:seq auto-res))
                        (= p (:path auto-res))
@@ -4508,16 +4505,16 @@
       (is (not-any? #(= "epoch-skew-dropped" (get % "reason")) (hub-common/fx-stdout-events res)))))
 
   (testing "chunked artifact plan/manifest fail-closed, CLI --seq parsing, and runtime classification"
-    (doseq [r [(chunk-const/plan-chunk-slices 0 chunk-const/default-chunk-bytes)
-               (chunk-const/plan-chunk-slices -42 chunk-const/default-chunk-bytes)
-               (chunk-const/plan-chunk-slices 100000 1024)
-               (chunk-const/plan-chunk-slices (* (inc chunk-const/max-chunks-per-manifest) chunk-const/min-chunk-bytes)
-                                              chunk-const/min-chunk-bytes)]]
+    (doseq [r [(cache/plan-chunk-slices 0 cache/default-chunk-bytes)
+               (cache/plan-chunk-slices -42 cache/default-chunk-bytes)
+               (cache/plan-chunk-slices 100000 1024)
+               (cache/plan-chunk-slices (* (inc cache/max-chunks-per-manifest) cache/min-chunk-bytes)
+                                        cache/min-chunk-bytes)]]
       (is (false? (:ok? r)))
       (is (seq (:effects r))))
-    (let [bad (chunk-const/build-chunk-manifest
+    (let [bad (cache/build-chunk-manifest
                {:artifact-name "bad.bin" :content-type "application/octet-stream"
-                :chunk-size chunk-const/default-chunk-bytes :total-bytes 999
+                :chunk-size cache/default-chunk-bytes :total-bytes 999
                 :total-sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 :state-owner "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
                 :grace-epochs 4 :chunks [{"index" 0 "cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "size" 500}]})
@@ -6502,7 +6499,7 @@
                  fail-before-ok (gen/choose 0 3)
                  tamper-cid? gen/boolean]
                 (let [bs (fressian/utf8->bytes payload)
-                      cid (data/compute-cid bs)
+                      cid (cache/compute-cid bs)
                       bad-cid "0000000000000000000000000000000000000000000000000000000000000000"
                       attempts (volatile! 0)
                       out (volatile! nil)]
@@ -6536,7 +6533,7 @@
   (prop/for-all [payload gen-nonblank-ascii
                  tamper? gen/boolean]
                 (let [good-bs (fressian/utf8->bytes payload)
-                      cid (data/compute-cid good-bs)
+                      cid (cache/compute-cid good-bs)
                       returned-bs (if tamper? (fressian/utf8->bytes (str payload "!")) good-bs)
                       sa (atom {:subnet-id "bitecho.org/dev"})
                       out (volatile! nil)]
@@ -6640,8 +6637,8 @@
     (let [sa (atom {:subnet-id "bitecho.org/dev"})
           out1 (volatile! nil)
           bs (fressian/utf8->bytes "hot-blob-w29b")
-          cid (data/compute-cid bs)
-          sa2 (atom {:subnet-id "bitecho.org/dev" :artifact-blobs {cid (data/make-blob bs)}})
+          cid (cache/compute-cid bs)
+          sa2 (atom {:subnet-id "bitecho.org/dev" :artifact-blobs {cid (cache/make-blob bs)}})
           out2 (volatile! nil)]
       (ln-shared/fetch-and-hydrate-artifact-pointer!
        sa [] "bitecho.org/dev" "docs/a.md" nil {:url-encode identity} #(vreset! out1 %))
@@ -6656,20 +6653,20 @@
 (defn- make-two-chunk-manifest-fixture
   "Constructs a valid 2-chunk BIP-017a v1 manifest (`65536 + tail` bytes) for Wave 29.1 tests."
   [owner-pk tail-str]
-  (let [c0-bytes (fressian/utf8->bytes (apply str (repeat chunk-const/min-chunk-bytes "a")))
+  (let [c0-bytes (fressian/utf8->bytes (apply str (repeat cache/min-chunk-bytes "a")))
         c1-bytes (fressian/utf8->bytes tail-str)
-        full-bytes (fressian/utf8->bytes (str (apply str (repeat chunk-const/min-chunk-bytes "a")) tail-str))
-        c0-cid (data/compute-cid c0-bytes)
-        c1-cid (data/compute-cid c1-bytes)
-        total-sha (data/compute-cid full-bytes)
-        built (chunk-const/build-chunk-manifest
+        full-bytes (fressian/utf8->bytes (str (apply str (repeat cache/min-chunk-bytes "a")) tail-str))
+        c0-cid (cache/compute-cid c0-bytes)
+        c1-cid (cache/compute-cid c1-bytes)
+        total-sha (cache/compute-cid full-bytes)
+        built (cache/build-chunk-manifest
                {:artifact-name "tracker.edn"
                 :content-type "application/edn"
-                :chunk-size chunk-const/min-chunk-bytes
+                :chunk-size cache/min-chunk-bytes
                 :total-bytes (fressian/count-bytes full-bytes)
                 :total-sha256 total-sha
                 :state-owner owner-pk
-                :grace-epochs chunk-const/min-grace-epochs
+                :grace-epochs cache/min-grace-epochs
                 :chunks [{"index" 0 "cid" c0-cid "size" (fressian/count-bytes c0-bytes)}
                          {"index" 1 "cid" c1-cid "size" (fressian/count-bytes c1-bytes)}]})
         manifest-bytes (fressian/utf8->bytes (:jcs-json built))
@@ -6690,7 +6687,7 @@
                       client (make-test-identity)
                       client-signer (env2-h/signer-for-key (:privkey-bytes client))
                       client-pid (:principal-id client-signer)
-                      dac (spend-dac/issue-spend-dac
+                      dac (grant/issue-spend-dac
                            (:pubkey-hex issuer)
                            (:privkey-bytes issuer)
                            {:dac-id "dac-w291"
@@ -6702,7 +6699,7 @@
                             :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
                       {:keys [c0-cid c0-bytes c1-cid c1-bytes total-sha manifest-bytes manifest-cid]}
                       (make-two-chunk-manifest-fixture (:pubkey-hex client) tail)
-                      ptr (data/sign-pointer
+                      ptr (record/sign-pointer
                            (:privkey-bytes client)
                            {:pointer/subnet "bitecho.org/dev"
                             :pointer/path "plans/tracker/actors/nexus.edn"
@@ -7069,7 +7066,7 @@
      :rot-reg (:registry reg-res)}))
 
 (defn- make-spend-dac-voucher [anchor-kp holder-id cap]
-  (spend-dac/issue-spend-dac
+  (grant/issue-spend-dac
    (basalt/bytes->hex (:public anchor-kp))
    (:private anchor-kp)
    {:dac-id (str "dac-w35-" (subs holder-id 0 12))
@@ -7086,8 +7083,8 @@
           anchor-pk (basalt/bytes->hex (:public anchor))
           voucher (make-spend-dac-voucher anchor (:ed-pk-hex seat) 50000)
           blob-bytes (fressian/utf8->bytes "{:actor :lumen :seq 138 :cold-cache true}")
-          blob-cid (data/compute-cid blob-bytes)
-          ptr (data/sign-pointer
+          blob-cid (cache/compute-cid blob-bytes)
+          ptr (record/sign-pointer
                (:ed-sk seat)
                {:pointer/subnet "bitecho.org/dev"
                 :pointer/path "plans/tracker/actors/lumen.edn"
@@ -8254,28 +8251,28 @@
                  app-size (gen/choose 200 400)]
                 (let [max-hot 2048
                       max-app 1024
-                      st0 (data/init-blob-store {:max-hot-bytes max-hot
-                                                 :max-unpinned-bytes 100000
-                                                 :max-pinned-app-bytes max-app})
-                      app-blob (data/make-blob (apply str (repeat app-size "a")) "application/javascript")
-                      put-app (data/put-blob st0 app-blob 1)
-                      pin-res (data/pin-app-blob (:store put-app) (:blob/cid app-blob))
+                      st0 (cache/init-blob-store {:max-hot-bytes max-hot
+                                                  :max-unpinned-bytes 100000
+                                                  :max-pinned-app-bytes max-app})
+                      app-blob (cache/make-blob (apply str (repeat app-size "a")) "application/javascript")
+                      put-app (cache/put-blob st0 app-blob 1)
+                      pin-res (cache/pin-app-blob (:store put-app) (:blob/cid app-blob))
                       ;; Insert regular blobs exceeding max-hot
                       {:keys [store evict-diags]}
                       (reduce (fn [{:keys [store evict-diags idx]} sz]
-                                (let [b (data/make-blob (str idx "-" (apply str (repeat sz "x"))) "application/octet-stream")
-                                      r (data/put-blob store b (+ 10 idx))]
+                                (let [b (cache/make-blob (str idx "-" (apply str (repeat sz "x"))) "application/octet-stream")
+                                      r (cache/put-blob store b (+ 10 idx))]
                                   {:store (:store r)
                                    :evict-diags (into evict-diags (filter #(= :blob-hot-evicted (:reason %)) (:effects r)))
                                    :idx (inc idx)}))
                               {:store (:store pin-res) :evict-diags [] :idx 0}
                               blob-sizes)
                       ;; Attempting to pin an app blob that exceeds max-pinned-app-bytes must fail closed
-                      big-app (data/make-blob (apply str (repeat (inc max-app) "b")) "application/javascript")
-                      put-big (data/put-blob store big-app 999)
-                      pin-big (data/pin-app-blob (:store put-big) (:blob/cid big-app))]
-                  (and (= (* 32 1024 1024) data/default-infra-max-hot-bytes)
-                       (= (* 16 1024 1024) data/default-pinned-app-max-bytes)
+                      big-app (cache/make-blob (apply str (repeat (inc max-app) "b")) "application/javascript")
+                      put-big (cache/put-blob store big-app 999)
+                      pin-big (cache/pin-app-blob (:store put-big) (:blob/cid big-app))]
+                  (and (= (* 32 1024 1024) cache/default-infra-max-hot-bytes)
+                       (= (* 16 1024 1024) cache/default-pinned-app-max-bytes)
                        (true? (:ok? pin-res))
                        (<= (:hot-bytes store) max-hot)
                        (<= (:pinned-app-bytes store) max-app)
@@ -8444,15 +8441,15 @@
   (prop/for-all [small-sizes (gen/vector (gen/choose 16 128) 2 6)
                  large-sizes (gen/vector (gen/choose 257 640) 3 8)]
                 (let [max-entry 256
-                      st0 (data/init-blob-store {:max-hot-bytes 4096
-                                                 :max-hot-blob-bytes max-entry
-                                                 :max-unpinned-bytes 100000
-                                                 :max-pinned-app-bytes 2048})
+                      st0 (cache/init-blob-store {:max-hot-bytes 4096
+                                                  :max-hot-blob-bytes max-entry
+                                                  :max-unpinned-bytes 100000
+                                                  :max-pinned-app-bytes 2048})
                       ;; Insert small blobs -> must stay hot
                       {:keys [store small-cids]}
                       (reduce (fn [{:keys [store small-cids idx]} sz]
-                                (let [b (data/make-blob (str "s" idx "-" (apply str (repeat sz "a"))) "application/octet-stream")
-                                      r (data/put-blob store b (+ 10 idx))]
+                                (let [b (cache/make-blob (str "s" idx "-" (apply str (repeat sz "a"))) "application/octet-stream")
+                                      r (cache/put-blob store b (+ 10 idx))]
                                   {:store (:store r)
                                    :small-cids (conj small-cids (:blob/cid b))
                                    :idx (inc idx)}))
@@ -8462,8 +8459,8 @@
                       ;; Insert large blobs (> max-entry) -> must be stored cold (:bytes nil) with counted :blob-stored-cold
                       {:keys [store large-cids cold-diags]}
                       (reduce (fn [{:keys [store large-cids cold-diags idx]} sz]
-                                (let [b (data/make-blob (str "L" idx "-" (apply str (repeat sz "z"))) "application/octet-stream")
-                                      r (data/put-blob store b (+ 100 idx))]
+                                (let [b (cache/make-blob (str "L" idx "-" (apply str (repeat sz "z"))) "application/octet-stream")
+                                      r (cache/put-blob store b (+ 100 idx))]
                                   {:store (:store r)
                                    :large-cids (conj large-cids (:blob/cid b))
                                    :cold-diags (into cold-diags (filter #(= :blob-stored-cold (:reason %)) (:effects r)))
@@ -8471,12 +8468,12 @@
                               {:store store :large-cids [] :cold-diags [] :idx 0}
                               large-sizes)
                       ;; App-pinned large blob still stays hot if within max-pinned-app-bytes
-                      app-big (data/make-blob (apply str (repeat 300 "p")) "application/javascript")
-                      pin-pre (data/pin-app-blob store (:blob/cid app-big))
-                      put-app-big (data/put-blob (:store pin-pre) app-big 500)
+                      app-big (cache/make-blob (apply str (repeat 300 "p")) "application/javascript")
+                      pin-pre (cache/pin-app-blob store (:blob/cid app-big))
+                      put-app-big (cache/put-blob (:store pin-pre) app-big 500)
                       first-large-cid (first large-cids)
                       first-large-entry (get-in store [:entries first-large-cid])]
-                  (and (= (* 64 1024) data/default-infra-max-hot-blob-bytes)
+                  (and (= (* 64 1024) cache/default-infra-max-hot-blob-bytes)
                        (= hot-after-small (:hot-bytes store))
                        (every? #(some? (get-in store [:entries % :bytes])) small-cids)
                        (every? #(nil? (get-in store [:entries % :bytes])) large-cids)
@@ -8913,7 +8910,7 @@
 (defspec ^{:doc "BIP-025 §2.2-2.4: Legacy bloated states migrate losslessly, idempotently, with zero inline blobs in Core State or Backups."}
   prop-legacy-migration-core-cache-split-and-backup-boundary 30
   (prop/for-all [payloads (gen/vector (gen/not-empty gen/string-alphanumeric) 1 8)]
-                (let [blobs-list (mapv (fn [s] (data/make-blob s "text/plain")) payloads)
+                (let [blobs-list (mapv (fn [s] (cache/make-blob s "text/plain")) payloads)
                       blobs-map (into {} (map (fn [b] [(:blob/cid b) b])) blobs-list)
                       ;; Duplicate across legacy maps (matching Vector's :blobs + :artifact-blobs bloat)
                       legacy-state {:pubkey (hex-cid 42)
@@ -9150,23 +9147,23 @@
   prop-blob-store-hot-hysteresis-and-scan-resistance 30
   (prop/for-all [blob-count (gen/choose 12 24)]
                 (let [;; Each blob ~100 bytes, max-hot-bytes = 1000, low-water = 850
-                      st0 (data/init-blob-store {:max-hot-bytes 1000
-                                                 :hot-evict-low-water-ratio 0.85})
+                      st0 (cache/init-blob-store {:max-hot-bytes 1000
+                                                  :hot-evict-low-water-ratio 0.85})
                       blobs (mapv (fn [i]
-                                    (data/make-blob (str "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "-" i)
-                                                    "application/octet-stream"))
+                                    (cache/make-blob (str "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "-" i)
+                                                     "application/octet-stream"))
                                   (range blob-count))
-                      st1 (reduce (fn [s b] (:store (data/put-blob s b))) st0 blobs)
+                      st1 (reduce (fn [s b] (:store (cache/put-blob s b))) st0 blobs)
                       ;; Scan-resistant store: first write of unpinned blob goes cold, second hit promotes to hot
-                      sr0 (data/init-blob-store {:max-hot-bytes 500
-                                                 :scan-resistant-admission? true})
-                      warm-blob (data/make-blob (apply str (repeat 200 "w")) "text/plain")
+                      sr0 (cache/init-blob-store {:max-hot-bytes 500
+                                                  :scan-resistant-admission? true})
+                      warm-blob (cache/make-blob (apply str (repeat 200 "w")) "text/plain")
                       ;; Put warm blob twice -> promoted to hot
-                      sr1 (:store (data/put-blob sr0 warm-blob))
-                      sr2 (:store (data/put-blob sr1 warm-blob))
+                      sr1 (:store (cache/put-blob sr0 warm-blob))
+                      sr2 (:store (cache/put-blob sr1 warm-blob))
                       ;; Stream 5 one-shot scan blobs -> warm blob stays hot!
                       sr3 (reduce (fn [s i]
-                                    (:store (data/put-blob s (data/make-blob (str (apply str (repeat 200 "s")) i) "text/plain"))))
+                                    (:store (cache/put-blob s (cache/make-blob (str (apply str (repeat 200 "s")) i) "text/plain"))))
                                   sr2
                                   (range 5))]
                   (and (<= (:hot-bytes st1) 1000)
@@ -9265,8 +9262,8 @@
      (testing "JVM load-light-state! extracts legacy blobs to cache/blobs/<2>/<cid>, compacts state.fressian, rebuilds corrupt index, and fails closed on ENOSPC"
        (let [tmp-dir (.toFile (Files/createTempDirectory "bitecho-bip025-mig-" (into-array FileAttribute [])))
              state-file (io/file tmp-dir "state.fressian")
-             b1 (data/make-blob (apply str (repeat 2048 "A")) "application/x-onnx")
-             b2 (data/make-blob (apply str (repeat 2048 "B")) "application/octet-stream")
+             b1 (cache/make-blob (apply str (repeat 2048 "A")) "application/x-onnx")
+             b2 (cache/make-blob (apply str (repeat 2048 "B")) "application/octet-stream")
              blobs-map {(:blob/cid b1) b1 (:blob/cid b2) b2}
              legacy-state {:pubkey (hex-cid 99)
                            :epoch 77
@@ -9321,9 +9318,9 @@
     (let [b1 (mk-bytes 2048 11)
           b2 (mk-bytes 2048 22)
           b3 (mk-bytes 2048 33)
-          c1 (data/compute-cid b1)
-          c2 (data/compute-cid b2)
-          c3 (data/compute-cid b3)
+          c1 (cache/compute-cid b1)
+          c2 (cache/compute-cid b2)
+          c3 (cache/compute-cid b3)
           st0 {:blobs {c1 b1 c2 b2 c3 b3}
                :pinned-cids #{}
                :pointers {}
@@ -9351,7 +9348,7 @@
             hyd-miss @miss-box]
         (is (true? (:ok? hyd-hit)) "Retained blob hydrates back after memory drop")
         (is (true? (:hydrated? hyd-hit)))
-        (is (= ret-cid (data/compute-cid (if (map? (:blob hyd-hit)) (:blob/bytes (:blob hyd-hit)) (:blob hyd-hit)))))
+        (is (= ret-cid (cache/compute-cid (if (map? (:blob hyd-hit)) (:blob/bytes (:blob hyd-hit)) (:blob hyd-hit)))))
         (is (= 2 (get-in @browser/*browser-cache-index* [:entries ret-cid :freq]))
             "Hydration increments GDSF hit count via cache/record-hit")
         (is (false? (:ok? hyd-miss)) "Evicted blob misses on hydrate")
@@ -9366,9 +9363,9 @@
              b1 (mk-bytes 2048 41)
              b2 (mk-bytes 2048 42)
              b3 (mk-bytes 2048 43)
-             c1 (data/compute-cid b1)
-             c2 (data/compute-cid b2)
-             c3 (data/compute-cid b3)]
+             c1 (cache/compute-cid b1)
+             c2 (cache/compute-cid b2)
+             c3 (cache/compute-cid b3)]
          (try
            (swap! jvm-ln/jvm-light-runtime-atom update :telemetry assoc :cache-index (cache/init-cache-index) :diagnostics {})
            (let [st-atom (atom {:blobs {c1 b1 c2 b2 c3 b3}
@@ -9402,7 +9399,7 @@
                    hyd-miss (jvm-ln/hydrate-cache-blob! (.getAbsolutePath tmp-dir) ev-cid st-atom)]
                (is (and (true? (:ok? hyd-hit))
                         (true? (:hydrated? hyd-hit))
-                        (= ret-cid (data/compute-cid (if (map? (:blob hyd-hit)) (:blob/bytes (:blob hyd-hit)) (:blob hyd-hit))))
+                        (= ret-cid (cache/compute-cid (if (map? (:blob hyd-hit)) (:blob/bytes (:blob hyd-hit)) (:blob hyd-hit))))
                         (= 2 (get-in @jvm-ln/jvm-light-runtime-atom [:telemetry :cache-index :entries ret-cid :freq]))
                         (false? (:ok? hyd-miss))
                         (= :cache-miss (:error hyd-miss))))
@@ -9422,9 +9419,9 @@
              b1 (mk-bytes 2048 51)
              b2 (mk-bytes 2048 52)
              b3 (mk-bytes 2048 53)
-             c1 (data/compute-cid b1)
-             c2 (data/compute-cid b2)
-             c3 (data/compute-cid b3)]
+             c1 (cache/compute-cid b1)
+             c2 (cache/compute-cid b2)
+             c3 (cache/compute-cid b3)]
          (try
            (swap! node-main/light-runtime-telemetry-atom assoc :cache-index (cache/init-cache-index) :diagnostics {})
            (let [st0 {:blobs {c1 b1 c2 b2 c3 b3}
@@ -9457,7 +9454,7 @@
                    hyd-miss (node-main/hydrate-cache-blob! state-file (:state hyd-hit) ev-cid {:sync? true})]
                (is (and (true? (:hit? hyd-hit))
                         (= :disk (:source hyd-hit))
-                        (= ret-cid (data/compute-cid (:bytes hyd-hit)))
+                        (= ret-cid (cache/compute-cid (:bytes hyd-hit)))
                         (= 2 (get-in @node-main/light-runtime-telemetry-atom [:cache-index :entries ret-cid :freq]))
                         (false? (:hit? hyd-miss))
                         (= :cache-miss (:reason hyd-miss))))
@@ -9471,7 +9468,7 @@
        (let [tmp-dir (.toFile (Files/createTempDirectory "bip025-f2-jvm-" (into-array FileAttribute [])))
              state-file (io/file tmp-dir "state.fressian")
              b1 (mk-bytes 2048 61)
-             c1 (data/compute-cid b1)
+             c1 (cache/compute-cid b1)
              legacy-state {:schema-version 2
                            :node-id "f2-jvm"
                            :epoch 3
@@ -9512,7 +9509,7 @@
              tmp-dir (.mkdtempSync fs (.join path (.tmpdir os) "bip025-f2-node-"))
              state-file (.join path tmp-dir "state.fressian")
              b1 (mk-bytes 2048 62)
-             c1 (data/compute-cid b1)
+             c1 (cache/compute-cid b1)
              legacy-state {:schema-version 2
                            :node-id "f2-node"
                            :epoch 3
@@ -11107,7 +11104,7 @@
    (let [{:keys [pubkey-hex]} (make-test-identity)
          {:keys [c0-cid c0-bytes c1-cid c1-bytes total-sha manifest-bytes manifest-cid]}
          (make-two-chunk-manifest-fixture pubkey-hex tail)
-         manifest-blob (data/make-blob manifest-bytes "application/json")
+         manifest-blob (cache/make-blob manifest-bytes "application/json")
          st0 (cond-> {:subnet-id "devnet.bitecho.org"
                       :artifact-blobs {}
                       :blobs {}
@@ -11149,20 +11146,20 @@
          pk-hex (basalt/bytes->hex (:public-key kp))
          sub "devnet.bitecho.org"
          path (str "docs/" path-seg ".md")
-         missing-cid (data/compute-cid (fressian/utf8->bytes (str "missing-" path-seg)))
-         ptr (data/sign-pointer (:private-key kp)
-                                {:pointer/authority pk-hex
-                                 :pointer/subnet sub
-                                 :pointer/path path
-                                 :pointer/seq 1
-                                 :pointer/target missing-cid
-                                 :pointer/proof {:proof/type :self}})
-         rec-res (data/apply-pointer {:subnet-id sub
-                                      :record-table (record/init-record-table)
-                                      :artifact-blobs {}
-                                      :blobs {}
-                                      :diagnostics {}}
-                                     ptr nil)
+         missing-cid (cache/compute-cid (fressian/utf8->bytes (str "missing-" path-seg)))
+         ptr (record/sign-pointer (:private-key kp)
+                                  {:pointer/authority pk-hex
+                                   :pointer/subnet sub
+                                   :pointer/path path
+                                   :pointer/seq 1
+                                   :pointer/target missing-cid
+                                   :pointer/proof {:proof/type :self}})
+         rec-res (cache/apply-pointer {:subnet-id sub
+                                       :record-table (record/init-record-table)
+                                       :artifact-blobs {}
+                                       :blobs {}
+                                       :diagnostics {}}
+                                      ptr nil)
          st0 (:state rec-res)
          sa (atom st0)
          result-st (atom nil)]
@@ -11233,8 +11230,8 @@
                 (let [;; 16 KiB blob with hot-blob-max-bytes=4096 forces data/put-data-blob to emit :blob-stored-cold :fx/diagnose!
                       raw-bs #?(:clj (byte-array 16384 (byte fill-byte))
                                 :cljs (doto (js/Uint8Array. 16384) (.fill fill-byte)))
-                      blob (data/make-blob raw-bs "application/octet-stream")
-                      subnet-atom (atom {:data (data/init-data-state {:cold-on-first-write? true})})
+                      blob (cache/make-blob raw-bs "application/octet-stream")
+                      subnet-atom (atom {:data (cache/init-data-state {:cold-on-first-write? true})})
                       shell-atom (atom (core-infra/init-shell-state :subnet-runtime))
                       logged (atom [])
                       diags (server-shared/cache-disk-blob-in-subnet!

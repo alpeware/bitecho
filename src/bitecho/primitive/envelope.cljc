@@ -1,29 +1,163 @@
-(ns bitecho.rpc.envelope-v2
-  "BIP-059 Wave S5-1a: Canonical Wire Envelope v2 (`:v 2`), Closed 8-Family `type-table`,
-   Portable `ShellDtlsAttestation`, Per-Family Domain-Separated Signing, Bounded Dual-Read
-   Decoder, Two-Tier `pin-after-first-v2` Reducer, and Cross-Runtime Golden Vectors.
-   - Preserves Phase A lossless v1 <-> internal Call/Reply converters (`GV-CALL-01..08`).
-   - Enforces Outer Header + Typed `:body` separation with strict closed allowlists on BOTH,
-     bounded signed `:ext` (`:crit` fail-closed), recursive shell-metadata ban, and
-     `ShellDtlsAttestation` isolation (`:chain/consensus` internal-only).
-   - Pure Sans-IO: `0` atoms, `0` wall-clock, `0` `pr-str`, `0` SCI/Edamame, `0` direct `:diagnostics` updates."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.crypto :as crypto]
+(ns bitecho.primitive.envelope
+  "Layer-2 Frozen Protocol Primitive: Canonical Wire Envelope v2 (`:v 2`), Closed 8-Family
+   `type-table`, Composable `admit` Stage Combinator, Generation-Fenced Client Call Correlation,
+   and DeliveryAck Voucher Verification (`BIP-082-W2a`).
+   - Consolidates `rpc.envelope-v2`, `rpc.correlate`, `core.admit`, and pure DeliveryAck helpers.
+   - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded RNG, 0 upward dependencies."
+  (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.economy.burn :as burn]
-            [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
-            [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.rpc.registry :as registry]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
             [fressian.lz4 :as flz4]))
+
+;; =============================================================================
+;; Composable Pure Admission Stage Combinator (`BIP-081` CC-4.2)
+;; =============================================================================
+
+(defn run-stages
+  "Folds a vector of pure stage fns `(fn [state req] -> [state' verdict fx])`,
+   short-circuiting on the first non-`:admit` verdict and accumulating `fx`."
+  [stages state req]
+  (loop [rem-stages stages
+         st state
+         cur-req req
+         verdict {:verdict :admit :ok? true}
+         acc-fx []]
+    (if (empty? rem-stages)
+      [st verdict acc-fx]
+      (let [stage-fn (first rem-stages)
+            [st' v' fx'] (stage-fn st cur-req)
+            all-fx (if (seq fx') (into acc-fx fx') acc-fx)
+            ok? (or (= :admit (:verdict v')) (true? (:ok? v')))]
+        (if ok?
+          (recur (rest rem-stages)
+                 st'
+                 (or (:req v') cur-req)
+                 (merge verdict (dissoc v' :req) {:verdict :admit :ok? true})
+                 all-fx)
+          [st' (assoc v' :verdict :deny :ok? false) all-fx])))))
+
+(defn- stage-record-acl
+  [state req]
+  (if-let [g (:grant req)]
+    (let [res (grant/authorized? {:grant g
+                                  :parent-chain (:parent-chain req)
+                                  :request (or (:auth-request req)
+                                               {:subnet (get-in req [:record :subnet])
+                                                :path (get-in req [:record :path])
+                                                :op (or (:op req) :pointer-put)
+                                                :actor (:actor req)})
+                                  :policy (or (:policy req) {})})]
+      (if (:ok? res)
+        [state {:verdict :admit :ok? true} (vec (:effects res))]
+        [state {:verdict :deny :ok? false :error (:error res)} (vec (:effects res))]))
+    [state {:verdict :admit :ok? true} []]))
+
+(defn- stage-record-apply
+  [state req]
+  (let [rt0 (or (pointer/unified-record-table state) (pointer/mount-record-table))
+        rec (:record req)
+        opts (or (:opts req) {})
+        res (pointer/apply-record rt0 rec opts)]
+    (if-not (:ok? res)
+      [state {:verdict :deny :ok? false :error (:error res) :result res} (vec (:effects res))]
+      (let [st' (pointer/put-unified-record-table state (:table res))]
+        [st' {:verdict :admit :ok? true :record (:record res) :result res} (vec (:effects res))]))))
+
+(def record-stages
+  "Canonical `:record` profile stages: path ACL (`grant/authorized?`), order + retention (`pointer/apply-record`)."
+  [stage-record-acl stage-record-apply])
+
+(def known-profiles
+  "Registered admission profile identifiers."
+  #{:wire :call :record :witness-pointer :keybox-fetch})
+
+(defn admit
+  "BIP-081 CC-4.2: Canonical pure admission combinator `(admit profile state req) -> [state' verdict fx]`.
+   - `:record`: folds `record-stages` (plus any `:extra-stages` in `opts`/`req`).
+   - `:wire`, `:call`, `:witness-pointer`, `:keybox-fetch`: folds profile `:stages` (or `:stage-fn`)
+     supplied by the domain profile builder in `opts`/`req`.
+   - Sequential `profile`: folds `profile` directly as a vector of stage fns.
+   - Unknown profile: fails closed with counted `:admit-unknown-profile` diagnostic."
+  ([profile state req] (admit profile state req {}))
+  ([profile state req opts]
+   (let [m-opts (when (map? opts) opts)
+         extra (or (:extra-stages m-opts) (:extra-stages req))
+         stages (cond
+                  (sequential? profile) (vec profile)
+                  (= :record profile) (if (seq extra) (into record-stages extra) record-stages)
+                  (contains? known-profiles profile)
+                  (let [s (or (when (sequential? opts) opts) (:stages m-opts) (:stages req))]
+                    (cond
+                      (sequential? s) (if (seq extra) (into (vec s) extra) (vec s))
+                      (fn? (or (:stage-fn m-opts) (:stage-fn req))) [(or (:stage-fn m-opts) (:stage-fn req))]
+                      :else nil))
+                  :else nil)]
+     (if (seq stages)
+       (run-stages stages state req)
+       (let [code (if (contains? known-profiles profile) :admit-missing-stages :admit-unknown-profile)]
+         [state
+          {:verdict :deny :ok? false :error code :profile profile}
+          [(schema/diag-fx code {:profile profile})]])))))
+
+;; =============================================================================
+;; DeliveryAck Voucher Normalization & Signature Verification
+;; =============================================================================
+
+(defn normalize-home-node
+  "Normalizes a home-node identifier to a string (converting keywords/symbols via name, or non-nil values via str)."
+  [hn]
+  (cond
+    (nil? hn) nil
+    (string? hn) hn
+    (or (keyword? hn) (symbol? hn)) (name hn)
+    :else (str hn)))
+
+(defn ack-payload-data
+  "Extracts canonical payload tuple for DeliveryAck signature."
+  [ack]
+  [(:callee ack) (:home-node ack) (:epoch ack) (:offer-hash ack) (:seq ack) (:cumulative-debit ack)])
+
+(defn verify-delivery-ack
+  "Verifies the cryptographic signature of a DeliveryAck map or record (`N/N-1` + `bitecho-rendezvous-ack-v1`)."
+  ([ack] (verify-delivery-ack ack (:callee ack)))
+  ([ack callee-pubkey]
+   (platform/safe-try
+    (fn []
+      (let [pub-bytes (fressian/to-bytes (or callee-pubkey (:callee ack)))
+            sig-bytes (fressian/to-bytes (:signature ack))
+            verify-data (fn [data]
+                          (platform/safe-try
+                           #(boolean
+                             (or (:ok? (principal/verify pub-bytes data sig-bytes))
+                                 (:ok? (principal/verify-wire
+                                        pub-bytes "bitecho-rendezvous-ack-v1"
+                                        {:callee (:callee ack)
+                                         :home-node (normalize-home-node (:home-node ack))
+                                         :epoch (:epoch ack)
+                                         :offer-hash (:offer-hash ack)
+                                         :seq (:seq ack)
+                                         :cumulative-debit (:cumulative-debit ack)}
+                                        sig-bytes))))
+                           false))]
+        (boolean
+         (or (verify-data (ack-payload-data ack))
+             (when (and (:home-node ack) (or (string? (:home-node ack)) (keyword? (:home-node ack))))
+               (let [norm (normalize-home-node (:home-node ack))
+                     kw (keyword norm)]
+                 (or (verify-data (ack-payload-data (assoc ack :home-node kw)))
+                     (verify-data (ack-payload-data (assoc ack :home-node norm))))))))))
+    false)))
+
+;; =============================================================================
+;; Canonical Wire Envelope v2 (`:v 2`) & Bounded Ingress Admission
+;; =============================================================================
 
 ;; =============================================================================
 ;; 1. Portable ShellDtlsAttestation & Closed 8-Family Envelope v2 Schema
@@ -100,24 +234,6 @@
 (def e2ee-only-rpc-ops
   "RPC ops requiring `:channel :e2ee-session` (failing closed on `:wire`/`:http`)."
   #{:sci-eval :peer-diag})
-
-(def ^:const aead-frame-overhead-bytes
-  "Fixed outer AEAD tag + frame header overhead added to padded BIP-B buckets (16 B tag + 24 B nonce/hdr)."
-  40)
-
-(defn padded-wire-metrics
-  "Computes BIP-B `L1-G5` length-confidential padded bucket & outer wire byte counts
-   for `plaintext-bytes` (never exposing unpadded plaintext length to metering)."
-  [plaintext-bytes]
-  (if-not (schema/byte-buffer-like? plaintext-bytes)
-    {:ok? false :error :invalid-stream-payload}
-    (let [framed-len (+ 4 (fressian/count-bytes plaintext-bytes))
-          bucket (sb/compute-bucket-size framed-len)]
-      (if (> bucket sb/max-padded-plaintext-bytes)
-        {:ok? false :error :stream-frame-too-large}
-        {:ok? true
-         :padded-bucket-bytes bucket
-         :padded-wire-bytes (+ bucket aead-frame-overhead-bytes)}))))
 
 (def envelope-v2-type-table
   "Closed 8-family Envelope v2 (`:v 2`) type registry (BIP-059 S5-1a & BIP-082 W1 R3 pure epoch skew)."
@@ -218,35 +334,20 @@
        (not= "global" (str/lower-case net))
        (boolean (re-matches #"[a-z0-9][a-z0-9.:/_-]{1,127}" (str/lower-case net)))))
 
-(defn effective-record-retention-policy
-  "Returns the authoritative retention policy for a `:record/put` (`Lumen 428`):
-   wire/event `:retention-policy` is strictly subordinate to durable subnet policy
-   and can NEVER override or downgrade `durable-policy`."
-  [durable-policy wire-policy]
-  (cond
-    (contains? record/valid-retention-policies durable-policy) durable-policy
-    (contains? record/valid-retention-policies wire-policy) wire-policy
-    :else :retention/latest))
-
 (defn validate-rpc-call-channel
   "Enforces transport/channel binding for `:rpc/call` ops: `:sci-eval`, `:devops/*`,
    and `:peer-diag` MUST arrive over `:e2ee-session` (failing closed on `:wire`/`:http`)."
   [op channel]
-  (let [requires-e2ee? (and (keyword? op)
-                            (or (contains? e2ee-only-rpc-ops op)
-                                (= "devops" (namespace op))))]
-    (if (and requires-e2ee? (not= :e2ee-session channel))
-      {:ok? false
-       :error :rpc-e2ee-session-required
-       :effects [(schema/diag-fx :rpc-e2ee-session-required {:op op :channel channel})]}
-      {:ok? true})))
+  (if (and (keyword? op) (or (contains? e2ee-only-rpc-ops op) (= "devops" (namespace op)))
+           (not= :e2ee-session channel))
+    {:ok? false :error :rpc-e2ee-session-required
+     :effects [(schema/diag-fx :rpc-e2ee-session-required {:op op :channel channel})]}
+    {:ok? true}))
 
 (defn canonical-gossip-content-id
   "Computes canonical lowercase 64-hex content-id SHA-256 over a `:gossip/msg` `:body`."
   [body]
-  (str/lower-case
-   (basalt/bytes->hex
-    (crypto/sha256 (fressian/encode-canonical (registry/canonicalize-call-payload body))))))
+  (fressian/bytes->hex (crypto/sha256 (fressian/encode-canonical (schema/canonicalize-call-payload body)))))
 
 (defn- valid-to-target?
   [to]
@@ -314,7 +415,7 @@
              (and (string? x) (even? (count x)) (re-matches #"[0-9a-fA-F]*" x)) (fressian/hex->bytes x)
              :else nil)]
     (when bs
-      (str/lower-case (basalt/bytes->hex (crypto/sha256 bs))))))
+      (fressian/bytes->hex (crypto/sha256 bs)))))
 
 (def v2-generic-agent-event-types
   "Allowlisted Phase-A external agent event types losslessly wrapped inside `:rpc/call`
@@ -419,14 +520,14 @@
               ret (:retention-policy body)]
           (cond
             (not (schema/non-blank-str? (:subnet body))) (inv :subnet)
-            (nil? (record/canonical-record-path (:path body))) (bfail :invalid-pointer-path {:path (:path body)})
+            (nil? (pointer/canonical-record-path (:path body))) (bfail :invalid-pointer-path {:path (:path body)})
             (not (schema/pos-int-val? (:seq body))) (inv :seq)
             (and (some? tcid) (not (schema/valid-cid64? (str/lower-case (str tcid))))) (inv :target-cid)
-            (not (contains? record/valid-storage-modes mode)) (bfail :env2-invalid-record-mode {:mode mode})
-            (and (some? ret) (not (contains? record/valid-retention-policies ret))) (inv :retention-policy)
+            (not (contains? pointer/valid-storage-modes mode)) (bfail :env2-invalid-record-mode {:mode mode})
+            (and (some? ret) (not (contains? pointer/valid-retention-policies ret))) (inv :retention-policy)
             (and (contains? body :chain-depth)
                  (or (not (schema/nat-int-val? (:chain-depth body)))
-                     (> (long (:chain-depth body)) (long record/max-delta-depth)))) (inv :chain-depth)
+                     (> (long (:chain-depth body)) (long pointer/max-delta-depth)))) (inv :chain-depth)
             (some (fn [k] (and (contains? body k) (some? (get body k)) (not (schema/safe-long-int? (get body k)))))
                   [:leader-term :size-bytes :expires :issued-epoch :expires-epoch :zone-serial]) (inv :numeric-bounds)
             :else {:ok? true}))
@@ -554,12 +655,12 @@
   "Encodes an Envelope v2 map into canonical Fressian bytes after stripping
    shell-local `:dtls-attestation` (`0` `pr-str`)."
   [env]
-  (fressian/encode-canonical (registry/canonicalize-call-payload (strip-wire-only-fields env))))
+  (fressian/encode-canonical (schema/canonicalize-call-payload (strip-wire-only-fields env))))
 
 (defn canonical-envelope-v2-sha256
   "Computes lowercase 64-hex SHA-256 over canonical Fressian bytes of `env`."
   [env]
-  (str/lower-case (basalt/bytes->hex (crypto/sha256 (canonical-envelope-v2-bytes env)))))
+  (fressian/bytes->hex (crypto/sha256 (canonical-envelope-v2-bytes env))))
 
 ;; =============================================================================
 ;; 3. Per-Family Domain-Separated Signing & Verification (`principal/signing-bytes`)
@@ -586,7 +687,7 @@
       (err-fx :invalid-signing-domain {:net net})
 
       :else
-      (let [unsigned (registry/canonicalize-call-payload (dissoc (strip-wire-only-fields env) :proof :hop))
+      (let [unsigned (schema/canonicalize-call-payload (dissoc (strip-wire-only-fields env) :proof :hop))
             sb-res (principal/signing-bytes tag net unsigned)]
         (if (:ok? sb-res)
           {:ok? true :bytes (:bytes sb-res) :domain-tag tag :context (:context (get envelope-v2-type-table t))}
@@ -598,7 +699,7 @@
   [env]
   (let [sb (envelope-v2-signing-bytes env)]
     (when (:ok? sb)
-      (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes sb)))))))
+      (fressian/bytes->hex (crypto/sha256 (:bytes sb))))))
 
 (defn advance-hop
   "Pure relay hop-counter incrementer for Envelope v2 (`BIP-059 Item #15`).
@@ -628,25 +729,9 @@
 (defn- bytes->lc-hex
   [x]
   (cond
-    (fressian/bytes? x) (str/lower-case (fressian/bytes->hex x))
+    (fressian/bytes? x) (fressian/bytes->hex x)
     (string? x) (schema/lower-trim x)
     :else x))
-
-(defn- normalize-proof-hex
-  "Recursively hex-normalizes raw byte arrays (`byte[]`/`Uint8Array`) inside P2 proof maps
-   (Ed25519, ML-DSA-65, Hybrid nested maps, and Multisig `:member-proofs` vectors; Vector M2)."
-  [proof]
-  (letfn [(norm-val [v]
-            (cond
-              (fressian/bytes? v) (bytes->lc-hex v)
-              (map? v) (reduce-kv #(assoc %1 %2 (norm-val %3)) {} v)
-              (sequential? v) (mapv norm-val v)
-              :else v))]
-    (if (map? proof)
-      (cond-> (norm-val proof)
-        (string? (:signer-pk proof)) (update :signer-pk bytes->lc-hex)
-        (string? (:sig proof)) (update :sig bytes->lc-hex))
-      proof)))
 
 (defn sign-envelope-v2
   "Signs an Envelope v2 (`:v 2`) using `principal/sign-principal-proof` with per-family
@@ -675,7 +760,7 @@
                    (let [pres (principal/sign-principal-proof (assoc signer :context (:context sb)) (:bytes sb) (or dsa-provider (pqc/default-mldsa65-provider)))]
                      (if-not (:ok? pres)
                        (err-fx (:error pres))
-                       {:ok? true :envelope (assoc env-with-from :proof (normalize-proof-hex (:proof pres)))}))))))))))))
+                       {:ok? true :envelope (assoc env-with-from :proof (grant/normalize-proof-hex (:proof pres)))}))))))))))))
 
 (defn verify-envelope-v2
   "Verifies a signed Envelope v2 against its `:from` principal, per-family domain-tag,
@@ -706,7 +791,7 @@
                 :envelope (:envelope v)
                 :principal-id (:principal-id vres)
                 :signer-alg (:signer-alg vres)
-                :msg-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (:bytes sb))))}
+                :msg-id (fressian/bytes->hex (crypto/sha256 (:bytes sb)))}
                {:ok? false :error (:error vres) :effects [(schema/diag-fx (:error vres) {:from (:from env) :type (:t env)})]}))))))))
 
 ;; =============================================================================
@@ -1174,36 +1259,9 @@
     {:ok? false :id id :error :unknown-golden-vector-kind}))
 
 ;; =============================================================================
-;; 11. Light/Browser-Shared Agent Envelope Wrap/Unwrap & DTLS Fingerprint Helpers
+;; 11. Light/Browser-Shared Agent Envelope Wrap/Unwrap
 ;;     (Extracted from `bitecho.core.mesh` in BIP-060 Wave 1B)
 ;; =============================================================================
-
-(def ^:private fingerprint-pattern
-  #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")
-
-(defn normalize-fingerprint
-  "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs.
-   Strips optional case-insensitive 'SHA-256:' prefix and surrounding whitespace.
-   Throws ex-info if input is nil, blank, or does not match the 32-byte hex pattern."
-  [fp]
-  (when (or (nil? fp) (str/blank? (str fp)))
-    (throw (ex-info "Invalid fingerprint: cannot be nil or blank" {:fingerprint fp})))
-  (let [trimmed (str/trim (str fp))
-        stripped (if (str/starts-with? (str/lower-case trimmed) "sha-256:")
-                   (str/trim (subs trimmed 8))
-                   trimmed)
-        upper (str/upper-case stripped)]
-    (if (re-matches fingerprint-pattern upper)
-      upper
-      (throw (ex-info "Invalid fingerprint format" {:fingerprint fp :normalized upper})))))
-
-(defn verify-peer-fingerprint?
-  "Verifies actual DTLS peer fingerprint against expected fingerprint.
-   Strictly fail-closed: returns false if either is nil, blank, or invalid."
-  [expected actual]
-  (boolean
-   (when (and expected actual)
-     (platform/safe-try #(= (normalize-fingerprint expected) (normalize-fingerprint actual)) false))))
 
 (def allowed-agent-events
   "Set of event types permitted from external agent connections on the agent ingress port."
@@ -1293,19 +1351,6 @@
                   (fail (or (:error vres) :env2-invalid-signed-envelope))
                   {:ok? true :envelope signed-env :wire-version :v2 :family (:family conv)})))))))))
 
-(defn- make-event-rng []
-  #?(:clj (java.util.Random.)
-     :cljs (crypto/make-random)))
-
-(defn- seq->bytes [coll]
-  #?(:clj (byte-array (map unchecked-byte coll))
-     :cljs (let [v (vec coll)
-                 n (count v)
-                 u8 (platform/make-bytes n)]
-             (dotimes [i n]
-               (aset u8 i (bit-and (int (nth v i)) 0xff)))
-             u8)))
-
 (defn- verify-v2-event-principal-proof?
   "Verifies an ML-DSA-65 `:principal-proof` (`:context :tx`, `:allow-v0? false`) attached
    to a rotated `echp1...` payer/maintainer event (`:settle-intent`, `:lock-intent`,
@@ -1339,7 +1384,7 @@
       {:ok? true :sender verified-sender}
       (let [payload (cond
                       (fressian/bytes? raw-p) raw-p
-                      (sequential? raw-p) (seq->bytes raw-p)
+                      (sequential? raw-p) (fressian/to-byte-array raw-p)
                       :else nil)
             dec-res (when (fressian/bytes? payload)
                       (fressian/decode-wire-bounded payload :cas-chunk))]
@@ -1373,13 +1418,13 @@
                 (let [sig (:signature tx)
                       tx-sig-bytes (cond
                                      (fressian/bytes? sig) sig
-                                     (and (sequential? sig) (seq sig)) (seq->bytes sig)
+                                     (and (sequential? sig) (seq sig)) (fressian/to-byte-array sig)
                                      (schema/non-blank-str? sig)
                                      (if (re-matches #"^[0-9a-fA-F]+$" sig)
-                                       (basalt/hex->bytes sig)
+                                       (fressian/hex->bytes sig)
                                        (fressian/utf8->bytes sig))
                                      :else nil)
-                      tx-pk-bytes (platform/safe-try #(basalt/hex->bytes tx-sender))
+                      tx-pk-bytes (platform/safe-try #(fressian/hex->bytes tx-sender))
                       unsigned-tx (reduce-kv assoc (sorted-map) (dissoc tx :signature))]
                   (if (and tx-pk-bytes tx-sig-bytes (:ok? (principal/verify tx-pk-bytes unsigned-tx tx-sig-bytes)))
                     {:ok? true :sender tx-sender}
@@ -1419,17 +1464,17 @@
                                        :revocation-ids (when (map? opts) (:revocation-ids opts))
                                        :rotation-registry (when (map? opts) (:rotation-registry opts))}]
                          (boolean
-                          (or (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey verified-sender)))
+                          (or (:ok? (pointer/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey verified-sender)))
                               (when-let [alt-pk (schema/kget base-event :payer :maintainer-pubkey)]
                                 (and (string? alt-pk)
                                      (not (str/starts-with? (str/lower-case alt-pk) "echp1"))
-                                     (:ok? (data/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey alt-pk))))))))))
+                                     (:ok? (pointer/verify-dac envelope-dac (assoc dac-opts :expected-agent-pubkey alt-pk))))))))))
         finalize (fn [ev eff-sender]
                    (-> ev
                        (dissoc :sender-pubkey-bytes :rng)
                        (assoc :sender eff-sender
                               :envelope-version 2
-                              :rng (make-event-rng))))]
+                              :rng (crypto/make-random (hash [(:type ev) eff-sender (:id ev) (:epoch ev)])))))]
     (when dac-ok?
       (case ev-type
         :settle-intent
@@ -1450,10 +1495,10 @@
           (when (and (or (not echp1-payer?) (verify-v2-event-principal-proof? base-event payer opts))
                      (valid-optional-bounty-id? base-event)
                      (or (not (contains? base-event :take-bps))
-                         (and (integer? tb) (<= 1 (long tb) burn/max-settlement-take-bps)))
+                         (and (integer? tb) (<= 1 (long tb) schema/max-settlement-take-bps)))
                      (schema/non-blank-str? receiver) (not= eff-payer receiver)
                      (integer? amount) (pos? amount)
-                     (string? deliverable-hash) (escrow/valid-deliverable-hash? deliverable-hash)
+                     (string? deliverable-hash) (schema/valid-cid64? (schema/lower-trim deliverable-hash))
                      (integer? expires-epoch)
                      (or (not echp1-payer?) (integer? (:created-epoch base-event)))
                      (if (some? created-epoch)
@@ -1541,7 +1586,7 @@
                 (assoc :sender verified-sender :envelope-version 2 :cid (schema/lower-trim req-cid) :offset req-off :length req-len))))
 
         :register-home-set
-        (finalize (assoc base-event :candidates (mapv #(if (contains? % :node-id) (update % :node-id rendezvous/normalize-home-node) %) (or (:candidates base-event) []))) verified-sender)
+        (finalize (assoc base-event :candidates (mapv #(if (contains? % :node-id) (update % :node-id normalize-home-node) %) (or (:candidates base-event) []))) verified-sender)
 
         :on-deliver
         (let [od-res (verify-v2-on-deliver-transfer-sender base-event verified-sender opts)]
@@ -1552,19 +1597,14 @@
         (let [vouchers (:vouchers base-event)
               norm-vouchers (when (and (sequential? vouchers) (seq vouchers))
                               (mapv (fn [v]
-                                      (let [hn (rendezvous/normalize-home-node (:home-node v))]
+                                      (let [hn (normalize-home-node (:home-node v))]
                                         (when (schema/non-blank-str? hn)
                                           (assoc v :home-node hn))))
                                     vouchers))]
           (when (and (sequential? norm-vouchers)
                      (seq norm-vouchers)
                      (every? some? norm-vouchers)
-                     (every? (fn [v]
-                               (let [ack (if (record? v)
-                                           v
-                                           (platform/safe-try #(rendezvous/map->DeliveryAck v)))]
-                                 (and ack (rendezvous/verify-delivery-ack ack))))
-                             norm-vouchers))
+                     (every? #(and (map? %) (verify-delivery-ack %)) norm-vouchers))
             (finalize (assoc base-event :vouchers norm-vouchers) verified-sender)))
 
         (let [eff-sender (if (and (= :p2p-link-bind ev-type) (string? (:sender base-event)))
@@ -1657,7 +1697,7 @@
                (fail-ingress-res :invalid-agent-event :v2 in-effs nil {:event-type ev-type}))))))
      (catch #?(:clj Exception :cljs :default) e
        (fail-ingress-res :unwrap-agent-event-exception nil [] nil
-                         {:error #?(:clj (or (.getMessage e) (str e)) :cljs (or (.-message e) (str e)))})))))
+                         {:error (schema/err-msg e)})))))
 
 (defn- fence-wire-map
   "INC-2026-12-28: Unconditionally fences decoded wire frame/event maps so wire-forged
@@ -1866,36 +1906,24 @@
                     (cond
                       (not (:ok? sb)) sb
                       (not (:ok? ctx-res)) ctx-res
-                      hybrid?
-                      (let [sres (kp/sign-hybrid key-provider (:bytes ctx-res))]
-                        (if-not (:ok? sres)
-                          {:ok? false :error (if (= :hardware-unlock-required (:error sres)) :keystore-locked (or (:error sres) :crypto-sign-failed))}
-                          {:ok? true
-                           :alg :hybrid-ed25519-mldsa65
-                           :envelope (assoc env-with-from
-                                            :proof (normalize-proof-hex
-                                                    (cond-> {:principal-id derived-pid
-                                                             :signer-alg :hybrid-ed25519-mldsa65
-                                                             :signer-pk signer-pk
-                                                             :sig (select-keys sres [:sig-alg :ed25519-sig :mldsa65-sig])}
-                                                      (:context sb) (assoc :context (:context sb)))))}))
                       :else
-                      (let [sig (kp/sign key-provider (:bytes ctx-res))]
-                        (cond
-                          (and (map? sig) (false? (:ok? sig)))
-                          {:ok? false :error (if (= :hardware-unlock-required (:error sig)) :keystore-locked (or (:error sig) :crypto-sign-failed))}
-                          (fressian/bytes? sig)
-                          {:ok? true
-                           :alg :ed25519
-                           :envelope (assoc env-with-from
-                                            :proof (normalize-proof-hex
-                                                    (cond-> {:principal-id derived-pid
-                                                             :signer-alg :ed25519
-                                                             :signer-pk signer-pk
-                                                             :sig sig}
-                                                      (:context sb) (assoc :context (:context sb)))))}
-                          :else
-                          {:ok? false :error :crypto-sign-failed})))))))))))))
+                      (let [mk-proof (fn [salg sig]
+                                       {:ok? true :alg salg
+                                        :envelope (assoc env-with-from
+                                                         :proof (grant/normalize-proof-hex
+                                                                 (cond-> {:principal-id derived-pid :signer-alg salg :signer-pk signer-pk :sig sig}
+                                                                   (:context sb) (assoc :context (:context sb)))))})
+                            kp-fail (fn [r] {:ok? false :error (if (= :hardware-unlock-required (:error r)) :keystore-locked (or (:error r) :crypto-sign-failed))})]
+                        (if hybrid?
+                          (let [sres (kp/sign-hybrid key-provider (:bytes ctx-res))]
+                            (if (:ok? sres)
+                              (mk-proof :hybrid-ed25519-mldsa65 (select-keys sres [:sig-alg :ed25519-sig :mldsa65-sig]))
+                              (kp-fail sres)))
+                          (let [sig (kp/sign key-provider (:bytes ctx-res))]
+                            (cond
+                              (and (map? sig) (false? (:ok? sig))) (kp-fail sig)
+                              (fressian/bytes? sig) (mk-proof :ed25519 sig)
+                              :else {:ok? false :error :crypto-sign-failed})))))))))))))))
 
 (defn- crypto-sign-mode
   [fx]
@@ -2083,12 +2111,6 @@
                                (let [ps (:pqc-signer opts)
                                      ctx (or (:context es) :tx)
                                      dp (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-                                     hexify (fn h [x]
-                                              (cond
-                                                (fressian/bytes? x) (bytes->lc-hex x)
-                                                (map? x) (reduce-kv (fn [a k v] (assoc a k (h v))) {} x)
-                                                (vector? x) (mapv h x)
-                                                :else x))
                                      proof (if (= :multisig-mldsa65 (:signer-alg ps))
                                              (let [desc (:multisig-descriptor ps)
                                                    mpid (or (:principal-id ps) (:principal-id (principal/derive-principal-id :multisig-mldsa65 desc)))
@@ -2099,7 +2121,7 @@
                                                  {:principal-id mpid :signer-alg :multisig-mldsa65 :multisig-descriptor desc :member-proofs mps :context ctx}))
                                              (let [pr (principal/sign-principal-proof (assoc ps :context ctx) (:payload es) dp)]
                                                (when (:ok? pr) (:proof pr))))]
-                                 (if proof (assoc m sf (hexify proof)) m))
+                                 (if proof (assoc m sf (grant/normalize-proof-hex proof)) m))
                                (let [mldsa? (or (= :sign-mldsa65 op) (= :mldsa65 (:alg es)) (= :mldsa65 (:mode es)))
                                      kp-e (if (and pqc-kp mldsa?) pqc-kp kp-eff)
                                      d (execute-crypto-effect kp-e (cond-> {:fx/type :fx/crypto :op :sign :signing-payload (:signing-payload es) :domain (:domain es)}
@@ -2302,3 +2324,200 @@
   (when-let [b (v2-rpc-reply-body msg)]
     (when (and (= expected-op (:op b)) (map? (:data b)))
       (assoc (:data b) :envelope-version 2))))
+
+;; =============================================================================
+;; Generation-Fenced Client Call Correlation Reducer
+;; =============================================================================
+
+(def ^:const default-max-pending
+  "Default maximum simultaneous in-flight client RPC calls."
+  256)
+
+(def ^:const default-timeout-ms
+  "Default client RPC timeout in milliseconds."
+  30000)
+
+(def ^:const default-max-peer-generations
+  "Default maximum tracked peer generation entries (idle peers evicted FIFO)."
+  4096)
+
+(defn- non-blank-key
+  [x]
+  (when (and (some? x) (not (str/blank? (str x))))
+    (str/trim (str x))))
+
+(defn init-correlate-state
+  "Initializes a pure Sans-IO client Call correlation table."
+  ([] (init-correlate-state {}))
+  ([opts]
+   (let [m (when (map? opts) opts)
+         max-p (:max-pending m)
+         ttl (:default-timeout-ms m)
+         max-pg (:max-peer-generations m)]
+     {:generation 1
+      :peer-generations {}
+      :peer-gen-order []
+      :pending {}
+      :max-pending (long (max 1 (if (schema/safe-long-int? max-p) (long max-p) default-max-pending)))
+      :default-timeout-ms (long (max 1 (if (schema/safe-long-int? ttl) (long ttl) default-timeout-ms)))
+      :max-peer-generations (long (max 1 (if (schema/safe-long-int? max-pg) (long max-pg) default-max-peer-generations)))})))
+
+(defn peer-generation
+  "Returns the active dual generation tuple `[global-gen peer-gen]` for `peer-key`."
+  [state peer-key]
+  [(schema/long0 (:generation state) 1)
+   (long (get-in state [:peer-generations peer-key] 1))])
+
+(defn- abort-pending-fx
+  [entry reason err-code]
+  [(schema/diag-fx :rpc-pending-aborted-by-reset
+                   {:peer-key (:peer-key entry) :req-id (:req-id entry) :op (:op entry) :reason reason})
+   {:fx/type :fx/emit :topic :rpc/error :peer-key (:peer-key entry)
+    :req-id (:req-id entry) :op (:op entry) :error err-code}])
+
+(defn bump-generation
+  "Resets client correlation generation and aborts affected pending calls cleanly (global 1-arity or per-peer 2-arity)."
+  ([state]
+   (let [next-gen (inc (schema/long0 (:generation state) 1))
+         dropped (vals (:pending state))
+         fx (into [(schema/diag-fx :rpc-global-generation-bumped :info {:generation next-gen :aborted-count (count dropped)})]
+                  (mapcat #(abort-pending-fx % :global-reset :rpc-transport-reset) dropped))]
+     [(assoc state :generation next-gen :pending {}) fx]))
+  ([state peer-key]
+   (if-let [pk (non-blank-key peer-key)]
+     (let [next-pgen (inc (long (get-in state [:peer-generations pk] 1)))
+           [to-drop to-keep] (reduce-kv (fn [[d k] [p _ :as kp] e]
+                                          (if (= p pk) [(conj d e) k] [d (assoc k kp e)]))
+                                        [[] {}] (:pending state))
+           fx (into [(schema/diag-fx :rpc-peer-generation-bumped :info
+                                     {:peer-key pk :peer-generation next-pgen :aborted-count (count to-drop)})]
+                    (mapcat #(abort-pending-fx (assoc % :peer-key pk) :peer-reset :rpc-peer-reset) to-drop))
+           pg0 (assoc (:peer-generations state) pk next-pgen)
+           ord0 (let [o (vec (or (:peer-gen-order state) []))]
+                  (if (contains? (:peer-generations state) pk) o (conj o pk)))
+           max-pg (schema/long0 (:max-peer-generations state) default-max-peer-generations)
+           active-peers (into #{} (map first) (keys to-keep))
+           [pg1 ord1] (if (<= (count ord0) max-pg)
+                        [pg0 ord0]
+                        (loop [rem-o ord0 m pg0 kept []]
+                          (if (or (empty? rem-o) (<= (+ (count kept) (count rem-o)) max-pg))
+                            [m (into kept rem-o)]
+                            (let [cand (first rem-o)]
+                              (if (or (= cand pk) (contains? active-peers cand))
+                                (recur (subvec rem-o 1) m (conj kept cand))
+                                (recur (subvec rem-o 1) (dissoc m cand) kept))))))]
+       [(assoc state :peer-generations pg1 :peer-gen-order ord1 :pending to-keep) fx])
+     [state [(schema/diag-fx :rpc-invalid-peer-key {:peer-key peer-key})]])))
+
+(defn transition
+  "Single pure Sans-IO state transition `(transition state event) -> [new-state canonical-fx]`.
+   Events: `:call/send`, `:call/reply`, `:call/tick`, `:call/reset-peer`, `:call/reset-all`."
+  [state event]
+  (case (:type event)
+    :call/send
+    (let [pk (non-blank-key (:peer-key event))
+          rid (non-blank-key (:req-id event))
+          now-ms (if (schema/safe-long-int? (:now-ms event)) (long (:now-ms event)) 0)
+          raw-ttl (:timeout-ms event)
+          ttl-ms (if (and (schema/safe-long-int? raw-ttl) (pos? (long raw-ttl)))
+                   (long raw-ttl)
+                   (long (:default-timeout-ms state)))
+          key-pair [pk rid]
+          max-p (long (:max-pending state))]
+      (cond
+        (or (nil? pk) (nil? rid))
+        [state [(schema/diag-fx :rpc-invalid-call-key {:peer-key (:peer-key event) :req-id (:req-id event)})]]
+
+        (contains? (:pending state) key-pair)
+        [state [(schema/diag-fx :rpc-duplicate-pending-req-id {:peer-key pk :req-id rid})]]
+
+        (>= (count (:pending state)) max-p)
+        [state [(schema/diag-fx :rpc-pending-table-full {:peer-key pk :req-id rid :max-pending max-p})]]
+
+        :else
+        (let [gen-tuple (peer-generation state pk)
+              deadline (+ now-ms ttl-ms)
+              entry {:peer-key pk
+                     :req-id rid
+                     :op (:op event)
+                     :gen-tuple gen-tuple
+                     :sent-ms now-ms
+                     :deadline-ms deadline
+                     :meta (:meta event)}]
+          [(assoc-in state [:pending key-pair] entry)
+           [{:fx/type :fx/send
+             :peer-key pk
+             :req-id rid
+             :op (:op event)
+             :payload (:payload event)
+             :generation gen-tuple}
+            {:fx/type :fx/timer
+             :timer-id [:rpc/timeout pk rid]
+             :delay-ms ttl-ms
+             :deadline-ms deadline
+             :generation gen-tuple}]])))
+
+    :call/reply
+    (let [pk (non-blank-key (:peer-key event))
+          rid (non-blank-key (:req-id event))
+          key-pair [pk rid]
+          entry (when (and pk rid) (get-in state [:pending key-pair]))
+          ev-gen (:generation event)]
+      (cond
+        (nil? entry)
+        [state [(schema/diag-fx :rpc-unmatched-reply {:peer-key pk :req-id rid})]]
+
+        ;; Axiom 2852 L1 / Rule 4: :generation MUST be present and match (:gen-tuple entry)!
+        (or (nil? ev-gen) (not= ev-gen (:gen-tuple entry)))
+        ;; Rule 4 / H2a: stale/missing generation callback NEVER drops or mutates a live pending entry!
+        [state [(schema/diag-fx :rpc-stale-reply-dropped
+                                {:peer-key pk
+                                 :req-id rid
+                                 :expected-generation (:gen-tuple entry)
+                                 :actual-generation ev-gen})]]
+
+        :else
+        [(update state :pending dissoc key-pair)
+         [{:fx/type :fx/emit
+           :topic :rpc/reply
+           :peer-key pk
+           :req-id rid
+           :op (:op entry)
+           :ok? (boolean (:ok? event))
+           :result (:result event)
+           :error (:error event)
+           :settlement-receipt (:settlement-receipt event)
+           :meta (:meta entry)}]]))
+
+    :call/tick
+    (let [now-ms (if (schema/safe-long-int? (:now-ms event)) (long (:now-ms event)) 0)
+          [expired kept]
+          (reduce-kv (fn [[exp kp] k entry]
+                       (if (>= now-ms (long (:deadline-ms entry)))
+                         [(conj exp entry) kp]
+                         [exp (assoc kp k entry)]))
+                     [[] {}]
+                     (:pending state))
+          fx (vec (mapcat (fn [entry]
+                            [(schema/diag-fx :rpc-call-timeout
+                                             {:peer-key (:peer-key entry)
+                                              :req-id (:req-id entry)
+                                              :op (:op entry)
+                                              :deadline-ms (:deadline-ms entry)
+                                              :now-ms now-ms})
+                             {:fx/type :fx/emit
+                              :topic :rpc/timeout
+                              :peer-key (:peer-key entry)
+                              :req-id (:req-id entry)
+                              :op (:op entry)
+                              :error :rpc-timeout}])
+                          expired))]
+      [(assoc state :pending kept) fx])
+
+    :call/reset-peer
+    (bump-generation state (:peer-key event))
+
+    :call/reset-all
+    (bump-generation state)
+
+    [state [(schema/diag-fx :rpc-unknown-correlate-event {:event-type (:type event)})]]))

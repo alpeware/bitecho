@@ -3,10 +3,10 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as string]))

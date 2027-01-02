@@ -1,22 +1,15 @@
-(ns bitecho.core.grant
-  "BIP-059 Phase A Wave S2 (`P3 Capability / Grant` + `authorized?`):
-   - Frozen `:bitecho/grant-v1` capability/grant schema with closed explicit `:grant/kind`
-     (`:admission`, `:read`, `:write`, `:spend`, `:vault-spend`, `:app-grant`, `:caretaker`, `:peer-rpc`).
-   - Fail-closed anti-punning: zero `:budget nil` on spend kinds, admission grants never move funds,
-     zero empty `#{}` / `nil` ops wildcards, overflow-safe exact integer `BigInt` math,
-     non-nil verification clocks, and canonical issuer != subject alias disjointness.
-   - Bounded `:parent-cid` attenuation (`default-max-attenuation-depth = 8`) with monotonic narrowing
-     and offline revocation staleness bounds (`default-max-revocation-staleness-epochs = 64`).
-   - Pure read-only legacy adapters for all 8 existing delegation types (including read-only
-     `vault-dac->grant` leaving Vault-DAC issuance & custody in `circles/vault.cljc` until Phase B).
-   - 0 atoms, 0 I/O, 0 wall-clock, 0 static SCI/Edamame/puzzle dependencies (Rule 2 & SCI-SPLIT).
-   - All failures return canonical `{:fx/type :fx/diagnose :code ... :severity :error}` effects (Rule 5)."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.record :as record]
-            [bitecho.crypto :as crypto]
+(ns bitecho.primitive.grant
+  "Layer-2 Frozen Protocol Primitive: Capability Grants, Self-Terminating Caretakers,
+   On-Chain `:spend-dac` Allowances, and Partitioned Revocation Views (`BIP-082-W2a`).
+   - Frozen `:bitecho/grant-v1` capability/grant schema with closed `:grant/kind`,
+     bounded `:parent-cid` attenuation (`<= 8`), and fail-closed revocation staleness (`<= 64`).
+   - Self-terminating Caretaker capability handles (`create-caretaker`, `caretaker-authorize`).
+   - On-chain `:spend-dac` allowance issuance, holder-signed debit, revocation, and A2->A1 migration.
+   - 0 atoms, 0 I/O, 0 wall-clock, 0 upward dependencies (`pointer` / `economy` independent)."
+  (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]
@@ -177,7 +170,7 @@
   "Deterministic lowercase 64-hex SHA-256 CID of a canonical grant body."
   [grant]
   (when-let [body (canonical-grant-body grant)]
-    (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical body))))))
+    (fressian/bytes->hex (crypto/sha256 (fressian/encode-canonical body)))))
 
 (defn- validate-grant-structure
   [grant ledger-committed?]
@@ -260,7 +253,7 @@
     (walk/postwalk
      (fn [x]
        (cond
-         (fressian/bytes? x) (str/lower-case (basalt/bytes->hex x))
+         (fressian/bytes? x) (fressian/bytes->hex x)
          (and (map-entry? x) (hex-proof-keys (key x)) (string? (val x)))
          [(key x) (schema/lower-trim (val x))]
          :else x))
@@ -292,12 +285,12 @@
 (defn- ed25519-priv->spki
   [priv]
   (let [bs (cond (fressian/bytes? priv) priv
-                 (string? priv) (platform/safe-try #(basalt/hex->bytes priv)))
+                 (string? priv) (platform/safe-try #(fressian/hex->bytes priv)))
         n (when bs (fressian/count-bytes bs))
         seed32 (cond (= n 32) bs
-                     (= n 48) (fressian/hex->bytes (subs (basalt/bytes->hex bs) 32 96)))]
+                     (= n 48) (fressian/hex->bytes (subs (fressian/bytes->hex bs) 32 96)))]
     {:bytes bs
-     :spki (when seed32 (str/lower-case (basalt/bytes->hex (:public (crypto/generate-keypair seed32)))))}))
+     :spki (when seed32 (fressian/bytes->hex (:public (crypto/generate-keypair seed32))))}))
 
 (defn sign-grant
   "Computes canonical `:grant/id` and signs `:bitecho/grant-v1` via P2 `:context :grant`."
@@ -438,6 +431,31 @@
                      hop-chk (verify-attenuation-hop child parent)]
                  (if-not (:ok? hop-chk) hop-chk {:ok? true :grant child}))))))))))
 
+(defn- extract-record-table
+  [s]
+  (when (map? s)
+    (some #(when (map? %) %) [(get-in s [:durable :records]) (:record-table s) (when (map? (:records s)) s)])))
+
+(def ^:private empty-rev-record-table
+  {:retention-policy :retention/latest :max-archive-entries 64 :max-archive-bytes 16777216 :min-grace-epochs 4
+   :records {} :by-target {} :chains {} :archives {} :pinned-checkpoints #{} :grace-queue {}})
+
+(defn- revocation-tombstone-entries
+  [state-or-table]
+  (reduce-kv
+   (fn [acc k rec]
+     (let [path (when (vector? k) (str (second k)))]
+       (if (and path (str/starts-with? path "grant/") (map? rec) (nil? (:target rec)))
+         (let [segs (str/split path #"/")
+               rp (:raw-pointer rec)
+               dom (or (:revocation/domain rp)
+                       (get {"principal" :principals "deploy-authority" :deploy-authorities "lease" :leases} (second segs) :grants))
+               rid (or (:revocation/id rp) (last segs))]
+           (if rid (conj acc [dom rid]) acc))
+         acc)))
+   []
+   (or (:records (extract-record-table state-or-table)) {})))
+
 (defn- normalize-revoked-set
   [opts]
   (let [raw-r (:revocations opts)
@@ -446,28 +464,13 @@
                      (map? raw-r) (or (get-in raw-r [:grants :ids]) (:ids raw-r) #{})
                      (coll? raw-r) raw-r
                      :else #{})
-        explicit (into #{} (keep schema/normalize-hex) (concat (:revocation-ids opts) from-store))
-        rt (record/unified-record-table (or (:records opts) (:record-table opts) opts))]
-    (if-not rt
-      explicit
-      (reduce-kv
-       (fn [acc [_ path] rec]
-         (if (and (map? rec) (nil? (:target rec)) (str/starts-with? (str path) "grant/"))
-           (let [segs (str/split (str path) #"/")
-                 raw-ptr (:raw-pointer rec)
-                 dom (or (:revocation/domain raw-ptr)
-                         (case (second segs)
-                           "principal" :principals
-                           "deploy-authority" :deploy-authorities
-                           "lease" :leases
-                           :grants))
-                 rid (or (:revocation/id raw-ptr) (last segs))]
-             (if (and (= :grants dom) (string? rid) (not (str/blank? rid)))
-               (conj acc (or (schema/normalize-hex rid) (str/lower-case rid)))
-               acc))
-           acc))
-       explicit
-       (:records rt)))))
+        explicit (into #{} (keep schema/normalize-hex) (concat (:revocation-ids opts) from-store))]
+    (reduce (fn [acc [dom rid]]
+              (if (and (= :grants dom) (string? rid) (not (str/blank? rid)))
+                (conj acc (or (schema/normalize-hex rid) (str/lower-case rid)))
+                acc))
+            explicit
+            (revocation-tombstone-entries (or (:records opts) (:record-table opts) opts)))))
 
 (defn- normalize-trust-anchor-aliases
   [opts]
@@ -867,20 +870,19 @@
      (try
        (if-not (map? dac)
          (err "malformed-dac")
-         (let [g (fn [k1 k2 k3 k4] (or (get dac k1) (get dac k2) (get dac k3) (get dac k4)))
-               raw-anchor (g :anchor-pubkey "anchor_pubkey" "anchor-pubkey" :anchor_pubkey)
-               raw-agent (g :agent-pubkey "agent_pubkey" "agent-pubkey" :agent_pubkey)
-               raw-id (g :dac-id "dac_id" "dac-id" :dac_id)
+         (let [raw-anchor (schema/kget dac :anchor-pubkey "anchor_pubkey" "anchor-pubkey" :anchor_pubkey)
+               raw-agent (schema/kget dac :agent-pubkey "agent_pubkey" "agent-pubkey" :agent_pubkey)
+               raw-id (schema/kget dac :dac-id "dac_id" "dac-id" :dac_id)
                raw-sig (schema/kget dac :signature "signature")
-               raw-iss (g :issued-epoch "issued_epoch" "issued-epoch" :issued_epoch)
-               raw-exp (g :expires-epoch "expires_epoch" "expires-epoch" :expires_epoch)
+               raw-iss (schema/kget dac :issued-epoch "issued_epoch" "issued-epoch" :issued_epoch)
+               raw-exp (schema/kget dac :expires-epoch "expires_epoch" "expires-epoch" :expires_epoch)
                raw-max (if (contains? dac :max-spend-per-epoch)
                          (:max-spend-per-epoch dac)
                          (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
                raw-scopes (schema/kget dac :scopes "scopes")
                valid-agent? #(boolean (or (valid-dac-v1-hex? %) (principal/canonical-principal-id % {:allow-v0? false})))]
            (cond
-             (or (some #(or (not (string? %)) (str/blank? %)) [raw-anchor raw-agent raw-id raw-sig])
+             (or (not (every? schema/non-blank-str? [raw-anchor raw-agent raw-id raw-sig]))
                  (not (integer? raw-iss)) (not (integer? raw-exp))
                  (not (integer? raw-max)) (neg? (long raw-max))
                  (and (some? current-epoch) (not (integer? current-epoch)))
@@ -937,7 +939,7 @@
                         "malformed-dac"))
                  :else
                  (let [canonical-str (format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
-                       expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
+                       expected-id (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
                        canon-payload {:anchor-pubkey norm-anchor
                                       :agent-pubkey norm-agent
                                       :issued-epoch iss-ep
@@ -1044,7 +1046,7 @@
   "Deterministic lowercase 64-hex SHA-256 CID of a canonical `:grant-revocation-v1` body."
   [rev]
   (when-let [body (canonical-revocation-body rev)]
-    (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical body))))))
+    (fressian/bytes->hex (crypto/sha256 (fressian/encode-canonical body)))))
 
 (defn validate-revocation-schema
   "Fail-closed structural validation for `:grant-revocation-v1` (closed fields & reason enum)."
@@ -1392,7 +1394,7 @@
   [domain id]
   (when-let [s (cond (string? id) (schema/lower-trim id)
                      (keyword? id) (str/lower-case (name id))
-                     (fressian/bytes? id) (str/lower-case (basalt/bytes->hex id)))]
+                     (fressian/bytes? id) (fressian/bytes->hex id))]
     (when-not (str/blank? s)
       (if (principal-alias-domains domain)
         (or (principal/canonical-principal-id s {:allow-v0? true}) s)
@@ -1441,14 +1443,39 @@
 
 (defn record-revocation-tombstone
   "BIP-081 W5 (CC-5.2): Stores a revocation as a canonical `nil`-target Record tombstone
-   at `grant/<issuer>/<grant-id>` (or domain prefix) in the unified Record table via
-   `record/apply-revocation-tombstone`. Returns `{:ok? bool :state state' :table table' :path path :effects [...]}`."
+   at `grant/<issuer>/<grant-id>` (or domain prefix) in the unified Record table.
+   Returns `{:ok? bool :state state' :table table' :path path :effects [...]}`."
   ([state-or-table domain id] (record-revocation-tombstone state-or-table domain id {}))
-  ([state-or-table domain id opts]
-   (let [path (revocation-record-path domain id (or (:issuer opts) (get-in opts [:record :grant/issuer])))]
-     (if-not (and (revocation-domains domain) path)
+  ([state-or-table domain id {:keys [subnet issuer record seq leader-term]}]
+   (let [eff-issuer (or issuer (:grant/issuer record))
+         path (revocation-record-path domain id eff-issuer)
+         nid (normalize-rev-id domain id)]
+     (if-not (and (revocation-domains domain) path nid)
        (fail-grant :grant-revocation-malformed)
-       (record/apply-revocation-tombstone state-or-table (assoc opts :path path :domain domain :id (normalize-rev-id domain id)))))))
+       (let [rt0 (or (extract-record-table state-or-table) empty-rev-record-table)
+             sub (if (schema/non-blank-str? subnet) subnet "global")
+             k [sub path]
+             existing (get-in rt0 [:records k])
+             cur-seq (schema/long0 (:seq existing))
+             nxt-seq (if (and (integer? seq) (>= seq 0)) (max (long seq) (inc cur-seq)) (inc cur-seq))
+             term (if (and (integer? leader-term) (>= leader-term 0)) (long leader-term) 0)
+             raw-ptr (cond-> {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq nxt-seq
+                              :revocation/domain domain :revocation/id nid}
+                       eff-issuer (assoc :revocation/issuer eff-issuer)
+                       record (assoc :revocation/record record))
+             rec {:subnet sub :path path :target nil :cid nil :seq nxt-seq :leader-term term
+                  :mode :full :size-bytes 0 :authority nil :prev-cid nil :anchor-cid nil
+                  :chain-depth nil :zone-serial nil :raw-pointer raw-ptr}
+             bt0 (or (:by-target rt0) {})
+             bt1 (if-let [old-tgt (:target existing)]
+                   (let [s' (disj (get bt0 old-tgt #{}) k)]
+                     (if (empty? s') (dissoc bt0 old-tgt) (assoc bt0 old-tgt s')))
+                   bt0)
+             rt' (-> rt0 (assoc-in [:records k] rec) (assoc :by-target bt1) (assoc-in [:chains k] []))
+             st' (if (and (map? state-or-table) (map? (:records state-or-table)) (not (map? (:durable state-or-table))))
+                   rt'
+                   (assoc-in (if (map? state-or-table) state-or-table {}) [:durable :records] rt'))]
+         {:ok? true :state st' :table rt' :path path :effects []})))))
 
 (defn revocation-table-ids
   "BIP-081 W5 (CC-5.2): Pure view over the unified Record table returning the set of
@@ -1456,7 +1483,7 @@
   [state-or-table domain]
   (into #{}
         (keep (fn [[dom rid]] (when (= domain dom) (normalize-rev-id dom rid))))
-        (record/revocation-tombstone-entries state-or-table)))
+        (revocation-tombstone-entries state-or-table)))
 
 (defn hydrate-revocations
   "Purely hydrates a canonical partitioned revocation view from unified Record table tombstones
@@ -1539,3 +1566,484 @@
 
        :else {:ok? true :revoked? false :effects []}))))
 
+;; =============================================================================
+;; Caretaker Self-Terminating Capability Handles
+;; =============================================================================
+
+(defn create-caretaker
+  "Creates a finite-quota, attenuated caretaker handle."
+  [{:keys [id target allowed-verbs allowed-subnets max-calls max-budget-ech expires-epoch]}]
+  (let [quota (max 0 (long (or max-calls 0)))
+        budget (when (some? max-budget-ech) (max 0 (long max-budget-ech)))]
+    {:caretaker/id (str (or id "caretaker-default"))
+     :caretaker/target target
+     :caretaker/allowed-verbs (set (map str (or allowed-verbs #{})))
+     :caretaker/allowed-subnets (when (some? allowed-subnets)
+                                  (set (map str allowed-subnets)))
+     :caretaker/quota-left quota
+     :caretaker/budget-left-ech budget
+     :caretaker/expires-epoch (when (some? expires-epoch) (long expires-epoch))
+     :caretaker/status (if (pos? quota) :active :stopped)
+     :caretaker/stopped-reason (when (not (pos? quota)) :caretaker-exhausted)
+     :caretaker/calls-used 0
+     :caretaker/budget-used-ech 0
+     :caretaker/audit []}))
+
+(defn caretaker-active?
+  "Returns true iff caretaker has not stopped and still has positive call quota."
+  [ct]
+  (and (= :active (:caretaker/status ct))
+       (pos? (long (or (:caretaker/quota-left ct) 0)))))
+
+(defn stop-caretaker
+  "Permanently transitions `ct` to `:stopped`, preserving durable `:caretaker/audit`."
+  ([ct] (stop-caretaker ct :explicit-stop))
+  ([ct reason]
+   (if (= :stopped (:caretaker/status ct))
+     {:ok? true
+      :caretaker ct
+      :effects []}
+     (let [ct' (-> ct
+                   (assoc :caretaker/status :stopped
+                          :caretaker/stopped-reason reason)
+                   (update :caretaker/audit conj {:event :stop :reason reason}))]
+       {:ok? true
+        :caretaker ct'
+        :effects [{:fx/type :fx/host :op :kill :action :caretaker-stop
+                   :caretaker-id (:caretaker/id ct)
+                   :reason reason}]}))))
+
+(defn attenuate-caretaker
+  "Derives a strictly narrower child caretaker from `parent` (monotonic attenuation):
+   verbs/subnets intersect with parent, quota/budget/expiry cannot exceed parent."
+  [parent {:keys [id allowed-verbs allowed-subnets max-calls max-budget-ech expires-epoch]}]
+  (let [p-verbs (:caretaker/allowed-verbs parent)
+        c-verbs (if (some? allowed-verbs)
+                  (set/intersection p-verbs (set (map str allowed-verbs)))
+                  p-verbs)
+        p-subs (:caretaker/allowed-subnets parent)
+        c-subs (cond
+                 (and (some? p-subs) (some? allowed-subnets))
+                 (set/intersection p-subs (set (map str allowed-subnets)))
+                 (some? p-subs) p-subs
+                 (some? allowed-subnets) (set (map str allowed-subnets))
+                 :else nil)
+        p-quota (long (or (:caretaker/quota-left parent) 0))
+        c-quota (if (some? max-calls) (min p-quota (max 0 (long max-calls))) p-quota)
+        p-budget (:caretaker/budget-left-ech parent)
+        c-budget (cond
+                   (and (some? p-budget) (some? max-budget-ech))
+                   (min (long p-budget) (max 0 (long max-budget-ech)))
+                   (some? p-budget) (long p-budget)
+                   (some? max-budget-ech) (max 0 (long max-budget-ech))
+                   :else nil)
+        p-exp (:caretaker/expires-epoch parent)
+        c-exp (cond
+                (and (some? p-exp) (some? expires-epoch)) (min (long p-exp) (long expires-epoch))
+                (some? p-exp) (long p-exp)
+                (some? expires-epoch) (long expires-epoch)
+                :else nil)]
+    (create-caretaker {:id (or id (str (:caretaker/id parent) "/child"))
+                       :target (:caretaker/target parent)
+                       :allowed-verbs c-verbs
+                       :allowed-subnets c-subs
+                       :max-calls (if (caretaker-active? parent) c-quota 0)
+                       :max-budget-ech c-budget
+                       :expires-epoch c-exp})))
+
+(defn caretaker-authorize
+  "Evaluates a single request `{:verb :subnet-id :cost-ech :epoch}` against `ct`.
+   Fails closed with typed Rule-5 failure reasons (`:caretaker-stopped`, `:caretaker-expired`,
+   `:capability-denied`, `:caretaker-budget-exceeded`). On last permitted call, automatically
+   emits `{:fx/type :fx/host :op :caretaker/stop :reason :caretaker-exhausted}` and transitions to `:stopped`."
+  [ct {:keys [verb subnet-id cost-ech epoch]}]
+  (let [v (str verb)
+        sub (when (some? subnet-id) (str subnet-id))
+        cost (max 0 (long (or cost-ech 0)))
+        ep (when (some? epoch) (long epoch))
+        exp (:caretaker/expires-epoch ct)
+        allowed-subs (:caretaker/allowed-subnets ct)
+        budget-left (:caretaker/budget-left-ech ct)
+        deny (fn [err c diag-reason extra-diag & [pre-fx]]
+               {:ok? false
+                :error err
+                :failure-type :capability-denied
+                :caretaker c
+                :effects (conj (vec pre-fx)
+                               (merge {:fx/type :fx/diagnose
+                                       :reason diag-reason
+                                       :caretaker-id (:caretaker/id ct)
+                                       :verb v}
+                                      extra-diag))})
+        audit-deny (fn [err diag-reason extra]
+                     (deny err
+                           (update ct :caretaker/audit conj (merge {:event :denied :reason err :verb v} extra))
+                           diag-reason
+                           extra))]
+    (cond
+      (not (caretaker-active? ct))
+      (deny (or (:caretaker/stopped-reason ct) :caretaker-stopped) ct :caretaker-stopped nil)
+
+      (and (some? exp) (some? ep) (> ep exp))
+      (let [{:keys [caretaker effects]} (stop-caretaker ct :caretaker-expired)]
+        (deny :caretaker-expired caretaker :caretaker-expired nil effects))
+
+      (not (contains? (:caretaker/allowed-verbs ct) v))
+      (audit-deny :verb-not-allowed :capability-denied nil)
+
+      (and (some? allowed-subs) (or (nil? sub) (not (contains? allowed-subs sub))))
+      (audit-deny :subnet-not-allowed :capability-denied {:subnet-id sub})
+
+      (and (some? budget-left) (> cost (long budget-left)))
+      (audit-deny :caretaker-budget-exceeded :caretaker-budget-exceeded {:cost-ech cost})
+
+      :else
+      (let [next-quota (dec (long (:caretaker/quota-left ct)))
+            next-budget (when (some? budget-left) (- (long budget-left) cost))
+            exhausted? (or (zero? next-quota) (and (some? next-budget) (zero? (long next-budget))))
+            base-ct (-> ct
+                        (assoc :caretaker/quota-left next-quota :caretaker/budget-left-ech next-budget)
+                        (update :caretaker/calls-used (fnil inc 0))
+                        (update :caretaker/budget-used-ech (fnil + 0) cost)
+                        (update :caretaker/audit conj {:event :allow :verb v :subnet-id sub :cost-ech cost}))
+            {:keys [caretaker effects]} (if exhausted?
+                                          (stop-caretaker base-ct :caretaker-exhausted)
+                                          {:caretaker base-ct :effects []})]
+        {:ok? true :exhausted? exhausted? :caretaker caretaker :effects effects}))))
+
+;; =============================================================================
+;; On-Chain `:spend-dac` Allowance State (`BIP-010` / `BIP-031`)
+;; =============================================================================
+
+(def default-spend-dac-cap-ech
+  "Default faucet / allowance cap: 1,000,000 ECH."
+  1000000)
+
+(def default-spend-dac-expiry-epochs
+  "Default allowance validity window: 241,920 epochs (14 days at 5s epochs)."
+  241920)
+
+(def default-faucet-allowed-ops
+  "BIP-031 §2.3: Canonical purpose-scoped op allowlist for faucet-issued `:spend-dac`
+   credentials (including Storage-RPC read/write ops under `:enforce`). Explicitly
+   excludes `:transfer` and `:bounty-post` so faucet allowances cannot be laundered
+   via raw transfers or self-awarded bounties."
+  #{:relay-burn :artifact-put :subnet-join :directory-register :capability-invoke
+    :blob-put-chunk :blob-get-chunk :pointer-put :pointer-get})
+
+(def default-faucet-attestation-roots
+  "Default FIDO MDS3 / WebAuthn hardware attestation roots config pointer schema
+   (`config/faucet/attestation-roots.edn`, `BIP-010` / `P-FAUCET-2`).
+   Rejects software/virtual authenticators and `fmt=\"none\"` in production."
+  {:schema "bitecho.faucet.attestation-roots/v1"
+   :pointer-path "config/faucet/attestation-roots.edn"
+   :reject-fmt-none? true
+   :reject-software-authenticators? true
+   :roots
+   (into {}
+         (map (fn [[id vendor family aaguids fmts]]
+                [id {:root-id id :vendor vendor :family family :hardware-backed? true
+                     :allowed-aaguids aaguids :allowed-fmts fmts}]))
+         [["yubico-u2f-root-ca" "Yubico" "YubiKey 5 / Security Key NFC"
+           #{"2fc0579f-8113-47ea-b116-bb5a8db9202a" "cb69481e-8ff7-4039-93ec-0a2729a1e67d" "ee882879-721c-4916-acfe-341a9c4021e1"}
+           #{"packed" "fido-u2f"}]
+          ["google-titan-root-ca" "Google" "Google Titan Security Key"
+           #{"42b4fb4a-2866-43b2-9bf7-6c6669c2e5d3"} #{"packed" "fido-u2f"}]
+          ["apple-webauthn-root-ca" "Apple" "Apple Secure Enclave / Touch ID / Face ID"
+           #{"adce0002-35bc-c60a-648b-0b25f1f05503"} #{"packed" "apple"}]
+          ["android-hardware-attestation-root-ca" "Google / Android" "Android Hardware Key Attestation (TEE / StrongBox)"
+           #{"b93fd961-f2e6-462f-b122-82002247de78"} #{"android-key" "packed"}]
+          ["microsoft-tpm20-root-ca" "Microsoft" "Windows Hello TPM 2.0 Hardware-Backed"
+           #{"9f727d30-6595-4809-baee-08879813b2c9"} #{"tpm" "packed"}]])})
+
+(def ^:private dac-norm-pk
+  #(principal/canonical-principal-id % {:allow-v0? true}))
+
+(defn- dac-allowed-ops
+  "Normalizes `:allowed-ops` to a set of keywords when present (preserving `nil` for legacy
+   unconstrained DACs; empty coll `#{}` stays `#{}` and fails closed)."
+  [allowed-ops]
+  (when (some? allowed-ops)
+    (set (map keyword allowed-ops))))
+
+(defn canonical-spend-dac-signing-payload
+  "Canonical domain-separated vector signed by the issuer of a `:spend-dac`.
+   Preserves the exact 7-element legacy vector when `:allowed-ops` is absent or `nil`;
+   appends `[:allowed-ops (vec (sort (map name allowed-ops)))]` when present and non-nil (BIP-031 §2.1)."
+  [{:keys [dac-id issuer holder cap issued-epoch expiry-epoch allowed-ops]}]
+  (let [base ["bitecho-spend-dac-v1"
+              (str dac-id)
+              (or (dac-norm-pk issuer) "")
+              (or (dac-norm-pk holder) "")
+              (long (or cap default-spend-dac-cap-ech))
+              (long (or issued-epoch 0))
+              (long (or expiry-epoch default-spend-dac-expiry-epochs))]]
+    (if (some? allowed-ops)
+      (conj base [:allowed-ops (vec (sort (map name (dac-allowed-ops allowed-ops))))])
+      base)))
+
+(defn prepare-spend-dac-unsigned
+  "Pure Wave 40 helper: constructs unsigned `:spend-dac` record and canonical signing bytes
+   for both synchronous (`issue-spend-dac`) and async (`kp/sign-async`) signers."
+  [issuer-pubkey {:keys [dac-id holder cap issued-epoch expiry-epoch spent allowed-ops]}]
+  (let [norm-issuer (dac-norm-pk issuer-pubkey)
+        norm-holder (dac-norm-pk holder)
+        iss-ep (long (or issued-epoch 0))
+        exp-ep (long (or expiry-epoch (+ iss-ep default-spend-dac-expiry-epochs)))
+        cap-ech (long (or cap default-spend-dac-cap-ech))
+        spent-ech (long (or spent 0))
+        norm-ops (dac-allowed-ops allowed-ops)
+        id (str (or dac-id
+                    (str "spend-dac-"
+                         (subs (str/lower-case
+                                (fressian/bytes->hex
+                                 (crypto/sha256
+                                  (fressian/utf8->bytes (str norm-issuer "|" norm-holder "|" iss-ep "|" cap-ech)))))
+                               0 16))))
+        base (cond-> {:dac-id id
+                      :type :spend-dac
+                      :issuer norm-issuer
+                      :holder norm-holder
+                      :cap cap-ech
+                      :issued-epoch iss-ep
+                      :expiry-epoch exp-ep
+                      :spent spent-ech
+                      :revoked? false}
+               (some? norm-ops) (assoc :allowed-ops norm-ops))
+        payload (canonical-spend-dac-signing-payload base)]
+    {:base base
+     :payload payload
+     :signing-bytes (fressian/encode-canonical (fressian/strip-untrusted-crypto-tags payload))}))
+
+(defn finalize-spend-dac-with-sig
+  "Pure Wave 40 helper: attaches signature `sig` (bytes or hex) to `prepare-spend-dac-unsigned`."
+  [prep sig]
+  (let [sig-hex (str/lower-case (if (string? sig) sig (fressian/bytes->hex sig)))]
+    (assoc (:base prep) :signature sig-hex)))
+
+(defn issue-spend-dac
+  "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`
+   (or attaches deferred `:fx/crypto` when `issuer-privkey` is `:defer-crypto` or `nil`)."
+  [issuer-pubkey issuer-privkey opts]
+  (let [prep (prepare-spend-dac-unsigned issuer-pubkey opts)]
+    (if (or (nil? issuer-privkey) (= :defer-crypto issuer-privkey))
+      (assoc (:base prep)
+             :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
+                             :sender (:issuer (:base prep)) :signature-field :signature
+                             :envelope (:base prep) :signing-payload (:payload prep)})
+      (finalize-spend-dac-with-sig prep (:sig (principal/prove issuer-privkey (:payload prep)))))))
+
+(defn verify-spend-dac-signature
+  "Verifies the issuer's Ed25519 signature on a `:spend-dac` record."
+  [spend-dac]
+  (if-not (and (map? spend-dac)
+               (= :spend-dac (:type spend-dac))
+               (string? (:issuer spend-dac))
+               (string? (:holder spend-dac))
+               (string? (:signature spend-dac)))
+    false
+    (let [issuer (dac-norm-pk (:issuer spend-dac))
+          sig (:signature spend-dac)
+          payload (canonical-spend-dac-signing-payload spend-dac)]
+      (boolean
+       (platform/safe-try #(:ok? (principal/verify issuer payload sig)) false)))))
+
+(defn canonical-spend-intent-signing-payload
+  "Canonical domain-separated vector signed by the `:holder` of a `:spend-dac` for a `SpendIntent`."
+  [{:keys [spend-dac-id dac-id holder recipient op amount burn-fee nonce]}]
+  ["bitecho-spend-dac-intent-v1"
+   (str (or spend-dac-id dac-id ""))
+   (or (dac-norm-pk holder) "")
+   (or (dac-norm-pk recipient) "")
+   (name (or op :transfer))
+   (long (or amount 0))
+   (long (or burn-fee 0))
+   (str nonce)])
+
+(defn sign-spend-dac-intent
+  "Signs a `SpendIntent` map with `holder-privkey`."
+  [holder-privkey intent-map]
+  (let [dac-id (or (:spend-dac-id intent-map) (:dac-id intent-map))
+        norm-holder (dac-norm-pk (:holder intent-map))
+        norm-recip (dac-norm-pk (:recipient intent-map))
+        op (keyword (or (:op intent-map) :transfer))
+        amt (long (or (:amount intent-map) 0))
+        fee (long (or (:burn-fee intent-map) 0))
+        nonce (str (or (:nonce intent-map) "0"))
+        base (cond-> (assoc intent-map
+                            :spend-dac-id dac-id
+                            :dac-id dac-id
+                            :holder norm-holder
+                            :op op
+                            :amount amt
+                            :burn-fee fee
+                            :nonce nonce)
+               norm-recip (assoc :recipient norm-recip))
+        payload (canonical-spend-intent-signing-payload base)
+        sig-hex (:sig (principal/prove holder-privkey payload))]
+    (assoc base :sig sig-hex :signature sig-hex)))
+
+(defn verify-spend-dac-intent-signature
+  "Verifies that `spend-intent` is signed by `expected-holder-pubkey` (holder-key-bound, never bearer)."
+  [spend-intent expected-holder-pubkey]
+  (let [holder (dac-norm-pk expected-holder-pubkey)
+        intent-holder (dac-norm-pk (:holder spend-intent))
+        sig (or (:sig spend-intent) (:signature spend-intent))
+        payload (canonical-spend-intent-signing-payload spend-intent)]
+    (boolean
+     (and (some? holder)
+          (= holder intent-holder)
+          (string? sig)
+          (not (str/blank? sig))
+          (platform/safe-try #(:ok? (principal/verify holder payload sig)) false)))))
+
+(defn revoke-spend-dac
+  "Revokes an existing `:spend-dac` on-chain attributable to `issuer-pubkey`, freezing further spends immediately."
+  [ledger-state issuer-pubkey issuer-privkey dac-id epoch]
+  (let [allowance (get-in ledger-state [:spend-dacs dac-id])
+        norm-issuer (dac-norm-pk issuer-pubkey)
+        fail-rev (fn [reason fx-map]
+                   {:ok? false
+                    :error reason
+                    :state (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))
+                    :effects [(assoc fx-map :fx/type :fx/diagnose :code reason :reason reason :severity :error :dac-id dac-id)]})]
+    (cond
+      (nil? allowance)
+      (fail-rev :allowance-not-found {})
+
+      (not= norm-issuer (dac-norm-pk (:issuer allowance)))
+      (fail-rev :unauthorized-spend-dac-revocation {})
+
+      (nil? issuer-privkey)
+      (fail-rev :missing-revocation-signature {:fx/type :fx/diagnose :code :missing-revocation-signature :severity :error})
+
+      :else
+      (let [rev-payload ["bitecho-spend-dac-revoke-v1" (str dac-id) norm-issuer (long (or epoch 0))]
+            base-updated (assoc allowance
+                                :revoked? true
+                                :revoked-epoch (long (or epoch (:epoch ledger-state) 0)))
+            updated (if (= :defer-crypto issuer-privkey)
+                      (assoc base-updated
+                             :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
+                                             :sender norm-issuer :signature-field :revocation-signature
+                                             :envelope base-updated :signing-payload rev-payload})
+                      (assoc base-updated :revocation-signature (:sig (principal/prove issuer-privkey rev-payload))))
+            st' (assoc-in ledger-state [:spend-dacs dac-id] updated)]
+        {:ok? true
+         :spend-dac updated
+         :state st'
+         :effects (if-let [cfx (:crypto-effect updated)] [cfx] [])}))))
+
+(defn validate-and-apply-spend-dac-debit
+  "Pure validator/economy reducer (`BIP-010` / `P-FAUCET-2`, Rule 2, Rule 5):
+   Validates `spend-event` against on-chain `[:spend-dacs dac-id]` and applies the debit:
+   1. Allowance exists and `(= :spend-dac (:type allowance))` (admission DACs never move money!).
+   2. Allowance is not revoked (`(not (:revoked? allowance))`).
+   3. Current epoch is strictly before `:expiry-epoch` (`(< current-epoch (:expiry-epoch allowance))`).
+   4. Holder signature on `spend-event` verifies against `(:holder allowance)` (holder-key-bound, not bearer).
+   5. `(+ (:spent allowance) amount burn-fee) <= (:cap allowance)` (both transfer amounts and signaling/settlement burns charge the allowance; fees come out of the allowance leaving zero dust in the holder account).
+   6. Issuer has sufficient liquid balance in `[:ledger issuer]` to cover `total-debit = (+ amount burn-fee)`.
+   On any violation, refuses the spend, increments `[:diagnostics :spend-dac-rejected]`, and emits a counted `:diagnose`."
+  [ledger-state spend-event]
+  (let [dac-id (or (:spend-dac-id spend-event) (:dac-id spend-event))
+        allowance (get-in ledger-state [:spend-dacs dac-id])
+        cur-ep (long (or (:epoch spend-event) (:epoch ledger-state) 0))
+        amount (long (or (:amount spend-event) 0))
+        burn-fee (long (or (:burn-fee spend-event) 0))
+        total-debit (+ amount burn-fee)
+        op (keyword (or (:op spend-event) :transfer))
+        reject (fn reject
+                 ([reason] (reject reason nil))
+                 ([reason extra]
+                  (let [diag (merge {:fx/type :fx/diagnose
+                                     :reason reason
+                                     :dac-id dac-id
+                                     :epoch cur-ep}
+                                    extra)
+                        st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
+                    {:ok? false
+                     :error reason
+                     :state st'
+                     :effects [diag]})))]
+    (cond
+      (nil? allowance)
+      (reject :allowance-not-found)
+
+      (not= :spend-dac (:type allowance))
+      (reject :not-a-spend-dac)
+
+      :else
+      (let [g-res (spend-dac->grant allowance)
+            auth-res (when (:ok? g-res)
+                       (evaluate-grant-policy
+                        {:grant (:grant g-res)
+                         :request {:subnet "global"
+                                   :path "spend-dac/v1"
+                                   :actor (:holder allowance)
+                                   :op op
+                                   :amount amount
+                                   :burn-fee burn-fee}
+                         :policy {:current-epoch cur-ep
+                                  :rotation-registry (:rotation-registry ledger-state)}}))
+            grant-err (cond
+                        (not (:ok? g-res))
+                        (cond
+                          (true? (:revoked? allowance)) :allowance-revoked
+                          (>= cur-ep (long (:expiry-epoch allowance 0))) :allowance-expired
+                          (= :grant-empty-ops-forbidden (:error g-res)) :spend-dac-op-not-permitted
+                          :else :allowance-cap-exceeded)
+
+                        (not (:ok? auth-res))
+                        (case (:error auth-res)
+                          :grant-revoked :allowance-revoked
+                          :grant-expired :allowance-expired
+                          :grant-op-denied :spend-dac-op-not-permitted
+                          :grant-invalid-spend-amount :invalid-spend-amount
+                          :grant-budget-exceeded :allowance-cap-exceeded
+                          (:error auth-res))
+
+                        :else nil)]
+        (cond
+          (contains? #{:allowance-revoked :allowance-expired :invalid-spend-amount} grant-err)
+          (reject grant-err)
+
+          (= :spend-dac-op-not-permitted grant-err)
+          (reject :spend-dac-op-not-permitted {:op op})
+
+          (not (verify-spend-dac-intent-signature spend-event (:holder allowance)))
+          (reject :invalid-holder-signature)
+
+          (some? grant-err)
+          (reject grant-err)
+
+          :else
+          (let [issuer-pk (dac-norm-pk (:issuer allowance))
+                issuer-acct (get-in ledger-state [:ledger issuer-pk])
+                issuer-bal (long (or (:balance issuer-acct) 0))]
+            (if (< issuer-bal total-debit)
+              (reject :issuer-insufficient-liquid-balance)
+              (let [new-spent (+ (long (:spent allowance 0)) total-debit)
+                    updated-allowance (assoc allowance :spent new-spent)
+                    new-issuer-acct (assoc (or issuer-acct {:balance 0 :seq 0 :deps []})
+                                           :balance (- issuer-bal total-debit))
+                    recip-pk (dac-norm-pk (or (:recipient spend-event) (:holder allowance)))
+                    st1 (-> ledger-state
+                            (assoc-in [:spend-dacs dac-id] updated-allowance)
+                            (assoc-in [:ledger issuer-pk] new-issuer-acct)
+                            (update-in [:epoch-burns cur-ep] (fnil + 0)
+                                       (if (= op :burn-for-credit)
+                                         total-debit
+                                         burn-fee)))
+                    st2 (if (= op :transfer)
+                          (let [r-acct (or (get-in st1 [:ledger recip-pk]) (assoc (or issuer-acct {}) :balance 0 :seq 0 :deps []))
+                                new-r-acct (assoc r-acct :balance (+ (long (or (:balance r-acct) 0)) amount))]
+                            (assoc-in st1 [:ledger recip-pk] new-r-acct))
+                          (update-in st1 [:signaling-credits (:holder allowance)] (fnil + 0) amount))]
+                {:ok? true
+                 :dac-id dac-id
+                 :total-debit total-debit
+                 :spent new-spent
+                 :remaining-cap (- (long (:cap allowance)) new-spent)
+                 :spend-dac updated-allowance
+                 :state st2
+                 :effects []}))))))))

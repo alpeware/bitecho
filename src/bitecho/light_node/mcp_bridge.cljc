@@ -9,10 +9,10 @@
    - Fail-closed origin, source-identity, envelope, and subnet validation with counted
      `:diagnose` effects (Rule 5).
    100% pure `.cljc` portable across JVM and ClojureScript."
-  (:require [bitecho.core.record :as core-record]
-            [bitecho.fressian :as fressian]
+  (:require [bitecho.fressian :as fressian]
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 

@@ -7,13 +7,12 @@
    Strictly additive pure `.cljc` portable across JVM and ClojureScript (Node/Browser).
    Zero enforcement flip, zero side effects."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -129,7 +128,7 @@
     (when (string? raw-s)
       (cond
         (str/starts-with? raw-s "echp1")
-        (when (:ok? (bech32m/bech32m->principal raw-s)) raw-s)
+        (when (:ok? (crypto/bech32m->principal raw-s)) raw-s)
 
         (and (= 88 (count raw-s))
              (str/starts-with? raw-s principal/ed25519-spki-prefix-hex)

@@ -9,17 +9,17 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.p2p-ring :as p2p-ring]
-            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -91,7 +91,7 @@
             norm-pub (common/normalize-pubkey-hex pubkey)
             norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
             sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                   (let [n (rendezvous/normalize-home-node hn)]
+                                                   (let [n (envelope/normalize-home-node hn)]
                                                      (when (and (string? n) (not (str/blank? n))) n)))
                                                  home-set))))
             ep (long (or epoch 0))
@@ -172,7 +172,7 @@
                                        norm-pub (common/normalize-pubkey-hex (:pubkey pop-m))
                                        hs (or (:home-set pop-m) [])
                                        sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                                              (let [n (rendezvous/normalize-home-node hn)]
+                                                                              (let [n (envelope/normalize-home-node hn)]
                                                                                 (when (and (string? n) (not (str/blank? n))) n)))
                                                                             hs))))
                                        ep (long (or (:epoch pop-m) 0))
@@ -355,7 +355,7 @@
   (let [domain (str/lower-case (str/trim (or (:domain d) "bitecho.org")))
         norm-nick (normalize-directory-path (:nickname d))
         norm-pub (common/normalize-pubkey-hex (:pubkey d))
-        sorted-hs (vec (sort (distinct (keep #(let [n (rendezvous/normalize-home-node %)]
+        sorted-hs (vec (sort (distinct (keep #(let [n (envelope/normalize-home-node %)]
                                                 (when (and (string? n) (not (str/blank? n))) n))
                                              (or (:home-set d) [])))))
         norm-prev (when-let [p (:prev-pubkey d)] (common/normalize-pubkey-hex p))

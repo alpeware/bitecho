@@ -1,14 +1,13 @@
 (ns bitecho.economy.rollup-test
   "Canonical receipt rollup, subnet manifest, physics storage/stream, and kernel/RPC metering
    test suite (graduated from BIP-049 Waves 1A, 1B, 2A, 2B)."
-  (:require [bitecho.bech32m :as bech32m]
-            [bitecho.config :as config]
-            [bitecho.core.data :as data]
+  (:require [bitecho.config :as config]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
+            [bitecho.primitive.pointer :as data]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.subnet.manifest :as manifest]
@@ -24,7 +23,7 @@
 ;; =============================================================================
 
 (defn- sample-pid [hex-digit]
-  (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-digit)))))
+  (:principal-id (crypto/principal->bech32m (apply str (repeat 64 hex-digit)))))
 
 (def ^:private cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 (def ^:private cid-A "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")

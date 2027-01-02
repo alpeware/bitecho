@@ -4,7 +4,6 @@
    WebAuthn discoverable credential seed recovery, non-extractable WebCrypto specs,
    cold-certifies-hot DAC delegation, and Human Anchor workflows (Milestone 11)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.cbor :as cbor]
             [bitecho.crypto :as crypto]
             [bitecho.fido :as fido]
@@ -42,36 +41,36 @@
     ;; Chia burn address
     (let [burn-raw (concat (repeat 30 0) [0xde 0xad])
           burn-addr "xch1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqm6ks6e8mvy"]
-      (is (= (bech32m/encode-address "xch" burn-raw) burn-addr))
-      (let [dec (bech32m/decode-address burn-addr)]
+      (is (= (crypto/encode-address "xch" burn-raw) burn-addr))
+      (let [dec (crypto/decode-address burn-addr)]
         (is (= "xch" (:hrp dec)))
         (is (= (vec burn-raw) (mapv #(bit-and (int %) 0xff) (:bytes dec))))))
 
     ;; BIP-0350 test vector 1
     (let [hex-data [0xff 0xbb 0xcd 0xeb 0x38 0xbd 0xab 0x49 0xca 0x30 0x7b 0x9a 0xc5 0xa9 0x28 0x39 0x8a 0x41 0x88 0x20]
           expected "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx"]
-      (is (= (bech32m/encode-address "abcdef" hex-data) expected))
-      (let [dec (bech32m/decode-address expected)]
+      (is (= (crypto/encode-address "abcdef" hex-data) expected))
+      (let [dec (crypto/decode-address expected)]
         (is (= "abcdef" (:hrp dec)))
         (is (= hex-data (mapv #(bit-and (int %) 0xff) (:bytes dec))))))
 
     ;; BIP-0350 test vector 2
     (let [words [24 23 25 24 22 28 1 16 11 29 8 25 23 29 19 13 16 23 29 22 25 28 1 16 11 3 25 29 27 25 3 3 29 19 11 25 3 3 25 13 24 29 1 25 3 3 25 13]
           expected "split1checkupstagehandshakeupstreamerranterredcaperredlc445v"]
-      (is (= (bech32m/encode "split" words) expected))
-      (is (= ["split" words] (bech32m/decode expected))))
+      (is (= (crypto/encode "split" words) expected))
+      (is (= ["split" words] (crypto/decode expected))))
 
     ;; BIP-0350 invalid strings: length limits (8..90) and mixed case
-    (is (and (nil? (bech32m/decode "ech1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"))
-             (nil? (bech32m/decode "ech1q"))
-             (nil? (bech32m/decode "Abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx"))))))
+    (is (and (nil? (crypto/decode "ech1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"))
+             (nil? (crypto/decode "ech1q"))
+             (nil? (crypto/decode "Abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx"))))))
 
 (defspec ^{:doc "Property: Bech32m address encoding and decoding roundtrips arbitrary byte sequences within BIP-0350 90-char limit."}
   prop-bech32m-roundtrip 50
   (for-all [hrp (gen/elements ["ech" "bitecho" "test" "agent"])
             data (gen/not-empty (gen/vector (gen/choose 0 255) 1 45))]
-           (let [addr (bech32m/encode-address hrp data)
-                 dec (bech32m/decode-address addr)]
+           (let [addr (crypto/encode-address hrp data)
+                 dec (crypto/decode-address addr)]
              (and (some? dec)
                   (= hrp (:hrp dec))
                   (= (vec data) (mapv #(bit-and (int %) 0xff) (:bytes dec)))))))
@@ -80,9 +79,9 @@
   prop-bech32m-tamper-detection 50
   (for-all [hrp (gen/elements ["ech" "bitecho"])
             data (gen/not-empty (gen/vector (gen/choose 0 255) 4 32))
-            mut-char (gen/elements (map str bech32m/charset))
+            mut-char (gen/elements (map str crypto/charset))
             target-idx-pct (gen/choose 0 99)]
-           (let [valid-addr (bech32m/encode-address hrp data)
+           (let [valid-addr (crypto/encode-address hrp data)
                  sep (str/last-index-of valid-addr "1")
                  data-part (subs valid-addr (inc sep))
                  idx (int (mod target-idx-pct (count data-part)))
@@ -91,7 +90,7 @@
                                 (subs valid-addr (+ sep 2 idx)))]
              (if (= corrupted valid-addr)
                true
-               (nil? (bech32m/decode corrupted))))))
+               (nil? (crypto/decode corrupted))))))
 
 (deftest test-pubkey-bech32m-conversion
   (testing "Ed25519 public keys (32-byte raw and 44-byte SPKI DER) encode to identical ech1... addresses and decode back"
@@ -103,13 +102,13 @@
                                                     :cljs (.padStart (.toString (bit-and (int %) 0xff) 16) 2 "0"))]
                                            s)
                                         raw-pub)))
-          addr-raw (bech32m/pubkey->bech32m raw-pub "ech")
-          addr-spki-bytes (bech32m/pubkey->bech32m spki-pub "ech")
-          addr-spki-hex (bech32m/pubkey->bech32m spki-hex "ech")]
+          addr-raw (crypto/pubkey->bech32m raw-pub "ech")
+          addr-spki-bytes (crypto/pubkey->bech32m spki-pub "ech")
+          addr-spki-hex (crypto/pubkey->bech32m spki-hex "ech")]
       (is (and (str/starts-with? addr-raw "ech1")
                (= addr-raw addr-spki-bytes)
                (= addr-raw addr-spki-hex)))
-      (let [dec (bech32m/bech32m->pubkey addr-raw)]
+      (let [dec (crypto/bech32m->pubkey addr-raw)]
         (is (and (= "ech" (:hrp dec))
                  (= spki-hex (:spki-hex dec))
                  (= (mapv #(bit-and (int %) 0xff) raw-pub)

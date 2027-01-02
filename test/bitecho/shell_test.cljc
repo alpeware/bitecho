@@ -89,6 +89,17 @@
          :payload {:subnet subnet :path path :seq seq}}
         {:fx/type :fx/host :op :activate-bundle :batch-seq seq :bundle-cid (or target-cid sample-cid)}]]
 
+      ;; W2a non-barrier exec-fx! throw test mode:
+      ;; Emits [barrier(0), http(1), emit(2), net(2)] in priority tiers 0 -> 1 -> 2.
+      (= :non-barrier-throw mode)
+      [(-> state
+           (assoc-in [:durable :last-put] {:subnet subnet :path path :seq seq :target-cid target-cid})
+           (update-in [:durable :put-seqs] (fnil conj []) seq))
+       [{:fx/type :fx/persist :op :barrier :key :durable :batch-seq seq :payload {:seq seq}}
+        {:fx/type :fx/http :op :request :pool :control :batch-seq seq}
+        {:fx/type :fx/emit :op :event :topic :stdout :batch-seq seq}
+        {:fx/type :fx/net :op :send :batch-seq seq :stage :tail-net}]]
+
       :else
       [(assoc-in state [:durable :last-put] {:subnet subnet :path path :seq seq :target-cid target-cid})
        [{:fx/type :fx/persist :op :barrier :key :durable :payload {:seq seq}}
@@ -311,3 +322,133 @@
                        (= (:aborts model) (get-in st [:diagnostics :causes :persist-barrier-aborted] 0))
                        (= (:stales model) (get-in st [:diagnostics :causes :stale-generation-ignored] 0))
                        (= (* 6 (:ok-batches model)) (count (:exec-log @(:state-atom sh))))))))
+
+(defspec ^{:fast true
+           :doc "BIP-082 W2a (Rule 1 + L1 Fix): When a non-barrier IShell effect (:fx/http or :fx/emit) throws while a follow-up batch is queued (previously or simultaneously) on :pending-queue, shell/start-node! catches the exception, records :shell-exec-fx-failed conserving :dropped == sum(vals(:causes)), executes remaining effects in the batch, drains all queued batches before setting :draining? false, and preserves barrier rollback semantics when [:fx/persist :barrier] throws."}
+  prop-shell-non-barrier-exec-fx-throw-records-diag-and-continues-drain 50
+  (prop/for-all [cmds (gen/not-empty
+                       (gen/vector
+                        (gen/tuple (gen/elements [:throw-http :throw-emit :throw-barrier :ok])
+                                   (gen/elements [:queue-before :queue-during])
+                                   (gen/choose 1 10000))
+                        1 12))]
+                (let [sh-atom (atom {:fault nil :queue-mode nil :executed [] :draining-flags []})
+                      node-ref (atom nil)
+                      test-shell
+                      (reify shell/IShell
+                        (exec-fx! [_ fx enqueue!]
+                          (let [{:keys [fault queue-mode]} @sh-atom
+                                bseq (:batch-seq fx)
+                                fpair [(:fx/type fx) (:op fx)]
+                                follow-ev {:op :timer/fired :ingress :shell :scope :shell-test :generation 0
+                                           :timer-id [:shell-test-a/queued bseq]}]
+                            (when-let [na @node-ref]
+                              (swap! sh-atom update :draining-flags conj (boolean (:draining? @na))))
+                            (cond
+                              (= [:fx/persist :barrier] fpair)
+                              (do
+                                (when (or (and (= :queue-before queue-mode) (#{:throw-http :throw-emit :ok} fault))
+                                          (and (= :queue-during queue-mode) (= :throw-barrier fault)))
+                                  (enqueue! [follow-ev]))
+                                (if (= :throw-barrier fault)
+                                  (do (swap! sh-atom assoc :fault nil :queue-mode nil)
+                                      (throw (ex-info "simulated-barrier-boom" {:seq bseq})))
+                                  (do (swap! sh-atom update :executed conj [bseq fpair])
+                                      {:ok? true})))
+
+                              (= [:fx/http :request] fpair)
+                              (if (= :throw-http fault)
+                                (do (when (= :queue-during queue-mode)
+                                      (enqueue! [follow-ev]))
+                                    (swap! sh-atom assoc :fault nil :queue-mode nil)
+                                    (throw (ex-info "simulated-http-boom" {:seq bseq})))
+                                (do (when (and (= :ok fault) (= :queue-during queue-mode))
+                                      (swap! sh-atom assoc :queue-mode nil)
+                                      (enqueue! [follow-ev]))
+                                    (swap! sh-atom update :executed conj [bseq fpair])))
+
+                              (= [:fx/emit :event] fpair)
+                              (if (= :throw-emit fault)
+                                (do (when (= :queue-during queue-mode)
+                                      (enqueue! [follow-ev]))
+                                    (swap! sh-atom assoc :fault nil :queue-mode nil)
+                                    (throw (ex-info "simulated-emit-boom" {:seq bseq})))
+                                (swap! sh-atom update :executed conj [bseq fpair]))
+
+                              :else
+                              (swap! sh-atom update :executed conj [bseq fpair])))))
+                      {:keys [node-atom enqueue!]} (shell/start-node! test-shell {:test-mode :non-barrier-throw})
+                      _ (reset! node-ref node-atom)
+                      model (reduce
+                             (fn [acc [fault qmode seq-n]]
+                               (swap! sh-atom assoc :fault fault :queue-mode qmode)
+                               (enqueue! [{:op :pointer/put :ingress :cli
+                                           :subnet "s" :path "p" :seq seq-n :target-cid sample-cid}])
+                               (let [nv @node-atom
+                                     queued-ran? (or (not= :throw-barrier fault) (= :queue-during qmode))
+                                     next-timers (cond-> (:timers acc)
+                                                   queued-ran? (conj [:shell-test-a/queued seq-n]))]
+                                 (case fault
+                                   :throw-barrier
+                                   (assoc acc
+                                          :barrier-aborts (inc (:barrier-aborts acc))
+                                          :timers next-timers
+                                          :step-ok? (and (:step-ok? acc)
+                                                         (false? (:draining? nv))
+                                                         (empty? (:pending-queue nv))
+                                                         (= (:last-put acc) (get-in nv [:state :durable :last-put]))
+                                                         (= (:put-seqs acc) (get-in nv [:state :durable :put-seqs] []))))
+
+                                   (:throw-http :throw-emit)
+                                   (let [put-entry {:subnet "s" :path "p" :seq seq-n :target-cid sample-cid}
+                                         put-seqs' (conj (:put-seqs acc) seq-n)]
+                                     (assoc acc
+                                            :last-put put-entry
+                                            :put-seqs put-seqs'
+                                            :fx-fails (inc (:fx-fails acc))
+                                            :expected-exec (into (:expected-exec acc)
+                                                                 (if (= :throw-http fault)
+                                                                   [[seq-n [:fx/persist :barrier]]
+                                                                    [seq-n [:fx/emit :event]]
+                                                                    [seq-n [:fx/net :send]]]
+                                                                   [[seq-n [:fx/persist :barrier]]
+                                                                    [seq-n [:fx/http :request]]
+                                                                    [seq-n [:fx/net :send]]]))
+                                            :timers next-timers
+                                            :step-ok? (and (:step-ok? acc)
+                                                           (false? (:draining? nv))
+                                                           (empty? (:pending-queue nv))
+                                                           (= put-entry (get-in nv [:state :durable :last-put]))
+                                                           (= put-seqs' (get-in nv [:state :durable :put-seqs])))))
+
+                                   :ok
+                                   (let [put-entry {:subnet "s" :path "p" :seq seq-n :target-cid sample-cid}
+                                         put-seqs' (conj (:put-seqs acc) seq-n)]
+                                     (assoc acc
+                                            :last-put put-entry
+                                            :put-seqs put-seqs'
+                                            :expected-exec (into (:expected-exec acc)
+                                                                 [[seq-n [:fx/persist :barrier]]
+                                                                  [seq-n [:fx/http :request]]
+                                                                  [seq-n [:fx/emit :event]]
+                                                                  [seq-n [:fx/net :send]]])
+                                            :timers next-timers
+                                            :step-ok? (and (:step-ok? acc)
+                                                           (false? (:draining? nv))
+                                                           (empty? (:pending-queue nv))))))))
+                             {:last-put nil :put-seqs [] :barrier-aborts 0 :fx-fails 0
+                              :expected-exec [] :timers [] :step-ok? true}
+                             cmds)
+                      nv @node-atom
+                      st (:state nv)]
+                  (and (:step-ok? model)
+                       (false? (:draining? nv))
+                       (empty? (:pending-queue nv))
+                       (every? true? (:draining-flags @sh-atom))
+                       (diag-conserved? st)
+                       (= (:expected-exec model) (:executed @sh-atom))
+                       (= (:timers model) (get-in st [:ephemeral :shell-test :timers] []))
+                       (= (:last-put model) (get-in st [:durable :last-put]))
+                       (= (:put-seqs model) (get-in st [:durable :put-seqs] []))
+                       (= (:fx-fails model) (get-in st [:diagnostics :causes :shell-exec-fx-failed] 0))
+                       (= (:barrier-aborts model) (get-in st [:diagnostics :causes :persist-barrier-aborted] 0))))))

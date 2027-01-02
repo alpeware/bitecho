@@ -12,13 +12,12 @@
    - Rule 5 (Zero Silent Failures): Every denial, replay, rate-limit hit, spoofed
      inner sender, expired grant, or invalid admin op emits a counted `:diagnose`
      and redacted audit record."
-  (:require [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
             [bitecho.util.bucket :as bucket]
@@ -516,11 +515,6 @@
       (when (and (map? rot-reg) (map? peers))
         (some (fn [[k v]] (when (principal/principal-equal? auth-pk k rot-reg) v)) peers))))
 
-(defn normalize-wire-grant-v1
-  "Normalizes JSON string/snake_case keys and keyword fields on wire `:grant-v1` / `:grant-revocation-v1` maps."
-  [x]
-  (grant/normalize-wire-grant-v1 x))
-
 (defn verify-peer-rpc-grant
   "Cryptographically verifies a signed `:grant-v1` (`0x03` ML-DSA-65 or `0x04` Multisig)
    for peer-RPC / `:devops/*` / `:devops-admin` authorization (V-HH4-2).
@@ -531,7 +525,7 @@
                      dsa-provider parent-chain subnet path]}]
   (let [pk (normalize-pubkey sender)
         g (when (and (map? raw-grant) pk)
-            (normalize-wire-grant-v1 (dissoc raw-grant :verified? "verified?")))]
+            (grant/normalize-wire-grant-v1 (dissoc raw-grant :verified? "verified?")))]
     (cond
       (or (nil? g) (not= :grant-v1 (:bitecho/type g))) {:ok? false :error :peer-rpc-grant-invalid}
       (not (contains? #{:peer-rpc :devops} (:grant/kind g))) {:ok? false :error :peer-rpc-grant-kind-invalid}
@@ -1159,7 +1153,7 @@
      (let [{:keys [req-id epoch ts-ms op payload dedup-id grant]} msg
            ftype (or (:bitecho/type msg) (:type msg))
            base (when (and (string? req-id) (not (str/blank? req-id)))
-                  (cond-> {:v 2 :id req-id :net (or (:net opts) env2/default-net-uri) :to {:kind :peer :id "e2ee-session"}}
+                  (cond-> {:v 2 :id req-id :net (or (:net opts) admit/default-net-uri) :to {:kind :peer :id "e2ee-session"}}
                     (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch))
                     (integer? ts-ms) (assoc :ts-ms (long ts-ms))))
            env (when base
@@ -1181,8 +1175,8 @@
                                 (contains? msg :result) (assoc :data (:result msg)))]
                      (cond-> (assoc base :t :rpc/reply :body body) (seq ext) (assoc :ext ext)))
                    nil))]
-       (when (and env (:ok? (env2/validate-envelope-v2 env {:from-wire? true})))
-         (let [bs (env2/canonical-envelope-v2-bytes env)]
+       (when (and env (:ok? (admit/validate-envelope-v2 env {:from-wire? true})))
+         (let [bs (admit/canonical-envelope-v2-bytes env)]
            (when (and (fressian/bytes? bs) (<= (fressian/count-bytes bs) max-peer-rpc-wire-bytes)) bs)))))))
 
 (defn decode-peer-rpc-v2-bytes
@@ -1190,9 +1184,9 @@
    bytes from an unsealed E2EE `:session/msg` payload via `env2/admit-wire-frame` + `env2/project-peer-rpc-envelope`."
   [wire-bytes]
   (when (and (fressian/bytes? wire-bytes) (<= 1 (fressian/count-bytes wire-bytes) max-peer-rpc-wire-bytes))
-    (let [[_ {:keys [ok? envelope]} _] (admit/admit :wire nil {:raw-bytes wire-bytes :ctx {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true}} env2/wire-stages)]
+    (let [[_ {:keys [ok? envelope]} _] (admit/admit :wire nil {:raw-bytes wire-bytes :ctx {:mode :rpc-reply :allow-rpc-call? true :class :standard :verify? :optional :allow-v0? true}} admit/wire-stages)]
       (when ok?
-        (env2/project-peer-rpc-envelope envelope)))))
+        (admit/project-peer-rpc-envelope envelope)))))
 
 ;; =============================================================================
 ;; 8. Pure Structured `:devops-admin` Fixed-Binary Argv Builder (Zero `sh -c`)

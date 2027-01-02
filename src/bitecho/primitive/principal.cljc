@@ -1,12 +1,10 @@
-(ns bitecho.crypto.principal
+(ns bitecho.primitive.principal
   "Wave 1 / Part 1: Pure Sans-IO Principal-ID Decoupling authority (`.cljc`).
    Decouples fixed-width 32-byte Principal IDs (`echp1...`, 63-char Bech32m) from
    signing key material (`:ed25519`, `:hybrid-ed25519-mldsa65`, `:mldsa65`, `:multisig-mldsa65`),
    consolidating identity parsing, SPKI stripping, self-certifying proof verification,
    and rotation-continuity records."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
@@ -68,24 +66,6 @@
              (>= i plen) true
              (not= (fressian/byte-at bs i) (fressian/byte-at prefix i)) false
              :else (recur (inc i)))))))
-
-(defn- compare-bytes-unsigned
-  [a b]
-  (let [na (fressian/count-bytes a)
-        nb (fressian/count-bytes b)
-        m (min na nb)]
-    (loop [i 0]
-      (if (>= i m)
-        (compare na nb)
-        (let [d (compare (fressian/byte-at a i) (fressian/byte-at b i))]
-          (if (zero? d)
-            (recur (inc i))
-            d))))))
-
-(defn- u8-bytes
-  [xs]
-  #?(:clj (byte-array (map unchecked-byte xs))
-     :cljs (js/Uint8Array. (clj->js xs))))
 
 (defn- constant-time-str=
   [a b]
@@ -174,10 +154,10 @@
   [m]
   (cond
     (string? m)
-    (let [r (bech32m/bech32m->principal m)]
+    (let [r (crypto/bech32m->principal m)]
       (if (:ok? r) r (schema/fail-diag :invalid-multisig-member {:member m :cause (:error r)})))
 
-    (and (fressian/bytes? m) (= bech32m/principal-byte-len (fressian/count-bytes m)))
+    (and (fressian/bytes? m) (= crypto/principal-byte-len (fressian/count-bytes m)))
     {:ok? true :bytes m}
 
     :else
@@ -206,20 +186,20 @@
       (if first-err
         first-err
         (let [raw-list (mapv :bytes decoded)
-              sorted-list (vec (sort compare-bytes-unsigned raw-list))
+              sorted-list (vec (sort fressian/byte-array-compare raw-list))
               unique-hexes (set (map fressian/bytes->hex sorted-list))]
           (if (not= (count unique-hexes) (count sorted-list))
             (schema/fail-diag :duplicate-multisig-member {:member-count (count sorted-list)
                                                           :unique-count (count unique-hexes)})
             (let [n (count sorted-list)
-                  hdr (u8-bytes [0x01
-                                 (bit-and (unsigned-bit-shift-right threshold 8) 0xFF)
-                                 (bit-and threshold 0xFF)
-                                 (bit-and (unsigned-bit-shift-right n 8) 0xFF)
-                                 (bit-and n 0xFF)])]
+                  hdr (fressian/to-byte-array [0x01
+                                               (bit-and (unsigned-bit-shift-right threshold 8) 0xFF)
+                                               (bit-and threshold 0xFF)
+                                               (bit-and (unsigned-bit-shift-right n 8) 0xFF)
+                                               (bit-and n 0xFF)])]
               {:ok? true
                :bytes (apply fressian/concat-bytes (cons hdr sorted-list))
-               :sorted-member-pids (mapv #(:principal-id (bech32m/principal->bech32m %)) sorted-list)})))))))
+               :sorted-member-pids (mapv #(:principal-id (crypto/principal->bech32m %)) sorted-list)})))))))
 
 (defn derive-principal-id
   "Derives a canonical v1 Principal ID (`echp1...`, 63 chars) from `alg` and `pk-or-desc`:
@@ -253,8 +233,8 @@
                        (encode-multisig-canonical-bytes pk-or-desc)))]
          (if-not (:ok? canon)
            canon
-           (let [digest (sha256-fn (apply fressian/concat-bytes [pid-domain-bytes (u8-bytes [tag]) (:bytes canon)]))
-                 enc (bech32m/principal->bech32m digest)]
+           (let [digest (sha256-fn (apply fressian/concat-bytes [pid-domain-bytes (fressian/to-byte-array [tag]) (:bytes canon)]))
+                 enc (crypto/principal->bech32m digest)]
              (if-not (:ok? enc)
                enc
                (assoc enc :alg alg :alg-tag tag)))))))))
@@ -279,7 +259,7 @@
        (cond
          ;; v1 Principal ID (`echp1...`)
          (str/starts-with? sl "echp1")
-         (let [r (bech32m/bech32m->principal s)]
+         (let [r (crypto/bech32m->principal s)]
            (if (:ok? r)
              (assoc r :version :v1)
              r))
@@ -288,7 +268,7 @@
          (str/starts-with? sl "ech1")
          (if-not allow-v0?
            (schema/fail-diag :legacy-v0-identity-rejected {:format :bech32m-v0})
-           (let [dec (bech32m/bech32m->pubkey sl)]
+           (let [dec (crypto/bech32m->pubkey sl)]
              (if (and dec (= "ech" (:hrp dec)) (= 64 (count (:hex dec))))
                {:ok? true
                 :version :v0
@@ -308,7 +288,7 @@
             :version :v0
             :principal-id sl
             :spki-hex sl
-            :bech32m (bech32m/pubkey->bech32m sl)
+            :bech32m (crypto/pubkey->bech32m sl)
             :bytes (fressian/hex->bytes (subs sl 24))})
 
          :else
@@ -742,7 +722,7 @@
   ([id {:keys [allow-v0?] :or {allow-v0? true}}]
    (let [s (cond
              (string? id) (str/lower-case (str/trim id))
-             (fressian/bytes? id) (str/lower-case (fressian/bytes->hex id))
+             (fressian/bytes? id) (fressian/bytes->hex id)
              :else nil)]
      (cond
        (or (nil? s) (str/blank? s))
@@ -983,7 +963,7 @@
              ctx-res
              (let [sig-bs (crypto/sign signer (:bytes ctx-res))]
                {:ok? true
-                :sig (str/lower-case (fressian/bytes->hex sig-bs))
+                :sig (fressian/bytes->hex sig-bs)
                 :sig-bytes sig-bs}))))))))
 
 (defn prove-wire
@@ -1279,12 +1259,12 @@
   [pk]
   (let [raw-s (cond
                 (string? pk) (str/lower-case (str/trim pk))
-                (fressian/bytes? pk) (str/lower-case (basalt/bytes->hex pk))
+                (fressian/bytes? pk) (fressian/bytes->hex pk)
                 :else nil)]
     (when (string? raw-s)
       (cond
         (str/starts-with? raw-s "echp1")
-        (when (:ok? (bech32m/bech32m->principal raw-s)) raw-s)
+        (when (:ok? (crypto/bech32m->principal raw-s)) raw-s)
 
         (and (= 88 (count raw-s))
              (str/starts-with? raw-s ed25519-spki-prefix-hex)
@@ -1310,7 +1290,7 @@
 (defn descriptor-cid
   "Computes the 64-char SHA-256 CID of a canonical Fressian-encoded descriptor."
   [descriptor]
-  (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical descriptor)))))
+  (fressian/bytes->hex (crypto/sha256 (fressian/encode-canonical descriptor))))
 
 (defn validator-set-signing-tuple
   "Returns the domain-separated canonical signing tuple for `:root/validator-set-descriptor` v2."

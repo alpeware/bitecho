@@ -9,22 +9,22 @@
         (`SHA-256 == total_sha256`) via both CID and path fetches and `artifact-get`.
      3. Missing or corrupt chunks fail closed with counted `:diagnose` and NEVER return the
         raw 548 B JSON manifest."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [async deftest is testing]])
+  (:require [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.core.data :as data])
             #?(:cljs [bitecho.crypto :as crypto])
             #?(:cljs [bitecho.fressian :as fressian])
             #?(:cljs [bitecho.hub.persistence :as hub-pers])
-            #?(:cljs [bitecho.storage.chunk-constants :as chunk-const])
-            #?(:cljs [goog.object :as gobj])
-            [bitecho.browser-cli :as browser-cli]
+            #?(:cljs [bitecho.primitive.blob :as chunk-const])
+            #?(:cljs [bitecho.primitive.pointer :as data])
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [async deftest is testing]])
             [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            #?(:cljs [goog.object :as gobj])))
 
 (def ^:private gen-hex64
   (gen/fmap #(apply str %)

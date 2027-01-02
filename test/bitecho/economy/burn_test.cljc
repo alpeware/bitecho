@@ -1,32 +1,33 @@
 (ns bitecho.economy.burn-test
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.config :as config]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.crypto :as crypto]
-               [bitecho.economy.account :as account]
-               [bitecho.economy.burn :as burn]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               #?(:clj [bitecho.shell.http :as shell-http])
-               [bitecho.state-machine :as sm]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               [clojure.test.check :as tc]
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.burn :as burn]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.schema :as schema]
+            #?(:clj [bitecho.shell.http :as shell-http])
+            [bitecho.state-machine :as sm]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (deftest constants-test
   (testing "Burn constants match 42B-scale fee parameters"
     (is (and (= 100 burn/min-signaling-burn)
              (= 50 burn/default-settlement-take-bps)
              (= 0 burn/min-settlement-take-bps)
-             (= 200 burn/max-settlement-take-bps)))
+             (= 200 schema/max-settlement-take-bps)))
     (is (= burn/min-signaling-burn burn/routing-fee)
         "routing-fee is an alias for min-signaling-burn for backward compatibility")))
 
@@ -145,7 +146,7 @@
                  bps (gen/choose -100 500)]
                 (let [take (burn/calculate-settlement-take amount bps)
                       effective-bps (max burn/min-settlement-take-bps
-                                         (min burn/max-settlement-take-bps bps))
+                                         (min schema/max-settlement-take-bps bps))
                       expected (quot (* (max 0 amount) effective-bps) 10000)]
                   (and (integer? take)
                        (>= take 0)

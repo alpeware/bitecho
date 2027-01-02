@@ -3,7 +3,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -12,6 +11,8 @@
             [bitecho.index.datalog :as read-index]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.status.core :as status-core]
             [bitecho.test-envelope-helpers :as env2-h]
             #?(:clj [clojure.java.io :as io])
@@ -560,9 +561,9 @@
                 :pointer/seq 1
                 :pointer/timestamp 1797720000000
                 :pointer/proof {:proof/type :self}}
-          ptr1 (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author) (data/canonical-pointer-signing-payload (data/canonical-pointer-map ptr0)))))
+          ptr1 (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author) (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map ptr0)))))
           dst1 (assoc-in (data/init-data-state) [:pointers [subnet-id (:pointer/path ptr1)]] ptr1)
-          mp1 (data/generate-merkle-proof dst1 subnet-id (:pointer/path ptr1))
+          mp1 (pointer/generate-merkle-proof dst1 subnet-id (:pointer/path ptr1))
           wtup1 (cap-dl/witness-signing-tuple subnet-id 313215 (:root mp1))
           wsigs1 (mapv (fn [m]
                          (let [kp (get (:kps-by-pub fix) (:pubkey m))]

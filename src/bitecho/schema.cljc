@@ -6,11 +6,14 @@
      (returning `:missing`, `:invalid`, `:excess`, and self-correcting `:valid-flags` hints).
    - Open-world `:excess` preservation on versioned `:wire` envelopes (`N / N-1`).
    - Closed secret-key rejection on `:fx/persist` payloads (`:secret-persist-rejected`)."
-  (:require [bitecho.bech32m :as bech32m]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
+
+(def ^:const ^{:doc "Maximum allowable settlement take in basis points (200 bps = 2.00%)."}
+  max-settlement-take-bps 200)
 
 (defn valid-cid64?
   "Returns true iff `x` is a 64-char lowercase/uppercase hex SHA-256 CID string."
@@ -159,8 +162,8 @@
    (when (and (string? x) (not (str/blank? x)))
      (let [sl (str/lower-case (str/trim x))]
        (cond
-         (str/starts-with? sl "echp1") (:ok? (bech32m/bech32m->principal sl))
-         (str/starts-with? sl "ech1") (:ok? (bech32m/bech32m->pubkey-strict sl))
+         (str/starts-with? sl "echp1") (:ok? (crypto/bech32m->principal sl))
+         (str/starts-with? sl "ech1") (:ok? (crypto/bech32m->pubkey-strict sl))
          (= 88 (count sl)) (and (str/starts-with? sl pqc/ed25519-spki-prefix-hex)
                                 (re-matches #"[0-9a-f]{88}" sl))
          (= 64 (count sl)) (re-matches #"[0-9a-f]{64}" sl)
@@ -1823,3 +1826,26 @@
   "Returns the core-declared command-spec map for shell/Hive introspection (`BIP-037`)."
   []
   command-specs)
+
+(defn- canonical-key-cmp
+  [a b]
+  (let [ta (cond (keyword? a) 0 (string? a) 1 (number? a) 2 (boolean? a) 3 :else 4)
+        tb (cond (keyword? b) 0 (string? b) 1 (number? b) 2 (boolean? b) 3 :else 4)]
+    (if (not= ta tb)
+      (compare ta tb)
+      (compare (str a) (str b)))))
+
+(defn canonicalize-call-payload
+  "Deterministic canonical payload normalizer shared across `:wire`, `:http`, and `BPR1:`
+   preserving map key type distinction (e.g. `1` vs `\"1\"` never collide; Axiom 2852 L2)."
+  [x]
+  (cond
+    (map? x)
+    (into (sorted-map-by canonical-key-cmp)
+          (map (fn [[k v]] [k (canonicalize-call-payload v)]))
+          x)
+
+    (vector? x) (mapv canonicalize-call-payload x)
+    (set? x) (vec (sort-by #(str (type %) ":" %) (map canonicalize-call-payload x)))
+    (sequential? x) (mapv canonicalize-call-payload x)
+    :else x))

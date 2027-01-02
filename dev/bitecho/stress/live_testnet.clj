@@ -10,9 +10,9 @@
       DataChannels (`:5010`) against the live 6-node GCP cluster (`node1..3` + `ns1..3`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.state-machine :as sm]
             [bitecho.stress.e2e-workload :as workload]
             [bitecho.stress.harness :as harness]
@@ -67,7 +67,7 @@
           ready-prom (promise)
           remote-sdp {:ip (:ip node-cfg)
                       :port (int (or (:agent-port node-cfg) 5010))
-                      :fingerprint (env2/normalize-fingerprint (:fingerprint node-cfg))
+                      :fingerprint (crypto/normalize-fingerprint (:fingerprint node-cfg))
                       :remote-ice-ufrag (:ice-ufrag node-cfg)
                       :remote-ice-pwd (:ice-pwd node-cfg)}
           callbacks {:on-open (fn [evt]

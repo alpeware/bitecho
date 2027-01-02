@@ -9,15 +9,14 @@
    4. Honest browser keystore-tier classification (`:webauthn-locked` vs `:ephemeral-readonly-orphaned`
       vs `:ephemeral-memory`) and `annotate-browser-keystore-error`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.primitive.principal :as principal]
             [bitecho.shell.browser :as browser]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -40,7 +39,7 @@
         raw-hex (if (= 88 (count spki-hex))
                   (subs spki-hex 24)
                   spki-hex)
-        ech1-addr (bech32m/pubkey->bech32m (:public kp))
+        ech1-addr (crypto/pubkey->bech32m (:public kp))
         pid-res (principal/derive-principal-id :ed25519 (:public kp))
         echp1-addr (:principal-id pid-res)]
     {:keypair kp
@@ -159,7 +158,7 @@
                   (let [raw-hex (valid-hex-64-from-bytes raw-bytes-vec)
                         spki-hex (str spki-prefix raw-hex)
                         spki-bytes (basalt/hex->bytes spki-hex)
-                        ech1-addr (bech32m/pubkey->bech32m spki-bytes)
+                        ech1-addr (crypto/pubkey->bech32m spki-bytes)
                         echp1-addr (:principal-id (principal/derive-principal-id :ed25519 spki-bytes))
                         st (make-funded-light-state alice :petnames {"peer-x" spki-hex})
                         [target expected] (case target-kind

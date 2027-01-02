@@ -2,16 +2,12 @@
   "Canonical domain test suite: replication pinning, stale-seq artifact put sync, relay send failure, DAC ID collision, live key divergence guard, and gate scenarios."
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -24,7 +20,10 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.server-ctx :as server-ctx]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
@@ -542,9 +541,9 @@
                       :pointer/seq 1
                       :pointer/authority (:ed-spki actor)
                       :pointer/proof {:proof/type :self}}
-            honest-ptr (data/sign-pointer-hybrid base-ptr (:honest-prov actor))
-            crqc-ptr (data/sign-pointer-hybrid base-ptr (:crqc-prov actor))
-            ed-downgrade-ptr (data/sign-pointer (:ed-priv actor) base-ptr)]
+            honest-ptr (record/sign-pointer-hybrid base-ptr (:honest-prov actor))
+            crqc-ptr (record/sign-pointer-hybrid base-ptr (:crqc-prov actor))
+            ed-downgrade-ptr (record/sign-pointer (:ed-priv actor) base-ptr)]
         (testing (str (name msg-type) ": CRQC-substituted ML-DSA-65 pointer is REJECTED fail-closed")
           (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                            :subnet-id subnet
@@ -592,11 +591,11 @@
                       :pointer/seq 1
                       :pointer/authority (:ed-spki actor)
                       :pointer/proof {:proof/type :self}}
-        honest-bip-ptr (data/sign-pointer-hybrid bip-ptr-base (:honest-prov actor))
-        crqc-bip-ptr (data/sign-pointer-hybrid bip-ptr-base (:crqc-prov actor))
+        honest-bip-ptr (record/sign-pointer-hybrid bip-ptr-base (:honest-prov actor))
+        crqc-bip-ptr (record/sign-pointer-hybrid bip-ptr-base (:crqc-prov actor))
         bounty-ptr-base (assoc bip-ptr-base :pointer/path "bounty/BNT-999")
-        honest-bounty-ptr (data/sign-pointer-hybrid bounty-ptr-base (:honest-prov actor))
-        crqc-bounty-ptr (data/sign-pointer-hybrid bounty-ptr-base (:crqc-prov actor))]
+        honest-bounty-ptr (record/sign-pointer-hybrid bounty-ptr-base (:honest-prov actor))
+        crqc-bounty-ptr (record/sign-pointer-hybrid bounty-ptr-base (:crqc-prov actor))]
     (testing ":governance-replicate :bip-submit rejects CRQC-substituted embedded pointer fail-closed"
       (let [env (make-signed-gov-envelope subnet :bip-submit actor 500
                                           {:bip-id "BIP-999"
@@ -661,7 +660,7 @@
                   :pointer/seq 1
                   :pointer/authority (:ed-spki actor)
                   :pointer/proof {:proof/type :self}}
-        crqc-ptr (data/sign-pointer-hybrid base-ptr (:crqc-prov actor))]
+        crqc-ptr (record/sign-pointer-hybrid base-ptr (:crqc-prov actor))]
     (testing "Mixed-case / whitespace outer :subnet-id cannot bypass subnet ML-DSA-65 pin"
       (doseq [msg-type [:storage-replicate :artifact-replicate :capability-replicate]]
         (let [res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
@@ -709,8 +708,8 @@
                                 :pointer/authority (:ed-spki actor)
                                 :pointer/proof {:proof/type :self}}
                       bad-ptr (if downgrade?
-                                (data/sign-pointer (:ed-priv actor) base-ptr)
-                                (data/sign-pointer-hybrid base-ptr (:crqc-prov actor)))
+                                (record/sign-pointer (:ed-priv actor) base-ptr)
+                                (record/sign-pointer-hybrid base-ptr (:crqc-prov actor)))
                       res (hub-dispatch/handle-wire-payload st0 {:bitecho/type msg-type
                                                                  :subnet-id subnet
                                                                  :path path
@@ -747,7 +746,7 @@
   (let [bs (fressian/utf8->bytes content)
         blob (data/make-blob bs media-type)
         cid (:blob/cid blob)
-        ptr (data/sign-pointer
+        ptr (record/sign-pointer
              (:privkey pub-node)
              {:pointer/subnet subnet
               :pointer/path path
@@ -2231,7 +2230,7 @@
                       bs (fressian/utf8->bytes payload-str)
                       cid (basalt/bytes->hex (crypto/sha256 bs))
                       blob {:blob/cid cid :blob/bytes bs :blob/media-type "application/edn"}
-                      ptr (data/sign-pointer
+                      ptr (record/sign-pointer
                            (:private ed-kp)
                            {:pointer/subnet "bitecho.org/dev"
                             :pointer/path (str "reports/" seed-id ".edn")
@@ -2281,7 +2280,7 @@
             cid (basalt/bytes->hex (crypto/sha256 bs))
             blob {:blob/cid cid :blob/bytes bs :blob/media-type "application/x-bitecho-e2ee-fressian"}
             self-path (str "storage/" ed-raw "/backup.enc")
-            ptr (data/sign-pointer
+            ptr (record/sign-pointer
                  (:private ed-kp)
                  {:pointer/subnet "bitecho.org/infra"
                   :pointer/path self-path
@@ -2323,7 +2322,7 @@
                                              r))}))
             bs (fressian/utf8->bytes "{:soak :green}")
             cid (basalt/bytes->hex (crypto/sha256 bs))
-            ptr (data/sign-pointer
+            ptr (record/sign-pointer
                  (:private ed-kp)
                  {:pointer/subnet "bitecho.org/dev"
                   :pointer/path "reports/wave45b-soak-suite-v1-14.edn"
@@ -2635,7 +2634,7 @@
                           :legacy-get-blob! (fn [_ _ cb] (cb {:ok? false}))}
                          (fn [_] nil))
                       ;; 3. post-artifact-to-relay! with :storage-rpc-state-snapshot (no :conn-opts!)
-                      ptr (:pointer (rc/sign-record-pointer
+                      ptr (:pointer (record/sign-record-pointer
                                      (:privkey-bytes alice-identity)
                                      {:pointer/authority (:pubkey-hex alice-identity)
                                       :pointer/subnet "bitecho.org/dev"

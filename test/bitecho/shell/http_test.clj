@@ -3,21 +3,21 @@
    Ensures that external requests attempting to spoof X-Bitecho-Relay-Replicated
    are rejected with 403 Forbidden and counted in :unauthorized-replication diagnostics,
    while legitimately authenticated requests with HMAC-SHA256 are accepted."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.data :as data]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.shell.http :as http-shell]
-               [bitecho.shell.infra :as infra]
-               [bitecho.storage.app-release :as app-release]
-               [bitecho.storage.chunk-constants :as cc]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.data.json :as json]
-               [clojure.test :refer [deftest is testing]])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.primitive.blob :as cc]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.shell.http :as http-shell]
+            [bitecho.shell.infra :as infra]
+            [bitecho.storage.app-release :as app-release]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.data.json :as json]
+            [clojure.test :refer [deftest is testing]])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
@@ -164,17 +164,17 @@
                       (.init nil (into-array TrustManager [tm]) (SecureRandom.)))
             client (-> (HttpClient/newBuilder) (.sslContext ssl-ctx) (.build))
             put-blob! (fn [^bytes bs ct]
-                        (let [blob (data/make-blob bs ct)]
+                        (let [blob (cc/make-blob bs ct)]
                           (infra/submit-event! rt {:type :put-blob :blob blob :now-ms (System/currentTimeMillis)})
                           (:blob/cid blob)))
             put-ptr! (fn [path cid seq-n]
-                       (let [ptr (data/sign-pointer (:private-key kp1)
-                                                    {:pointer/subnet "bitecho.org/infra"
-                                                     :pointer/path path
-                                                     :pointer/target cid
-                                                     :pointer/seq seq-n
-                                                     :pointer/authority pk1
-                                                     :pointer/term 1})]
+                       (let [ptr (pointer/sign-pointer (:private-key kp1)
+                                                       {:pointer/subnet "bitecho.org/infra"
+                                                        :pointer/path path
+                                                        :pointer/target cid
+                                                        :pointer/seq seq-n
+                                                        :pointer/authority pk1
+                                                        :pointer/term 1})]
                          (infra/submit-event! rt {:type :publish-pointer :pointer ptr :now-ms (System/currentTimeMillis)})))]
         (testing "1. Backwards-compatible fallback to individual web/app/* pointer when web/app/release is absent"
           (let [fallback-bytes (.getBytes "<h1>Legacy Fallback</h1>" StandardCharsets/UTF_8)

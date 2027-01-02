@@ -1,6 +1,7 @@
 (ns bitecho.economy.burn
   "Fee constants and pure burn accounting for Bitecho 42B-scale economy."
-  (:require [bitecho.util.platform :as platform]))
+  (:require [bitecho.schema :as schema]
+            [bitecho.util.platform :as platform]))
 
 (def min-signaling-burn
   "The minimum base fee burned per signaling/broadcast event (in base ECHO units)."
@@ -13,10 +14,6 @@
 (def min-settlement-take-bps
   "Minimum allowable settlement take in basis points (0 bps = 0.00%)."
   0)
-
-(def max-settlement-take-bps
-  "Maximum allowable settlement take in basis points (200 bps = 2.00%)."
-  200)
 
 (def routing-fee
   "Backward-compatible alias for min-signaling-burn."
@@ -156,7 +153,7 @@
    (calculate-settlement-take amount default-settlement-take-bps))
   ([amount bps]
    (let [effective-bps (max min-settlement-take-bps
-                            (min max-settlement-take-bps (or bps default-settlement-take-bps)))
+                            (min schema/max-settlement-take-bps (or bps default-settlement-take-bps)))
          safe-amount (max 0 (or amount 0))]
      (scale-mul-div-floor safe-amount effective-bps))))
 

@@ -6,7 +6,6 @@
      locked S6 template (`H1` untrusted ingress guard, recursive secret scrubbing covering all
      widened keys, subtracted `diag-delta-effects`, and `:extra` key pass-through)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.record :as core-record]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -16,6 +15,7 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))

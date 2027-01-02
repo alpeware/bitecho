@@ -10,7 +10,7 @@
      cross-entity and cross-subnet Datalog joins over `:entity/tags` and `:entity/refs`,
    - Pure read-side adapters (`tracker-item->envelope`, `bounty->envelope`, `capability->envelope`)
      requiring zero wire-protocol or consensus changes."
-  (:require [bitecho.bech32m :as bech32m]
+  (:require [bitecho.crypto :as bech32m]
             [bitecho.schema :as schema]
             [clojure.string :as str]
             [datalog.index :as idx]

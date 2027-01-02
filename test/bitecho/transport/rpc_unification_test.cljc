@@ -9,14 +9,9 @@
    - Generation-tagged `reduce-rpc-client` command-sequence model (`defspec`)
    - Legacy HTTP 410 sunset enforcement & Tier 1 exemptions (`defspec`)
    - Fressian `:wire` roundtrip, JVM loopback `HttpServer` `POST /rpc/v1` integration & runtime telemetry."
-  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
-               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
-            #?(:clj [bitecho.shell.light-node :as jvm-ln])
-            #?(:clj [clojure.data.json :as json])
-            [bitecho.browser-cli :as browser-cli]
+  (:require [bitecho.browser-cli :as browser-cli]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -27,10 +22,15 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
+            [bitecho.primitive.grant :as spend-dac]
             [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
+            #?(:clj [clojure.data.json :as json])
+            #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]

@@ -1,58 +1,57 @@
 (ns bitecho.economy.cell-shadow-test
   "Canonical Cell-Shadow, dual-read, record codec, tracker marker, single-authority mode resolver, and cell hardening test suite (graduated from BIP-059/P5/Safety-Gate-0a)."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.bridge.htlc :as htlc]
-               [bitecho.circles.vault :as vault]
-               [bitecho.config :as config]
-               [bitecho.config.flags :as flags]
-               [bitecho.core.circle :as circle]
-               [bitecho.core.data :as data]
-               [bitecho.core.grant :as grant]
-               [bitecho.core.infra :as core-infra]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.record :as record]
-               [bitecho.core.record-codec :as rc]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.deploy.core :as deploy]
-               [bitecho.economy.account :as account]
-               [bitecho.economy.burn :as burn]
-               [bitecho.economy.cell-shadow :as cell]
-               [bitecho.economy.escrow :as escrow]
-               [bitecho.economy.puzzle :as puzzle]
-               [bitecho.economy.puzzle-ops :as puzzle-ops]
-               [bitecho.economy.rollup :as rollup]
-               [bitecho.economy.treasury :as treasury]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.hub.wire-ingress :as wire-ingress]
-               [bitecho.index.tracker :as tracker]
-               [bitecho.kernel :as kernel]
-               [bitecho.light-node.args :as light-args]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.rpc.envelope-v2 :as env2]
-               [bitecho.schema :as schema]
-               [bitecho.shell.server-shared :as server-shared]
-               #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
-               [bitecho.state-machine :as sm]
-               [bitecho.status.core :as status-core]
-               [bitecho.streamlet.core :as streamlet]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [bitecho.transport.rpc :as rpc]
-               [clojure.edn :as edn]
-               #?(:clj [clojure.java.io :as io])
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               [clojure.test.check :as tc]
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]
-               [fressian.core :as fcore]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bridge.htlc :as htlc]
+            [bitecho.circles.vault :as vault]
+            [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.circle :as circle]
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.economy.account :as account]
+            [bitecho.economy.burn :as burn]
+            [bitecho.economy.cell-shadow :as cell]
+            [bitecho.economy.escrow :as escrow]
+            [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.economy.rollup :as rollup]
+            [bitecho.economy.treasury :as treasury]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.wire-ingress :as wire-ingress]
+            [bitecho.index.tracker :as tracker]
+            [bitecho.kernel :as kernel]
+            [bitecho.light-node.args :as light-args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
+            [bitecho.shell.server-shared :as server-shared]
+            #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            [bitecho.state-machine :as sm]
+            [bitecho.status.core :as status-core]
+            [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [bitecho.transport.rpc :as rpc]
+            [clojure.edn :as edn]
+            #?(:clj [clojure.java.io :as io])
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            [fressian.core :as fcore]))
 
 ;; =============================================================================
 ;; Graduated from bip059_cell_shadow_test.cljc
@@ -956,7 +955,7 @@
                                          (str/ends-with? (.getName ^java.io.File %) ".cljc")
                                          (str/ends-with? (.getName ^java.io.File %) ".cljs"))))
              graph (into {} (keep extract-ns-requires src-files))
-             forbidden #{'bitecho.rpc.envelope-v2
+             forbidden #{'bitecho.primitive.envelope
                          'bitecho.rpc.pipeline
                          'bitecho.rpc.service-gateway}
              transitive (fn [root]
@@ -966,7 +965,7 @@
                               (let [cur (peek q)
                                     nxt (remove seen (get graph cur #{}))]
                                 (recur (into (pop q) nxt) (into seen nxt))))))]
-         (doseq [edge-ns ['bitecho.storage.chunk-constants
+         (doseq [edge-ns ['bitecho.primitive.blob
                           'bitecho.storage.app-release
                           'bitecho.shell.discovery]]
            (let [deps (transitive edge-ns)
@@ -1043,10 +1042,10 @@
                   :pointer/proof {:proof/type :self}}
             with-ret (assoc base :pointer/retention-policy :retention/archive
                             :retention-policy :retention/archive)
-            r1 (rc/sign-record-pointer (:private kp) base)
-            r2 (rc/sign-record-pointer (:private kp) with-ret)
-            canon1 (data/canonical-pointer-map (:pointer r1))
-            canon2 (data/canonical-pointer-map (:pointer r2))]
+            r1 (record/sign-record-pointer (:private kp) base)
+            r2 (record/sign-record-pointer (:private kp) with-ret)
+            canon1 (record/canonical-pointer-map (:pointer r1))
+            canon2 (record/canonical-pointer-map (:pointer r2))]
         (is (and (true? (:ok? r1))
                  (true? (:ok? r2))
                  (not (contains? canon1 :pointer/retention-policy))
@@ -1054,8 +1053,8 @@
                  (not (contains? (:pointer r2) :pointer/retention-policy))
                  (= canon1 canon2)
                  (= (:pointer/sig (:pointer r1)) (:pointer/sig (:pointer r2)))
-                 (true? (:ok? (data/verify-pointer (:pointer r1))))))
-        (is (true? (:ok? (data/verify-pointer (:pointer r2)))))))
+                 (true? (:ok? (record/verify-pointer (:pointer r1))))))
+        (is (true? (:ok? (record/verify-pointer (:pointer r2)))))))
 
     (testing "Explicit :pointer/leader-term defaults to 0 and rejects negative/non-integer values"
       (let [no-term {:pointer/authority (:pub-hex kp)
@@ -1064,13 +1063,13 @@
                      :pointer/seq 1
                      :pointer/target cid-a
                      :pointer/proof {:proof/type :self}}
-            r-def (rc/sign-record-pointer (:private kp) no-term)
-            r-opt (rc/sign-record-pointer (:private kp) no-term {:leader-term 4})
-            r-neg (rc/sign-record-pointer (:private kp) (assoc no-term :pointer/leader-term -1))
-            r-str (rc/sign-record-pointer (:private kp) no-term {:leader-term "4"})]
+            r-def (record/sign-record-pointer (:private kp) no-term)
+            r-opt (record/sign-record-pointer (:private kp) no-term {:leader-term 4})
+            r-neg (record/sign-record-pointer (:private kp) (assoc no-term :pointer/leader-term -1))
+            r-str (record/sign-record-pointer (:private kp) no-term {:leader-term "4"})]
         (is (and (true? (:ok? r-def))
                  (= 0 (get-in r-def [:pointer :pointer/leader-term]))
-                 (true? (:ok? (data/verify-pointer (:pointer r-def))))
+                 (true? (:ok? (record/verify-pointer (:pointer r-def))))
                  (true? (:ok? r-opt))
                  (= 4 (get-in r-opt [:pointer :pointer/leader-term]))
                  (false? (:ok? r-neg))
@@ -1079,10 +1078,10 @@
         (is (= :invalid-leader-term (:error r-str)))))
 
     (testing "Durable subnet policy strictly governs effective-retention-policy"
-      (is (and (= :retention/archive (rc/effective-retention-policy :retention/archive :retention/latest))
-               (= :retention/latest (rc/effective-retention-policy :retention/latest :retention/archive))
-               (= :retention/archive (rc/effective-retention-policy nil :retention/archive))))
-      (is (= :retention/latest (rc/effective-retention-policy nil :invalid-policy))))))
+      (is (and (= :retention/archive (record/effective-retention-policy :retention/archive :retention/latest))
+               (= :retention/latest (record/effective-retention-policy :retention/latest :retention/archive))
+               (= :retention/archive (record/effective-retention-policy nil :retention/archive))))
+      (is (= :retention/latest (record/effective-retention-policy nil :invalid-policy))))))
 
 (deftest pointer-record-put-roundtrip-and-validation-test
   (let [kp (env2-h/kp-from-seed 29)]
@@ -1117,10 +1116,10 @@
                       :pointer/leader-term 3
                       :pointer/proof {:proof/type :self}}]
         (doseq [p [full-ptr delta-ptr tomb-ptr]]
-          (let [to-res (rc/pointer->record-put p {:retention-policy :retention/archive})
+          (let [to-res (record/pointer->record-put p {:retention-policy :retention/archive})
                 _ (is (true? (:ok? to-res)))
                 rp (:record-put to-res)
-                back-res (rc/record-put->pointer rp)
+                back-res (record/record-put->pointer rp)
                 _ (is (true? (:ok? back-res)))
                 back (:pointer back-res)]
             (is (and (= :retention/archive (:retention-policy rp))
@@ -1137,36 +1136,36 @@
                        (= (:pointer/chain-depth p) (:pointer/chain-depth back)))))))))
 
     (testing "Invalid path, mode, retention-policy, or leader-term fail closed"
-      (is (and (false? (:ok? (rc/sign-record-pointer (:private kp)
-                                                     {:pointer/authority (:pub-hex kp)
-                                                      :pointer/subnet subnet-id
-                                                      :pointer/path "../escape"
-                                                      :pointer/seq 1
-                                                      :pointer/target cid-a})))
+      (is (and (false? (:ok? (record/sign-record-pointer (:private kp)
+                                                         {:pointer/authority (:pub-hex kp)
+                                                          :pointer/subnet subnet-id
+                                                          :pointer/path "../escape"
+                                                          :pointer/seq 1
+                                                          :pointer/target cid-a})))
                (= :invalid-record-mode
-                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                                   :target-cid cid-a :mode :put})))
+                  (:error (record/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                       :target-cid cid-a :mode :put})))
                (= :invalid-retention-policy
-                  (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
-                                                   :pointer/seq 1 :pointer/target cid-a}
-                                                  {:retention-policy :forever})))
+                  (:error (record/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
+                                                       :pointer/seq 1 :pointer/target cid-a}
+                                                      {:retention-policy :forever})))
                (= :invalid-pointer-numeric-field
-                  (:error (rc/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
-                                                   :pointer/seq 1 :pointer/target cid-a
-                                                   :size-bytes "not-an-int"})))
+                  (:error (record/pointer->record-put {:pointer/subnet subnet-id :pointer/path "a/b"
+                                                       :pointer/seq 1 :pointer/target cid-a
+                                                       :size-bytes "not-an-int"})))
                (= :invalid-pointer-numeric-field
-                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                                   :target-cid cid-a :expires "soon"})))
+                  (:error (record/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                       :target-cid cid-a :expires "soon"})))
                (= :invalid-pointer-target
-                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                                   :target-cid 12345})))
+                  (:error (record/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                       :target-cid 12345})))
                (= :invalid-pointer-authority
-                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
-                                                   :target-cid cid-a :authority "not-a-principal"})))
+                  (:error (record/record-put->pointer {:subnet subnet-id :path "a/b" :seq 1
+                                                       :target-cid cid-a :authority "not-a-principal"})))
                (= :invalid-pointer-prev-cid
-                  (:error (rc/record-put->pointer {:subnet subnet-id :path "a/b" :seq 2
-                                                   :target-cid cid-a :mode :delta
-                                                   :prev-cid "short" :anchor-cid cid-a :chain-depth 1}))))))))
+                  (:error (record/record-put->pointer {:subnet subnet-id :path "a/b" :seq 2
+                                                       :target-cid cid-a :mode :delta
+                                                       :prev-cid "short" :anchor-cid cid-a :chain-depth 1}))))))))
 
 (defspec ^{:doc "test.check: sign-record-pointer -> verify -> apply-record & omitted leader-term never beats higher term"}
   prop-record-codec-roundtrip-and-term-ordering-test
@@ -1188,8 +1187,8 @@
                                    :pointer/seq (+ hi-seq low-seq)
                                    :pointer/target cid-b
                                    :pointer/proof {:proof/type :self}}
-                        s-hi (rc/sign-record-pointer (:private kp) p-hi)
-                        s-om (rc/sign-record-pointer (:private kp) p-omitted)
+                        s-hi (record/sign-record-pointer (:private kp) p-hi)
+                        s-om (record/sign-record-pointer (:private kp) p-omitted)
                         t0 (record/init-record-table)
                         a1 (record/apply-record t0 (:pointer s-hi) {:principal-type :leader})
                         a2 (record/apply-record (:table a1) (:pointer s-om) {:principal-type :leader})
@@ -1197,8 +1196,8 @@
                         n-om (:record (record/normalize-record (:pointer s-om)))]
                     (and (:ok? s-hi)
                          (:ok? s-om)
-                         (true? (:ok? (data/verify-pointer (:pointer s-hi))))
-                         (true? (:ok? (data/verify-pointer (:pointer s-om))))
+                         (true? (:ok? (record/verify-pointer (:pointer s-hi))))
+                         (true? (:ok? (record/verify-pointer (:pointer s-om))))
                          (= 0 (:pointer/leader-term (:pointer s-om)))
                          (= :advance (record/compare-record-order n-om n-hi {:principal-type :leader}))
                          (= :stale (record/compare-record-order n-hi n-om {:principal-type :leader}))
@@ -1478,7 +1477,7 @@
                        :pointer/proof {:proof/type :self}}
                 (some? leader-term) (assoc :pointer/leader-term leader-term)
                 (map? extra) (merge extra))]
-     (data/sign-pointer (:private kp) base))))
+     (record/sign-pointer (:private kp) base))))
 
 (defn- diag-cause
   [res]
@@ -1688,8 +1687,8 @@
                     d-st (data/init-data-state)
                     rt (record/init-record-table)]
                (if (empty? rem)
-                 (let [r-live (data/resolve-pointer d-st subnet path)
-                       l-live (data/list-pointers d-st {:subnet subnet})
+                 (let [r-live (record/resolve-pointer d-st subnet path)
+                       l-live (record/list-pointers d-st {:subnet subnet})
                        rt-rec (record/resolve-record rt subnet path)]
                    (and (= (:records rt) (get-in d-st [:record-table :records]))
                         (= (:chains rt) (get-in d-st [:record-table :chains]))
@@ -1717,10 +1716,10 @@
             legacy-st {:blobs {}
                        :pointers {[subnet (str "storage/" pub-hex "/a")] p1
                                   [subnet (str "storage/" pub-hex "/b")] p2}}]
-        (is (and (= p1 (data/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/a")))
-                 (= p2 (data/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/b")))
-                 (= [p1 p2] (data/list-pointers legacy-st {:subnet subnet}))))
-        (is (= [p1 p2] (data/active-subnet-pointers legacy-st subnet)))))))
+        (is (and (= p1 (record/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/a")))
+                 (= p2 (record/resolve-pointer legacy-st subnet (str "storage/" pub-hex "/b")))
+                 (= [p1 p2] (record/list-pointers legacy-st {:subnet subnet}))))
+        (is (= [p1 p2] (record/active-subnet-pointers legacy-st subnet)))))))
 
 (deftest multisig-vault-dac-signer-issuance-and-nonvault-conflict-test
   (let [s1 (crypto/generate-keypair (det-bytes 101 32))
@@ -1941,7 +1940,7 @@
                                  :retention-policy policy}})
                        bs-k (str->bytes (str "kernel-p5b-" (name policy)))
                        cid-k (crypto/sha256-hex bs-k)
-                       ptr-k (data/sign-pointer
+                       ptr-k (record/sign-pointer
                               (:privkey ident)
                               {:pointer/subnet sub
                                :pointer/path "docs/k"

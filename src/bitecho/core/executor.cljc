@@ -13,9 +13,9 @@
    - Only the runtime commits validated proposals via `commit-executor-outcome`.
    - Includes pure small-step tx trace recording and deterministic replay (`record-tx-trace`,
      `replay-tx-trace`)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.economy.puzzle-ops :as puzzle]
+  (:require [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
             [bitecho.schema :as schema]))
 
 ;; =============================================================================

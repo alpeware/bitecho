@@ -5,23 +5,24 @@
    3. MAINT-VERIFY-POINTER-DIAGNOSE: explicit verify-pointer :diagnose counters in data/apply-pointer & light_node/core/exec-artifact-get.
    4. MAINT-PARSER-BIPS-INVENTORY: parser-backed docs/bips/INDEX.md row verification (catches swapped/cross-row CIDs).
    5. MAINT-CAPABILITY-LIST-TRUNCATION: capability-list read-through 32-entry cap surfaces :capability-list-readthrough-truncated."
-  (:require    [bitecho.config :as config]
-               [bitecho.core.data :as data]
-               [bitecho.core.infra :as core-infra]
-               [bitecho.core.subnet :as subnet]
-               [bitecho.fressian :as fressian]
-               [bitecho.governance.integrity :as integrity]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.economy :as hub-econ]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.shell.infra :as shell-infra]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.config :as config]
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.subnet :as subnet]
+            [bitecho.fressian :as fressian]
+            [bitecho.governance.integrity :as integrity]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.shell.infra :as shell-infra]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private gen-hex-char
   (gen/elements (vec "0123456789abcdef")))
@@ -78,13 +79,13 @@
                       unrev-res (subnet/check-gate-admission policy {:revocation-ids #{}} ev)
                       rev-res (subnet/check-gate-admission policy {:revocation-ids #{(:dac-id dac)}} ev)
                       dac-blob (data/make-blob (fressian/encode-canonical dac) "application/fressian")
-                      dac-ptr (data/sign-pointer (:priv anchor)
-                                                 {:pointer/subnet "sub/rev-test"
-                                                  :pointer/path (str "dac/" (:pub agent))
-                                                  :pointer/seq 1
-                                                  :pointer/target (:blob/cid dac-blob)
-                                                  :pointer/authority (:pub anchor)
-                                                  :pointer/proof {:proof/type :self}})
+                      dac-ptr (pointer/sign-pointer (:priv anchor)
+                                                    {:pointer/subnet "sub/rev-test"
+                                                     :pointer/path (str "dac/" (:pub agent))
+                                                     :pointer/seq 1
+                                                     :pointer/target (:blob/cid dac-blob)
+                                                     :pointer/authority (:pub anchor)
+                                                     :pointer/proof {:proof/type :self}})
                       ptr-unrev (subnet/verify-dac-pointer dac-ptr dac-blob (:pub anchor) cur-ep #{})
                       ptr-rev (subnet/verify-dac-pointer dac-ptr dac-blob (:pub anchor) cur-ep #{(:dac-id dac)})]
                   (and (true? (:admitted? unrev-res))
@@ -103,13 +104,13 @@
                       st0 (hub-pers/init-light-state {:pubkey (:pub pub-kp) :privkey-bytes (:priv pub-kp)}
                                                      {:subnet-id "bitecho.org/dev" :economy-enabled? false})
                       blob (data/make-blob (fressian/utf8->bytes "hello") "text/plain")
-                      good-ptr (data/sign-pointer (:priv pub-kp)
-                                                  {:pointer/subnet "bitecho.org/dev"
-                                                   :pointer/path "docs/vp.txt"
-                                                   :pointer/seq bad-seq
-                                                   :pointer/target (:blob/cid blob)
-                                                   :pointer/authority (:pub pub-kp)
-                                                   :pointer/proof {:proof/type :self}})
+                      good-ptr (pointer/sign-pointer (:priv pub-kp)
+                                                     {:pointer/subnet "bitecho.org/dev"
+                                                      :pointer/path "docs/vp.txt"
+                                                      :pointer/seq bad-seq
+                                                      :pointer/target (:blob/cid blob)
+                                                      :pointer/authority (:pub pub-kp)
+                                                      :pointer/proof {:proof/type :self}})
                       bad-ptr (assoc good-ptr :pointer/sig "0000deadbeef")
                       ;; (a) data/apply-pointer increments :rejected-pointers + emits :diagnose
                       d-st0 (data/init-data-state)
@@ -234,14 +235,14 @@
                 attempt-put! (fn [path content]
                                (let [blob (data/make-blob content "text/plain")
                                      _ (shell-infra/put-blob! rt blob {:sender prism-pk :now-ms 1000})
-                                     ptr (data/sign-pointer (:priv prism-kp)
-                                                            {:pointer/authority prism-pk
-                                                             :pointer/subnet "bitecho.org/infra"
-                                                             :pointer/path path
-                                                             :pointer/seq 1
-                                                             :pointer/leader-term 1
-                                                             :pointer/target (:blob/cid blob)
-                                                             :pointer/proof {:proof/type :self}})]
+                                     ptr (pointer/sign-pointer (:priv prism-kp)
+                                                               {:pointer/authority prism-pk
+                                                                :pointer/subnet "bitecho.org/infra"
+                                                                :pointer/path path
+                                                                :pointer/seq 1
+                                                                :pointer/leader-term 1
+                                                                :pointer/target (:blob/cid blob)
+                                                                :pointer/proof {:proof/type :self}})]
                                  (shell-infra/submit-event! rt {:type :publish-pointer
                                                                 :sender prism-pk
                                                                 :pointer ptr

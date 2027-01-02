@@ -6,14 +6,14 @@
    - BIP-016 grow-only deletion tombstones (`:petname-tombstones`, `:artifact-tombstones`)
    - Lumen `seq 7` per-session auto-quarantine on stale `tx-seq` rollback (never blocks healthy sessions/startup)
    - Rule 4 purity: strips all derived runtime liveness and raw private-key fields."
-  (:require [bitecho.bech32m :as bech32m]
-            [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.core.storage :as storage]
+  (:require [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -47,7 +47,7 @@
    (let [s (when (string? pubkey-hex) (str/trim pubkey-hex))
          is-echp? (and s (str/starts-with? (str/lower-case s) "echp1"))
          norm-pk (if is-echp?
-                   (let [r (bech32m/bech32m->principal (str/lower-case s))]
+                   (let [r (crypto/bech32m->principal (str/lower-case s))]
                      (when (:ok? r) (:principal-id r)))
                    (or (kp/normalize-pubkey-hex pubkey-hex) (str pubkey-hex)))
          slot-str (if (schema/non-blank-str? slot)
@@ -198,9 +198,9 @@
                               :pointer/leader-term term-num
                               :pointer/target (:blob/cid blob)
                               :pointer/proof {:proof/type :self}}
-                canon-ptr (data/canonical-pointer-map ptr-template)
+                canon-ptr (record/canonical-pointer-map ptr-template)
                 signing-bytes (principal/encode-signing-payload
-                               (data/canonical-pointer-signing-payload canon-ptr))]
+                               (record/canonical-pointer-signing-payload canon-ptr))]
             {:ok? true
              :blob blob
              :canon-ptr canon-ptr
@@ -276,7 +276,7 @@
         expected-slot (if (schema/non-blank-str? slot) slot default-backup-slot)
         expected-path (when own-pk (backup-pointer-path own-pk expected-slot))
         ptr-path (:pointer/path pointer)
-        matched-path (when ptr-path (data/match-path-pattern "storage/<pubkey>/*" ptr-path))
+        matched-path (when ptr-path (grant/match-path-pattern "storage/<pubkey>/*" ptr-path))
         path-owner (kp/normalize-pubkey-hex (:owner matched-path))]
     (cond
       (nil? own-pk)
@@ -285,7 +285,7 @@
       (not (data/verify-blob blob))
       (fail-unpack :invalid-blob-cid {:cid (:blob/cid blob)})
 
-      (let [v-ptr (data/verify-pointer pointer)]
+      (let [v-ptr (record/verify-pointer pointer)]
         (or (not (:ok? v-ptr))
             (not= ptr-auth own-pk)))
       (fail-unpack :invalid-pointer-signature {:authority ptr-auth :expected-owner own-pk})

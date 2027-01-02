@@ -11,6 +11,7 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.envelope :as envelope]
             [bitecho.rendezvous.core :as rdv]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -1225,7 +1226,7 @@
           (let [ack (first (:pending-vouchers st-1))]
             (is (and (= 1 (:seq ack))
                      (= 10 (:cumulative-debit ack))
-                     (true? (rdv/verify-delivery-ack ack)))))
+                     (true? (envelope/verify-delivery-ack ack)))))
 
           (testing "Rejects seq gap (e.g. seq = 3 when last-seq = 1) and seq rollback (seq = 1)"
             (let [gap-event (assoc valid-event-1 :seq 3)
@@ -1242,7 +1243,7 @@
               (let [ack2 (second (:pending-vouchers st-2))]
                 (is (and (= 2 (:seq ack2))
                          (= 20 (:cumulative-debit ack2))
-                         (true? (rdv/verify-delivery-ack ack2)))))))))))
+                         (true? (envelope/verify-delivery-ack ack2)))))))))))
 
   (testing "handle-tick at epoch boundary compacts vouchers, settles against ledger, and protects against replay"
     (let [callee-kp (crypto/generate-keypair)

@@ -6,10 +6,8 @@
    - Mounted into `bitecho.kernel` at `[:durable :hub/session]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.escrow :as escrow]
             [bitecho.errors.core :as errors]
@@ -17,6 +15,9 @@
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.messaging :as hub-msg]
+            [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -335,7 +336,7 @@
         offer-hash (:offer-hash pending-header)
         epoch (max (long (or (:epoch state) 0)) (long (or (:epoch pending-header) 0)))
         sub-id (str (or (:subnet-id pending-header) (:subnet-id state) "global"))
-        home-node (rendezvous/normalize-home-node
+        home-node (envelope/normalize-home-node
                    (or (:home-node pending-header)
                        (get-in state [:rendezvous-policy :home-node])
                        "default-home"))
@@ -1666,7 +1667,7 @@
                sig-input (str session-id "-" (:callee-ephemeral-pub msg)
                               (when sel-str (str "|" sel-str))
                               (when (and sel-str hybrid-effective? callee-mlkem-ct) (str "|" callee-mlkem-ct)))
-               valid-ack? (rendezvous/verify-delivery-ack (:delivery-ack msg) (:callee msg))
+               valid-ack? (envelope/verify-delivery-ack (:delivery-ack msg) (:callee msg))
                valid-sig? (and suite-valid? valid-ct-shape?
                                (boolean (:ok? (principal/verify (:callee msg) (fressian/utf8->bytes sig-input) (:signature msg)))))]
            (cond
@@ -2131,7 +2132,7 @@
             (let [ack (:delivery-ack msg)
                   ack-valid? (and (= (:offer-hash ack) offer-hash)
                                   (= (common/normalize-pubkey-hex (:callee ack)) (common/normalize-pubkey-hex (:callee msg)))
-                                  (rendezvous/verify-delivery-ack ack (:callee msg)))
+                                  (envelope/verify-delivery-ack ack (:callee msg)))
                   ack-sig (str (or (:signature ack) (get ack "signature") ""))
                   callee-x25519 (:callee-x25519 msg)
                   epoch (long (:epoch msg))

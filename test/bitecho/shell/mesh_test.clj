@@ -3,19 +3,16 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.bip041 :as bip041]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.dns :as dns]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
@@ -25,8 +22,12 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.observability.core :as obs]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as kernel-exec]
@@ -111,11 +112,11 @@
   test-prop-normalize-fingerprint
   100
   (prop/for-all [raw gen-raw-fingerprint]
-                (let [norm (env2/normalize-fingerprint raw)]
+                (let [norm (crypto/normalize-fingerprint raw)]
                   (and (string? norm)
                        (= 95 (count norm))
                        (re-matches #"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$" norm)
-                       (= (env2/normalize-fingerprint norm) norm)))))
+                       (= (crypto/normalize-fingerprint norm) norm)))))
 
 (defspec ^{:doc "Verifies deterministic ICE credential generation format and idempotence."}
   test-prop-deterministic-ice-creds
@@ -259,27 +260,27 @@
 (deftest test-normalize-fingerprint-unit
   (testing "valid uppercase colon-separated fingerprint"
     (let [fp "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"]
-      (is (and (= fp (env2/normalize-fingerprint fp))
-               (= fp (env2/normalize-fingerprint (str "sha-256:" fp)))
-               (= fp (env2/normalize-fingerprint (str "  " fp "  ")))))))
+      (is (and (= fp (crypto/normalize-fingerprint fp))
+               (= fp (crypto/normalize-fingerprint (str "sha-256:" fp)))
+               (= fp (crypto/normalize-fingerprint (str "  " fp "  ")))))))
   (testing "invalid fingerprints throw ExceptionInfo"
-    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint nil)))
-    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "")))
-    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "not-a-fingerprint")))
-    (is (thrown? clojure.lang.ExceptionInfo (env2/normalize-fingerprint "11:22:33")))))
+    (is (thrown? clojure.lang.ExceptionInfo (crypto/normalize-fingerprint nil)))
+    (is (thrown? clojure.lang.ExceptionInfo (crypto/normalize-fingerprint "")))
+    (is (thrown? clojure.lang.ExceptionInfo (crypto/normalize-fingerprint "not-a-fingerprint")))
+    (is (thrown? clojure.lang.ExceptionInfo (crypto/normalize-fingerprint "11:22:33")))))
 
 (deftest test-verify-peer-fingerprint
   (let [fp1 "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
         fp2 "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"]
     (testing "matching fingerprints return true"
-      (is (true? (env2/verify-peer-fingerprint? fp1 fp1)))
-      (is (true? (env2/verify-peer-fingerprint? (str "SHA-256:" (str/lower-case fp1)) fp1))))
+      (is (true? (crypto/verify-peer-fingerprint? fp1 fp1)))
+      (is (true? (crypto/verify-peer-fingerprint? (str "SHA-256:" (str/lower-case fp1)) fp1))))
     (testing "mismatch returns false"
-      (is (false? (env2/verify-peer-fingerprint? fp1 fp2))))
+      (is (false? (crypto/verify-peer-fingerprint? fp1 fp2))))
     (testing "nil/blank/invalid returns false without throwing"
-      (is (and (false? (env2/verify-peer-fingerprint? nil fp1))
-               (false? (env2/verify-peer-fingerprint? fp1 nil))
-               (false? (env2/verify-peer-fingerprint? "invalid" fp1)))))))
+      (is (and (false? (crypto/verify-peer-fingerprint? nil fp1))
+               (false? (crypto/verify-peer-fingerprint? fp1 nil))
+               (false? (crypto/verify-peer-fingerprint? "invalid" fp1)))))))
 
 (deftest test-pem-roundtrip
   (testing "PEM encode/decode round-trip with DTLS cert and key"
@@ -358,7 +359,7 @@
           ;; 3. Legacy deterministic credentials upgrade/rotate on read
           (let [legacy-kp (identity/generate-ed25519-keypair-map)
                 cert-data (dtls/generate-cert)
-                fp (env2/normalize-fingerprint (:fingerprint cert-data))
+                fp (crypto/normalize-fingerprint (:fingerprint cert-data))
                 legacy-creds (identity/deterministic-ice-creds :node-legacy fp)
                 cert-pem (identity/encode-cert-pem (:cert cert-data))
                 key-pem (identity/encode-private-key-pem (:key cert-data))
@@ -4512,11 +4513,11 @@
                            :circle-signers {"circles/inc/signers" {:signers #{(fmt-acl i1) (fmt-acl i2)}
                                                                    :threshold 2}}}
           ;; Valid protocol quorum on dns/NS/devnet (mixed raw/SPKI!)
-                      devnet-proof (data/create-quorum-proof
+                      devnet-proof (pointer/create-quorum-proof
                                     [{:pubkey (fmt-prf p1) :privkey (:privkey p1)}
                                      {:pubkey (fmt-prf p2) :privkey (:privkey p2)}]
                                     "bitecho.org/infra" "dns/NS/devnet" seq-num target)
-                      devnet-ptr (data/sign-pointer
+                      devnet-ptr (pointer/sign-pointer
                                   (:privkey p1)
                                   {:pointer/subnet "bitecho.org/infra"
                                    :pointer/path "dns/NS/devnet"
@@ -4525,11 +4526,11 @@
                                    :pointer/target target
                                    :pointer/proof devnet-proof})
           ;; Valid inc circle quorum via pinned :signers-path on dns/NS/inc.ingress
-                      inc-proof (data/create-quorum-proof
+                      inc-proof (pointer/create-quorum-proof
                                  [{:pubkey (fmt-prf i1) :privkey (:privkey i1)}
                                   {:pubkey (fmt-prf i2) :privkey (:privkey i2)}]
                                  "bitecho.org/infra" "dns/NS/inc.ingress" seq-num target)
-                      inc-ptr (data/sign-pointer
+                      inc-ptr (pointer/sign-pointer
                                (:privkey i1)
                                {:pointer/subnet "bitecho.org/infra"
                                 :pointer/path "dns/NS/inc.ingress"
@@ -4538,19 +4539,19 @@
                                 :pointer/target target
                                 :pointer/proof inc-proof})
           ;; Wrong-circle (inc signing dns/NS/devnet) MUST reject
-                      wrong-circle-ptr (data/sign-pointer
+                      wrong-circle-ptr (pointer/sign-pointer
                                         (:privkey i1)
                                         {:pointer/subnet "bitecho.org/infra"
                                          :pointer/path "dns/NS/devnet"
                                          :pointer/authority (fmt-prf i1)
                                          :pointer/seq seq-num
                                          :pointer/target target
-                                         :pointer/proof (data/create-quorum-proof
+                                         :pointer/proof (pointer/create-quorum-proof
                                                          [{:pubkey (fmt-prf i1) :privkey (:privkey i1)}
                                                           {:pubkey (fmt-prf i2) :privkey (:privkey i2)}]
                                                          "bitecho.org/infra" "dns/NS/devnet" seq-num target)})
           ;; Unmatched dns/NS/rogue MUST fail closed with :missing-quorum-signers
-                      unmatched-ptr (data/sign-pointer
+                      unmatched-ptr (pointer/sign-pointer
                                      (:privkey p1)
                                      {:pointer/subnet "bitecho.org/infra"
                                       :pointer/path "dns/NS/rogue"
@@ -4558,10 +4559,10 @@
                                       :pointer/seq seq-num
                                       :pointer/target target
                                       :pointer/proof devnet-proof})
-                      r-devnet (data/verify-pointer devnet-ptr ctx)
-                      r-inc (data/verify-pointer inc-ptr ctx)
-                      r-wrong (data/verify-pointer wrong-circle-ptr ctx)
-                      r-unmatched (data/verify-pointer unmatched-ptr ctx)]
+                      r-devnet (pointer/verify-pointer devnet-ptr ctx)
+                      r-inc (pointer/verify-pointer inc-ptr ctx)
+                      r-wrong (pointer/verify-pointer wrong-circle-ptr ctx)
+                      r-unmatched (pointer/verify-pointer unmatched-ptr ctx)]
                   (and (true? (:ok? r-devnet))
                        (true? (:ok? r-inc))
                        (false? (:ok? r-wrong))

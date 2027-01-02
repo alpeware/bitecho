@@ -4,7 +4,6 @@
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -28,6 +27,8 @@
             [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.main :as main]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
@@ -89,7 +90,7 @@
                  (let [blob (when-not tombstone?
                               (data/make-blob (str payload "-" seq-num) "text/plain"))
                        cid (when blob (:blob/cid blob))
-                       ptr (data/sign-pointer
+                       ptr (pointer/sign-pointer
                             author-sk
                             {:pointer/authority author-pk
                              :pointer/subnet subnet
@@ -220,25 +221,25 @@
           (fn [st path]
             (let [blob (data/make-blob (str "content-" path) "text/plain")
                   b-res (data/put-data-blob st blob 1000)
-                  ptr (data/sign-pointer sk {:pointer/authority pk
-                                             :pointer/subnet subnet
-                                             :pointer/path path
-                                             :pointer/seq 1
-                                             :pointer/leader-term 1
-                                             :pointer/target (:blob/cid blob)
-                                             :pointer/proof {:proof/type :self}})
+                  ptr (pointer/sign-pointer sk {:pointer/authority pk
+                                                :pointer/subnet subnet
+                                                :pointer/path path
+                                                :pointer/seq 1
+                                                :pointer/leader-term 1
+                                                :pointer/target (:blob/cid blob)
+                                                :pointer/proof {:proof/type :self}})
                   p-res (data/apply-pointer (:state b-res) ptr {:subnet subnet :now-ms 1000})]
               (:state p-res)))
           (data/init-data-state)
           paths)
-         root (data/compute-merkle-root data-st subnet 1000)
-         gov-root (gov/compute-rfc6962-merkle-root (data/active-subnet-pointers data-st subnet 1000))]
+         root (pointer/compute-merkle-root data-st subnet 1000)
+         gov-root (pointer/compute-rfc6962-merkle-root (pointer/active-subnet-pointers data-st subnet 1000))]
      (and (= root gov-root)
           (every? (fn [p]
-                    (let [proof (data/generate-merkle-proof data-st subnet p 1000)
-                          v-ok (data/verify-merkle-proof proof root)
+                    (let [proof (pointer/generate-merkle-proof data-st subnet p 1000)
+                          v-ok (pointer/verify-merkle-proof proof root)
                           tampered (assoc-in proof [:pointer :pointer/seq] 999)
-                          v-bad (data/verify-merkle-proof tampered root)]
+                          v-bad (pointer/verify-merkle-proof tampered root)]
                       (and (:ok? v-ok)
                            (false? (:ok? v-bad)))))
                   paths)))))
@@ -390,7 +391,7 @@
           ;; 2. Legacy v0.23.8 `:artifact-replicate`, `:storage-replicate`, and `:capability-replicate` frames
           ;;    are seamlessly ingested by v0.23.9 nodes
           (let [legacy-blob (data/make-blob "legacy-v0238-artifact" "text/plain")
-                legacy-ptr (data/sign-pointer
+                legacy-ptr (pointer/sign-pointer
                             (env2-h/kp->sk nexus-kp)
                             {:pointer/authority nexus-pk
                              :pointer/subnet subnet
@@ -894,7 +895,7 @@
          st2 (:state dup-res)
          ;; 3. Deliver a truly stale seq (seq-num - 1) -> must increment :replication-rejected
          stale-blob (data/make-blob (str payload-str "-old") "text/plain")
-         stale-ptr (data/sign-pointer
+         stale-ptr (pointer/sign-pointer
                     author-sk
                     {:pointer/authority author-pk
                      :pointer/subnet "bitecho.org/infra"
@@ -1047,7 +1048,7 @@
           (= claimant-pk (get-in claim1 [:transfer-intent :to]))
           (= expected-path (:receipt-path claim1))
           (data/verify-blob (:receipt-blob claim1))
-          (:ok? (data/verify-pointer (:receipt-pointer claim1)))
+          (:ok? (pointer/verify-pointer (:receipt-pointer claim1)))
           (map? (:signed-transfer claim1))
           (= 1000000 (get-in claim1 [:signed-transfer :amount]))
           (false? (:ok? claim2))
@@ -1985,7 +1986,7 @@
              client (HttpClient/newHttpClient)
              blob (data/make-blob (.getBytes (str "artifact-v" seq-num) StandardCharsets/UTF_8) "text/markdown")
              _ (infra/put-blob! rt blob {:sender pk})
-             ptr (data/sign-pointer
+             ptr (pointer/sign-pointer
                   sk
                   {:pointer/authority pk
                    :pointer/subnet "bitecho.org/infra"
@@ -2001,7 +2002,7 @@
                            (.send client req (HttpResponse$BodyHandlers/ofString))))
              r1 (post-ptr! ptr)
              ;; Re-submit identical pointer or lower seq with identical target CID
-             dup-ptr (data/sign-pointer
+             dup-ptr (pointer/sign-pointer
                       sk
                       (assoc ptr :pointer/seq (long (- seq-num older-offset))))
              r2 (post-ptr! dup-ptr)
@@ -2384,7 +2385,7 @@
                                                :uri "devnet.bitecho.org/root/protocol"
                                                :purpose-cid "1111111111111111111111111111111111111111111111111111111111111111"})
         desc-blob (data/make-blob desc-bytes "application/fressian")
-        dir-ptr (data/sign-pointer
+        dir-ptr (pointer/sign-pointer
                  (:private auth-kp)
                  {:pointer/authority (:spki-hex auth-kp)
                   :pointer/subnet "devnet.bitecho.org"
@@ -3153,7 +3154,7 @@
                 fb-path (str "capability/" (:pubkey provider) "/relay-v1")
                 fb-cid (:cid packed-fb)
                 fb-ptr (assoc (:pointer packed-fb) :pointer/path fb-path)
-                fb-ptr-signed (data/sign-pointer (:privkey provider) (dissoc fb-ptr :pointer/sig))
+                fb-ptr-signed (pointer/sign-pointer (:privkey provider) (dissoc fb-ptr :pointer/sig))
                 fb-bytes (get-in packed-fb [:blob :blob/bytes])]
             (with-mock-artifact-server {:pointers {["bitecho.org/infra" fb-path] fb-ptr-signed}
                                         :blobs {fb-cid fb-bytes}}
@@ -3206,8 +3207,8 @@
                                                                   :seq 1})
                       fb-path (str "capability/" (:pubkey provider) "/" cap-id)
                       fb-cid (:cid packed)
-                      fb-ptr (data/sign-pointer (:privkey provider)
-                                                (dissoc (assoc (:pointer packed) :pointer/path fb-path) :pointer/sig))
+                      fb-ptr (pointer/sign-pointer (:privkey provider)
+                                                   (dissoc (assoc (:pointer packed) :pointer/path fb-path) :pointer/sig))
                       good-bytes (get-in packed [:blob :blob/bytes])
                       srv-opts (case mode
                                  :ok-fallback {:pointers {[sub fb-path] fb-ptr}

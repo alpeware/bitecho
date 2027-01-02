@@ -12,7 +12,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
             [bitecho.shell.mesh :as mesh]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]

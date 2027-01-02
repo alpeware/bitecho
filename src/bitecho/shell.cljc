@@ -68,6 +68,16 @@
                     [(kernel/diag :persist-barrier-aborted abort-detail)])]
     (assoc nv :state rolled :fx [])))
 
+(defn- record-exec-fx-failure
+  [nv fx t]
+  (let [[st' _] (kernel/fold-diagnostics
+                 (:state nv)
+                 [(kernel/diag :shell-exec-fx-failed
+                               {:fx-type (:fx/type fx)
+                                :op      (:op fx)
+                                :detail  (schema/err-msg t)})])]
+    (assoc nv :state st')))
+
 (defn- pop-next-or-idle
   [nv]
   (let [q (:pending-queue nv)]
@@ -98,7 +108,10 @@
                           (if-not (:ok? b-res)
                             (swap! node-atom rollback-aborted-batch pre-state (dissoc b-res :ok?))
                             (doseq [f rest-fx]
-                              (exec-fx! shell f enqueue!)))
+                              (try
+                                (exec-fx! shell f enqueue!)
+                                (catch #?(:clj Throwable :cljs :default) t
+                                  (swap! node-atom record-exec-fx-failure f t)))))
                           (let [[pop-old _] (swap-vals! node-atom pop-next-or-idle)
                                 q           (:pending-queue pop-old)]
                             (when (seq q)

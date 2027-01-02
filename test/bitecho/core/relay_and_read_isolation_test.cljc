@@ -1,18 +1,18 @@
 (ns bitecho.core.relay-and-read-isolation-test
   "Canonical domain test suite: subnet relay hardening, read isolation, directory/speak gating, broadcast encryption, and circles on subnets."
   (:require [bitecho.basalt.core :as basalt]
+            #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            #?(:cljs [bitecho.crypto.key-provider :as kp])
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.account :as account]
@@ -28,21 +28,21 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.shell.browser :as browser]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.set :as set]
             [clojure.string :as str]
-            [clojure.test.check :as tc]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop :include-macros true]
-            #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.crypto.key-provider :as kp])
-            #?(:cljs [goog.object :as gobj])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]])
+            [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])))
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop :include-macros true]
+            #?(:cljs [goog.object :as gobj])))
 
 ;; =============================================================================
 ;; Section: bip_a_wave1b_relay_hardening

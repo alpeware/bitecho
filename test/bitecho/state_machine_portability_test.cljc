@@ -6,7 +6,6 @@
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
@@ -21,7 +20,8 @@
             [bitecho.hub.sync :as hub-sync]
             #?(:cljs [bitecho.light-node.conn :as conn-core])
             #?(:cljs [bitecho.node-main :as node-main])
-            [bitecho.rendezvous.core :as rdv]
+            [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.principal :as principal]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-rel]
@@ -398,7 +398,7 @@
                    :signature garbage-sig
                    :crypto/verified? true
                    :crypto/verified-a? true}
-          _ (is (false? (rdv/verify-delivery-ack bad-ack)))
+          _ (is (false? (envelope/verify-delivery-ack bad-ack)))
 
           ;; 10. crypto/pre-verify-envelope
           bad-envelope {:bitecho/type :light-node-query

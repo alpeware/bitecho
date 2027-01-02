@@ -2,14 +2,13 @@
   "WebAuthn / CTAP2 structures, authenticatorData parsers, attestationObject decoders,
    discoverable credential seed recovery, PRF extensions, non-extractable WebCrypto key specs,
    and cold-certifies-hot DAC delegation for Human Anchors (Milestone 11)."
-  (:require [bitecho.bech32m :as bech32m]
-            [bitecho.cbor :as cbor]
+  (:require [bitecho.cbor :as cbor]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.economy :as hub-econ]
+            [bitecho.primitive.principal :as principal]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
@@ -312,7 +311,7 @@
                                 seed-arr (fressian/to-byte-array seed-32)
                                 kp (crypto/pure-ed25519-keypair seed-arr)
                                 pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
-                                bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
+                                bech-addr (crypto/pubkey->bech32m pub-hex "ech")]
                             {:seed seed-arr
                              :recovery-source recovery-source
                              :keypair kp
@@ -365,7 +364,7 @@
                                 seed-arr (fressian/to-byte-array seed-32)
                                 kp (crypto/pure-ed25519-keypair seed-arr)
                                 pub-hex (webauthn-bytes->hex (fressian/to-byte-seq (:public kp)))
-                                bech-addr (bech32m/pubkey->bech32m pub-hex "ech")]
+                                bech-addr (crypto/pubkey->bech32m pub-hex "ech")]
                             {:seed seed-arr
                              :recovery-source :prf
                              :keypair kp
@@ -654,7 +653,7 @@
         backup-info {:public-hex backup-pub-hex
                      :public-key (:public backup-kp)
                      :backup-seed backup-seed-arr
-                     :address (bech32m/pubkey->bech32m backup-pub-hex "ech")
+                     :address (crypto/pubkey->bech32m backup-pub-hex "ech")
                      :registered-at (or (:current-epoch primary-state) 0)
                      :description (or (:description backup-opts) "Secondary Hardware YubiKey Backup")
                      :yubico-enrollment :parked}]
@@ -689,7 +688,7 @@
                 addr (or (when (and (string? (:address ident))
                                     (str/starts-with? (:address ident) "ech1"))
                            (:address ident))
-                         (bech32m/pubkey->bech32m spki-hex "ech"))
+                         (crypto/pubkey->bech32m spki-hex "ech"))
                 priv (or (:private-key ident)
                          (get-in ident [:keypair :private]))]
             (cond-> (assoc ident

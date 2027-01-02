@@ -2,13 +2,13 @@
   "Cross-platform generative and invariant test suite for HTTP Gateway Relay (`bitecho.core.protocol.relay`).
    Covers Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            #?(:clj [bitecho.core.data :as core-data])
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
-            #?(:clj [bitecho.economy.spend-dac :as spend-dac])
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.envelope-v2 :as env2]
+            #?(:clj [bitecho.primitive.blob :as core-data])
+            [bitecho.primitive.envelope :as env2]
+            #?(:clj [bitecho.primitive.grant :as spend-dac])
+            [bitecho.primitive.principal :as principal]
             #?(:clj [bitecho.shell.http :as jvm-http])
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sieve.core :as sieve]

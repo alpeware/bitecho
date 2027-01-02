@@ -9,14 +9,7 @@
    - Fuel-bounded SCI executor (`bitecho.core.executor`), code-as-CID, no-store-write proof & tx trace replay
    - CLJS `node-main` seam contracts (`ctl --cmd-file`, `replicate-published-pointer-async!`,
      `hydrate-artifact-get-async!` CID guard, `run-bounded-workers!`)."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [bitecho.shell.sim :as sim-shell]
-               :cljs [bitecho.node-main :as node-main])
-            #?(:cljs [bitecho.shell.node :as node-shell])
-            [bitecho.config :as config]
-            [bitecho.core.caretaker :as ct]
-            [bitecho.core.data :as data]
+  (:require [bitecho.config :as config]
             [bitecho.core.executor :as exec]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
@@ -34,11 +27,19 @@
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as ct]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.light-node-shared :as ln-shared]
+            #?(:cljs [bitecho.shell.node :as node-shell])
+            #?(:clj [bitecho.shell.sim :as sim-shell]
+               :cljs [bitecho.node-main :as node-main])
             [bitecho.sync.core :as sync-core]
             [clojure.set :as set]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
@@ -144,10 +145,10 @@
                       sid (get-in inst0 [:policy :subnet/id])
                       pop-sig-raw (crypto/sign-canonical (:auth-priv a1) ["bitecho-pointer-pop-v1" (:auth-pub a1) (str sid) ptr-path (:blob/cid blob) (:auth-pub a1) ""])
                       pop-sig (if (string? pop-sig-raw) pop-sig-raw (fressian/bytes->hex pop-sig-raw))
-                      ptr (data/sign-pointer (:auth-priv a1) {:pointer/subnet sid :pointer/path ptr-path :pointer/authority (:auth-pub a1)
-                                                              :pointer/seq 1 :pointer/leader-term 1 :pointer/target (:blob/cid blob)
-                                                              :pointer/proof {:proof/type :pop :agent-pubkey (:auth-pub a1) :pop-sig pop-sig}
-                                                              :pointer/timestamp 1700000000000})
+                      ptr (pointer/sign-pointer (:auth-priv a1) {:pointer/subnet sid :pointer/path ptr-path :pointer/authority (:auth-pub a1)
+                                                                 :pointer/seq 1 :pointer/leader-term 1 :pointer/target (:blob/cid blob)
+                                                                 :pointer/proof {:proof/type :pop :agent-pubkey (:auth-pub a1) :pop-sig pop-sig}
+                                                                 :pointer/timestamp 1700000000000})
                       r-blob (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender (:auth-pub a1) :now-ms 1700000000000})
                       r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender (:auth-pub a1) :now-ms 1700000000000})
                       r-untr (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender ephem-pk :now-ms 1700000000000})]

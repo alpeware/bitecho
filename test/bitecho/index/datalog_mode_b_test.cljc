@@ -5,7 +5,6 @@
             [bitecho.cap.witness :as witness]
             [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
@@ -15,7 +14,6 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.economy.puzzle :as puzzle]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
             [bitecho.hub.common :as hub-common]
@@ -30,6 +28,9 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.http :as http])
             #?(:clj [bitecho.shell.identity :as jvm-id])
@@ -94,12 +95,12 @@
               :pointer/seq ptr-seq
               :pointer/timestamp 1797700000000
               :pointer/proof {:proof/type :self}}
-        canon (data/canonical-pointer-map ptr0)
-        sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (data/canonical-pointer-signing-payload canon)))
+        canon (pointer/canonical-pointer-map ptr0)
+        sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (pointer/canonical-pointer-signing-payload canon)))
         ptr (assoc ptr0 :pointer/sig sig)
         st0 (data/init-data-state)
         st1 (assoc-in st0 [:pointers [subnet-id path]] ptr)
-        merkle-proof (data/generate-merkle-proof st1 subnet-id path)]
+        merkle-proof (pointer/generate-merkle-proof st1 subnet-id path)]
     {:pointer ptr
      :blob blob-bytes
      :blob-cid blob-cid
@@ -588,11 +589,11 @@
               :pointer/seq (:epoch-finalized snap)
               :pointer/timestamp 1797720000000
               :pointer/proof {:proof/type :self}}
-        canon (data/canonical-pointer-map ptr0)
-        ptr (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (data/canonical-pointer-signing-payload canon))))
+        canon (pointer/canonical-pointer-map ptr0)
+        ptr (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (pointer/canonical-pointer-signing-payload canon))))
         st0 (data/init-data-state)
         st1 (assoc-in st0 [:pointers [subnet-id (:pointer/path ptr)]] ptr)
-        mp (data/generate-merkle-proof st1 subnet-id (:pointer/path ptr))
+        mp (pointer/generate-merkle-proof st1 subnet-id (:pointer/path ptr))
         mroot (:root mp)
         wtuple (cap-dl/witness-signing-tuple subnet-id witness-ep mroot)
         wsigs (mapv (fn [m]
@@ -906,19 +907,19 @@
                                    :pointer/seq (:epoch-finalized s)
                                    :pointer/timestamp 1797720000000
                                    :pointer/proof {:proof/type :self}}
-                             canon (data/canonical-pointer-map ptr0)]
+                             canon (pointer/canonical-pointer-map ptr0)]
                          (assoc ptr0 :pointer/sig
                                 (basalt/bytes->hex
-                                 (crypto/sign-canonical (:private author) (data/canonical-pointer-signing-payload canon))))))
+                                 (crypto/sign-canonical (:private author) (pointer/canonical-pointer-signing-payload canon))))))
                      chain-snaps)
           st-tree (reduce (fn [st p] (assoc-in st [:pointers [subnet-id (:pointer/path p)]] p))
                           (data/init-data-state)
                           ptrs)
-          mroot (data/compute-merkle-root st-tree subnet-id)
+          mroot (pointer/compute-merkle-root st-tree subnet-id)
           merkle-proofs (into {}
                               (map (fn [s p]
                                      [(:snapshot-cid s)
-                                      (data/generate-merkle-proof st-tree subnet-id (:pointer/path p))])
+                                      (pointer/generate-merkle-proof st-tree subnet-id (:pointer/path p))])
                                    chain-snaps ptrs))
           cached-batch {:subnet-id subnet-id
                         :witness-epoch 313220
@@ -948,7 +949,7 @@
             med-verified-us (nth (vec (sort verified-us)) 3)
             med-marginal-us (max 0.0 (- med-verified-us med-base-us))]
         (is (= (tarchive/fast-merkle-branch-hash head-cid mroot)
-               (data/merkle-branch-hash head-cid mroot)))
+               (pointer/merkle-branch-hash head-cid mroot)))
         (is (<= med-marginal-us 500.0)
             (str "Expected median marginal verify <= 500 us/snapshot, got " med-marginal-us
                  " us (verified=" med-verified-us " base=" med-base-us ")"))
@@ -1711,12 +1712,12 @@
               :pointer/timestamp 1797700000000
               :pointer/proof {:proof/type :self}}
         sig (basalt/bytes->hex (crypto/sign-canonical (:private author)
-                                                      (data/canonical-pointer-signing-payload
-                                                       (data/canonical-pointer-map ptr0))))
+                                                      (pointer/canonical-pointer-signing-payload
+                                                       (pointer/canonical-pointer-map ptr0))))
         ptr (assoc ptr0 :pointer/sig sig)
         st0 (data/init-data-state)
         st1 (assoc-in st0 [:pointers [subnet-id path]] ptr)
-        mp (data/generate-merkle-proof st1 subnet-id path)
+        mp (pointer/generate-merkle-proof st1 subnet-id path)
         mroot (:root mp)
         w-ep 100
         qc-ep 102
@@ -2700,8 +2701,8 @@
                       :pointer/timestamp (+ 1797700000000 i)
                       :pointer/leader-term 1
                       :pointer/proof {:proof/type :self}}
-                  canon (data/canonical-pointer-map p0)
-                  sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (data/canonical-pointer-signing-payload canon)))]
+                  canon (pointer/canonical-pointer-map p0)
+                  sig (basalt/bytes->hex (crypto/sign-canonical (:private author-kp) (pointer/canonical-pointer-signing-payload canon)))]
               [[subnet-id path] (assoc canon :pointer/sig sig)])))))
 
 (defn- make-witness-fixture []
@@ -2881,7 +2882,7 @@
                      :pointer/leader-term 1
                      :pointer/timestamp 1797720000000
                      :pointer/proof {:proof/type :self}}
-          comm-ptr (assoc comm-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private v1) (data/canonical-pointer-signing-payload (data/canonical-pointer-map comm-ptr0)))))
+          comm-ptr (assoc comm-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private v1) (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map comm-ptr0)))))
           bad-comm-ptr (assoc comm-ptr :pointer/path "witness/other-sub/committee/1")
           admit-comm-ok (env2-h/admit-witness
                          comm-ptr {:blob {:blob/cid comm-cid :blob/bytes comm-bytes}
@@ -2923,7 +2924,7 @@
                       :pointer/leader-term 1
                       :pointer/timestamp 1797720001000
                       :pointer/proof {:proof/type :self}}
-          batch-ptr (assoc batch-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private prop-kp) (data/canonical-pointer-signing-payload (data/canonical-pointer-map batch-ptr0)))))
+          batch-ptr (assoc batch-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private prop-kp) (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map batch-ptr0)))))
           admit-batch-ok (env2-h/admit-witness
                           batch-ptr {:blob {:blob/cid batch-cid :blob/bytes batch-bytes}
                                      :committee-desc d1
@@ -2948,7 +2949,7 @@
                    :pointer/leader-term 1
                    :pointer/timestamp 1797720002000
                    :pointer/proof {:proof/type :self}}
-          b2-ptr (assoc b2-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private prop2-kp) (data/canonical-pointer-signing-payload (data/canonical-pointer-map b2-ptr0)))))
+          b2-ptr (assoc b2-ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private prop2-kp) (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map b2-ptr0)))))
           admit-batch-cadence (env2-h/admit-witness
                                b2-ptr {:blob {:blob/cid b2-cid :blob/bytes b2-bytes}
                                        :committee-desc d1
@@ -3038,9 +3039,9 @@
                 :pointer/seq 1
                 :pointer/timestamp 1797720000000
                 :pointer/proof {:proof/type :self}}
-          ptr1 (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author) (data/canonical-pointer-signing-payload (data/canonical-pointer-map ptr0)))))
+          ptr1 (assoc ptr0 :pointer/sig (basalt/bytes->hex (crypto/sign-canonical (:private author) (pointer/canonical-pointer-signing-payload (pointer/canonical-pointer-map ptr0)))))
           dst1 (assoc-in (data/init-data-state) [:pointers [subnet-id (:pointer/path ptr1)]] ptr1)
-          mp1 (data/generate-merkle-proof dst1 subnet-id (:pointer/path ptr1))
+          mp1 (pointer/generate-merkle-proof dst1 subnet-id (:pointer/path ptr1))
           wtup1 (cap-dl/witness-signing-tuple subnet-id 313215 (:root mp1))
           wsigs1 (mapv (fn [m]
                          (let [kp (get (:kps-by-pub fix) (:pubkey m))]

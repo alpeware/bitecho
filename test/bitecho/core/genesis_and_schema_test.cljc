@@ -9,7 +9,6 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
@@ -26,7 +25,8 @@
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -37,12 +37,12 @@
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop :include-macros true]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])))
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop :include-macros true]))
 
 ;; =============================================================================
 ;; Section: option_b_genesis_reset

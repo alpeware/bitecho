@@ -1,6 +1,6 @@
 (ns bitecho.economy.bundle
   "Pure functions for a Full Node to buffer and bundle micro-transfers."
-  (:require [bitecho.rendezvous.core :as rdv]))
+  (:require [bitecho.primitive.envelope :as envelope]))
 
 (defn add-to-buffer
   "Adds a transfer to the bundling buffer.
@@ -46,44 +46,44 @@
      []
      (let [normed (mapv (fn [v]
                           (if (contains? v :home-node)
-                            (assoc v :home-node (rdv/normalize-home-node (:home-node v)))
+                            (assoc v :home-node (envelope/normalize-home-node (:home-node v)))
                             v))
                         vouchers)]
        (->> normed
-            (group-by (fn [v] [(:callee v) (rdv/normalize-home-node (:home-node v)) (:epoch v)]))
+            (group-by (fn [v] [(:callee v) (envelope/normalize-home-node (:home-node v)) (:epoch v)]))
             vals
             (mapv (fn [grp] (apply max-key (comp long #(or (:seq %) 0)) grp)))
-            (sort-by (juxt (comp long #(or (:epoch %) 0)) (comp str :callee) (comp str rdv/normalize-home-node :home-node) (comp long #(or (:seq %) 0))))
+            (sort-by (juxt (comp long #(or (:epoch %) 0)) (comp str :callee) (comp str envelope/normalize-home-node :home-node) (comp long #(or (:seq %) 0))))
             vec))))
   ([vouchers current-epoch]
    (if (empty? vouchers)
      []
      (let [normed (mapv (fn [v]
                           (if (contains? v :home-node)
-                            (assoc v :home-node (rdv/normalize-home-node (:home-node v)))
+                            (assoc v :home-node (envelope/normalize-home-node (:home-node v)))
                             v))
                         vouchers)]
        (->> normed
             (filter #(= current-epoch (:epoch %)))
-            (group-by (fn [v] [(:callee v) (rdv/normalize-home-node (:home-node v)) (:epoch v)]))
+            (group-by (fn [v] [(:callee v) (envelope/normalize-home-node (:home-node v)) (:epoch v)]))
             vals
             (mapv (fn [grp] (apply max-key (comp long #(or (:seq %) 0)) grp)))
-            (sort-by (juxt (comp str :callee) (comp str rdv/normalize-home-node :home-node) (comp long #(or (:seq %) 0))))
+            (sort-by (juxt (comp str :callee) (comp str envelope/normalize-home-node :home-node) (comp long #(or (:seq %) 0))))
             vec))))
   ([vouchers current-epoch min-epoch]
    (if (empty? vouchers)
      []
      (let [normed (mapv (fn [v]
                           (if (contains? v :home-node)
-                            (assoc v :home-node (rdv/normalize-home-node (:home-node v)))
+                            (assoc v :home-node (envelope/normalize-home-node (:home-node v)))
                             v))
                         vouchers)]
        (->> normed
             (filter (fn [v]
                       (let [ep (:epoch v)]
                         (and (integer? ep) (<= min-epoch ep current-epoch)))))
-            (group-by (fn [v] [(:callee v) (rdv/normalize-home-node (:home-node v)) (:epoch v)]))
+            (group-by (fn [v] [(:callee v) (envelope/normalize-home-node (:home-node v)) (:epoch v)]))
             vals
             (mapv (fn [grp] (apply max-key (comp long #(or (:seq %) 0)) grp)))
-            (sort-by (juxt (comp long #(or (:epoch %) 0)) (comp str :callee) (comp str rdv/normalize-home-node :home-node) (comp long #(or (:seq %) 0))))
+            (sort-by (juxt (comp long #(or (:epoch %) 0)) (comp str :callee) (comp str envelope/normalize-home-node :home-node) (comp long #(or (:seq %) 0))))
             vec)))))

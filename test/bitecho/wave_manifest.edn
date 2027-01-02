@@ -2,8 +2,8 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-082-W1"
- :base-ref "b36c335509b3cf069705e90c3ff13747df001290"
+{:wave "BIP-082-W2a"
+ :base-ref "c9e9391e96b2960dd879fca4bc35cd72a0b8df56"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -22,7 +22,23 @@
                 bitecho.physics.storage
                 bitecho.physics.stream
                 bitecho.core.bip043
-                bitecho.shell.repo-fetch]
+                bitecho.shell.repo-fetch
+                ;; BIP-082-W2a Frozen 5 Protocol Primitives + bech32m/delta Fold (15 deleted src/ namespaces)
+                bitecho.bech32m
+                bitecho.crypto.principal
+                bitecho.core.grant
+                bitecho.core.caretaker
+                bitecho.economy.spend-dac
+                bitecho.core.record
+                bitecho.core.record-codec
+                bitecho.core.data
+                bitecho.core.delta
+                bitecho.cache.core
+                bitecho.storage.chunk-constants
+                bitecho.storage.chunk-fetch
+                bitecho.rpc.envelope-v2
+                bitecho.rpc.correlate
+                bitecho.core.admit]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -92,6 +108,13 @@
                  "sign-rolodex-entry"
                  "seal-memory-frame"
                  "transition-stream"
-                 "init-storage-state"]
- :min-delta-total-sexprs -4875
- :note "BIP-082-W1: Substrate (shell.cljc single-atom non-reentrant SC-4 trampoline + barrier rollback, kernel/step R1 tuple unwrap & sorted observers, schema.cljc catalogs + folded fx.cljc), dead-strata burn (memento/*, physics/*, core/bip043, shell/repo_fetch, services/faucet), and 100% pure epoch skew (0 *-ms wall-clock skew gates)."}
+                 "init-storage-state"
+                 ;; BIP-082-W2a deduplicated zero-caller primitive symbols
+                 "apply-revocation-tombstone"
+                 "padded-wire-metrics"
+                 "effective-record-retention-policy"
+                 "migrate-a2-allowance-to-a1"
+                 "verify-a2-co-signed-receipt"
+                 "canonical-a2-receipt-signing-payload"]
+ :min-delta-total-sexprs -1103
+ :note "BIP-082-W2a: Consolidate frozen 5 Layer-2 protocol primitives (primitive/{principal,grant,pointer,blob,envelope}.cljc, strict acyclic internal DAG, 0 basalt.core/bech32m/upward requires), fold bech32m into crypto.cljc & delta/cache/chunk_constants/chunk_fetch into primitive/blob.cljc (-10 net namespaces: 153 -> 143), and isolate non-barrier exec-fx! throws in shell.cljc."}

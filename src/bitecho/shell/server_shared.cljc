@@ -5,19 +5,14 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.config.flags :as flags]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
@@ -30,7 +25,10 @@
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
@@ -38,7 +36,6 @@
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.platform :as platform]
             #?(:clj [clojure.data.json :as json])
@@ -306,7 +303,7 @@
   (let [effs (kernel-exec/swap-transition!
               subnet-atom
               (fn [cur]
-                (let [r (data/put-data-blob (:data cur) blob now-ms)]
+                (let [r (chunk-const/put-data-blob (:data cur) blob now-ms)]
                   [(assoc cur :data (:state r)) (vec (or (:effects r) []))])))
         diag-effs (filterv schema/diagnose? effs)]
     (when shell-atom
@@ -410,7 +407,7 @@
          :error (if tombstoned? :tombstoned :denied-cid)
          :pointer eff-raw-ptr
          :cid raw-cid}
-        (let [ptr (data/resolve-pointer (:data inst) sid path-str now-ms)]
+        (let [ptr (record/resolve-pointer (:data inst) sid path-str now-ms)]
           (if-not ptr
             {:ok? false :error :not-found}
             (assoc (resolve-cid-fn rt (:pointer/target ptr) now-ms) :pointer ptr)))))))
@@ -693,10 +690,10 @@
 
 (defn encode-peer-mesh-frame
   "Encodes an outbound validator DTLS peer-mesh frame in canonical Envelope v2 (`:chain/consensus`)."
-  ([msg] (env2/encode-dtls-consensus-v2 msg {}))
+  ([msg] (admit/encode-dtls-consensus-v2 msg {}))
   ([msg opts]
    (let [net (or (:net-uri opts) (get-in opts [:config :network-uri]))]
-     (env2/encode-dtls-consensus-v2 msg (if net {:net-uri net} {})))))
+     (admit/encode-dtls-consensus-v2 msg (if net {:net-uri net} {})))))
 
 (defn encode-peer-chain-state-query
   "Encodes a `:peer-chain-state-query` canonical Envelope v2 DTLS peer-mesh wire payload."
@@ -1226,12 +1223,12 @@
                         (fressian/encode-wire final-desc)
                         (encode-json-bytes-fn desc-wire))
             media-type (if fressian? "application/fressian" "application/json")
-            blob (data/make-blob out-bytes media-type)
+            blob (chunk-const/make-blob out-bytes media-type)
             cid (:blob/cid blob)
             lpub (str/lower-case auth-pub)
             pop-tuple ["bitecho-pointer-pop-v1" lpub (str sid) ptr-path cid lpub ""]
             pop-sig (:sig (principal/prove auth-priv pop-tuple))
-            ptr-res (rc/sign-record-pointer
+            ptr-res (record/sign-record-pointer
                      auth-priv
                      {:pointer/subnet sid
                       :pointer/path ptr-path
@@ -2141,14 +2138,14 @@
   (boolean
    (and (map? env)
         (or (and (map? (:event env)) (keyword? (get-in env [:event :type])))
-            (env2/envelope-v2-candidate-map? env)))))
+            (admit/envelope-v2-candidate-map? env)))))
 
 (defn project-relay-forward-envelope
   "Projects a decoded relay envelope (`:v 2` or internal map) into `{:v2-ev :ev-type :gossip-msg :sub-id}`
    for colocated validator forwarding across JVM `http.clj` and Node.js `full_node_main.cljs`."
   [env]
   (if (and (map? env) (= 2 (:v env)) (map? (:body env)))
-    (env2/project-v2-relay-forward env)
+    (admit/project-v2-relay-forward env)
     (let [ev-type (when (map? env) (or (get-in env [:event :type]) (:type env)))
           gossip-msg (when (map? env)
                        (if (= :receive-gossip ev-type)
@@ -2161,7 +2158,7 @@
 (defn unwrap-server-agent-event-and-track
   "Unwraps an inbound `:v 2` agent envelope via canonical `admit/admit :wire`."
   [raw-msg unwrap-opts]
-  (let [r (second (admit/admit :wire nil {:raw-bytes raw-msg :ctx (assoc (if (map? unwrap-opts) unwrap-opts {}) :mode :agent-event)} env2/wire-stages))
+  (let [r (second (admit/admit :wire nil {:raw-bytes raw-msg :ctx (assoc (if (map? unwrap-opts) unwrap-opts {}) :mode :agent-event)} admit/wire-stages))
         u (:event r)]
     (if (and (:ok? r) (map? u) (= 2 (:envelope-version u)))
       {:unwrapped u :wire-version :v2 :effects (:effects r)
@@ -2689,8 +2686,8 @@
 (defn sign-telemetry-artifact-blob-and-pointer
   "Builds an EDN telemetry blob and self-signed record pointer for `path` at `seq`."
   [{:keys [auth-pub auth-priv subnet-id path edn-bytes seq]}]
-  (let [blob (data/make-blob edn-bytes "application/edn")
-        ptr-res (rc/sign-record-pointer
+  (let [blob (chunk-const/make-blob edn-bytes "application/edn")
+        ptr-res (record/sign-record-pointer
                  auth-priv
                  {:pointer/authority auth-pub
                   :pointer/subnet (str subnet-id)
@@ -2875,7 +2872,7 @@
             inner-ev (when-not (:downgrade-rejected? m-res)
                        (if (or (:signature env) (= 2 (:v env))) (:unwrapped u-res) (:event env)))]
         (when (map? inner-ev)
-          (if (contains? env2/v2-generic-agent-event-types (:type inner-ev))
+          (if (contains? admit/v2-generic-agent-event-types (:type inner-ev))
             (dispatch-ev! (assoc (dissoc inner-ev :network-generation)
                                  :sender (or (:sender inner-ev) (:agent-pubkey env) default-sender fallback-pk)))
             (when on-diag! (on-diag! (schema/diag-fx :disallowed-agent-event {:event-type (:type inner-ev)}))))))
@@ -3124,9 +3121,9 @@
   (let [r (second (admit/admit :wire nil
                                {:raw-bytes payload
                                 :ctx {:mode :envelope-v2 :envelope-v2-read? (not (false? envelope-v2-read?))
-                                      :net-uri (or net-uri env2/default-net-uri)
+                                      :net-uri (or net-uri admit/default-net-uri)
                                       :enforce-dtls-attestation? true :dtls-attestation dtls-attestation}}
-                               env2/wire-stages))
+                               admit/wire-stages))
         v2? (and (:ok? r) (= 2 (:wire-version r)))]
     (cond-> {:v2? v2? :msg (when v2? (:envelope r)) :dec-res r}
       (:diagnose r) (assoc :diagnose (:diagnose r)))))
@@ -3147,8 +3144,8 @@
   "Delivers an outbound network event across DataChannel `peer-conns` (wrapped in canonical
    `:v 2 :t :chain/consensus` with 0 extra PQC CPU) and `agent-conns` (raw Fressian)."
   [{:keys [peer-conns agent-conns config]} targets evt frozen apply-event!]
-  (let [net-uri (get config :network-uri env2/default-net-uri)
-        peer-frozen (delay (env2/encode-dtls-consensus-v2 evt {:net-uri net-uri}))]
+  (let [net-uri (get config :network-uri admit/default-net-uri)
+        peer-frozen (delay (admit/encode-dtls-consensus-v2 evt {:net-uri net-uri}))]
     (doseq [target targets]
       (let [pconn (when peer-conns (get @peer-conns target))
             conn (or pconn (when agent-conns (get @agent-conns target)))]
@@ -3171,8 +3168,8 @@
   (try
     (let [peer-hex (:pubkey peer-cfg)
           raw-fp (:fingerprint peer-cfg)
-          peer-fp (when (core-mesh/verify-peer-fingerprint? raw-fp raw-fp)
-                    (env2/normalize-fingerprint raw-fp))
+          peer-fp (when (crypto/verify-peer-fingerprint? raw-fp raw-fp)
+                    (crypto/normalize-fingerprint raw-fp))
           {:keys [node-id identity node-idx nodes-cfg peer-conns agent-conns]} ctx
           local-fp (:fingerprint identity)
           local-ice (or (:ice-creds identity)
@@ -3235,8 +3232,8 @@
                                 (cond-> {:type :on-message :generation next-gen :node node :peer pid}
                                   (:channel-id evt) (assoc :channel-id (:channel-id evt))))]
                    (when (= node (:node updated))
-                     (let [net-uri (get-in ctx [:config :network-uri] env2/default-net-uri)
-                           dtls-att (env2/make-dtls-attestation
+                     (let [net-uri (get-in ctx [:config :network-uri] admit/default-net-uri)
+                           dtls-att (admit/make-dtls-attestation
                                      {:peer-fp peer-fp :peer-pubkey peer-hex :generation next-gen
                                       :term (get-in (get-state-map) [:consensus :view] 0)})
                            {:keys [v2? msg dec-res diagnose]}
@@ -3253,7 +3250,7 @@
                          (apply-event! peer-conns peer-hex
                                        {:type :invalid-frame :generation next-gen :node node :peer pid
                                         :error (name (or (:error dec-res) :malformed-peer-frame))})
-                         (let [{:keys [route event] diag :diagnose} (env2/project-peer-mesh-envelope msg)]
+                         (let [{:keys [route event] diag :diagnose} (admit/project-peer-mesh-envelope msg)]
                            (case route
                              :cas/chunk (when on-chunk-res! (on-chunk-res! event))
                              :gossip/msg (do
@@ -3314,7 +3311,7 @@
                                   peer-hex
                                   (stamp-wire
                                    (cond-> ev
-                                     (env2/dtls-attestation? (:dtls-attestation msg))
+                                     (admit/dtls-attestation? (:dtls-attestation msg))
                                      (assoc :dtls-attestation (:dtls-attestation msg)))))))
                              :rpc/call (dispatch-peer-event! peer-hex (stamp-wire event))
                              :rejected (when (and diag on-diagnose!) (on-diagnose! diag))

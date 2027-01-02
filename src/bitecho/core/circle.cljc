@@ -4,13 +4,12 @@
 
    Strictly adheres to AGENTS.md Rule 2 (Pure Functions / Sans-IO) and Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
-            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -30,7 +29,7 @@
                 (str/starts-with? pk principal/ed25519-spki-prefix-hex)
                 (boolean (re-matches #"[0-9a-f]{88}" pk)))
            (and (str/starts-with? pk "echp1")
-                (true? (:ok? (bech32m/bech32m->principal pk)))))))
+                (true? (:ok? (crypto/bech32m->principal pk)))))))
 
 (defn pubkey-cid
   "Computes the 64-char lowercase SHA-256 CID of a canonical 88-char SPKI DER pubkey."

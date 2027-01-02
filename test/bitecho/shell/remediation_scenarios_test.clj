@@ -3,14 +3,12 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.bootstrap-codec :as bootstrap-codec]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
@@ -24,6 +22,9 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
@@ -2390,13 +2391,13 @@
                      :publish
                      (let [blob (data/make-blob (str payload "-" next-seq) "text/plain")
                            _ (infra/put-blob! rt blob {:sender pk :now-ms 1000})
-                           ptr (data/sign-pointer sk {:pointer/authority pk
-                                                      :pointer/subnet "bitecho.org/infra"
-                                                      :pointer/path path
-                                                      :pointer/seq next-seq
-                                                      :pointer/leader-term 1
-                                                      :pointer/target (:blob/cid blob)
-                                                      :pointer/proof {:proof/type :self}})
+                           ptr (pointer/sign-pointer sk {:pointer/authority pk
+                                                         :pointer/subnet "bitecho.org/infra"
+                                                         :pointer/path path
+                                                         :pointer/seq next-seq
+                                                         :pointer/leader-term 1
+                                                         :pointer/target (:blob/cid blob)
+                                                         :pointer/proof {:proof/type :self}})
                            res (infra/submit-event! rt {:type :publish-pointer
                                                         :sender pk
                                                         :pointer ptr
@@ -2422,13 +2423,13 @@
                      (let [prev-cid (first (get-in model [:history path]))]
                        (if (or (nil? prev-cid) (not auth-ok?))
                          model
-                         (let [ptr (data/sign-pointer sk {:pointer/authority pk
-                                                          :pointer/subnet "bitecho.org/infra"
-                                                          :pointer/path path
-                                                          :pointer/seq next-seq
-                                                          :pointer/leader-term 1
-                                                          :pointer/target prev-cid
-                                                          :pointer/proof {:proof/type :self}})
+                         (let [ptr (pointer/sign-pointer sk {:pointer/authority pk
+                                                             :pointer/subnet "bitecho.org/infra"
+                                                             :pointer/path path
+                                                             :pointer/seq next-seq
+                                                             :pointer/leader-term 1
+                                                             :pointer/target prev-cid
+                                                             :pointer/proof {:proof/type :self}})
                                res (infra/submit-event! rt {:type :publish-pointer
                                                             :sender pk
                                                             :pointer ptr
@@ -2448,13 +2449,13 @@
                      :tombstone
                      (if-not auth-ok?
                        model
-                       (let [ptr (data/sign-pointer sk {:pointer/authority pk
-                                                        :pointer/subnet "bitecho.org/infra"
-                                                        :pointer/path path
-                                                        :pointer/seq next-seq
-                                                        :pointer/leader-term 1
-                                                        :pointer/target nil
-                                                        :pointer/proof {:proof/type :self}})
+                       (let [ptr (pointer/sign-pointer sk {:pointer/authority pk
+                                                           :pointer/subnet "bitecho.org/infra"
+                                                           :pointer/path path
+                                                           :pointer/seq next-seq
+                                                           :pointer/leader-term 1
+                                                           :pointer/target nil
+                                                           :pointer/proof {:proof/type :self}})
                              res (infra/submit-event! rt {:type :publish-pointer
                                                           :sender pk
                                                           :pointer ptr
@@ -2482,14 +2483,14 @@
                                pol-blob (data/make-blob (fressian/encode-canonical new-pol) "application/fressian")
                                pol-seq (inc (long (:pol-seq model 0)))
                                _ (infra/put-blob! rt pol-blob {:sender k-cold :now-ms 1000})
-                               pol-ptr (data/sign-pointer (env2-h/kp->sk cold-kp)
-                                                          {:pointer/authority k-cold
-                                                           :pointer/subnet "bitecho.org/infra"
-                                                           :pointer/path "subnet/policy"
-                                                           :pointer/seq pol-seq
-                                                           :pointer/leader-term 1
-                                                           :pointer/target (:blob/cid pol-blob)
-                                                           :pointer/proof {:proof/type :self}})
+                               pol-ptr (pointer/sign-pointer (env2-h/kp->sk cold-kp)
+                                                             {:pointer/authority k-cold
+                                                              :pointer/subnet "bitecho.org/infra"
+                                                              :pointer/path "subnet/policy"
+                                                              :pointer/seq pol-seq
+                                                              :pointer/leader-term 1
+                                                              :pointer/target (:blob/cid pol-blob)
+                                                              :pointer/proof {:proof/type :self}})
                                pol-res (infra/submit-event! rt {:type :publish-pointer
                                                                 :sender k-cold
                                                                 :pointer pol-ptr
@@ -2701,14 +2702,14 @@
                   (is (= (str cid-v2 "  bitecho-light-node.cjs\n") (body->string (:body r2-sha)))))
 
                 ;; 3. O(1) Rollback to v1 at seq 3 (without re-uploading blob-v1!)
-                (let [rollback-ptr (data/sign-pointer (env2-h/kp->sk nexus-kp)
-                                                      {:pointer/authority k-nexus
-                                                       :pointer/subnet "bitecho.org/infra"
-                                                       :pointer/path "dist/bitecho-light-node.cjs"
-                                                       :pointer/seq 3
-                                                       :pointer/leader-term 1
-                                                       :pointer/target cid-v1
-                                                       :pointer/proof {:proof/type :self}})
+                (let [rollback-ptr (pointer/sign-pointer (env2-h/kp->sk nexus-kp)
+                                                         {:pointer/authority k-nexus
+                                                          :pointer/subnet "bitecho.org/infra"
+                                                          :pointer/path "dist/bitecho-light-node.cjs"
+                                                          :pointer/seq 3
+                                                          :pointer/leader-term 1
+                                                          :pointer/target cid-v1
+                                                          :pointer/proof {:proof/type :self}})
                       rb-res (infra/submit-event! rt {:type :publish-pointer
                                                       :sender k-nexus
                                                       :pointer rollback-ptr
@@ -2847,13 +2848,13 @@
                         sk (env2-h/kp->sk kp)
                         blob (data/make-blob content "text/plain")
                         _ (infra/put-blob! rt blob {:sender pk :now-ms 1000})
-                        ptr (data/sign-pointer sk {:pointer/authority pk
-                                                   :pointer/subnet "bitecho.org/infra"
-                                                   :pointer/path path
-                                                   :pointer/seq 1
-                                                   :pointer/leader-term 1
-                                                   :pointer/target (:blob/cid blob)
-                                                   :pointer/proof {:proof/type :self}})]
+                        ptr (pointer/sign-pointer sk {:pointer/authority pk
+                                                      :pointer/subnet "bitecho.org/infra"
+                                                      :pointer/path path
+                                                      :pointer/seq 1
+                                                      :pointer/leader-term 1
+                                                      :pointer/target (:blob/cid blob)
+                                                      :pointer/proof {:proof/type :self}})]
                     (infra/submit-event! rt {:type :publish-pointer
                                              :sender pk
                                              :pointer ptr
@@ -2927,14 +2928,14 @@
                                                          :authority-privkey (env2-h/kp->sk nexus-kp)
                                                          :seq 1
                                                          :now-ms 1000})
-                  tomb-ptr (data/sign-pointer (env2-h/kp->sk nexus-kp)
-                                              {:pointer/authority k-nexus
-                                               :pointer/subnet "bitecho.org/infra"
-                                               :pointer/path "dist/bitecho-light-node.cjs"
-                                               :pointer/seq 2
-                                               :pointer/leader-term 1
-                                               :pointer/target nil
-                                               :pointer/proof {:proof/type :self}})
+                  tomb-ptr (pointer/sign-pointer (env2-h/kp->sk nexus-kp)
+                                                 {:pointer/authority k-nexus
+                                                  :pointer/subnet "bitecho.org/infra"
+                                                  :pointer/path "dist/bitecho-light-node.cjs"
+                                                  :pointer/seq 2
+                                                  :pointer/leader-term 1
+                                                  :pointer/target nil
+                                                  :pointer/proof {:proof/type :self}})
                   tomb-res (infra/submit-event! rt {:type :publish-pointer
                                                     :sender k-nexus
                                                     :pointer tomb-ptr
@@ -2970,14 +2971,14 @@
                                    :subnet/denied-cids #{bad-cid})
                     pol-blob (data/make-blob (fressian/encode-canonical new-pol) "application/fressian")
                     _ (infra/put-blob! rt pol-blob {:sender k-cold :now-ms 4000})
-                    pol-ptr (data/sign-pointer (env2-h/kp->sk cold-kp)
-                                               {:pointer/authority k-cold
-                                                :pointer/subnet "bitecho.org/infra"
-                                                :pointer/path "subnet/policy"
-                                                :pointer/seq 1
-                                                :pointer/leader-term 1
-                                                :pointer/target (:blob/cid pol-blob)
-                                                :pointer/proof {:proof/type :self}})
+                    pol-ptr (pointer/sign-pointer (env2-h/kp->sk cold-kp)
+                                                  {:pointer/authority k-cold
+                                                   :pointer/subnet "bitecho.org/infra"
+                                                   :pointer/path "subnet/policy"
+                                                   :pointer/seq 1
+                                                   :pointer/leader-term 1
+                                                   :pointer/target (:blob/cid pol-blob)
+                                                   :pointer/proof {:proof/type :self}})
                     pol-res (infra/submit-event! rt {:type :publish-pointer
                                                      :sender k-cold
                                                      :pointer pol-ptr

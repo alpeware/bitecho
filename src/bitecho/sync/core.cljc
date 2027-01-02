@@ -3,13 +3,13 @@
    Single pure generation-tagged `.cljc` reducer shared identically across Browser, Node.js Light,
    and JVM Light shells."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.admit :as admit]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.observability.core :as obs]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.util.registry :as registry]
             [clojure.string :as str]))
 

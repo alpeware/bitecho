@@ -6,17 +6,12 @@
    behind explicit `io` adapter maps and introducing zero new atoms."
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
-            [bitecho.cache.core :as cache]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as core-record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -37,12 +32,13 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.observability.telemetry-archive :as tarchive]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
@@ -2180,11 +2176,11 @@
 
       :else
       (let [wrap-opts (resolve-light-node-env2-wrap-opts opts)
-            wrapped (env2/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)]
+            wrapped (admit/wrap-agent-event-detailed rpc-req pubkey-hex privkey-bytes nil wrap-opts)]
         (if (and (:ok? wrapped) (= :v2 (:wire-version wrapped)) (map? (:envelope wrapped)))
           {:ok? true
            :rpc-req rpc-req
-           :wire-bytes (env2/encode-agent-envelope-wire (:envelope wrapped))
+           :wire-bytes (admit/encode-agent-envelope-wire (:envelope wrapped))
            :wire-version :v2}
           {:ok? false
            :error (or (schema/kget wrapped :error :reason) :env2-sign-failed)
@@ -2396,17 +2392,17 @@
         sign-async! (:sign-bytes-async! io)]
     (cond
       privkey-bytes
-      (let [res (rc/sign-record-pointer privkey-bytes retargeted)]
+      (let [res (core-record/sign-record-pointer privkey-bytes retargeted)]
         (on-res (if-not (:ok? res) res {:ok? true :pointer (attach-meta (:pointer res))})))
 
       (fn? sign-async!)
-      (let [prep (rc/prepare-record-pointer-unsigned retargeted)]
+      (let [prep (core-record/prepare-record-pointer-unsigned retargeted)]
         (if-not (:ok? prep)
           (on-res prep)
           (run-async-ed25519-sign!
            sign-async! (:signing-bytes prep)
            (fn [sig]
-             (on-res {:ok? true :pointer (attach-meta (:pointer (rc/finalize-record-pointer-with-sig prep sig)))}))
+             (on-res {:ok? true :pointer (attach-meta (:pointer (core-record/finalize-record-pointer-with-sig prep sig)))}))
            (fn [cause]
              (on-res {:ok? false
                       :error :storage-rpc-async-sign-failed
@@ -2448,7 +2444,7 @@
 
       (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes))
       (let [total-bytes (byte-len raw-bytes)
-            plan (chunk-const/plan-rpc-chunk-slices total-bytes chunk-size)]
+            plan (cache/plan-rpc-chunk-slices total-bytes chunk-size)]
         (kernel-exec/exec-effects! (:effects plan) {:fx/diagnose record-diag!} {:default-handler record-diag!})
         (if-not (:ok? plan)
           (let [err (or (:error plan) :chunk-plan-failed)]
@@ -2460,10 +2456,10 @@
                 art-name (if (schema/non-blank-str? ptr-path) (last (str/split ptr-path #"/")) "artifact.bin")]
             (letfn [(upload-slice! [idx acc last-transport]
                       (if (>= idx (count slices))
-                        (let [built (chunk-const/build-chunk-manifest
+                        (let [built (cache/build-chunk-manifest
                                      {:artifact-name art-name :content-type media-type :chunk-size eff-cs
                                       :total-bytes total-bytes :total-sha256 cid :state-owner owner-pk
-                                      :grace-epochs (or grace-epochs chunk-const/min-grace-epochs)
+                                      :grace-epochs (or grace-epochs cache/min-grace-epochs)
                                       :max-bytes max-bytes :chunks acc})]
                           (if-not (:ok? built)
                             (let [err (or (:error built) :invalid-manifest)]
@@ -2489,7 +2485,7 @@
                                                          (put-pointer! eff-ptr (assoc mres :transport (or (:transport mres) last-transport))
                                                                        (cond-> {:chunked? true :cid manifest-blob-cid :manifest-cid manifest-cid
                                                                                 :total-bytes total-bytes :total-sha256 cid :chunk-size eff-cs
-                                                                                :chunks-count (count acc) :manifest-blob (data/make-blob manifest-bytes "application/json")}
+                                                                                :chunks-count (count acc) :manifest-blob (cache/make-blob manifest-bytes "application/json")}
                                                                          eff-ptr (assoc :pointer eff-ptr))))))]
                                        (if pointer
                                          (retarget-and-resign-pointer-cps! pointer manifest-blob-cid (:privkey-bytes opts) io finish!)
@@ -2780,7 +2776,7 @@
                         (conn-core/encode-outbound-v2-wire
                          env (:bytes-pred io)
                          (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
-                         env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts)
+                         admit/wrap-agent-event-detailed admit/encode-agent-envelope-wire opts)
                         (catch #?(:clj Throwable :cljs :default) t
                           (let [err (str "encode-failed: " (or (ex-message t) (str t)))]
                             (when-let [ca (:conn-atom opts)]
@@ -2811,7 +2807,7 @@
            query-env (hub-sync/build-chain-state-query-envelope
                       signer-pk privkey-bytes
                       (assoc (or env2-wrap {}) :nonce nonce :target-pubkey pubkey))
-           frozen (env2/encode-agent-envelope-wire query-env)]
+           frozen (admit/encode-agent-envelope-wire query-env)]
        (try
          ((:api-send! io) client-node frozen cid)
          (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
@@ -2822,7 +2818,7 @@
              msg (if ((:bytes-pred io) payload)
                    (:value (fressian/decode-wire-bounded payload :large))
                    (fressian/strip-untrusted-crypto-tags payload))]
-         (when-let [snap (env2/extract-wire-typed-reply msg :chain-state-snapshot)]
+         (when-let [snap (admit/extract-wire-typed-reply msg :chain-state-snapshot)]
            (settle! snap)))))
    :on-error (fn [_] (settle! nil))
    :on-close (fn [_] (settle! nil))})
@@ -2838,10 +2834,10 @@
        (let [cid (event-channel-id evt)
              signer-pk (identity-pubkey identity)
              wrap-opts (or (:env2-wrap-opts io) (resolve-light-node-env2-wrap-opts identity))
-             wrapped (env2/wrap-agent-event-detailed req signer-pk (:privkey-bytes identity) nil wrap-opts)
+             wrapped (admit/wrap-agent-event-detailed req signer-pk (:privkey-bytes identity) nil wrap-opts)
              _ (when (and (:diagnose wrapped) (fn? (:emit-diagnose! io)))
                  ((:emit-diagnose! io) (:diagnose wrapped)))
-             frozen (env2/encode-agent-envelope-wire (:envelope wrapped))]
+             frozen (admit/encode-agent-envelope-wire (:envelope wrapped))]
          (try
            ((:api-send! io) client-node frozen cid)
            (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
@@ -2852,8 +2848,8 @@
                decoded (if ((:bytes-pred io) payload)
                          (:value (fressian/decode-wire-bounded payload))
                          (fressian/strip-untrusted-crypto-tags payload))
-               inner (or (env2/extract-wire-rpc-res decoded)
-                         (env2/extract-wire-rpc-res (:payload decoded)))]
+               inner (or (admit/extract-wire-rpc-res decoded)
+                         (admit/extract-wire-rpc-res (:payload decoded)))]
            (when (and (map? inner)
                       (= req-id (:req-id inner))
                       (:ok? (rpc/validate-rpc-res inner)))
@@ -2878,7 +2874,7 @@
             peer-send! (fn [env]
                          (if-let [payload (try-nil #(conn-core/encode-outbound-v2-wire
                                                      env (:bytes-pred io) (or (:mldsa65-signer opts) (identity->mldsa65-signer identity))
-                                                     env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire opts))]
+                                                     admit/wrap-agent-event-detailed admit/encode-agent-envelope-wire opts))]
                            (platform/safe-try (fn [] ((:api-send! io) peer-node payload (int (get-in @ingress-peers-atom [peer-key :peer-cid] 0))) true) false)
                            false))
             on-close-fn (fn [_]
@@ -2910,7 +2906,7 @@
             (upd-peer! :peer-cid (or (schema/kget evt :channel-id :stream-id) (get-in evt [:channel :id]) (get-in @ingress-peers-atom [peer-key :peer-cid] 0)))
             (when-let [payload (:payload evt)]
               (let [cur-gen (schema/long0 (get-in @ingress-peers-atom [peer-key :bound-gen]))
-                    admitted (second (admit/admit :wire nil {:raw-bytes payload :ctx (cond-> {:mode :agent-event :envelope-v2-read? true} (pos? cur-gen) (assoc :cur-gen cur-gen))} env2/wire-stages))
+                    admitted (second (admit/admit :wire nil {:raw-bytes payload :ctx (cond-> {:mode :agent-event :envelope-v2-read? true} (pos? cur-gen) (assoc :cur-gen cur-gen))} admit/wire-stages))
                     inner-ev (:event admitted)
                     v2-ok? (and (:ok? admitted) (map? inner-ev))
                     bind-v2? (and v2-ok? (= :p2p-link-bind (:type inner-ev)))
@@ -3164,7 +3160,7 @@
     (when (some (fn [node]
                   (let [raw-fp (:fingerprint node)]
                     (not (and (string? raw-fp)
-                              (platform/safe-try #(boolean (env2/normalize-fingerprint raw-fp)) false)))))
+                              (platform/safe-try #(boolean (crypto/normalize-fingerprint raw-fp)) false)))))
                 nodes)
       {:ok? false :error "bad-fingerprint"})))
 
@@ -4009,7 +4005,7 @@
     (let [dest ((:join-blob-path io) state-dir shard norm-cid)]
       (if (and dest ((:exists? io) dest))
         (let [raw (platform/safe-try (fn [] ((:read-bytes! io) dest)))
-              valid? (and raw (= norm-cid (try-nil #(data/compute-cid raw))))]
+              valid? (and raw (= norm-cid (try-nil #(cache/compute-cid raw))))]
           (if valid?
             {:ok? true :cid norm-cid :bytes raw}
             {:ok? false :cid norm-cid :reason :cache-miss}))
@@ -4064,7 +4060,7 @@
                   (map? envelope) (platform/safe-try #(let [signer (or (:mldsa65-signer opts) (identity->mldsa65-signer (:identity opts)))
                                                             eff-env (if signer
                                                                       (conn-core/upgrade-outbound-agent-envelope-v2
-                                                                       envelope signer env2/wrap-agent-event-detailed opts)
+                                                                       envelope signer admit/wrap-agent-event-detailed opts)
                                                                       envelope)]
                                                         ((:bytes->hex io) ((:encode-map io) eff-env))))
                   :else (str envelope))
@@ -4328,7 +4324,7 @@
                                            env bytes-pred
                                            (or (:mldsa65-signer eff-ctx)
                                                (identity->mldsa65-signer (or (:identity dial-info) {:privkey-bytes privkey-bytes})))
-                                           env2/wrap-agent-event-detailed env2/encode-agent-envelope-wire eff-ctx))]
+                                           admit/wrap-agent-event-detailed admit/encode-agent-envelope-wire eff-ctx))]
                          (platform/safe-try (fn [] (api-send! client-node payload cid) true) false)
                          false)
                        false))
@@ -4387,7 +4383,7 @@
           sz (fressian/count-bytes bs)]
       (if (and (exists? dest)
                (= (long (file-size dest)) sz)
-               (platform/safe-try #(= norm-cid (data/compute-cid (read-bytes! dest))) false))
+               (platform/safe-try #(= norm-cid (cache/compute-cid (read-bytes! dest))) false))
         {:ok? true :cid norm-cid :skipped? true :path dest}
         (do
           (write-atomic! dest bs)
@@ -4552,8 +4548,8 @@
                  (fn? (:emit-diagnose! io)) (assoc :emit-diagnose! (:emit-diagnose! io)))
         raw-diag! (make-diag-recorder state-atom (:emit-diagnose! io))
         diag! (fn [reason m] (raw-diag! (assoc m :fx/type :fx/diagnose :code reason :reason reason :severity :error)))
-        conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb
-                                          (or (schema/kget cmd-map "concurrency" :concurrency) chunk-const/default-fetch-concurrency))]
+        conc-clamp (cache/clamp-cap :concurrency cache/max-fetch-concurrency-940mb
+                                    (or (schema/kget cmd-map "concurrency" :concurrency) cache/default-fetch-concurrency))]
     {:id-map id-map :sub-str sub-str :base-url base-url :owner-pk owner-pk :can-rpc? can-rpc?
      :voucher (schema/kget cmd-map "voucher" :voucher) :spend-dac-id (schema/kget cmd-map "spend_dac_id" :spend-dac-id)
      :rpc-opts rpc-opts :rpc-io rpc-io :diag! diag! :conc-clamp conc-clamp
@@ -4572,7 +4568,7 @@
         file-path (schema/kget cmd-map "file" :file)
         path-str (schema/kget cmd-map "path" :path)
         req-chunk (schema/kget cmd-map "chunk_size" :chunk-size)
-        grace-epochs (or (schema/kget cmd-map "grace_epochs" :grace-epochs) chunk-const/min-grace-epochs)
+        grace-epochs (or (schema/kget cmd-map "grace_epochs" :grace-epochs) cache/min-grace-epochs)
         max-bytes (schema/kget cmd-map "max_bytes" :max-bytes)
         req-seq (schema/kget cmd-map "seq" :seq)
         finfo (when (schema/non-blank-str? file-path) ((:file-info io) (str file-path)))]
@@ -4581,7 +4577,7 @@
       (nil? base-url) (fail! "no-relay-configured" "missing-relay-url")
       :else
       (let [total-bytes (long (:total-bytes finfo))
-            plan ((if can-rpc? chunk-const/plan-rpc-chunk-slices chunk-const/plan-chunk-slices) total-bytes req-chunk)]
+            plan ((if can-rpc? cache/plan-rpc-chunk-slices cache/plan-chunk-slices) total-bytes req-chunk)]
         (if-not (:ok? plan)
           (fail! (name (:error plan)) (:reason plan) (when-let [f (:format-plan-diags io)] {"diagnostics" (f (:effects plan))}))
           (let [slices (:slices plan)
@@ -4590,10 +4586,10 @@
                 upload-one!
                 (fn [raw-bytes content-type expected-cid cb]
                   (if-not can-rpc?
-                    ((:upload-legacy-blob! io) base-url raw-bytes content-type expected-cid chunk-const/default-max-retries-per-chunk owner-pk
+                    ((:upload-legacy-blob! io) base-url raw-bytes content-type expected-cid cache/default-max-retries-per-chunk owner-pk
                                                #(do (diag! (if (:ok? %) :chunked-put-chunk-ok :chunked-put-chunk-failed) {:cid expected-cid :status (:status %) :transport :legacy-http}) (cb %)))
                     (let [u8 ((or (:compact-bytes io) identity) raw-bytes)
-                          max-r chunk-const/default-max-retries-per-chunk]
+                          max-r cache/default-max-retries-per-chunk]
                       (letfn [(attempt! [n]
                                 (storage-rpc-put-chunk!
                                  state-atom {:cid expected-cid :bytes u8 :media-type content-type :subnet sub-str :voucher voucher :spend-dac-id spend-dac-id}
@@ -4618,7 +4614,7 @@
                  (fail! (:error up-res) (:detail up-res) (:extra up-res))
                  (let [total-sha256 (:total-sha256 up-res)
                        art-name (if (schema/non-blank-str? path-str) ((:basename io) path-str) (:basename finfo))
-                       built (chunk-const/build-chunk-manifest
+                       built (cache/build-chunk-manifest
                               {:artifact-name art-name :content-type "application/octet-stream" :chunk-size eff-cs
                                :total-bytes total-bytes :total-sha256 total-sha256 :state-owner owner-pk
                                :grace-epochs grace-epochs :max-bytes max-bytes :chunks (:chunks up-res)})]
@@ -4637,12 +4633,12 @@
                             (if-not (schema/non-blank-str? path-str)
                               (do (diag! :chunked-put-ok {:cid blob-cid :manifest-cid manifest-cid :chunks-count (count slices) :total-bytes total-bytes})
                                   (on-done {:response base-resp}))
-                              (let [seq-res ((or (:resolve-pointer-seq io) chunk-const/resolve-chunked-pointer-seq) @state-atom sub-str path-str req-seq)]
+                              (let [seq-res ((or (:resolve-pointer-seq io) cache/resolve-chunked-pointer-seq) @state-atom sub-str path-str req-seq)]
                                 (if-not (:ok? seq-res)
                                   (fail! (name (:error seq-res)) (:reason seq-res)
                                          {"seq" (:seq seq-res) "current_seq" (:current-seq seq-res) "cid" blob-cid "manifest_cid" manifest-cid})
                                   (let [{seq-num :seq clean-path :path} seq-res
-                                        ptr-res (rc/sign-record-pointer
+                                        ptr-res (core-record/sign-record-pointer
                                                  (:privkey-bytes id-map)
                                                  {:pointer/authority owner-pk :pointer/subnet sub-str :pointer/path clean-path
                                                   :pointer/seq seq-num :pointer/target blob-cid :pointer/leader-term 1 :pointer/proof {:proof/type :self}})]
@@ -4699,7 +4695,7 @@
            (fn [{:keys [ok? status bytes error transport]}]
              (if-not (and ok? (some? bytes))
                (fail! "manifest-fetch-failed" (or error (str "http-" status)) (when (some? status) {"status" status}))
-               (let [val-res (chunk-const/validate-manifest (try-nil #((:parse-json-bytes io) bytes)) (when (some? max-bytes) {:max-bytes max-bytes}))]
+               (let [val-res (cache/validate-manifest (try-nil #((:parse-json-bytes io) bytes)) (when (some? max-bytes) {:max-bytes max-bytes}))]
                  (if-not (:ok? val-res)
                    (fail! (name (:error val-res)) (:reason val-res))
                    (let [manifest (:manifest val-res)
@@ -5421,7 +5417,7 @@
       (let [commit-verified!
             (fn [raw-bs media-type src transport]
               (let [bs (when raw-bs (try-nil compact raw-bs))
-                    actual-cid (when bs (try-nil data/compute-cid bs))
+                    actual-cid (when bs (try-nil cache/compute-cid bs))
                     norm-cid (schema/lower-trim cid)]
                 (if-not (and bs actual-cid (= actual-cid norm-cid))
                   (do
@@ -5429,7 +5425,7 @@
                       (inc-diag! state-atom :remote-blob-cid-mismatch))
                     (on-done {:ok? false :error "blob-cid-mismatch"
                               :expected-cid cid :actual-cid actual-cid :attempted [src]}))
-                  (let [blob (data/make-blob bs (or media-type "application/octet-stream"))]
+                  (let [blob (cache/make-blob bs (or media-type "application/octet-stream"))]
                     (when (and state-dir write-cache-blob!)
                       (try-nil #(write-cache-blob! state-dir cid bs)))
                     (when state-atom
@@ -5492,10 +5488,10 @@
   (let [compact (or compact-bytes identity)
         raw-bs (if (map? raw-blob-bytes) (:blob/bytes raw-blob-bytes) raw-blob-bytes)
         u8 (when raw-bs (try-nil compact raw-bs))
-        mval (when u8 (chunk-const/try-parse-chunk-manifest-bytes u8))]
+        mval (when u8 (cache/try-parse-chunk-manifest-bytes u8))]
     (if-not mval
       (on-done cur-st)
-      (let [tree (chunk-const/chunk-manifest-v1->tree-v1 (:manifest mval))
+      (let [tree (cache/chunk-manifest-v1->tree-v1 (:manifest mval))
             total-sha (or (:total-sha256 tree) (get-in mval [:manifest "total_sha256"]))]
         (if (or (get-in cur-st [:artifact-blobs total-sha])
                 (get-in cur-st [:blobs total-sha]))

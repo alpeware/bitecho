@@ -13,17 +13,15 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.wave-c :as wave-c]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
             [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
-            [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]
@@ -44,7 +42,7 @@
 
 (defn- sign-canonical-pointer
   [priv raw-ptr]
-  (rc/sign-record-pointer priv raw-ptr))
+  (record/sign-record-pointer priv raw-ptr))
 
 ;; =============================================================================
 ;; 1. Subnet Policy Hashing & Constrained-Axis Validation (Gaps G5 & G10)
@@ -378,7 +376,7 @@
             path (:pointer/path ptr)
             matched (some (fn [rule]
                             (when (= :self-path-owner (get-in rule [:principal :type]))
-                              (let [m (data/match-path-pattern (:pattern rule) path)]
+                              (let [m (grant/match-path-pattern (:pattern rule) path)]
                                 (when (:matched? m) m))))
                           (:subnet/path-acl policy))]
         (when matched
@@ -388,7 +386,7 @@
             (if (and owner ptr-auth (principal-match? ptr-auth owner rot-reg)
                      (or (nil? norm-sender)
                          (principal-match? norm-sender owner rot-reg)
-                         (data/pointer-inline-mldsa65-binding-valid? ptr sender rot-reg)))
+                         (record/pointer-inline-mldsa65-binding-valid? ptr sender rot-reg)))
               {:admitted? true :member ptr-auth :admission-via :self-path-owner}
               {:admitted? false :error :unauthorized-pointer-authority}))))
 
@@ -452,7 +450,7 @@
                (contains? #{:put-blob :publish-pointer} etype))
       (let [matching-rules (if (= :publish-pointer etype)
                              (let [path (str (get-in event [:pointer :pointer/path]))]
-                               (filter #(:matched? (data/match-path-pattern (:pattern %) path))
+                               (filter #(:matched? (grant/match-path-pattern (:pattern %) path))
                                        anchor-rules))
                              anchor-rules)
             path-ok? (boolean (seq matching-rules))
@@ -463,7 +461,7 @@
             cur-ep (schema/kget event :epoch :current-epoch)
             revoked (effective-revoked-ids state)]
         (when (and path-ok?
-                   (data/verify-anchor-dac dac sender eff-anchors cur-ep revoked))
+                   (record/verify-anchor-dac dac sender eff-anchors cur-ep revoked))
           {:admitted? true :member sender})))))
 
 (defn resolve-circle-signers-map
@@ -508,7 +506,7 @@
                                              (:from event)))
         sender (if (and (= :publish-pointer (:type event))
                         raw-sender
-                        (data/pointer-inline-mldsa65-binding-valid? (:pointer event) raw-sender rot-reg))
+                        (record/pointer-inline-mldsa65-binding-valid? (:pointer event) raw-sender rot-reg))
                  (schema/normalize-hex (get-in event [:pointer :pointer/authority]))
                  raw-sender)]
     (cond
@@ -550,10 +548,10 @@
         :dac
         (if (and sender (or (principal/principal-in-set? sender anchors rot-reg)
                             (and (integer? (:epoch event))
-                                 (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey sender
-                                                                      :trust-anchors anchors
-                                                                      :current-epoch (:epoch event)
-                                                                      :revocation-ids (effective-revoked-ids state)})))))
+                                 (:ok? (record/verify-dac (:dac event) {:expected-agent-pubkey sender
+                                                                        :trust-anchors anchors
+                                                                        :current-epoch (:epoch event)
+                                                                        :revocation-ids (effective-revoked-ids state)})))))
           {:admitted? true :member sender}
           {:admitted? false :error :invalid-or-missing-dac})
 
@@ -561,10 +559,10 @@
         (let [cert-pub (schema/normalize-hex (or (:mtls-client-pubkey event) sender))]
           (if (and cert-pub (or (principal/principal-in-set? cert-pub anchors rot-reg)
                                 (and (integer? (:epoch event))
-                                     (:ok? (data/verify-dac (:dac event) {:expected-agent-pubkey cert-pub
-                                                                          :trust-anchors anchors
-                                                                          :current-epoch (:epoch event)
-                                                                          :revocation-ids (effective-revoked-ids state)})))))
+                                     (:ok? (record/verify-dac (:dac event) {:expected-agent-pubkey cert-pub
+                                                                            :trust-anchors anchors
+                                                                            :current-epoch (:epoch event)
+                                                                            :revocation-ids (effective-revoked-ids state)})))))
             {:admitted? true :member cert-pub}
             {:admitted? false :error :mtls-admission-denied}))
 
@@ -673,7 +671,7 @@
   (let [child-instance (or (:instance child-instance) child-instance)
         child-sid (str (or (:subnet-id child-instance) (get-in child-instance [:policy :subnet/id])))
         p-sid (str (or parent-subnet (get-in child-instance [:policy :subnet/parent-id]) "global"))
-        root (data/compute-merkle-root child-instance child-sid now-ms)
+        root (record/compute-merkle-root child-instance child-sid now-ms)
         last-anc (or (:anchoring-state child-instance) {})
         c-epoch (long (or child-epoch (when (pos? (schema/long0 (:last-child-epoch last-anc))) (:last-child-epoch last-anc)) 1))
         p-epoch (when parent-epoch (long parent-epoch))
@@ -689,14 +687,14 @@
                                 :merkle-root root
                                 :prev-anchor-cid prev-cid
                                 :timestamp (schema/long0 now-ms)
-                                :active-pointer-count (count (data/active-subnet-pointers child-instance child-sid now-ms))}
+                                :active-pointer-count (count (record/active-subnet-pointers child-instance child-sid now-ms))}
                          p-epoch (assoc :parent-epoch p-epoch))
         blob-bytes (fressian/encode-canonical state-root-map)
         blob (data/make-blob blob-bytes "application/fressian")
         target-cid (:blob/cid blob)
         anchor-path (str "anchor/" child-sid)]
     (if (seq quorum-signers)
-      (let [q-proof (data/create-quorum-proof quorum-signers p-sid anchor-path a-seq target-cid)
+      (let [q-proof (record/create-quorum-proof quorum-signers p-sid anchor-path a-seq target-cid)
             auth-priv (or authority-privkey (:privkey (first quorum-signers)))
             auth-pub (or authority-pubkey (:pubkey (first quorum-signers)))
             raw-ptr {:pointer/authority (schema/normalize-hex auth-pub)
@@ -761,7 +759,7 @@
            (let [blob-entry (assoc blob :bytes blob-bs :cid target :media-type (or (:media-type blob) (:blob/media-type blob) "application/fressian"))
                  blobs-ctx (assoc-in (or (:blobs parent-ctx) {}) [:entries target] blob-entry)
                  ctx-with-blob (assoc parent-ctx :blobs blobs-ctx)
-                 v-ptr (data/verify-pointer pointer ctx-with-blob)]
+                 v-ptr (record/verify-pointer pointer ctx-with-blob)]
              (if-not (:ok? v-ptr)
                v-ptr
                (let [child-sid (subs path (count "anchor/"))
@@ -1082,7 +1080,7 @@
                                         creds (or (:anchoring-creds inst2) anc-cfg)
                                         anc-res (when (and (= anc-trigger :on-change)
                                                            (schema/kget creds :authority-privkey :quorum-signers)
-                                                           (not= (data/compute-merkle-root inst2 sid now-ms)
+                                                           (not= (record/compute-merkle-root inst2 sid now-ms)
                                                                  (get-in inst2 [:anchoring-state :last-merkle-root])))
                                                   (apply-subnet-anchor
                                                    inst2 sid policy anc-cfg creds
@@ -1193,7 +1191,7 @@
                     (if (and (contains? #{:epoch-tick :epoch :on-change} cadence)
                              (schema/kget creds :authority-privkey :quorum-signers)
                              (>= (- next-epoch last-ep) interval)
-                             (not= (data/compute-merkle-root inst1 sid now-ms)
+                             (not= (record/compute-merkle-root inst1 sid now-ms)
                                    (get-in inst1 [:anchoring-state :last-merkle-root])))
                       (apply-subnet-anchor inst1 sid policy anc-cfg creds next-epoch now-ms)
                       {:state inst1 :applied? false :effects []}))
@@ -1222,7 +1220,7 @@
                                    domain (lc-trim (or (:domain pop-m) "bitecho.org"))
                                    nick (lc-trim (:nickname pop-m))
                                    [agent-pub v1-pk?] (norm-pk (:pubkey pop-m))
-                                   hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
+                                   hs (vec (sort (distinct (keep admit/normalize-home-node (:home-set pop-m)))))
                                    ep (schema/long0 (:epoch pop-m))
                                    raw-prev (:prev-pubkey pop-m)
                                    [prev-pub prev-v1?] (norm-pk raw-prev)
@@ -1270,7 +1268,7 @@
           domain (str/lower-case (str/trim (or (:domain pop-map) "bitecho.org")))
           nick (str/lower-case (str/trim (str (:nickname pop-map))))
           agent-pub (schema/normalize-hex (:pubkey pop-map))
-          hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-map)))))
+          hs (vec (sort (distinct (keep admit/normalize-home-node (:home-set pop-map)))))
           ep (long (or (:epoch pop-map) issued-epoch 0))
           exp-ep (if (some? expires-epoch) (long expires-epoch) (+ ep 26280))
           desc (cond-> {:bitecho/type :directory-descriptor
@@ -1294,7 +1292,7 @@
           sub-id (str (or subnet "global"))
           path (str "dir/" nick)
           seq-n (long (or seq-num 1))
-          dir-proof (data/create-directory-entity-proof
+          dir-proof (record/create-directory-entity-proof
                      [{:pubkey norm-dir :privkey directory-privkey}]
                      sub-id path seq-n (:blob/cid blob) 1 [norm-dir])
           ptr-res (sign-canonical-pointer directory-privkey
@@ -1337,7 +1335,7 @@
        {:ok? false :error :pointer-target-mismatch}
 
        :else
-       (let [v-ptr (data/verify-pointer pointer ctx)]
+       (let [v-ptr (record/verify-pointer pointer ctx)]
          (if-not (:ok? v-ptr)
            v-ptr
            (let [desc (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
@@ -1387,7 +1385,7 @@
       {:ok? false :error :pointer-target-mismatch}
 
       :else
-      (let [v-ptr (data/verify-pointer pointer ctx)]
+      (let [v-ptr (record/verify-pointer pointer ctx)]
         (if-not (:ok? v-ptr)
           v-ptr
           (let [desc (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
@@ -1469,16 +1467,16 @@
        {:ok? false :error :pointer-target-mismatch}
 
        :else
-       (let [v-ptr (data/verify-pointer pointer ctx)]
+       (let [v-ptr (record/verify-pointer pointer ctx)]
          (if-not (:ok? v-ptr)
            v-ptr
            (let [dac (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]
              (if (and (map? dac)
                       (integer? current-epoch)
-                      (:ok? (data/verify-dac dac {:expected-agent-pubkey (:agent-pubkey dac)
-                                                  :trust-anchors #{norm-anchor}
-                                                  :current-epoch current-epoch
-                                                  :revocation-ids revoked-dac-ids})))
+                      (:ok? (record/verify-dac dac {:expected-agent-pubkey (:agent-pubkey dac)
+                                                    :trust-anchors #{norm-anchor}
+                                                    :current-epoch current-epoch
+                                                    :revocation-ids revoked-dac-ids})))
                {:ok? true :valid? true :dac dac :pointer (:pointer v-ptr)}
                {:ok? false :error :invalid-dac}))))))))
 
@@ -1489,8 +1487,8 @@
   (let [norm-agent (schema/normalize-hex agent-pubkey)
         norm-cands (mapv (fn [c]
                            (if (map? c)
-                             (update c :node-id rendezvous/normalize-home-node)
-                             {:node-id (rendezvous/normalize-home-node c)
+                             (update c :node-id admit/normalize-home-node)
+                             {:node-id (admit/normalize-home-node c)
                               :price (long (or price 10))}))
                          candidates)
         hs-map (cond-> {:bitecho/type :home-set
@@ -1528,7 +1526,7 @@
       {:ok? false :error :pointer-target-mismatch}
 
       :else
-      (let [v-ptr (data/verify-pointer pointer ctx)]
+      (let [v-ptr (record/verify-pointer pointer ctx)]
         (if-not (:ok? v-ptr)
           v-ptr
           (let [hs (:value (fressian/decode-wire-bounded (:blob/bytes blob)))]

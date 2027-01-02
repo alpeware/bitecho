@@ -7,14 +7,15 @@
      E2EE storage backups, and encrypted circle descriptors."
   (:require [bitecho.backup.core :as backup]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             #?(:cljs [bitecho.crypto.sealed :as sealed])
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -172,10 +173,10 @@
           legacy-blob (assoc (:blob packed)
                              :blob/bytes packed-legacy-bytes
                              :blob/cid (fressian/bytes->hex (crypto/sha256 packed-legacy-bytes)))
-          legacy-ptr (data/sign-pointer priv-bytes
-                                        (-> (:pointer packed)
-                                            (dissoc :pointer/sig)
-                                            (assoc :pointer/target (:blob/cid legacy-blob))))
+          legacy-ptr (pointer/sign-pointer priv-bytes
+                                           (-> (:pointer packed)
+                                               (dissoc :pointer/sig)
+                                               (assoc :pointer/target (:blob/cid legacy-blob))))
           unpacked (storage/unpack-encrypted-state {:privkey priv-bytes
                                                     :pubkey pub-hex
                                                     :pointer legacy-ptr
@@ -222,11 +223,11 @@
           legacy-boxed (secretbox-legacy-js-ctr sym-key nonce-24 pt-bytes)
           legacy-enc (fressian/concat-bytes nonce-24 legacy-boxed)
           legacy-blob (data/make-blob legacy-enc "application/x-bitecho-e2ee-fressian")
-          canon-ptr (data/canonical-pointer-map (-> (:pointer packed)
-                                                    (dissoc :pointer/sig)
-                                                    (assoc :pointer/target (:blob/cid legacy-blob))))
+          canon-ptr (pointer/canonical-pointer-map (-> (:pointer packed)
+                                                       (dissoc :pointer/sig)
+                                                       (assoc :pointer/target (:blob/cid legacy-blob))))
           legacy-sig (kp/sign provider (crypto/canonical-signing-bytes
-                                        (data/canonical-pointer-signing-payload canon-ptr)))
+                                        (pointer/canonical-pointer-signing-payload canon-ptr)))
           legacy-ptr (assoc canon-ptr :pointer/sig (fressian/bytes->hex legacy-sig))
           unpacked (backup/unpack-encrypted-backup {:key-provider provider
                                                     :blob legacy-blob
@@ -239,11 +240,11 @@
       (let [bad-pt (fressian/hex->bytes "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
             bad-enc (storage/encrypt-storage-payload sym-key nonce-24 bad-pt)
             bad-blob (data/make-blob bad-enc "application/x-bitecho-e2ee-fressian")
-            bad-canon (data/canonical-pointer-map (-> (:pointer packed)
-                                                      (dissoc :pointer/sig)
-                                                      (assoc :pointer/target (:blob/cid bad-blob))))
+            bad-canon (pointer/canonical-pointer-map (-> (:pointer packed)
+                                                         (dissoc :pointer/sig)
+                                                         (assoc :pointer/target (:blob/cid bad-blob))))
             bad-sig (kp/sign provider (crypto/canonical-signing-bytes
-                                       (data/canonical-pointer-signing-payload bad-canon)))
+                                       (pointer/canonical-pointer-signing-payload bad-canon)))
             bad-ptr (assoc bad-canon :pointer/sig (fressian/bytes->hex bad-sig))
             bad-res (backup/unpack-encrypted-backup {:key-provider provider
                                                      :blob bad-blob

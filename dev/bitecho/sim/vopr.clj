@@ -14,14 +14,11 @@
    - Zero-pollution non-vacuity mutation testing gate (MUT-01..MUT-08 via with-redefs)"
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell-shadow]
@@ -32,8 +29,11 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as kernel-exec]
@@ -1102,16 +1102,16 @@
     (let [kp (crypto/generate-keypair)
           pub (streamlet/bytes->hex (:public kp))
           priv (:private kp)
-          p1 (data/sign-pointer priv {:pointer/authority pub
-                                      :pointer/subnet "sub1" :pointer/path "p"
-                                      :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                                      :pointer/leader-term 2 :pointer/seq 1
-                                      :pointer/proof {:proof/type :self}})
-          p2 (data/sign-pointer priv {:pointer/authority pub
-                                      :pointer/subnet "sub1" :pointer/path "p"
-                                      :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                                      :pointer/leader-term 1 :pointer/seq 99
-                                      :pointer/proof {:proof/type :self}})
+          p1 (record/sign-pointer priv {:pointer/authority pub
+                                        :pointer/subnet "sub1" :pointer/path "p"
+                                        :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                                        :pointer/leader-term 2 :pointer/seq 1
+                                        :pointer/proof {:proof/type :self}})
+          p2 (record/sign-pointer priv {:pointer/authority pub
+                                        :pointer/subnet "sub1" :pointer/path "p"
+                                        :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                                        :pointer/leader-term 1 :pointer/seq 99
+                                        :pointer/proof {:proof/type :self}})
           ctx-03 {:path-acl [{:pattern "p" :principal {:type :leader :signers #{pub}}}]
                   :leader-pubkeys #{pub}
                   :trust-anchors #{pub}}
@@ -1548,20 +1548,20 @@
           pub (streamlet/bytes->hex (:public kp))
           priv (:private kp)
           ctx {:path-acl [{:pattern "test" :principal {:type :pubkey :pubkey pub}}]}
-          p1 (data/sign-pointer priv {:pointer/authority pub
-                                      :pointer/subnet "sub1"
-                                      :pointer/path "test"
-                                      :pointer/leader-term 1
-                                      :pointer/seq 1
-                                      :pointer/target (apply str (repeat 64 "a"))
-                                      :pointer/proof {:proof/type :self}})
-          p2 (data/sign-pointer priv {:pointer/authority pub
-                                      :pointer/subnet "sub1"
-                                      :pointer/path "test"
-                                      :pointer/leader-term 1
-                                      :pointer/seq 1
-                                      :pointer/target (apply str (repeat 64 "b"))
-                                      :pointer/proof {:proof/type :self}})
+          p1 (record/sign-pointer priv {:pointer/authority pub
+                                        :pointer/subnet "sub1"
+                                        :pointer/path "test"
+                                        :pointer/leader-term 1
+                                        :pointer/seq 1
+                                        :pointer/target (apply str (repeat 64 "a"))
+                                        :pointer/proof {:proof/type :self}})
+          p2 (record/sign-pointer priv {:pointer/authority pub
+                                        :pointer/subnet "sub1"
+                                        :pointer/path "test"
+                                        :pointer/leader-term 1
+                                        :pointer/seq 1
+                                        :pointer/target (apply str (repeat 64 "b"))
+                                        :pointer/proof {:proof/type :self}})
           scenario-08
           (fn []
             (let [res-a (-> (data/init-data-state {})
@@ -1677,24 +1677,24 @@
           next-policy (assoc-in base-pol [:subnet/gate :gate/trust-anchors] #{a1})
           next-blob (data/make-blob (fressian/encode-canonical next-policy) "application/fressian")
           st-blob (:state (subnet/reduce-subnet st0 {:type :put-blob :sender a1 :blob next-blob :now-ms 1100}))
-          q-proof (data/create-quorum-proof [{:pubkey a1 :privkey (:private kp-a1)}]
-                                            "infra-10" "subnet/policy" 1 (:blob/cid next-blob))
-          policy-ptr (data/sign-pointer (:private kp-a1)
-                                        {:pointer/authority a1
-                                         :pointer/subnet "infra-10"
-                                         :pointer/path "subnet/policy"
-                                         :pointer/seq 1
-                                         :pointer/target (:blob/cid next-blob)
-                                         :pointer/proof q-proof})
+          q-proof (record/create-quorum-proof [{:pubkey a1 :privkey (:private kp-a1)}]
+                                              "infra-10" "subnet/policy" 1 (:blob/cid next-blob))
+          policy-ptr (record/sign-pointer (:private kp-a1)
+                                          {:pointer/authority a1
+                                           :pointer/subnet "infra-10"
+                                           :pointer/path "subnet/policy"
+                                           :pointer/seq 1
+                                           :pointer/target (:blob/cid next-blob)
+                                           :pointer/proof q-proof})
           a2-blob (data/make-blob (fressian/utf8->bytes "data-by-a2") "application/octet-stream")
-          a2-ptr (data/sign-pointer (:private kp-a2)
-                                    {:pointer/authority a2
-                                     :pointer/subnet "infra-10"
-                                     :pointer/path "infra/status"
-                                     :pointer/leader-term 1
-                                     :pointer/seq 1
-                                     :pointer/target (:blob/cid a2-blob)
-                                     :pointer/proof {:proof/type :self}})
+          a2-ptr (record/sign-pointer (:private kp-a2)
+                                      {:pointer/authority a2
+                                       :pointer/subnet "infra-10"
+                                       :pointer/path "infra/status"
+                                       :pointer/leader-term 1
+                                       :pointer/seq 1
+                                       :pointer/target (:blob/cid a2-blob)
+                                       :pointer/proof {:proof/type :self}})
           scenario-10
           (fn []
             (let [r-policy (subnet/reduce-subnet st-blob {:type :publish-pointer :sender a1 :pointer policy-ptr :now-ms 1200})
@@ -2562,7 +2562,7 @@
                                      (not (str/includes? blob1-str "axiom")))
 
         ;; 2. Browser Node 2 restores exact decrypted state
-        resolved-ptr2 (data/resolve-pointer sub-inst2 subnet-id (:pointer/path ptr2))
+        resolved-ptr2 (record/resolve-pointer sub-inst2 subnet-id (:pointer/path ptr2))
         resolved-blob2 (:blob (data/get-blob (get-in sub-inst2 [:data :blobs]) (:pointer/target resolved-ptr2)))
         unpack2-res (storage/unpack-encrypted-state {:privkey user-priv
                                                      :pubkey user-pub
@@ -2613,7 +2613,7 @@
                       (:state)
                       (subnet/reduce-subnet {:type :publish-pointer :sender user-pub :pointer (:pointer cap-packed) :now-ms 1600})
                       (:state))
-        resolved-cap-ptr (data/resolve-pointer sub-inst3 subnet-id (:pointer/path (:pointer cap-packed)))
+        resolved-cap-ptr (record/resolve-pointer sub-inst3 subnet-id (:pointer/path (:pointer cap-packed)))
         resolved-cap-blob (:blob (data/get-blob (get-in sub-inst3 [:data :blobs]) (:pointer/target resolved-cap-ptr)))
         unpack-cap-res (storage/unpack-capability-descriptor {:blob resolved-cap-blob
                                                               :pointer resolved-cap-ptr})

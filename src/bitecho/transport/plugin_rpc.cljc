@@ -16,10 +16,11 @@
    - Synchronous `step!`, `depth!`, `alloc!`, and `deadline!` metering; strictly
      realized vectors for `concat`/`keys`/`vals`; literal-substring-only `split`.
    - Single-authority idempotency delegated to `bitecho.rpc.pipeline` (`:committed-receipts` / `:idempotency-ring`)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
@@ -1029,7 +1030,7 @@
 
 (defn- verify-wire-grant-v1
   [raw pk opts]
-  (let [sanitized (peer-rpc/normalize-wire-grant-v1 raw)]
+  (let [sanitized (grant/normalize-wire-grant-v1 raw)]
     (if-not (= :peer-rpc (:grant/kind sanitized))
       [:err :grant-kind-not-peer-rpc]
       (let [res (peer-rpc/verify-peer-rpc-grant

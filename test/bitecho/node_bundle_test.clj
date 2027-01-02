@@ -4,19 +4,19 @@
      dials its UDP WebRTC listener on 127.0.0.1:<free-port> using `datachannel.api/start!`,
      sends a signed :p2p-link-bind Fressian envelope on open, and verifies the Node daemon
      emits {\"event\":\"p2p-connected\",\"session_id\":sid,\"peer\":...,\"transport\":\"udp\",\"zero_burn\":true}."
-  (:require    [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.messaging :as hub-msg]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.rpc.envelope-v2 :as env2]
-               [bitecho.shell.light-node :as light-shell]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.data.json :as json]
-               [clojure.java.io :as io]
-               [clojure.string :as str]
-               [clojure.test :refer [deftest is testing]]
-               [datachannel.api :as api])
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-msg]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.shell.light-node :as light-shell]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.data.json :as json]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [datachannel.api :as api])
   (:import [java.net ServerSocket]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -75,7 +75,7 @@
                    :port port
                    :ufrag (get-in id-node [:ice-creds :ufrag])
                    :pwd (get-in id-node [:ice-creds :pwd])
-                   :fingerprint (env2/normalize-fingerprint (:fingerprint id-node))}
+                   :fingerprint (crypto/normalize-fingerprint (:fingerprint id-node))}
               callbacks {:on-open (fn [evt]
                                     (let [cid (or (:channel-id evt) (:stream-id evt) 0)]
                                       (reset! cid-atom cid)

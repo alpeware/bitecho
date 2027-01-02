@@ -8,8 +8,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as chunk-const]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]

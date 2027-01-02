@@ -10,8 +10,8 @@
      group keys, or decrypted plaintext.
    - Monotonic invalidation parity: every overwrite, tombstone, revocation, or subnet
      update retracts prior entity datoms before asserting the new state."
-  (:require [bitecho.core.record :as core-record]
-            [bitecho.core.storage :as storage]
+  (:require [bitecho.core.storage :as storage]
+            [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]

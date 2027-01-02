@@ -7,34 +7,34 @@
    - Hybrid Ed25519 + ML-DSA-65 signatures, IHybridKeyProvider, BIP-043 repo manifests,
      core/data pointers, subnet pointer-verify-ctx, Streamlet BFT blocks/votes/checkpoint QCs,
      key-substitution & pinned anti-downgrade guards, and DTLS 1.3 + X25519MLKEM768 diagnostics."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.data :as data]
-               [bitecho.core.infra :as core-infra]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.record :as record]
-               [bitecho.core.subnet :as subnet]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.key-provider :as kp]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.sealed :as sealed]
-               [bitecho.defense.core :as defense]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.session :as hub-session]
-               [bitecho.shell.browser :as browser]
-               #?(:clj [bitecho.shell.light-node :as light-shell])
-               #?(:clj [bitecho.shell.mesh :as shell-mesh])
-               [bitecho.state-machine :as sm]
-               [bitecho.streamlet.core :as streamlet]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]
-               [datachannel.buffer :as b]
-               [datachannel.dtls :as dtls]
-               [datachannel.dtls13 :as dtls13]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.subnet :as subnet]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.sealed :as sealed]
+            [bitecho.defense.core :as defense]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.session :as hub-session]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.shell.browser :as browser]
+            #?(:clj [bitecho.shell.light-node :as light-shell])
+            #?(:clj [bitecho.shell.mesh :as shell-mesh])
+            [bitecho.state-machine :as sm]
+            [bitecho.streamlet.core :as streamlet]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            [datachannel.buffer :as b]
+            [datachannel.dtls :as dtls]
+            [datachannel.dtls13 :as dtls13]))
 
 ;; =============================================================================
 ;; Shared PQC Helpers & Deterministic FIPS 203 / 204 KAT Vectors
@@ -347,12 +347,12 @@
                    :pointer/target "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                    :pointer/timestamp 1796875000000
                    :pointer/proof {:proof/type :self}}
-         hyb-ptr (data/sign-pointer-hybrid base-ptr prov)
-         ver-ok (data/verify-pointer hyb-ptr)
-         ver-legacy (data/verify-pointer (dissoc hyb-ptr :pointer/sig-alg :pointer/mldsa65-sig :pointer/mldsa65-pk :pointer/mldsa65-pk-sig))
-         ver-bad-dsa (data/verify-pointer (update hyb-ptr :pointer/mldsa65-sig flip-first-hex))
-         ver-bad-ed (data/verify-pointer (update hyb-ptr :pointer/sig flip-first-hex))
-         ver-bad-alg (data/verify-pointer (assoc hyb-ptr :pointer/sig-alg :unknown-future-alg))]
+         hyb-ptr (record/sign-pointer-hybrid base-ptr prov)
+         ver-ok (record/verify-pointer hyb-ptr)
+         ver-legacy (record/verify-pointer (dissoc hyb-ptr :pointer/sig-alg :pointer/mldsa65-sig :pointer/mldsa65-pk :pointer/mldsa65-pk-sig))
+         ver-bad-dsa (record/verify-pointer (update hyb-ptr :pointer/mldsa65-sig flip-first-hex))
+         ver-bad-ed (record/verify-pointer (update hyb-ptr :pointer/sig flip-first-hex))
+         ver-bad-alg (record/verify-pointer (assoc hyb-ptr :pointer/sig-alg :unknown-future-alg))]
      (and (true? (:ok? ver-ok))
           (= :hybrid-ed25519-mldsa65 (get-in ver-ok [:pointer :pointer/sig-alg]))
           (true? (:ok? ver-legacy))
@@ -415,7 +415,7 @@
                    :pointer/target "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                    :pointer/timestamp 1796880000000
                    :pointer/proof {:proof/type :self}}
-         hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider auth))
+         hyb-ptr (record/sign-pointer-hybrid base-ptr (:provider auth))
          norm-edn (core-infra/normalize-artifact-pointer hyb-ptr)
          json-map {"subnet" (:pointer/subnet hyb-ptr)
                    "path" (:pointer/path hyb-ptr)
@@ -438,13 +438,13 @@
           (= (:pointer/mldsa65-pk hyb-ptr) (:pointer/mldsa65-pk norm-edn))
           (= (:pointer/mldsa65-sig hyb-ptr) (:pointer/mldsa65-sig norm-edn))
           (= (:pointer/mldsa65-pk-sig hyb-ptr) (:pointer/mldsa65-pk-sig norm-edn))
-          (true? (:ok? (data/verify-pointer norm-edn pin-ctx)))
+          (true? (:ok? (record/verify-pointer norm-edn pin-ctx)))
           (= :hybrid-ed25519-mldsa65 (:pointer/sig-alg norm-json))
           (= (:pointer/mldsa65-pk hyb-ptr) (:pointer/mldsa65-pk norm-json))
           (= (:pointer/mldsa65-sig hyb-ptr) (:pointer/mldsa65-sig norm-json))
           (= (:pointer/mldsa65-pk-sig hyb-ptr) (:pointer/mldsa65-pk-sig norm-json))
-          (true? (:ok? (data/verify-pointer norm-json pin-ctx)))
-          (false? (:ok? (data/verify-pointer norm-tampered pin-ctx)))))))
+          (true? (:ok? (record/verify-pointer norm-json pin-ctx)))
+          (false? (:ok? (record/verify-pointer norm-tampered pin-ctx)))))))
 
 (defspec ^{:doc "Pure mesh-conn-diagnostics-summary surfaces per-peer :dtls_version / :dtls_group and aggregate DTLS 1.3 PQC counts."}
   prop-mesh-conn-diagnostics-dtls13-aggregation 30
@@ -794,8 +794,8 @@
                     :pointer/target "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                     :pointer/timestamp 1796875000000
                     :pointer/proof {:proof/type :self}}
-          alice-v1-ptr (data/sign-pointer (get-in alice [:ed :private]) (assoc base-ptr :pointer/authority (:spki-pub alice)))
-          payload-bytes (crypto/canonical-signing-bytes (data/canonical-pointer-signing-payload alice-v1-ptr))
+          alice-v1-ptr (record/sign-pointer (get-in alice [:ed :private]) (assoc base-ptr :pointer/authority (:spki-pub alice)))
+          payload-bytes (crypto/canonical-signing-bytes (record/canonical-pointer-signing-payload alice-v1-ptr))
           eve-ptr-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) payload-bytes))
           eve-bind-sig (kp/sign (:provider eve) (pqc/mldsa65-pk-binding-bytes (:raw-pub alice) (:dsa-pk-hex eve)))
           mitm-ptr (assoc alice-v1-ptr
@@ -805,7 +805,7 @@
                           :pointer/mldsa65-pk-sig (basalt/bytes->hex eve-bind-sig))
           crqc-bind-sig (kp/sign (:provider alice) (pqc/mldsa65-pk-binding-bytes (:raw-pub alice) (:dsa-pk-hex eve)))
           crqc-ptr (assoc mitm-ptr :pointer/mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
-          alice-hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider alice))
+          alice-hyb-ptr (record/sign-pointer-hybrid base-ptr (:provider alice))
           pin-ctx {:path-acl [{:pattern "plans/*" :principal {:type :allowlist :signers #{(:raw-pub alice)}}}]
                    :trusted-mldsa65-pubkeys {(:raw-pub alice) (:dsa-pk-hex alice)}}
           tip-bytes (fressian/utf8->bytes "tip-bundle")
@@ -819,7 +819,7 @@
                            :data (data/init-data-state)}
           subnet-ctx (subnet/pointer-verify-ctx subnet-instance (:spki-pub alice) 1796880000000 nil)
           st0 (hub-pers/init-light-state (:spki-pub alice) {:subnet-id "devnet.bitecho.org" :subscribed-subnets #{"bitecho.org/dev"}})
-          repl-ptr (data/sign-pointer-hybrid (assoc base-ptr :pointer/path "plans/repl-test.edn" :pointer/target tip-cid) (:provider alice))
+          repl-ptr (record/sign-pointer-hybrid (assoc base-ptr :pointer/path "plans/repl-test.edn" :pointer/target tip-cid) (:provider alice))
           repl-res (hub-dispatch/handle-wire-payload st0
                                                      {:type :storage-replicate
                                                       :subnet-id "bitecho.org/dev"
@@ -828,17 +828,17 @@
                                                       :pointer repl-ptr}
                                                      (get-in alice [:ed :private]))
           stored-ptr (record/state-resolve-pointer (:state repl-res) "bitecho.org/dev" "plans/repl-test.edn")]
-      (is (and (false? (:ok? (data/verify-pointer mitm-ptr)))
-               (= :invalid-pointer-pqc-signature (:error (data/verify-pointer mitm-ptr)))))
-      (let [ok-ptr (data/verify-pointer alice-hyb-ptr pin-ctx)]
+      (is (and (false? (:ok? (record/verify-pointer mitm-ptr)))
+               (= :invalid-pointer-pqc-signature (:error (record/verify-pointer mitm-ptr)))))
+      (let [ok-ptr (record/verify-pointer alice-hyb-ptr pin-ctx)]
         (is (true? (:ok? ok-ptr)))
         (is (= (:pointer/mldsa65-pk-sig alice-hyb-ptr) (get-in ok-ptr [:pointer :pointer/mldsa65-pk-sig]))))
-      (is (and (= :pqc-mldsa65-pk-mismatch (:error (data/verify-pointer crqc-ptr pin-ctx)))
-               (= :pqc-downgrade-rejected (:error (data/verify-pointer alice-v1-ptr pin-ctx)))
+      (is (and (= :pqc-mldsa65-pk-mismatch (:error (record/verify-pointer crqc-ptr pin-ctx)))
+               (= :pqc-downgrade-rejected (:error (record/verify-pointer alice-v1-ptr pin-ctx)))
                (= {(:spki-pub alice) (:dsa-pk-hex alice)} (:trusted-mldsa65-pubkeys subnet-ctx))
-               (true? (:ok? (data/verify-pointer (core-infra/normalize-artifact-pointer alice-hyb-ptr) subnet-ctx)))
-               (= :pqc-downgrade-rejected (:error (data/verify-pointer (core-infra/normalize-artifact-pointer alice-v1-ptr) subnet-ctx)))
-               (= :pqc-mldsa65-pk-mismatch (:error (data/verify-pointer (core-infra/normalize-artifact-pointer crqc-ptr) subnet-ctx)))
+               (true? (:ok? (record/verify-pointer (core-infra/normalize-artifact-pointer alice-hyb-ptr) subnet-ctx)))
+               (= :pqc-downgrade-rejected (:error (record/verify-pointer (core-infra/normalize-artifact-pointer alice-v1-ptr) subnet-ctx)))
+               (= :pqc-mldsa65-pk-mismatch (:error (record/verify-pointer (core-infra/normalize-artifact-pointer crqc-ptr) subnet-ctx)))
                (= :hybrid-ed25519-mldsa65 (:pointer/sig-alg stored-ptr))
                (= (:pointer/mldsa65-pk repl-ptr) (:pointer/mldsa65-pk stored-ptr))
                (= (:pointer/mldsa65-sig repl-ptr) (:pointer/mldsa65-sig stored-ptr))))

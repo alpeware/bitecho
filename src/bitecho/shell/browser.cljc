@@ -11,17 +11,13 @@
    - Deterministic multi-peer browser subnet simulation."
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
-            [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -34,12 +30,13 @@
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as core-record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.status.core :as status-core]
-            [bitecho.storage.chunk-constants :as chunk-const]
-            [bitecho.storage.chunk-fetch :as chunk-fetch]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
@@ -1108,7 +1105,7 @@
     (and (string? k)
          (or (boolean (re-matches #"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{88})$" k))
              (and (str/starts-with? k "echp1")
-                  (:ok? (bech32m/bech32m->principal k))))) true
+                  (:ok? (crypto/bech32m->principal k))))) true
     (and (string? k)
          (or (str/starts-with? k "vault:")
              (boolean (re-matches #"^(?:vdac|sdac|spend-dac|faucet-dac|dac)-[a-zA-Z0-9._-]+$" k))
@@ -3761,7 +3758,7 @@
                                     "diagnostics" merged-diags
                                     "sessions" (redact (or (:sessions light-st) {})))
         browser-extras {"peerId" (:peer-id node)
-                        "address" (when pubkey-hex (bech32m/pubkey->bech32m pubkey-hex "ech"))
+                        "address" (when pubkey-hex (crypto/pubkey->bech32m pubkey-hex "ech"))
                         "principal_id" (:principal-id principal-summary)
                         "sig_alg" (or (:sig-alg principal-summary) "ed25519")
                         "hybrid_broadcast_pqc" (boolean (:hybrid-broadcast-pqc? principal-summary))
@@ -4011,7 +4008,7 @@
   [manifest-cid opts-clj default-mirrors]
   (let [raw-cid (schema/lower-trim (str manifest-cid))
         mirrors (vec (or (schema/kget opts-clj :relay-urls "relayUrls" "relay_urls" :mirrors "mirrors" :base-urls "baseUrls") default-mirrors))
-        concurrency (long (or (schema/kget opts-clj :concurrency "concurrency") chunk-const/default-fetch-concurrency))
+        concurrency (long (or (schema/kget opts-clj :concurrency "concurrency") cache/default-fetch-concurrency))
         max-bytes (schema/kget opts-clj :max-bytes "maxBytes")
         pre-manifest (schema/kget opts-clj :manifest "manifest")
         envelope (schema/kget opts-clj :envelope "envelope")]
@@ -4028,9 +4025,9 @@
    validates manifest schema/caps, CID equality, optional detached owner envelope,
    and initializes the `chunk-fetch` state machine."
   [{:keys [raw-cid manifest max-bytes envelope-clj mirrors concurrency has-fetch?]}]
-  (let [val-res (chunk-const/validate-manifest manifest (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))
+  (let [val-res (cache/validate-manifest manifest (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))
         env-res (when (and (:ok? val-res) (some? envelope-clj))
-                  (chunk-const/verify-detached-owner-envelope (:manifest val-res) envelope-clj))]
+                  (cache/verify-detached-owner-envelope (:manifest val-res) envelope-clj))]
     (cond
       (not (:ok? val-res))
       {:ok? false :error (name (:error val-res)) :diagnostics (vec (:effects val-res))}
@@ -4051,10 +4048,10 @@
       {:ok? false :error "fetch-unavailable" :diagnostics []}
 
       :else
-      (let [init-res (chunk-fetch/init-fetch-state {:manifest (:manifest val-res)
-                                                    :mirrors mirrors
-                                                    :concurrency concurrency
-                                                    :max-bytes max-bytes})]
+      (let [init-res (cache/init-fetch-state {:manifest (:manifest val-res)
+                                              :mirrors mirrors
+                                              :concurrency concurrency
+                                              :max-bytes max-bytes})]
         (if-not (:ok? init-res)
           {:ok? false :error (name (:error init-res)) :diagnostics []}
           {:ok? true :init-res init-res :diagnostics []})))))

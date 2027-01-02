@@ -5,7 +5,6 @@
    scenario exercising every protocol subsystem, and a pure `compute-golden-expected-state`
    oracle for 3-way differential verification."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -14,6 +13,8 @@
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.rendezvous.core :as rendezvous]))
 
 ;; =============================================================================
@@ -237,13 +238,13 @@
 
         ;; Reduce local intents in grandchild subnet `ai-coop/gpu-cluster-west`
         node0-blob (data/make-blob (fressian/encode-canonical {:gpus 8 :arch "H100"}) "application/fressian")
-        node0-ptr (data/sign-pointer (:private gpu)
-                                     {:pointer/authority (:pubkey-hex gpu)
-                                      :pointer/subnet "ai-coop/gpu-cluster-west"
-                                      :pointer/path "cluster/node-0"
-                                      :pointer/seq 1
-                                      :pointer/target (:blob/cid node0-blob)
-                                      :pointer/proof {:proof/type :self}})
+        node0-ptr (pointer/sign-pointer (:private gpu)
+                                        {:pointer/authority (:pubkey-hex gpu)
+                                         :pointer/subnet "ai-coop/gpu-cluster-west"
+                                         :pointer/path "cluster/node-0"
+                                         :pointer/seq 1
+                                         :pointer/target (:blob/cid node0-blob)
+                                         :pointer/proof {:proof/type :self}})
         gpu-west-s1 (:state (subnet/reduce-subnet
                              (:instance gpu-west-init)
                              {:type :put-blob :sender (:pubkey-hex gpu) :blob node0-blob :now-ms 1100}))

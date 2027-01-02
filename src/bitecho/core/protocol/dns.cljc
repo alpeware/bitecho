@@ -8,9 +8,9 @@
    3. Pure per-subnet (`/24` IPv4, `/64` IPv6) token-bucket rate limiter & monthly egress tracker.
    4. Pure Gap G17 port `:443` stream classifier (`extract-tls-sni`, `ingress-stream?`, `parse-http-connect-request`).
    Zero I/O or platform-specific socket imports — runs identically on JVM and ClojureScript."
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.fressian :as fressian]
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -606,7 +606,7 @@
   (when (:bitecho.subnet/unified? state)
     (let [sid (:subnet-id state)
           data-st (:data state)]
-      (when-let [ptr (data/resolve-pointer data-st sid path now-ms)]
+      (when-let [ptr (record/resolve-pointer data-st sid path now-ms)]
         (let [blob-res (data/get-blob (:blobs data-st) (:pointer/target ptr))]
           (when (:hit? blob-res)
             (let [bs (get-in blob-res [:blob :blob/bytes])
@@ -645,7 +645,7 @@
                (and (= psub sid)
                     (str/starts-with? ppath "dns/")
                     (str/ends-with? ppath suffix)
-                    (some? (data/resolve-pointer data-st sid ppath now-ms))))
+                    (some? (record/resolve-pointer data-st sid ppath now-ms))))
              (record/state-all-pointers data-st))))))
 
 (defn- resolve-subnet-dns-records

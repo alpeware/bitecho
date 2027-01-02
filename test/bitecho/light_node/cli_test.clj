@@ -2,7 +2,6 @@
   "Automated flag inventory, tokenizer, and command parser tests for bitecho.light-node.cli (Rules 1 & 6)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as flags]
-            [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
@@ -16,6 +15,7 @@
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.primitive.blob :as data]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
             [bitecho.state-machine :as sm]

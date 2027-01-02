@@ -12,13 +12,13 @@
             [bitecho.config :as config]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -29,11 +29,6 @@
 ;; 1. DTLS Fingerprints & ICE Credentials
 ;; =============================================================================
 
-(defn verify-peer-fingerprint?
-  "Verifies actual DTLS peer fingerprint against expected fingerprint."
-  [expected actual]
-  (env2/verify-peer-fingerprint? expected actual))
-
 (defn deterministic-ice-creds
   "Derives deterministic ICE ufrag (8 chars) and pwd (24 chars) credentials
    from node-id and optional peer/cert fingerprint."
@@ -42,7 +37,7 @@
   ([node-id fingerprint]
    (let [name-str (name (or node-id :node))
          seed-str (if (schema/non-blank-str? fingerprint)
-                    (str name-str "-" (env2/normalize-fingerprint fingerprint))
+                    (str name-str "-" (crypto/normalize-fingerprint fingerprint))
                     name-str)
          ufrag (subs (crypto/sha256-hex (fressian/utf8->bytes (str "ufrag-" seed-str))) 0 8)
          pwd (subs (crypto/sha256-hex (fressian/utf8->bytes (str "pwd-" seed-str))) 0 24)]
@@ -817,7 +812,7 @@
       (blank? (schema/kget pcfg :ip :ip4)) (err "missing or invalid :ip")
       (not (and (integer? (:port pcfg)) (pos? (:port pcfg)))) (err "missing or invalid :port")
       (not (and (string? pk) (= 88 (count pk)) (re-matches #"^[0-9a-fA-F]{88}$" pk))) (err "has invalid :pubkey (must be 88-char hex)")
-      (not (verify-peer-fingerprint? (:fingerprint pcfg) (:fingerprint pcfg))) (err "has invalid DTLS :fingerprint")
+      (not (crypto/verify-peer-fingerprint? (:fingerprint pcfg) (:fingerprint pcfg))) (err "has invalid DTLS :fingerprint")
       (blank? (:ice-ufrag pcfg)) (err "missing or invalid :ice-ufrag")
       (blank? (:ice-pwd pcfg)) (err "missing or invalid :ice-pwd"))))
 
@@ -1220,16 +1215,17 @@
    (mesh-conn-diagnostics-summary peer-conns-map {} nil))
   ([peer-conns-map agent-conns-map]
    (mesh-conn-diagnostics-summary peer-conns-map agent-conns-map nil))
-  ([peer-conns-map agent-conns-map {:keys [node-dtls-info-fn]}]
-   (let [peers (or peer-conns-map {})
+  ([peer-conns-map agent-conns-map {:keys [node-dtls-info-fn mesh-dtls-info-fn]}]
+   (let [dtls-fn (or node-dtls-info-fn mesh-dtls-info-fn)
+         peers (or peer-conns-map {})
          agents (or agent-conns-map {})
          all-conns (concat (vals peers) (vals agents))
          total-dropped (reduce + 0 (map #(schema/long0 (:dropped %)) all-conns))
          total-stale (reduce + 0 (map #(schema/long0 (:ignored-stale %)) all-conns))
          summarize (fn [conn]
                      (let [diag-count (count (or (:diagnostics conn) []))
-                           dtls-info (when node-dtls-info-fn
-                                       (node-dtls-info-fn (:node conn)))]
+                           dtls-info (when dtls-fn
+                                       (dtls-fn (:node conn)))]
                        (cond-> {:phase (name (or (:phase conn) :down))
                                 :generation (schema/long0 (:generation conn))
                                 :ok? (boolean (:ok? conn))

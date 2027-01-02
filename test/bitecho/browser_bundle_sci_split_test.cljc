@@ -103,17 +103,17 @@
                      "src/bitecho/hub/dispatch.cljc"
                      "src/bitecho/hub/ops.cljc"
                      "src/bitecho/hub/wire_ingress.cljc"
-                     "src/bitecho/crypto/principal.cljc"
-                     "src/bitecho/core/grant.cljc"
+                     "src/bitecho/primitive/principal.cljc"
+                     "src/bitecho/primitive/grant.cljc"
                      "src/bitecho/cap/datalog.cljc"
                      "src/bitecho/cap/witness.cljc"
-                     "src/bitecho/core/record.cljc"
+                     "src/bitecho/primitive/pointer.cljc"
+                     "src/bitecho/primitive/blob.cljc"
                      "src/bitecho/transport/peer_rpc.cljc"
-                     "src/bitecho/rpc/correlate.cljc"
                      "src/bitecho/rpc/registry.cljc"
                      "src/bitecho/rpc/pipeline.cljc"
                      "src/bitecho/rpc/server_ctx.cljc"
-                     "src/bitecho/rpc/envelope_v2.cljc"
+                     "src/bitecho/primitive/envelope.cljc"
                      "src/bitecho/rpc/service_gateway.cljc"]]
          (let [src (slurp (io/file path))
                ns-form (subs src 0 (min (count src) 2500))]

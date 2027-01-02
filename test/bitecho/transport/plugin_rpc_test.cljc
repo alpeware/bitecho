@@ -5,15 +5,15 @@
    operator-tightened dual-key AuthZ & capabilities, live metered SCI evaluation, PQC pointer
    rotation/expiry, Rule 6 flags, and DAC grant enforcement."
   (:require [bitecho.config.flags :as flags]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.schema :as schema]
             [bitecho.shell.server-shared :as server-shared]

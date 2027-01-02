@@ -16,15 +16,15 @@
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 

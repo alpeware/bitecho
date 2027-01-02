@@ -8,18 +8,16 @@
      - `:relay-ack`: Verifies PoP and prunes recipient inbox up to ack-seq.
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
             [bitecho.util.platform :as platform]
@@ -43,7 +41,7 @@
   (when (schema/non-blank-str? s)
     (let [t (schema/lower-trim s)]
       (or (schema/normalize-ed25519-pubkey-hex t)
-          (when (true? (:ok? (bech32m/bech32m->principal t)))
+          (when (true? (:ok? (crypto/bech32m->principal t)))
             t)))))
 
 (defn valid-chain-state-pubkey?
@@ -1279,19 +1277,19 @@
                                {:raw-bytes wire-bytes
                                 :ctx {:mode :envelope-v2
                                       :envelope-v2-read? (boolean (get state :envelope-v2-read? true))
-                                      :net-uri (or (:network-uri state) (:net-uri state) env2/default-net-uri)
+                                      :net-uri (or (:network-uri state) (:net-uri state) admit/default-net-uri)
                                       :channel :http
                                       :allow-v0? false}}
-                               {:stages env2/wire-stages})
+                               {:stages admit/wire-stages})
                 v2-env (when (and (:ok? inbound) (= 2 (:wire-version inbound)) (map? (:envelope inbound)))
                          (:envelope inbound))
                 v2-ok? (map? v2-env)
-                v2-hop-res (when v2-ok? (env2/advance-hop v2-env))
+                v2-hop-res (when v2-ok? (admit/advance-hop v2-env))
                 v2-adv-env (when (and v2-ok? (:ok? v2-hop-res)) (:envelope v2-hop-res))
-                v2-msg-id (when v2-ok? (env2/envelope-v2-msg-id v2-env))
+                v2-msg-id (when v2-ok? (admit/envelope-v2-msg-id v2-env))
                 v2-hop-err (when (and v2-ok? (not (:ok? v2-hop-res))) (:error v2-hop-res))
                 v2-ev (when v2-ok?
-                        (or (env2/project-v2-agent-event v2-env (:verified-sender inbound))
+                        (or (admit/project-v2-agent-event v2-env (:verified-sender inbound))
                             {:sender (:verified-sender inbound) :envelope-version 2
                              :type (:t v2-env) :subnet-id (or (:subnet (:body v2-env)) (:subnet v2-env))}))
                 plane3-snap? (and (map? raw-env) (= :chain-state-snapshot (schema/kget raw-env :type :bitecho/type)))
@@ -1403,7 +1401,7 @@
                                             (basalt/bytes->hex (crypto/sha256 p))))))
                         envelope-id (basalt/bytes->hex (crypto/sha256 wire-bytes))
                         fwd-wire-bytes (if v2-adv-env
-                                         (env2/canonical-envelope-v2-bytes v2-adv-env)
+                                         (admit/canonical-envelope-v2-bytes v2-adv-env)
                                          wire-bytes)
                         fwd-wire-hex (basalt/bytes->hex fwd-wire-bytes)
                         fwd-payload-size (fressian/count-bytes fwd-wire-bytes)

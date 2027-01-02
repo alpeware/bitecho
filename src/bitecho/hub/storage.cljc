@@ -5,19 +5,16 @@
    - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-storage-hub`, `mount-storage-hub`)
      and wires `seed-kernel-policies-from-state` (`Axiom 2885 L2`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
-            [bitecho.core.delta :as delta]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as common]
+            [bitecho.primitive.blob :as delta]
+            [bitecho.primitive.pointer :as record]
             [bitecho.schema :as schema]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -525,7 +522,7 @@
           :else
           (let [explicit-mt (schema/kget effective-map "media_type" "media-type" :media-type)
                 media-type (infer-artifact-media-type path explicit-mt)
-                blob (data/make-blob bs media-type)
+                blob (delta/make-blob bs media-type)
                 cid (:blob/cid blob)
                 p0 #(schema/long0 (common/parse-long-safe % 0))
                 local-prev-seq (record/state-min-seq state subnet path)
@@ -550,7 +547,7 @@
                                           :pointer/proof (artifact-put-pointer-proof state path)
                                           :pointer/timestamp ts}
                                    (seq replicas) (assoc :pointer/replicas replicas))
-                    ptr-res (rc/prepare-record-pointer-unsigned unsigned-ptr)]
+                    ptr-res (record/prepare-record-pointer-unsigned unsigned-ptr)]
                 (if-not (:ok? ptr-res)
                   (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
                                  {"ok" false "error" (name (:error ptr-res)) "path" path})
@@ -729,7 +726,7 @@
                          {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
-          (let [blob (when-not revoke? (data/make-blob bs (infer-artifact-media-type path (schema/kget effective-map "media_type" "media-type" :media-type))))
+          (let [blob (when-not revoke? (delta/make-blob bs (infer-artifact-media-type path (schema/kget effective-map "media_type" "media-type" :media-type))))
                 cid (:blob/cid blob)
                 prev-seq (max (record/state-min-seq st-after-burn subnet path)
                               (schema/long0 (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0)))
@@ -758,7 +755,7 @@
                                               :pointer/seq seq-num :pointer/leader-term 1 :pointer/target cid
                                               :pointer/proof (artifact-put-pointer-proof st-after-burn path) :pointer/timestamp ts}
                                        (seq replicas) (assoc :pointer/replicas replicas))
-                        ptr-res (rc/prepare-record-pointer-unsigned unsigned-ptr)]
+                        ptr-res (record/prepare-record-pointer-unsigned unsigned-ptr)]
                     (if-not (:ok? ptr-res)
                       (common/hub-ok (common/bump-diag state :artifact-pointer-upload-rejected)
                                      {"ok" false "error" (name (:error ptr-res)) "path" path})
@@ -808,12 +805,12 @@
    (`total_sha256`) is present in `state`, transparently returns the reassembled bytes and
    chunked metadata; otherwise returns `blob` verbatim."
   [state blob cid path]
-  (let [mval (chunk-const/try-parse-chunk-manifest-bytes (:blob/bytes blob))
+  (let [mval (delta/try-parse-chunk-manifest-bytes (:blob/bytes blob))
         total-sha (when mval (get-in mval [:manifest "total_sha256"]))
         assembled-blob (when total-sha
                          (or (get-in state [:artifact-blobs total-sha])
                              (get-in state [:blobs total-sha])))]
-    (if (and mval assembled-blob (data/verify-blob assembled-blob))
+    (if (and mval assembled-blob (delta/verify-blob assembled-blob))
       (let [bs (:blob/bytes assembled-blob)
             mt (or (get-in mval [:manifest "content_type"])
                    (infer-artifact-media-type path (:blob/media-type assembled-blob)))]
@@ -862,7 +859,7 @@
                                              "cid" (:cid resolved)
                                              "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
                                              "authority" (or (when ptr (:pointer/authority ptr)) "")
-                                             "signature_verified" (boolean (and ptr (:ok? (data/verify-pointer ptr))))
+                                             "signature_verified" (boolean (and ptr (:ok? (record/verify-pointer ptr))))
                                              "media_type" (:media-type resolved)
                                              "size_bytes" (fressian/count-bytes bs)
                                              "hex" hex "data_hex" hex "text" text "data" text "pointer" ptr}
@@ -882,7 +879,7 @@
       (and (str/blank? path) explicit-cid)
       (let [blob (or (get-in state [:artifact-blobs explicit-cid]) (get-in state [:blobs explicit-cid]))
             ptr (some (fn [[_ p]] (when (= (:pointer/target p) explicit-cid) p)) (record/state-all-pointers state))]
-        (if-not (and blob (data/verify-blob blob))
+        (if-not (and blob (delta/verify-blob blob))
           (common/hub-ok (common/bump-diag state :artifact-get-missing)
                          (cond-> {"ok" false "error" "missing-artifact" "subnet_id" subnet "cid" explicit-cid}
                            (map? (:bitecho/last-fetch-error (meta state)))
@@ -903,10 +900,10 @@
             replica-hit (when (and (nil? local-blob) cid (seq replicas))
                           (some (fn [rep]
                                   (when-let [rb (get-in state [:replica-blobs rep cid])]
-                                    (when (data/verify-blob rb) {:replica rep :blob rb})))
+                                    (when (delta/verify-blob rb) {:replica rep :blob rb})))
                                 replicas))
             blob (or local-blob (:blob replica-hit))
-            ptr-v (when ptr (data/verify-pointer ptr))]
+            ptr-v (when ptr (record/verify-pointer ptr))]
         (cond
           (and tomb (nil? ptr))
           (common/hub-ok (common/bump-diag state :artifact-get-tombstoned)
@@ -921,7 +918,7 @@
                              cid (assoc "cid" cid))
                            [{:fx/type :fx/diagnose :reason :pointer-verify-failed :verify-error (:error ptr-v) :subnet subnet :path path}]))
 
-          (not (and ptr blob (data/verify-blob blob) (:ok? ptr-v)))
+          (not (and ptr blob (delta/verify-blob blob) (:ok? ptr-v)))
           (let [missing-reps (vec (or replicas []))]
             (common/hub-ok (-> state (common/bump-diag :artifact-get-missing) (common/bump-diag :artifact-missing-on-replicas))
                            (cond-> {"ok" false "error" "missing-artifact" "subnet_id" subnet "path" path
@@ -1752,7 +1749,7 @@
             (= kind :anchor)
             (let [cid (:pointer/target norm-ptr)
                   actual-cid (when (and (some? blob-bytes) (fressian/bytes? blob-bytes))
-                               (platform/safe-try #(data/compute-cid blob-bytes)))]
+                               (platform/safe-try #(delta/compute-cid blob-bytes)))]
               (if (or (nil? actual-cid) (not= actual-cid cid))
                 {:ok? false :error :remote-blob-cid-mismatch}
                 (let [blob-map {:blob/cid cid
@@ -1785,7 +1782,7 @@
       (let [ptr (:pointer v)
             cid (:pointer/target ptr)
             actual-cid (when (and (some? blob-bytes) (fressian/bytes? blob-bytes))
-                         (platform/safe-try #(data/compute-cid blob-bytes)))]
+                         (platform/safe-try #(delta/compute-cid blob-bytes)))]
         (if (or (nil? actual-cid) (not= actual-cid cid))
           {:ok? false
            :state state
@@ -2052,7 +2049,7 @@
   [state expected-cid blob-bytes]
   (let [cid (when (string? expected-cid) (schema/lower-trim expected-cid))
         actual-cid (when (fressian/bytes? blob-bytes)
-                     (str/lower-case (data/compute-cid blob-bytes)))]
+                     (str/lower-case (delta/compute-cid blob-bytes)))]
     (if-not (and cid actual-cid (= cid actual-cid))
       {:ok? false
        :state (common/bump-diag state :remote-blob-cid-mismatch)

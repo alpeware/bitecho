@@ -3,21 +3,19 @@
    Memoizes deterministic ML-DSA-65 keypairs per seed/privkey so generative `test.check`
    suites stay fast while exercising real ML-DSA-65 signed `:v 2` envelopes end-to-end."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
-            [bitecho.core.admit :as admit]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
             [bitecho.schema :as schema]
@@ -184,7 +182,7 @@
          kp (crypto/generate-keypair seed)
          spki-hex (fressian/bytes->hex (:public kp))
          raw64-hex (subs spki-hex 24)
-         ech1 (bech32m/pubkey->bech32m spki-hex "ech")
+         ech1 (crypto/pubkey->bech32m spki-hex "ech")
          pid (principal/canonical-principal-id (:principal-id (principal/derive-principal-id :ed25519 spki-hex)))]
      {:public (:public kp)
       :private (:private kp)
@@ -346,8 +344,8 @@
 (defn admit-wire
   "Test helper: invokes canonical `admit/admit :wire` with `env2/wire-stages`."
   ([raw-bytes] (admit-wire nil raw-bytes {}))
-  ([raw-bytes ctx] (dissoc (second (admit/admit :wire nil {:raw-bytes raw-bytes :ctx ctx} env2/wire-stages)) :ingress-state))
-  ([ingress-state raw-bytes ctx] (second (admit/admit :wire ingress-state {:raw-bytes raw-bytes :ctx ctx} env2/wire-stages))))
+  ([raw-bytes ctx] (dissoc (second (admit/admit :wire nil {:raw-bytes raw-bytes :ctx ctx} admit/wire-stages)) :ingress-state))
+  ([ingress-state raw-bytes ctx] (second (admit/admit :wire ingress-state {:raw-bytes raw-bytes :ctx ctx} admit/wire-stages))))
 
 (defn admit-call
   "Test helper: invokes canonical `admit/admit :call` with `pipeline/call-stages`."

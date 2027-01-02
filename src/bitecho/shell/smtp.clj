@@ -7,11 +7,11 @@
      `\"mail/<rcpt>/<ts>-<cid8>\"` `Pointer` into the unified Subnet runtime (`\"bitecho.org/infra\"`).
    - Records every relay denial, oversize rejection, rate-limit drop, or socket error in counted
      shell diagnostics (Rule 5)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
+  (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.infra :as infra]

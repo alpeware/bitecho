@@ -11,7 +11,7 @@
      on demand only when a puzzle/SCI verb or escrow pre-evaluation executes, cutting
      `sci.core` + `edamame.core` out of initial `dist/bitecho-browser.js`."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.primitive.blob :as data]
             [clojure.string :as str]))
 
 (def default-max-steps

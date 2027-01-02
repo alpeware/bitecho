@@ -1,9 +1,9 @@
 (ns bitecho.index.entity-envelope-test
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            [bitecho.bech32m :as bech32m]
+  (:require [bitecho.crypto :as bech32m]
             [bitecho.index.entity-envelope :as ee]
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]

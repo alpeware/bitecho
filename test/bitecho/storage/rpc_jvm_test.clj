@@ -6,8 +6,8 @@
    - Node/JVM CLI flag & wiring parity audit (Rule 6)."
   (:require [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.grant :as spend-dac]
             [bitecho.shell.http :as jvm-http]
             [bitecho.shell.infra :as shell-infra]
             [bitecho.test-envelope-helpers :as env2-h]

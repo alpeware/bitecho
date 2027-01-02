@@ -4,15 +4,12 @@
    with atomic rename (0600 permissions), and WebRTC DataChannel agent connections."
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
-            [bitecho.cache.core :as cache]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
-            [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
@@ -27,7 +24,9 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.driver :as driver]
@@ -38,7 +37,6 @@
             [bitecho.snapshot.core :as snap]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl]
@@ -673,7 +671,7 @@
                                     (cb {:ok? false :error :chunk-fetch-failed})))
                   :write-cache-blob! (when state-dir #(write-cache-blob! state-dir %1 %2))
                   :on-assembled! (fn [sha ^bytes bs]
-                                   (let [ab (data/make-blob bs)]
+                                   (let [ab (cache/make-blob bs)]
                                      (when state-atom (swap! state-atom assoc-in [:artifact-blobs sha] ab))
                                      ab))}
                  done))))
@@ -1155,7 +1153,7 @@
   (let [res-promise (promise)]
     {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (crypto/generate-random-ice-creds)))
      :create-node api/create-node
-     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o env2/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
+     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
      :make-callbacks (fn [client-node _settle!] (make-callbacks-fn client-node #(deliver res-promise %)))
      :start-tcp! api/start-tcp!
      :start-udp! (fn [n sdp cbs] (api/start! n sdp cbs) (configure-udp-receive-buffer! n))
@@ -1456,7 +1454,7 @@
           _ (reset! send-fn-atom send-fn)
           callbacks (make-client-callbacks client-node channel-id connected? send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
-          remote-sdp (light-rt/build-validator-remote-sdp node opts env2/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
+          remote-sdp (light-rt/build-validator-remote-sdp node opts crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
       (if (or (= transport :tcp) (= transport :connect))
         (try (api/start-tcp! client-node remote-sdp callbacks)
              (api/set-max-message-size! client-node)
@@ -1692,7 +1690,7 @@
                            {:state-atom state-atom :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
                             :peer-pk peer-pk :sid sid :privkey-bytes privkey-bytes :emit-event! emit-event!
                             :send-routed-envelopes! ln-shared/send-routed-envelopes! :cand cand :dial-info dial-info
-                            :normalize-fingerprint env2/normalize-fingerprint :proxy-url proxy-url
+                            :normalize-fingerprint crypto/normalize-fingerprint :proxy-url proxy-url
                             :client-node client-node :get-channel-id #(when (realized? connected-prom) @connected-prom)
                             :assigned-gen assigned-gen :on-close-fired? on-close-fired?
                             :bytes-pred bytes? :api-send! api/send! :api-close! api/close!})
@@ -1994,7 +1992,7 @@
        (ln-shared/handle-artifact-put-chunked!
         cmd-map state-atom identity relay-url
         {:bytes-pred bytes? :send-http-rpc! jvm-http-rpc-sender!
-         :resolve-pointer-seq chunk-const/resolve-chunked-pointer-seq
+         :resolve-pointer-seq cache/resolve-chunked-pointer-seq
          :schedule-retry! (fn [ms f] (Thread/sleep (long ms)) (f))
          :utf8->bytes fressian/utf8->bytes :basename #(.getName (io/file %))
          :file-info (fn [p] (let [f (io/file p)] (if (.exists f) {:exists? true :total-bytes (.length f) :basename (.getName f)} {:exists? false})))

@@ -3,19 +3,16 @@
    - 0 atoms, 0 I/O, 0 wall-clock calls, 0 unseeded rand, 0 `bitecho.rpc.*` / `bitecho.shell.*` / SCI.
    - Reused across S6-1 (`hub/storage`), S6-2 (`hub/messaging`), and S6-3 (`hub/sync`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
-            [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.correlate :as rpc-correlate]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as rpc-correlate]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as core-record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -485,7 +482,7 @@
            tl (str/lower-case t)]
        (cond
          (str/starts-with? tl "echp1")
-         (true? (:ok? (bech32m/bech32m->principal tl)))
+         (true? (:ok? (crypto/bech32m->principal tl)))
 
          (re-matches pubkey-88-pattern tl)
          (platform/safe-try #(let [b (basalt/hex->bytes tl)]
@@ -519,7 +516,7 @@
             (not (valid-pubkey-hex? t))
             (not (valid-pubkey-hex? stripped))
             (not (and (str/starts-with? (str/lower-case t) "ech1")
-                      (some? (bech32m/bech32m->pubkey t))))
+                      (some? (crypto/bech32m->pubkey t))))
             (boolean (re-matches petname-pattern stripped)))))))
 
 (defn normalize-petname
@@ -559,8 +556,8 @@
 
         (and (string? target)
              (str/starts-with? (schema/lower-trim target) "ech1")
-             (bech32m/bech32m->pubkey (str/trim target)))
-        (let [pk (bech32m/bech32m->pubkey (str/trim target))
+             (crypto/bech32m->pubkey (str/trim target)))
+        (let [pk (crypto/bech32m->pubkey (str/trim target))
               norm-pub (normalize-pubkey-hex (schema/kget pk :spki-hex :hex))]
           {:ok? true :pubkey norm-pub :petname (pubkey->petname state norm-pub)})
 
@@ -606,7 +603,7 @@
                                                  :envelope envelope :signing-payload signing-payload}
                                           (string? domain) (assoc :domain domain)))]
      (if (and (some? signer) (not= :defer-crypto signer))
-       (env2/fulfill-deferred-value signer deferred)
+       (rpc-correlate/fulfill-deferred-value signer deferred)
        deferred))))
 
 (defn wrap-agent-event
@@ -643,7 +640,7 @@
                                                :opts (select-keys opts [:net :net-uri :network-uri :subnet-id :epoch :to :allow-v0?])})
                         (sign-or-defer-envelope base :defer-crypto pubkey signing-payload))]
          (if (and (some? signer) (not= :defer-crypto signer) (not (true? (:defer-crypto? opts))))
-           (env2/fulfill-deferred-value signer deferred opts)
+           (rpc-correlate/fulfill-deferred-value signer deferred opts)
            deferred))))))
 
 (defn has-mldsa-signer?
@@ -692,7 +689,7 @@
                           (assoc-in env [:crypto-effect :deferred-inner-payload] deferred-inner)
                           env)]
      (if (and (some? signer) (not= :defer-crypto signer))
-       (env2/fulfill-deferred-value signer env-with-inner opts)
+       (rpc-correlate/fulfill-deferred-value signer env-with-inner opts)
        env-with-inner))))
 
 (def stale-chain-cache-dissoc-keys
@@ -1447,10 +1444,10 @@
   [state amount required-scopes]
   (if-let [dac (:dac state)]
     (let [curr-epoch (effective-chain-epoch state)
-          dac-res (data/verify-dac dac {:expected-agent-pubkey (:pubkey state)
-                                        :current-epoch curr-epoch
-                                        :revocation-ids (grant/revocation-ids-for state :grants)
-                                        :required-scope required-scopes})]
+          dac-res (core-record/verify-dac dac {:expected-agent-pubkey (:pubkey state)
+                                               :current-epoch curr-epoch
+                                               :revocation-ids (grant/revocation-ids-for state :grants)
+                                               :required-scope required-scopes})]
       (if-not (:ok? dac-res)
         (let [err (:error dac-res)]
           {:ok? false :error (if (= err "dac-scope-not-permitted") "dac-scope-denied" err)})
@@ -1509,5 +1506,5 @@
                                          (:principal-id opts) (assoc :principal-id (:principal-id opts))
                                          (:mldsa65-pk-hex opts) (assoc :mldsa65-pk-hex (:mldsa65-pk-hex opts))))]
     (if (and (map? opts) (not (true? (:defer-crypto? opts))))
-      (env2/fulfill-deferred-value nil deferred opts)
+      (rpc-correlate/fulfill-deferred-value nil deferred opts)
       deferred)))

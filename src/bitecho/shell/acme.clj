@@ -10,12 +10,11 @@
    - Encrypts the issued private key with AES-256-GCM (`bitecho.shell.infra/encrypt-tls-key-pem`)
      before storing the `\"tls/current-cert\"` Blob, signing its Pointer with a semantic `:cert`
      leaf DER SHA-256 fingerprint proof (`F2`) so followers verify and hot-reload TLS automatically."
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.infra :as core-infra]
+  (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.http :as http-shell]
             [bitecho.shell.identity :as identity]
@@ -248,7 +247,7 @@
           le-term (get-in inst [:leader-election :term])
           seq-num (next-path-seq subnet-runtime path)]
       (when (and auth-pub auth-priv)
-        (let [tomb-res (rc/sign-record-pointer
+        (let [tomb-res (record/sign-record-pointer
                         auth-priv
                         (cond-> {:pointer/authority auth-pub
                                  :pointer/subnet sid

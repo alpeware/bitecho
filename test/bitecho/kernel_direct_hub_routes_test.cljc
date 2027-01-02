@@ -15,22 +15,16 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.bootstrap-codec :as boot-codec]
-            [bitecho.core.data :as data]
-            [bitecho.core.grant :as grant]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.airgap :as hub-airgap]
@@ -55,8 +49,11 @@
             [bitecho.light-node.conn :as conn-core]
             #?(:clj [bitecho.main :as main])
             [bitecho.observability.core :as obs]
-            [bitecho.rpc.correlate :as correlate]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.envelope :as correlate]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.server-ctx :as server-ctx]
@@ -75,7 +72,6 @@
             [bitecho.shell.sim :as sim]
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.sync.core :as sync-core]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -1013,7 +1009,7 @@
                               :action :exec-export-poll
 
                               :cmd {"since_seq" 12 "now_ms" 42000}}])
-          reply (env2/fulfill-deferred-value
+          reply (correlate/fulfill-deferred-value
                  priv
                  (some #(when (and (= :fx/emit (:fx/type %))
                                    (= :reply (:op %)))
@@ -1117,9 +1113,9 @@
                            "local_only" true
                            "now_ms" ts}
                       legacy-res (hub-dispatch/handle-command st0 cmd (:privkey ident))
-                      hub-direct (env2/fulfill-deferred-value (:privkey ident) (hub-storage/exec-artifact-put st0 cmd :defer-crypto "bitecho.org/dev"))
+                      hub-direct (correlate/fulfill-deferred-value (:privkey ident) (hub-storage/exec-artifact-put st0 cmd :defer-crypto "bitecho.org/dev"))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/storage] st0)
-                      k-put (env2/fulfill-deferred-value
+                      k-put (correlate/fulfill-deferred-value
                              (:privkey ident)
                              (step-v1 k0 [{:op :hub.storage/exec
                                            :genesis-cid test-genesis-cid
@@ -1180,14 +1176,14 @@
           path "patches/seeded-ok.txt"
           bs (fressian/utf8->bytes "policy-gated-payload")
           cid (crypto/sha256-hex bs)
-          ptr-res (rc/sign-record-pointer (:privkey ident)
-                                          {:pointer/subnet sub
-                                           :pointer/path path
-                                           :pointer/authority (:pubkey-hex ident)
-                                           :pointer/seq 1
-                                           :pointer/leader-term 1
-                                           :pointer/target cid
-                                           :pointer/proof {:proof/type :self}})
+          ptr-res (record/sign-record-pointer (:privkey ident)
+                                              {:pointer/subnet sub
+                                               :pointer/path path
+                                               :pointer/authority (:pubkey-hex ident)
+                                               :pointer/seq 1
+                                               :pointer/leader-term 1
+                                               :pointer/target cid
+                                               :pointer/proof {:proof/type :self}})
           _ (is (:ok? ptr-res))
           ptr (:pointer ptr-res)
           put-ev {:op :storage/put
@@ -1314,9 +1310,9 @@
                            "subnet_id" sub
                            "text" text
                            "burn" 0}
-                      hub-prep (env2/fulfill-deferred-value (:privkey alice) (hub-msg/prepare-broadcast a-st cmd :defer-crypto))
+                      hub-prep (correlate/fulfill-deferred-value (:privkey alice) (hub-msg/prepare-broadcast a-st cmd :defer-crypto))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/messaging] a-st)
-                      k-prep (env2/fulfill-deferred-value
+                      k-prep (correlate/fulfill-deferred-value
                               (:privkey alice)
                               (step-v1 k0 [{:op :hub.msg/exec
                                             :genesis-cid test-genesis-cid
@@ -1501,9 +1497,9 @@
                       a-st (make-econ-light-state alice {:balance 50000 :epoch 60})
                       b-st (make-econ-light-state bob {:balance 1000 :epoch 60})
                       cmd {"cmd" "transfer" "receiver" (:pubkey-hex bob) "amount" amount}
-                      hub-tx (env2/fulfill-deferred-value (:privkey alice) (hub-econ/exec-transfer a-st cmd :defer-crypto))
+                      hub-tx (correlate/fulfill-deferred-value (:privkey alice) (hub-econ/exec-transfer a-st cmd :defer-crypto))
                       k0 (assoc-in (kernel/init-kernel-state) [:durable :hub/economy] a-st)
-                      k-tx (env2/fulfill-deferred-value
+                      k-tx (correlate/fulfill-deferred-value
                             (:privkey alice)
                             (step-v1 k0 [{:op :hub.economy/exec
                                           :genesis-cid test-genesis-cid
@@ -1609,14 +1605,14 @@
                       a0 (make-sess-light-state alice {:epoch 100})
                       b0 (make-sess-light-state bob {:epoch 100})
                       off-cmd {"cmd" "offer" "peer" (:pubkey-hex bob) "burn" 500}
-                      [off-st off-fx] (env2/fulfill-deferred-value (:privkey alice) (hub-sess/exec-offer a0 off-cmd :defer-crypto))
+                      [off-st off-fx] (correlate/fulfill-deferred-value (:privkey alice) (hub-sess/exec-offer a0 off-cmd :defer-crypto))
                       sid (hub-common/fx-reply off-fx "session_id")
                       off-msg (extract-gossip-msg (hub-common/fx-envelopes off-fx))
                       [b1-st _] (hub-sess/handle-wire-offer b0 off-msg)
-                      [acc-st acc-fx] (env2/fulfill-deferred-value (:privkey bob) (hub-sess/exec-accept b1-st {"cmd" "accept" "session_id" sid} :defer-crypto))
+                      [acc-st acc-fx] (correlate/fulfill-deferred-value (:privkey bob) (hub-sess/exec-accept b1-st {"cmd" "accept" "session_id" sid} :defer-crypto))
                       acc-msg (extract-gossip-msg (hub-common/fx-envelopes acc-fx))
                       [a2-st _] (hub-sess/handle-wire-accept off-st acc-msg)
-                      [send-st send-fx] (env2/fulfill-deferred-value (:privkey alice) (hub-sess/exec-send a2-st {"cmd" "send" "session_id" sid "text" (str "hi-" slug) "now_ms" 1700000000000} :defer-crypto))
+                      [send-st send-fx] (correlate/fulfill-deferred-value (:privkey alice) (hub-sess/exec-send a2-st {"cmd" "send" "session_id" sid "text" (str "hi-" slug) "now_ms" 1700000000000} :defer-crypto))
                       send-msg (extract-gossip-msg (hub-common/fx-envelopes send-fx))
                       [b2-st _] (hub-sess/handle-wire-sealed-msg acc-st send-msg (:privkey bob))
                       ib-res (hub-sess/exec-inbox b2-st {"cmd" "inbox" "session_id" sid})
@@ -2407,7 +2403,7 @@
 
 (defn- make-signed-spend-dac
   [issuer-kp holder-pub dac-id cap expiry-epoch]
-  (spend-dac/issue-spend-dac
+  (grant/issue-spend-dac
    (:pub issuer-kp)
    (:priv issuer-kp)
    {:dac-id dac-id
@@ -3214,15 +3210,15 @@
                           {:principal-type :leader})
                   ;; (f) core/data/apply-pointer: same (term, seq) larger CID MUST reject :remote-pointer-equivocation (closing pointer-order-tuple bug!)
            [lo-cid hi-cid] (if (neg? (compare cid-a cid-b)) [cid-a cid-b] [cid-b cid-a])
-           p-lo (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target lo-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-           p-hi (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target hi-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-           d0 (data/init-data-state)
-           d1 (data/apply-pointer d0 p-lo {:subnet sub :replication-pin-only? true})
-           d-eq (data/apply-pointer (:state d1) p-hi {:subnet sub :replication-pin-only? true})
+           p-lo (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target lo-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           p-hi (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target hi-cid :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           d0 (chunk-const/init-data-state)
+           d1 (chunk-const/apply-pointer d0 p-lo {:subnet sub :replication-pin-only? true})
+           d-eq (chunk-const/apply-pointer (:state d1) p-hi {:subnet sub :replication-pin-only? true})
                   ;; (g) light_node/core: tombstone vs live at equal (term, seq) MUST reject equivocation; min-floor cannot be bypassed by bumping term when existing-ptr is nil!
-           p-tomb-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-           p-live-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
-           p-termbump-ln (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-b :pointer/seq 1 :pointer/leader-term high-term :pointer/authority pk})
+           p-tomb-ln (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           p-live-ln (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/leader-term 1 :pointer/authority pk})
+           p-termbump-ln (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-b :pointer/seq 1 :pointer/leader-term high-term :pointer/authority pk})
            ln0 (-> (hub-pers/init-light-state {:pubkey pk} {:subnet-id sub})
                    (assoc-in [:artifact-pointers [sub path]] p-tomb-ln)
                    (assoc-in [:pointers [sub path]] p-tomb-ln)
@@ -3232,8 +3228,8 @@
                         (assoc-in [:artifact-min-seqs [sub path]] (+ base-seq 5)))
            ln-bypass (hub-storage/hydrate-fetched-artifact-pointer ln-floor sub path p-termbump-ln)
                   ;; (h) migrate-light-state MUST NOT let stale :artifact-pointers resurrect higher-seq :artifact-tombstones
-           p-old-live (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/authority pk})
-           p-new-tomb (data/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq (inc base-seq) :pointer/authority pk})
+           p-old-live (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target cid-a :pointer/seq base-seq :pointer/authority pk})
+           p-new-tomb (record/sign-pointer sk {:pointer/subnet sub :pointer/path path :pointer/target nil :pointer/seq (inc base-seq) :pointer/authority pk})
            migrated (hub-pers/migrate-light-state {:artifact-pointers {[sub path] p-old-live}
                                                    :artifact-tombstones {[sub path] p-new-tomb}})
                   ;; (i) core/infra/matching-hosted-pointers-for-cid prefers authoritative [:data :pointers] over stale legacy :pointers
@@ -3266,7 +3262,7 @@
             (:ok? r-true-leader) (= cid-b (:target (record/resolve-record (:table r-true-leader) sub path)))
                    ;; core/data equivocation rejected
             (:applied? d1) (false? (:ok? d-eq)) (= :remote-pointer-equivocation (:error d-eq))
-            (= lo-cid (:pointer/target (data/resolve-pointer (:state d-eq) sub path)))
+            (= lo-cid (:pointer/target (record/resolve-pointer (:state d-eq) sub path)))
                    ;; light_node tombstone equivocation + min-floor bypass rejected
             (false? (:ok? ln-eq)) (= :remote-pointer-equivocation (:error ln-eq))
             (false? (:ok? ln-bypass)) (= :stale-remote-pointer (:error ln-bypass))
@@ -3420,7 +3416,7 @@
           sub "bitecho.org/dev"
           bs (fressian/utf8->bytes "hello-s3")
           cid (crypto/sha256-hex bs)
-          valid-ptr (data/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/ok" :pointer/target cid :pointer/seq 1 :pointer/leader-term 1 :pointer/authority pk})
+          valid-ptr (record/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/ok" :pointer/target cid :pointer/seq 1 :pointer/leader-term 1 :pointer/authority pk})
           ;; 1. Unseeded [:durable :subnet-policies] fails closed :missing-subnet-policy
           s0 (kernel/init-kernel-state)
           [s-unseeded fx-unseeded] (kernel/step-one s0 {:op :storage/put :genesis-cid sample-genesis
@@ -3428,13 +3424,13 @@
           ;; 2. Opt-in :allow-replication-pin-only? STILL hard-forbids privileged paths (dir/*, subnet/policy, config/*, web/app/release, root/*)
           s-optin (assoc-in s0 [:durable :allow-replication-pin-only?] true)
           priv-results (for [pp ["dir/root" "subnet/policy" "config/devnet/active.edn" "web/app/release" "root/validators"]]
-                         (let [p (data/sign-pointer sk {:pointer/subnet sub :pointer/path pp :pointer/target cid :pointer/seq 1 :pointer/leader-term 1 :pointer/authority pk})]
+                         (let [p (record/sign-pointer sk {:pointer/subnet sub :pointer/path pp :pointer/target cid :pointer/seq 1 :pointer/leader-term 1 :pointer/authority pk})]
                            (kernel/step-one s-optin {:op :storage/put :genesis-cid sample-genesis
                                                      :subnet-uri sub :path pp :cid cid :bytes bs :seq 1 :leader-term 1 :pointer p})))
           ;; 3. Leading-slash / whitespace / dot / backslash path smuggling rejected :invalid-pointer-path (Vector L1)
           smug-results (for [bad-p ["/dir/root" " dir/root" "./dir/root" "plans/./ok" "dir\\root" "plans/../dir/root" "plans//ok"]]
                          (let [p (assoc valid-ptr :pointer/path bad-p)]
-                           (data/verify-pointer p {:subnet sub :replication-pin-only? true})))
+                           (record/verify-pointer p {:subnet sub :replication-pin-only? true})))
           ;; 4. Non-numeric :pointer/seq & :pointer/leader-term fail closed without ClassCastException / NaN
           s-pol (kernel/seed-subnet-policies s0 {sub {:path-acl [{:pattern "plans/*" :principal {:type :pubkey :pubkey pk}}]
                                                       :retention-policy :retention/archive}})
@@ -3449,7 +3445,7 @@
                                            :subnet-uri sub :path "plans/ok" :cid cid :bytes bs :seq 1 :leader-term 1 :pointer valid-ptr})
           bs2 (fressian/utf8->bytes "hello-s3-v2")
           cid2 (crypto/sha256-hex bs2)
-          ptr2 (data/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/ok" :pointer/target cid2 :pointer/seq 2 :pointer/leader-term 1 :pointer/authority pk})
+          ptr2 (record/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/ok" :pointer/target cid2 :pointer/seq 2 :pointer/leader-term 1 :pointer/authority pk})
           [s-p2 _] (kernel/step-one s-p1 {:op :storage/put :genesis-cid sample-genesis
                                           :subnet-uri sub :path "plans/ok" :cid cid2 :bytes bs2 :seq 2 :leader-term 1 :pointer ptr2
                                           :retention-policy :retention/latest})
@@ -3461,13 +3457,13 @@
                                                              :retention-policy :retention/latest}})
           [s-d0 _] (kernel/step-one s-latest-pol {:op :storage/put :genesis-cid sample-genesis
                                                   :subnet-uri sub :path "plans/delta-m1" :cid cid :bytes bs :seq 1 :leader-term 1
-                                                  :pointer (data/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/delta-m1"
-                                                                                  :pointer/target cid :pointer/seq 1 :pointer/leader-term 1
-                                                                                  :pointer/authority pk})})
-          delta-ptr (data/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/delta-m1"
-                                           :pointer/target cid2 :pointer/seq 2 :pointer/leader-term 1
-                                           :pointer/authority pk :pointer/mode :delta
-                                           :pointer/prev-cid cid :pointer/anchor-cid cid :pointer/chain-depth 1})
+                                                  :pointer (record/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/delta-m1"
+                                                                                    :pointer/target cid :pointer/seq 1 :pointer/leader-term 1
+                                                                                    :pointer/authority pk})})
+          delta-ptr (record/sign-pointer sk {:pointer/subnet sub :pointer/path "plans/delta-m1"
+                                             :pointer/target cid2 :pointer/seq 2 :pointer/leader-term 1
+                                             :pointer/authority pk :pointer/mode :delta
+                                             :pointer/prev-cid cid :pointer/anchor-cid cid :pointer/chain-depth 1})
           ;; 7a. Forged outer :mode :full on signed :delta pointer fails closed :storage-put-pointer-mismatch
           [s-forged-mode fx-forged-mode] (kernel/step-one s-d0 {:op :storage/put :genesis-cid sample-genesis
                                                                 :subnet-uri sub :path "plans/delta-m1" :cid cid2 :bytes bs2
@@ -6055,7 +6051,7 @@
 
 (defn- make-test-spend-dac
   [issuer-kp holder-hex cap ops]
-  (spend-dac/issue-spend-dac
+  (grant/issue-spend-dac
    (fressian/bytes->hex (:public issuer-kp))
    (:private issuer-kp)
    {:holder holder-hex
@@ -6188,14 +6184,14 @@
     (let [auth-kp (crypto/generate-keypair)
           auth-hex (fressian/bytes->hex (:public auth-kp))
           mcid (crypto/sha256-hex (fressian/utf8->bytes "plugin-manifest-bytes"))
-          ptr (data/sign-pointer (:private auth-kp)
-                                 {:pointer/subnet "bitecho.org/dev"
-                                  :pointer/path "plugins/echo-calc.edn"
-                                  :pointer/seq 1
-                                  :pointer/authority auth-hex
-                                  :pointer/target mcid
-                                  :pointer/leader-term 1
-                                  :pointer/proof {:proof/type :self}})
+          ptr (record/sign-pointer (:private auth-kp)
+                                   {:pointer/subnet "bitecho.org/dev"
+                                    :pointer/path "plugins/echo-calc.edn"
+                                    :pointer/seq 1
+                                    :pointer/authority auth-hex
+                                    :pointer/target mcid
+                                    :pointer/leader-term 1
+                                    :pointer/proof {:proof/type :self}})
           ok-res (prpc/verify-signed-pointer-for-plugin-install
                   ptr mcid "bitecho.org/dev" "plugins/echo-calc.edn")
           bad-sub (prpc/verify-signed-pointer-for-plugin-install
@@ -6472,9 +6468,9 @@
                         :expires-epoch 0
                         :max-spend-per-epoch 0
                         :scopes ["capability-invoke" "plugin:echo-calc"]}
-            canon-s (data/canonical-dac-string dac-fields)
+            canon-s (record/canonical-dac-string dac-fields)
             legacy-never-exp (assoc dac-fields
-                                    :dac-id (data/canonical-dac-id dac-fields)
+                                    :dac-id (record/canonical-dac-id dac-fields)
                                     :signature (fressian/bytes->hex
                                                 (crypto/sign (:private anc-kp) (fressian/utf8->bytes canon-s))))
             r-never (prpc/verify-wire-dac-for-plugin-invoke
@@ -7447,7 +7443,7 @@
                                                         :bytes bs
                                                         :seq seq-n})
                                    ;; 2. Validly signed pointer
-                                   valid-ptr (data/sign-pointer
+                                   valid-ptr (record/sign-pointer
                                               sk-auth
                                               {:pointer/subnet sub
                                                :pointer/path path
@@ -7481,7 +7477,7 @@
                                    s0-pol (assoc-in s0 [:durable :subnet-policies sub] policy)
                                    permissive-ev-policy {:path-acl [{:pattern "patches/*"
                                                                      :principal {:type :pubkey :pubkey pk-other}}]}
-                                   other-ptr (data/sign-pointer
+                                   other-ptr (record/sign-pointer
                                               sk-other
                                               {:pointer/subnet sub
                                                :pointer/path path
@@ -7877,7 +7873,7 @@
 
     ;; 1g. Valid canonical Envelope v2 frame decodes cleanly with stats
     (let [out (fressian/decode-wire-bounded
-               (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 :rpc/call {:epoch 331000}))
+               (correlate/canonical-envelope-v2-bytes (correlate/sample-envelope-v2 :rpc/call {:epoch 331000}))
                {:class :standard})]
       (is (and (:ok? out) (= 2 (get-in out [:value :v])) (pos? (get-in out [:stats :nodes]))) (pr-str out)))))
 
@@ -7890,12 +7886,12 @@
           res
           (tc/quick-check
            60
-           (prop/for-all [fam (gen/elements (vec (keys env2/envelope-v2-type-table)))
+           (prop/for-all [fam (gen/elements (vec (keys correlate/envelope-v2-type-table)))
                           rk (gen/elements reserved-ks)
                           nest-depth (gen/choose 0 5)
                           epoch (gen/choose 1 500000)]
-                         (let [env (env2/sample-envelope-v2 fam {:epoch epoch})
-                               vw #(env2/validate-envelope-v2 % {:from-wire? true})
+                         (let [env (correlate/sample-envelope-v2 fam {:epoch epoch})
+                               vw #(correlate/validate-envelope-v2 % {:from-wire? true})
                                nested-val (reduce (fn [acc _] {:inner acc}) {rk true} (range nest-depth))
                                [v-ok v-top v-ext v-uo v-ub]
                                (mapv vw [env (assoc env rk true) (assoc env :ext {:custom nested-val})
@@ -7906,57 +7902,57 @@
       (is (:pass? res) (pr-str res)))
 
     ;; Portable ShellDtlsAttestation: required & preserved ONLY for :chain/consensus on {:from-wire? false}
-    (let [att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :dtls-version "DTLSv1.3"
-                                           :dtls-group "X25519MLKEM768" :generation 1 :term 7})
-          cons-env (env2/sample-envelope-v2 :chain/consensus {:epoch 331000})
-          cons-att (env2/attach-dtls-attestation cons-env att)
-          vi #(env2/validate-envelope-v2 % {:from-wire? false :require-dtls-attestation? true})
+    (let [att (correlate/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :dtls-version "DTLSv1.3"
+                                                :dtls-group "X25519MLKEM768" :generation 1 :term 7})
+          cons-env (correlate/sample-envelope-v2 :chain/consensus {:epoch 331000})
+          cons-att (correlate/attach-dtls-attestation cons-env att)
+          vi #(correlate/validate-envelope-v2 % {:from-wire? false :require-dtls-attestation? true})
           [v-ok v-miss v-map] (mapv vi [cons-att cons-env (assoc cons-env :dtls-attestation {:peer-fp "AA:BB"})])
-          v-wire (env2/validate-envelope-v2 cons-att {:from-wire? true})]
-      (is (and (env2/dtls-attestation? att) (:ok? v-ok)
+          v-wire (correlate/validate-envelope-v2 cons-att {:from-wire? true})]
+      (is (and (correlate/dtls-attestation? att) (:ok? v-ok)
                (= att (get-in v-ok [:envelope :dtls-attestation]))
-               (= (env2/canonical-envelope-v2-sha256 cons-env) (env2/canonical-envelope-v2-sha256 cons-att))
+               (= (correlate/canonical-envelope-v2-sha256 cons-env) (correlate/canonical-envelope-v2-sha256 cons-att))
                (not-any? :ok? [v-miss v-map v-wire])
                (= [:env2-missing-dtls-attestation :env2-wire-dtls-attestation-forbidden] [(:error v-miss) (:error v-wire)])))
       ;; Non-consensus families MUST reject :dtls-attestation even on {:from-wire? false}!
-      (doseq [fam (remove #{:chain/consensus} (keys env2/envelope-v2-type-table))]
-        (let [v (env2/validate-envelope-v2 (assoc (env2/sample-envelope-v2 fam {:epoch 331000}) :dtls-attestation att)
-                                           {:from-wire? false})]
+      (doseq [fam (remove #{:chain/consensus} (keys correlate/envelope-v2-type-table))]
+        (let [v (correlate/validate-envelope-v2 (assoc (correlate/sample-envelope-v2 fam {:epoch 331000}) :dtls-attestation att)
+                                                {:from-wire? false})]
           (is (and (not (:ok? v)) (= :env2-dtls-attestation-disallowed-for-family (:error v))) (str fam)))))
 
     ;; :record/put S5b alignment + durable subnet retention policy subordination (Lumen 428)
-    (let [rp-base (env2/sample-envelope-v2 :record/put {:epoch 331000})
-          vw #(env2/validate-envelope-v2 % {:from-wire? true})
+    (let [rp-base (correlate/sample-envelope-v2 :record/put {:epoch 331000})
+          vw #(correlate/validate-envelope-v2 % {:from-wire? true})
           tcid (get-in rp-base [:body :target-cid])]
       (is (and (= :full (get-in rp-base [:body :mode]))
-               (not-any? :ok? [(env2/validate-envelope-v2 (assoc-in rp-base [:body :mode] :put))
-                               (env2/validate-envelope-v2 (assoc-in rp-base [:body :path] "../escape.edn"))])
-               (every? :ok? [(env2/validate-envelope-v2 (assoc-in rp-base [:body :target-cid] nil))
-                             (env2/validate-envelope-v2
+               (not-any? :ok? [(correlate/validate-envelope-v2 (assoc-in rp-base [:body :mode] :put))
+                               (correlate/validate-envelope-v2 (assoc-in rp-base [:body :path] "../escape.edn"))])
+               (every? :ok? [(correlate/validate-envelope-v2 (assoc-in rp-base [:body :target-cid] nil))
+                             (correlate/validate-envelope-v2
                               (update rp-base :body merge
                                       {:mode :delta :prev-cid tcid :anchor-cid tcid :chain-depth 1
                                        :leader-term 2 :retention-policy :retention/archive
                                        :size-bytes 128 :issued-epoch 331000 :expires-epoch 332000}))])))
       ;; Wire retention-policy can NEVER downgrade or override durable subnet retention policy!
       (is (= [:retention/archive :retention/latest :retention/archive]
-             [(env2/effective-record-retention-policy :retention/archive :retention/latest)
-              (env2/effective-record-retention-policy :retention/latest :retention/archive)
-              (env2/effective-record-retention-policy :retention/archive nil)]))
+             [(record/effective-retention-policy :retention/archive :retention/latest)
+              (record/effective-retention-policy :retention/latest :retention/archive)
+              (record/effective-retention-policy :retention/archive nil)]))
       ;; :rpc/call channel binding + :voucher + outer/inner :id equality (Axiom L1) + :ext :crit (Axiom L2)
-      (let [rpc-call (env2/sample-envelope-v2 :rpc/call {:epoch 331000})]
+      (let [rpc-call (correlate/sample-envelope-v2 :rpc/call {:epoch 331000})]
         (is (and (every? :ok? [(vw (assoc-in rpc-call [:body :voucher] {:dac-id "d1" :seq 1 :nonce "n1"}))
                                (vw (assoc rpc-call :ext {:x-trace "abc"}))
-                               (env2/validate-rpc-call-channel :devops/service-restart :e2ee-session)
-                               (env2/validate-rpc-call-channel :chain-state :http)])
+                               (correlate/validate-rpc-call-channel :devops/service-restart :e2ee-session)
+                               (correlate/validate-rpc-call-channel :chain-state :http)])
                  (= [:env2-id-mismatch :invalid-signing-domain :env2-unsupported-critical-ext :rpc-e2ee-session-required]
                     (conj (mapv #(:error (vw %))
                                 [(assoc rpc-call :id "different-outer-id")
                                  (assoc rpc-call :net "global")
                                  (assoc rpc-call :ext {:crit #{:future/unknown-ext} :future/unknown-ext 1})])
-                          (:error (env2/validate-rpc-call-channel :devops/service-restart :wire))))
-                 (not (:ok? (env2/validate-rpc-call-channel :sci-eval :http))))))
+                          (:error (correlate/validate-rpc-call-channel :devops/service-restart :wire))))
+                 (not (:ok? (correlate/validate-rpc-call-channel :sci-eval :http))))))
       ;; :gossip/msg content-id binding fail-closed
-      (let [g (env2/sample-envelope-v2 :gossip/msg {:epoch 331000})
+      (let [g (correlate/sample-envelope-v2 :gossip/msg {:epoch 331000})
             bad-id "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
         (is (:ok? (vw g)))
         (is (not (:ok? (vw (assoc (assoc-in g [:body :msg-id] bad-id) :id bad-id)))))))))
@@ -7967,20 +7963,20 @@
           ed-signer (make-ed-signer "s5-ed-signer")
           dsa-signer (make-mldsa-signer dsa-prov)
           hyb-signer (make-hybrid-signer "s5-hyb-signer" dsa-prov)
-          signable-fams (vec (remove #{:chain/consensus} (keys env2/envelope-v2-type-table)))]
+          signable-fams (vec (remove #{:chain/consensus} (keys correlate/envelope-v2-type-table)))]
       ;; Verify Ed25519 + ML-DSA-65 + Hybrid sign/verify + EDN roundtrip + omitted :from (Vector M1 + M2)
       (doseq [signer [ed-signer dsa-signer hyb-signer]
               fam [:rpc/call :record/put :gossip/msg :session/msg]]
-        (let [base (assoc (env2/sample-envelope-v2 fam {:epoch 331000})
+        (let [base (assoc (correlate/sample-envelope-v2 fam {:epoch 331000})
                           :net "devnet.bitecho.org")
               ;; M1 regression: sign WITHOUT pre-populating :from!
-              signed-res (env2/sign-envelope-v2 base signer {:dsa-provider dsa-prov})
+              signed-res (correlate/sign-envelope-v2 base signer {:dsa-provider dsa-prov})
               _ (is (:ok? signed-res) (pr-str signed-res))
               signed (:envelope signed-res)
               _ (is (= (:principal-id signer) (:from signed)))
               ;; M2 regression: EDN roundtrip proves nested Hybrid/Multisig hex proof normalization!
               rt-env (edn/read-string (pr-str signed))
-              ver #(env2/verify-envelope-v2 %1 {:expected-net %2 :dsa-provider dsa-prov})
+              ver #(correlate/verify-envelope-v2 %1 {:expected-net %2 :dsa-provider dsa-prov})
               ver-ok (ver rt-env "devnet.bitecho.org")
               ver-wrong-net (ver (assoc rt-env :net "mainnet.bitecho.org") "mainnet.bitecho.org")
               ver-wrong-fam (ver (assoc rt-env :t (first (remove #{fam} signable-fams))) "devnet.bitecho.org")]
@@ -7989,22 +7985,22 @@
           (is (not (:ok? ver-wrong-fam)) "Signature MUST NOT verify under another family")))
 
       ;; M1 mismatch guard: explicit :from disagreeing with signer fails closed!
-      (let [bad-from (env2/sign-envelope-v2 (assoc (env2/sample-envelope-v2 :rpc/call {:epoch 331000})
-                                                   :from (:principal-id dsa-signer))
-                                            ed-signer {:dsa-provider dsa-prov})]
+      (let [bad-from (correlate/sign-envelope-v2 (assoc (correlate/sample-envelope-v2 :rpc/call {:epoch 331000})
+                                                        :from (:principal-id dsa-signer))
+                                                 ed-signer {:dsa-provider dsa-prov})]
         (is (not (:ok? bad-from)))
         (is (= :env2-signer-from-mismatch (:error bad-from))))
 
       ;; L4: :cap outer header validation + M3 backrefs + Polyglot ban & v1 retirement
-      (let [base (env2/sample-envelope-v2 :rpc/call {:epoch 331000})
-            vw #(env2/validate-envelope-v2 % {:from-wire? true})
-            dw #(env2/decode-envelope-v2-wire % {:class :standard :verify? false})
-            raw (env2/canonical-envelope-v2-bytes base)
-            r-br (env2/decode-envelope-v2-wire (fressian/concat-bytes (make-bytes [205]) raw)
-                                               {:class :standard :allow-backrefs? true})
+      (let [base (correlate/sample-envelope-v2 :rpc/call {:epoch 331000})
+            vw #(correlate/validate-envelope-v2 % {:from-wire? true})
+            dw #(correlate/decode-envelope-v2-wire % {:class :standard :verify? false})
+            raw (correlate/canonical-envelope-v2-bytes base)
+            r-br (correlate/decode-envelope-v2-wire (fressian/concat-bytes (make-bytes [205]) raw)
+                                                    {:class :standard :allow-backrefs? true})
             r-poly1 (dw (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}}))
             r-poly2 (dw (fressian/encode-canonical {:type :gossip :v 1 :payload "hi"}))
-            r-v1 (env2/decode-envelope-v2-wire
+            r-v1 (correlate/decode-envelope-v2-wire
                   (fressian/encode-canonical {:bitecho/type :rpc-req :type :rpc-req :req-id "r1" :op :chain-state :payload {}}) {})
             r-v2 (dw raw)]
         (is (and (:ok? (vw (assoc base :cap {:min-v 1 :max-v 2 :families #{:rpc/call}})))
@@ -8017,7 +8013,7 @@
 
 (deftest s5-twelve-golden-vectors-test
   (testing "All 12 S5 Golden Vectors (GV-ENV2-01..12) pass deterministically on JVM & CLJS"
-    (let [s #(env2/sample-envelope-v2 % {:epoch 331000})
+    (let [s #(correlate/sample-envelope-v2 % {:epoch 331000})
           a64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           wire-vecs [["GV-ENV2-01" (assoc-in (s :rpc/call) [:body :voucher] {:dac-id "dac-01" :seq 1 :nonce "n-01"}) "5ee6a13cb4ff256e621fcf8c0a0dc92d8c45774e3a57ce1f6bf1e74283d3f2b2"]
                      ["GV-ENV2-02" (s :record/put) "317e79173a882399ed399bf6614c52cd278089b1b11bfeea62e58f59eef81663"]
@@ -8027,39 +8023,39 @@
                      ["GV-ENV2-07" (s :tx/intent) "a4bae675c3e9964faccc489b4328e39e507c559cdf2d73e6a91b32b1a64fd6dd"]
                      ["GV-ENV2-08" (s :gossip/msg) "08cce135c14966cc20cc7eaf3428fe9a1bed66d8fbb73f4f6cf2c603efb84e69"]
                      ["GV-ENV2-09" (s :session/msg) "b74993a8c7b0eff4445203a6b244bc1e47c485bf6e431039fa3414c5cfa3b5ae"]]
-          att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey "aa" :dtls-version "DTLSv1.3" :dtls-group "X25519MLKEM768" :generation 1 :term 1})
-          c4 (s :chain/consensus) c4a (env2/attach-dtls-attestation c4 att)
+          att (correlate/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey "aa" :dtls-version "DTLSv1.3" :dtls-group "X25519MLKEM768" :generation 1 :term 1})
+          c4 (s :chain/consensus) c4a (correlate/attach-dtls-attestation c4 att)
           kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes "gv-env2-10-seed")))
           pid (:principal-id (principal/derive-principal-id :ed25519 (:public kp)))
-          s10 (env2/sign-envelope-v2 (assoc (s :rpc/call) :from pid :cap {:min-v 1 :max-v 2} :ext {:x-trace "gv10"})
-                                     {:signer-alg :ed25519 :signer-pk (:public kp) :signer-sk (:private kp)})
-          r11 (env2/decode-envelope-v2-wire (fressian/encode-canonical {:type :keepalive :nonce "v1"}) {})
+          s10 (correlate/sign-envelope-v2 (assoc (s :rpc/call) :from pid :cap {:min-v 1 :max-v 2} :ext {:x-trace "gv10"})
+                                          {:signer-alg :ed25519 :signer-pk (:public kp) :signer-sk (:private kp)})
+          r11 (correlate/decode-envelope-v2-wire (fressian/encode-canonical {:type :keepalive :nonce "v1"}) {})
           rp (s :record/put)]
       (doseq [[id env sha] wire-vecs]
-        (is (and (:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes env) {:class :standard :verify? false}))
-                 (= sha (env2/canonical-envelope-v2-sha256 env))) id))
-      (is (and (:ok? (env2/validate-envelope-v2 c4a {:from-wire? false :require-dtls-attestation? true}))
-               (= :env2-wire-dtls-attestation-forbidden (:error (env2/validate-envelope-v2 c4a {:from-wire? true})))
-               (= "02d727fcd96004922e67cea4d95fa2aaec371d58cffe6035dfb91c1f186535fe" (env2/canonical-envelope-v2-sha256 c4) (env2/canonical-envelope-v2-sha256 c4a))))
-      (is (and (:ok? s10) (:ok? (env2/verify-envelope-v2 (:envelope s10) {:expected-net "devnet.bitecho.org"}))
-               (= "e71d6b2a037d3b73c86f46d01152b7745105c4674c39f44dadb9f73904708867" (env2/canonical-envelope-v2-sha256 (:envelope s10)))))
+        (is (and (:ok? (correlate/decode-envelope-v2-wire (correlate/canonical-envelope-v2-bytes env) {:class :standard :verify? false}))
+                 (= sha (correlate/canonical-envelope-v2-sha256 env))) id))
+      (is (and (:ok? (correlate/validate-envelope-v2 c4a {:from-wire? false :require-dtls-attestation? true}))
+               (= :env2-wire-dtls-attestation-forbidden (:error (correlate/validate-envelope-v2 c4a {:from-wire? true})))
+               (= "02d727fcd96004922e67cea4d95fa2aaec371d58cffe6035dfb91c1f186535fe" (correlate/canonical-envelope-v2-sha256 c4) (correlate/canonical-envelope-v2-sha256 c4a))))
+      (is (and (:ok? s10) (:ok? (correlate/verify-envelope-v2 (:envelope s10) {:expected-net "devnet.bitecho.org"}))
+               (= "e71d6b2a037d3b73c86f46d01152b7745105c4674c39f44dadb9f73904708867" (correlate/canonical-envelope-v2-sha256 (:envelope s10)))))
       (is (and (= :env2-v1-wire-retired (:error r11))
-               (every? #(not (:ok? (env2/validate-envelope-v2 % {:from-wire? true})))
+               (every? #(not (:ok? (correlate/validate-envelope-v2 % {:from-wire? true})))
                        [(assoc rp :v 3) (assoc-in rp [:body :mode] :put) (assoc-in rp [:body :path] "../escape") (assoc rp :rogue 1)]))))))
 
 (defspec ^{:doc "BIP-060 W3-B: Per-plane admission modes enforce zero-extra-PQC-CPU admission for :chain/consensus (:dtls-attested), :cas/chunk (:content-addressed), and :session/msg (:session-or-offer)."}
   prop-env2-per-plane-admission-modes 30
   (prop/for-all [ep (gen/choose 1 500000) term (gen/choose 0 5000)]
-                (let [c (env2/sample-envelope-v2 :chain/consensus {:epoch ep})
-                      att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
-                      bs (env2/canonical-envelope-v2-bytes c)
+                (let [c (correlate/sample-envelope-v2 :chain/consensus {:epoch ep})
+                      att (correlate/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
+                      bs (correlate/canonical-envelope-v2-bytes c)
                       opts {:envelope-v2-read? true :net-uri (:net c) :enforce-dtls-attestation? true}
-                      c-ok (env2/decode-envelope-v2-wire bs (assoc opts :dtls-attestation att))]
+                      c-ok (correlate/decode-envelope-v2-wire bs (assoc opts :dtls-attestation att))]
                   (and (= [:dtls-attested :content-addressed :session-or-offer]
-                          (mapv #(get-in env2/envelope-v2-type-table [% :admission]) [:chain/consensus :cas/chunk :session/msg]))
+                          (mapv #(get-in correlate/envelope-v2-type-table [% :admission]) [:chain/consensus :cas/chunk :session/msg]))
                        (:ok? c-ok) (= att (get-in c-ok [:envelope :dtls-attestation]))
-                       (not (:ok? (env2/decode-envelope-v2-wire bs opts)))
-                       (every? #(:ok? (env2/decode-envelope-v2-wire (env2/canonical-envelope-v2-bytes (env2/sample-envelope-v2 % {:epoch ep})) {:class :cas-chunk :verify? false}))
+                       (not (:ok? (correlate/decode-envelope-v2-wire bs opts)))
+                       (every? #(:ok? (correlate/decode-envelope-v2-wire (correlate/canonical-envelope-v2-bytes (correlate/sample-envelope-v2 % {:epoch ep})) {:class :cas-chunk :verify? false}))
                                [:cas/chunk :session/msg])))))
 
 (defspec ^{:doc "BIP-060 W3-B: E2EE peer-RPC & relay RPC frames round-trip over canonical v2 :rpc/call/:rpc/reply bytes and reject legacy BPR1:."}
@@ -8088,17 +8084,17 @@
                       ev (cond-> {:type kind :epoch ep :block-cid bh :sender "aa"}
                            (= kind :receive-propose) (assoc :txs (vec (range 1200)) :pad (apply str (repeat 70000 "x")))
                            (= kind :state-sync) (assoc :entries (vec (range 4500))))
-                      att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
-                      wrapped (env2/wrap-dtls-consensus-v2 ev)
-                      cas-env (env2/sample-envelope-v2 :cas/chunk {:epoch ep})
-                      v2-bs (env2/encode-dtls-consensus-v2 ev)
+                      att (correlate/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term term})
+                      wrapped (correlate/wrap-dtls-consensus-v2 ev)
+                      cas-env (correlate/sample-envelope-v2 :cas/chunk {:epoch ep})
+                      v2-bs (correlate/encode-dtls-consensus-v2 ev)
                       raw-bs (fressian/encode-wire (assoc ev :dtls-attestation {:forged true}))
                       dec #(server-shared/decode-peer-mesh-frame %1 %2)
                       v2-dec (dec v2-bs {:dtls-attestation att})
                       n1-dec (dec raw-bs {:dtls-attestation att})
-                      agent-v1 (env2/decode-envelope-v2-wire (fressian/encode-canonical {:type :rpc-req :op :ping}))]
+                      agent-v1 (correlate/decode-envelope-v2-wire (fressian/encode-canonical {:type :rpc-req :op :ping}))]
                   (and (= [2 :chain/consensus nil cas-env]
-                          [(:v wrapped) (:t wrapped) (:proof wrapped) (env2/wrap-dtls-consensus-v2 cas-env)])
+                          [(:v wrapped) (:t wrapped) (:proof wrapped) (correlate/wrap-dtls-consensus-v2 cas-env)])
                        (:v2? v2-dec) (= att (get-in v2-dec [:msg :dtls-attestation])) (= ev (get-in v2-dec [:msg :body :payload]))
                        (not (:v2? n1-dec)) (nil? (:msg n1-dec)) (some? (:diagnose n1-dec))
                        (every? #(nil? (:msg %)) [(dec v2-bs {}) (dec raw-bs {}) (dec (fressian/encode-wire [1 2 3]) {:dtls-attestation att})])
@@ -8190,16 +8186,16 @@
                       kp (pqc/mldsa65-keygen-deterministic (env2-h/det-bytes-32 "c5-signer"))
                       pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
                       payload {:id (str "m-c5-" seq-n) :payload "hello"}
-                      cid (env2/canonical-gossip-content-id payload)
-                      signed (env2/sign-envelope-v2
-                              {:v 2 :t :gossip/msg :id cid :net env2/default-net-uri
+                      cid (correlate/canonical-gossip-content-id payload)
+                      signed (correlate/sign-envelope-v2
+                              {:v 2 :t :gossip/msg :id cid :net correlate/default-net-uri
                                :from pid :to {:kind :subnet :id "global"} :epoch 5 :ts-ms 1000
                                :body {:kind :receive-gossip :subnet "global" :msg-id cid :seq seq-n :body payload}}
                               {:signer-alg :mldsa65 :signer-pk (:public-key kp) :signer-sk (:private-key kp)})
-                      raw-v2 (env2/canonical-envelope-v2-bytes (:envelope signed))
+                      raw-v2 (correlate/canonical-envelope-v2-bytes (:envelope signed))
                       fwd (server-shared/resolve-forwarded-gossip-wire-bytes
                            :gossip/msg raw-v2 {:type :receive-gossip :subnet-id "global" :message payload})
-                      dec-fwd (env2/decode-envelope-v2-wire fwd {:envelope-v2-read? true :net-uri env2/default-net-uri})
+                      dec-fwd (correlate/decode-envelope-v2-wire fwd {:envelope-v2-read? true :net-uri correlate/default-net-uri})
                       ;; H3.1: session RPC-like decode failure emits counted :session-rpc-decode-failed
                       kp-a (crypto/generate-keypair "h3-alice")
                       kp-b (crypto/generate-keypair "h3-bob")
@@ -8218,7 +8214,7 @@
                                               :suite sealed/suite-v1-chacha20poly1305}
                                          (:private kp-b) {})
                       ;; H3.3: N-1 DTLS & :rpc-res fallbacks emit counted :diagnose
-                      att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term 1})
+                      att (correlate/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :generation 1 :term 1})
                       dtls-res (server-shared/decode-peer-mesh-frame (fressian/encode-wire {:type :keepalive :epoch 1}) {:dtls-attestation att})
                       rpc-res (rpc/decode-rpc-res-wire (fressian/encode-wire {:type :rpc-res :req-id "r-1" :ok? true :data {:x 1}}))
                       ;; H3.4: kernel-exec/exec-effects! does not swallow on-diagnose! throw
@@ -8513,9 +8509,9 @@
                       ed-signer {:signer-alg :ed25519
                                  :signer-pk (kp/public-key-bytes ed-kp)
                                  :signer-sk ed-pkcs8}
-                      unsigned-env (dissoc (env2/sample-envelope-v2 family) :from :proof)
-                      direct-ed (:envelope (env2/sign-envelope-v2 unsigned-env ed-signer))
-                      direct-ed-bytes (env2/canonical-envelope-v2-bytes direct-ed)
+                      unsigned-env (dissoc (correlate/sample-envelope-v2 family) :from :proof)
+                      direct-ed (:envelope (correlate/sign-envelope-v2 unsigned-env ed-signer))
+                      direct-ed-bytes (correlate/canonical-envelope-v2-bytes direct-ed)
                       fx-ed {:fx/type :fx/crypto
                              :op :sign-envelope-v2
                              :req-id (str "req-ed-" seed-tag)
@@ -8526,19 +8522,19 @@
                              :envelope unsigned-env}
                       sim-ed-ev (run-fx-crypto-on-shell (sim/create-sim-shell {:key-provider ed-kp}) fx-ed)
                       sim-ed-bytes (when (= :crypto/done (:op sim-ed-ev))
-                                     (env2/canonical-envelope-v2-bytes (:signed-envelope sim-ed-ev)))
+                                     (correlate/canonical-envelope-v2-bytes (:signed-envelope sim-ed-ev)))
                       platform-ed-ok?
                       #?(:clj
                          (let [jvm-ev (run-fx-crypto-on-shell (jvm-shell/create-jvm-shell {:key-provider ed-kp :allow-memory-only? true}) fx-ed)]
                            (and (= :crypto/done (:op jvm-ev))
-                                (bytes-equal? direct-ed-bytes (env2/canonical-envelope-v2-bytes (:signed-envelope jvm-ev)))))
+                                (bytes-equal? direct-ed-bytes (correlate/canonical-envelope-v2-bytes (:signed-envelope jvm-ev)))))
                          :cljs
                          (let [node-ev (run-fx-crypto-on-shell (node-shell/create-node-shell {:key-provider ed-kp :allow-memory-only? true}) fx-ed)
                                br-ev (run-fx-crypto-on-shell (browser-shell/create-browser-shell {:key-provider ed-kp :allow-memory-only? true}) fx-ed)]
                            (and (= :crypto/done (:op node-ev))
                                 (= :crypto/done (:op br-ev))
-                                (bytes-equal? direct-ed-bytes (env2/canonical-envelope-v2-bytes (:signed-envelope node-ev)))
-                                (bytes-equal? direct-ed-bytes (env2/canonical-envelope-v2-bytes (:signed-envelope br-ev))))))
+                                (bytes-equal? direct-ed-bytes (correlate/canonical-envelope-v2-bytes (:signed-envelope node-ev)))
+                                (bytes-equal? direct-ed-bytes (correlate/canonical-envelope-v2-bytes (:signed-envelope br-ev))))))
                       ;; Also verify ML-DSA-65 agent event signing byte-for-byte against wrap-agent-event-detailed
                       det-dsa (make-deterministic-mldsa65-provider)
                       dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed32)
@@ -8549,8 +8545,8 @@
                                 :relays ["https://ns1.bitecho.org"]
                                 :subnet-id "devnet.bitecho.org"
                                 :nonce (str "n-" seed-tag "-" msg-text)}
-                      direct-v2 (:envelope (env2/wrap-agent-event-detailed agent-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa}))
-                      direct-v2-bytes (env2/canonical-envelope-v2-bytes direct-v2)
+                      direct-v2 (:envelope (correlate/wrap-agent-event-detailed agent-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa}))
+                      direct-v2-bytes (correlate/canonical-envelope-v2-bytes direct-v2)
                       fx-dsa {:fx/type :fx/crypto
                               :op :sign-envelope-v2
                               :req-id (str "req-dsa-" seed-tag)
@@ -8585,8 +8581,8 @@
                        (bytes-equal? direct-ed-bytes sim-ed-bytes)
                        platform-ed-ok?
                        (= :crypto/done (:op sim-dsa-ev))
-                       (bytes-equal? direct-v2-bytes (env2/canonical-envelope-v2-bytes sim-dsa-env))
-                       (true? (:ok? (env2/verify-envelope-v2 sim-dsa-env {:dsa-provider det-dsa})))
+                       (bytes-equal? direct-v2-bytes (correlate/canonical-envelope-v2-bytes sim-dsa-env))
+                       (true? (:ok? (correlate/verify-envelope-v2 sim-dsa-env {:dsa-provider det-dsa})))
                        (seq crypto-fxs)
                        (every? #(and (= :sign (:op %)) (= :envelope-v2 (:mode %))) crypto-fxs)
                        (seq hd-cfx)
@@ -8594,7 +8590,7 @@
                        (every? #(= :crypto/done (:op %)) done-evs)
                        (empty? (get-in root2 [:ephemeral :crypto-pending]))
                        (= (count crypto-fxs) (count send-fxs))
-                       (every? #(true? (:ok? (env2/verify-envelope-v2 (:envelope %) {:dsa-provider det-dsa}))) send-fxs)))))
+                       (every? #(true? (:ok? (correlate/verify-envelope-v2 (:envelope %) {:dsa-provider det-dsa}))) send-fxs)))))
 
 (defspec ^{:doc "BIP-061 Wave 2B: Model-based command-sequence test for [:ephemeral :crypto-pending] continuation table covering :submit, :done-cur, :done-stale, :fail-locked, and :unknown-req-id with strict generation fencing, diagnostic conservation, zero leaked pending entries, and SC-4a non-persistence."}
   prop-fx-crypto-continuation-stale-gen-and-locked-keystore-model 60
@@ -8632,7 +8628,7 @@
                                                             :generation next-gen
                                                             :req-id rid
                                                             :crypto-op :sign-envelope-v2
-                                                            :envelope (dissoc (env2/sample-envelope-v2 :rpc/call) :from :proof)
+                                                            :envelope (dissoc (correlate/sample-envelope-v2 :rpc/call) :from :proof)
                                                             :on-done {:action :send}})
                                 d' (:diagnostics k')]
                             (if (and (diag-conserved? d')
@@ -8651,7 +8647,7 @@
                             (recur k m (rest xs))
                             (let [req-gen (get-in m [:pending active-id])
                                   eff-gen (max cur-gen req-gen)
-                                  signed-env (env2/sample-envelope-v2 :rpc/call)
+                                  signed-env (correlate/sample-envelope-v2 :rpc/call)
                                   [k' fx] (kernel/step-one k {:op :crypto/done
                                                               :ingress :shell
                                                               :genesis-cid gcid
@@ -8703,7 +8699,7 @@
                                             :genesis-cid gcid
                                             :scope :crypto
                                             :generation eff-gen
-                                            :envelope (dissoc (env2/sample-envelope-v2 :rpc/call) :from :proof)})
+                                            :envelope (dissoc (correlate/sample-envelope-v2 :rpc/call) :from :proof)})
                                   [k' fx] (kernel/step-one k fail-ev)
                                   d' (:diagnostics k')]
                               (if (and (= :crypto/failed (:op fail-ev))
@@ -9067,7 +9063,7 @@
   (prop/for-all [req-id (gen/not-empty gen/string-alphanumeric)
                  k-rep (gen/not-empty gen/string-alphanumeric)
                  n (gen/choose 1 100)]
-                (let [dtls-att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey "aa" :dtls-version "DTLSv1.3" :peer-id "peer-v1-test" :generation 1})
+                (let [dtls-att (correlate/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey "aa" :dtls-version "DTLSv1.3" :peer-id "peer-v1-test" :generation 1})
                       ;; Raw v1 peer message encoded with canonical Fressian and with standard backref Fressian
                       v1-peer-msg {:type :keepalive :nonce req-id :k1 k-rep :k2 k-rep :seq n}
                       v1-peer-canon (fressian/encode-canonical v1-peer-msg)
@@ -9117,8 +9113,8 @@
   (prop/for-all [ev-type (gen/elements [:rpc-req :rpc-res :broadcast :keepalive :vote :checkpoint-response])
                  id (gen/not-empty gen/string-alphanumeric)]
                 (let [m {:type ev-type :id id}
-                      r-map (env2/decode-envelope-v2-wire m {})
-                      r-bytes (env2/decode-envelope-v2-wire (fressian/encode-canonical m) {})]
+                      r-map (correlate/decode-envelope-v2-wire m {})
+                      r-bytes (correlate/decode-envelope-v2-wire (fressian/encode-canonical m) {})]
                   (and (false? (:ok? r-map))
                        (= :env2-v1-wire-retired (:error r-map))
                        (some #(= :env2-v1-wire-retired (:code %)) (:effects r-map))
@@ -9149,13 +9145,13 @@
                       forged-ev {:type :register-home-set :relays ["https://ns1.bitecho.org"]
                                  :subnet-id "devnet.bitecho.org" :nonce (str "n-" nonce)
                                  :ingress forged-ingress :generation forged-gen :network-generation forged-net-gen}
-                      wire-bytes (env2/canonical-envelope-v2-bytes
-                                  (:envelope (env2/wrap-agent-event-detailed forged-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa})))
+                      wire-bytes (correlate/canonical-envelope-v2-bytes
+                                  (:envelope (correlate/wrap-agent-event-detailed forged-ev nil nil nil {:mldsa65-signer dsa-signer :dsa-provider det-dsa})))
                       r-agent (env2-h/admit-wire {} wire-bytes
                                                  {:mode :agent-event :cur-gen cur-gen :network-generation net-gen
                                                   :envelope-v2-read? true :dsa-provider det-dsa})
-                      dtls-att (env2/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey pk-hex :dtls-version "DTLSv1.3" :generation cur-gen :term 1})
-                      cons-bytes (env2/encode-dtls-consensus-v2 {:type :keepalive :nonce nonce :ingress forged-ingress :generation forged-gen})
+                      dtls-att (correlate/make-dtls-attestation {:peer-fp "00:11" :peer-pubkey pk-hex :dtls-version "DTLSv1.3" :generation cur-gen :term 1})
+                      cons-bytes (correlate/encode-dtls-consensus-v2 {:type :keepalive :nonce nonce :ingress forged-ingress :generation forged-gen})
                       r-cons (env2-h/admit-wire (:ingress-state r-agent) cons-bytes
                                                 {:mode :envelope-v2 :cur-gen cur-gen :network-generation net-gen
                                                  :enforce-dtls-attestation? true :dtls-attestation dtls-att})
@@ -9402,7 +9398,7 @@
                       storage-path (str "storage/" pubkey "/" slot)
                       art-path (str "notes/doc-" (if (str/blank? art-suffix) "x" art-suffix) ".txt")
                       ;; 1. hub/storage: local-only storage-put -> storage-get -> storage-list
-                      [st1 fx1] (env2/fulfill-deferred-value
+                      [st1 fx1] (correlate/fulfill-deferred-value
                                  privkey
                                  (hub-storage/exec-storage-put
                                   state
@@ -9416,7 +9412,7 @@
                       [_ fx-list1] (hub-storage/exec-storage-list st1 {"subnet_id" sub})
                       rep-list1 (hub-common/fx-reply fx-list1)
                       ;; 2. hub/storage: artifact-put -> artifact-get -> artifact-revoke
-                      [st2 fx2] (env2/fulfill-deferred-value
+                      [st2 fx2] (correlate/fulfill-deferred-value
                                  privkey
                                  (hub-storage/exec-artifact-put
                                   st1
@@ -9426,7 +9422,7 @@
                       rec-a1 (record/resolve-record (urt st2) sub art-path)
                       [_ fx-aget] (hub-storage/exec-artifact-get st2 {"subnet_id" sub "path" art-path} sub)
                       rep-aget (hub-common/fx-reply fx-aget)
-                      [st3 _] (env2/fulfill-deferred-value
+                      [st3 _] (correlate/fulfill-deferred-value
                                privkey
                                (hub-storage/exec-artifact-revoke
                                 st2
@@ -9441,7 +9437,7 @@
                                   :blob (get rep1 "blob") :pointer (get rep1 "pointer")})
                       peer-rec-s1 (record/resolve-record (urt peer1) sub storage-path)
                       ;; Replay / downgrade on wire_ingress MUST fail closed & keep record-table unchanged
-                      [st-s2 fx-s2] (env2/fulfill-deferred-value
+                      [st-s2 fx-s2] (correlate/fulfill-deferred-value
                                      privkey
                                      (hub-storage/exec-storage-put
                                       st1
@@ -9488,9 +9484,9 @@
                       sub "devnet.bitecho.org"
                       sfx (if (str/blank? slug) "a" slug)
                       art-path (str "docs/w2-" sfx ".txt")
-                      blob (data/make-blob (fressian/utf8->bytes (str "w2:" payload-str)) "text/plain")
+                      blob (chunk-const/make-blob (fressian/utf8->bytes (str "w2:" payload-str)) "text/plain")
                       cid (:blob/cid blob)
-                      ptr (:pointer (rc/sign-record-pointer
+                      ptr (:pointer (record/sign-record-pointer
                                      privkey
                                      {:pointer/authority pubkey
                                       :pointer/subnet sub
@@ -9530,7 +9526,7 @@
                       ;; 4. hub/airgap: store-anchor-in-parent-subnet writes into [:subnets parent :data] unified record table
                       parent-sub "bitecho.org/infra"
                       anc-path (str "anchor/" sub)
-                      anc-ptr (:pointer (rc/sign-record-pointer
+                      anc-ptr (:pointer (record/sign-record-pointer
                                          privkey
                                          {:pointer/authority pubkey
                                           :pointer/subnet parent-sub
@@ -9579,11 +9575,11 @@
                       sub "devnet.bitecho.org"
                       sfx (if (str/blank? slug) "a" slug)
                       p-path (str "storage/" pubkey "/w3-" sfx ".txt")
-                      blob1 (data/make-blob (fressian/utf8->bytes (str "w3-v1:" payload-str)) "text/plain")
-                      blob2 (data/make-blob (fressian/utf8->bytes (str "w3-v2:" payload-str)) "text/plain")
+                      blob1 (chunk-const/make-blob (fressian/utf8->bytes (str "w3-v1:" payload-str)) "text/plain")
+                      blob2 (chunk-const/make-blob (fressian/utf8->bytes (str "w3-v2:" payload-str)) "text/plain")
                       cid1 (:blob/cid blob1)
                       cid2 (:blob/cid blob2)
-                      ptr1 (data/sign-pointer
+                      ptr1 (record/sign-pointer
                             privkey
                             {:pointer/authority pubkey
                              :pointer/subnet sub
@@ -9591,7 +9587,7 @@
                              :pointer/seq seq-n
                              :pointer/target cid1
                              :pointer/proof {:proof/type :self}})
-                      stale-ptr (data/sign-pointer
+                      stale-ptr (record/sign-pointer
                                  privkey
                                  {:pointer/authority pubkey
                                   :pointer/subnet sub
@@ -9600,13 +9596,13 @@
                                   :pointer/target cid2
                                   :pointer/proof {:proof/type :self}})
                       ;; 1. core.data/apply-pointer: single :record-table write, ZERO :pointers / :pointer-chains dual-write
-                      d0 (-> (data/init-data-state)
-                             (data/put-data-blob blob1 1000)
+                      d0 (-> (chunk-const/init-data-state)
+                             (chunk-const/put-data-blob blob1 1000)
                              :state)
-                      d-res (data/apply-pointer d0 ptr1 nil)
+                      d-res (chunk-const/apply-pointer d0 ptr1 nil)
                       d1 (:state d-res)
-                      resolved-d1 (data/resolve-pointer d1 sub p-path 1000)
-                      listed-d1 (data/list-pointers d1 {:subnet sub :now-ms 1000})
+                      resolved-d1 (record/resolve-pointer d1 sub p-path 1000)
+                      listed-d1 (record/list-pointers d1 {:subnet sub :now-ms 1000})
                       ;; 2. hub.storage commit-storage-put-outcome: Lumen 1054 L1 fail-closed + :fx/diagnose forwarding on stale seq
                       st-with-ptr (:state (record/apply-pointer-record state ptr1 {:strict-delta? false}))
                       [st-rej rej-fx] (hub-storage/commit-storage-put-outcome
@@ -9689,10 +9685,10 @@
                       privkey (:private kp)
                       sub "devnet.bitecho.org"
                       p-path "site/index.html"
-                      cid (data/compute-cid (fressian/utf8->bytes (str "same-target-" seq-n)))
+                      cid (chunk-const/compute-cid (fressian/utf8->bytes (str "same-target-" seq-n)))
                       base {:pointer/authority pubkey :pointer/subnet sub
                             :pointer/path p-path :pointer/target cid :pointer/proof {:proof/type :self}}
-                      [ptr1 ptr2] (mapv #(data/sign-pointer privkey (assoc base :pointer/seq %)) [(dec seq-n) seq-n])
+                      [ptr1 ptr2] (mapv #(record/sign-pointer privkey (assoc base :pointer/seq %)) [(dec seq-n) seq-n])
                       res (record/apply-pointer-record {:pointers {[sub p-path] ptr1}} ptr2 {:strict-delta? false})]
                   (and (true? (:ok? res))
                        (contains? (get-in (record/unified-record-table (:state res)) [:by-target cid]) [sub p-path])))))

@@ -5,13 +5,14 @@
    - `bitecho.core.protocol.smtp` (RFC 5321 session state machine, open-relay block, size limits, dot-unstuffing, STARTTLS)
    - `bitecho.core.protocol.acme` (RFC 4648 Base64URL, PEM DER extraction, RFC 7638 JWK thumbprint, RFC 8555 key-auth/DNS-01/JWS, PKCS#10 DER CSR, renewal backoff)"
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.core.protocol.acme :as acme]
             [bitecho.core.protocol.dns :as dns]
             [bitecho.core.protocol.smtp :as smtp]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -115,13 +116,13 @@
           ;; Publish dynamic delegated ingress record: dns/A/nexus.ingress -> ["203.0.113.77"]
           nexus-blob (data/make-blob (fressian/encode-canonical {:records ["203.0.113.77"] :ttl 45}) "application/fressian")
           inst2 (:state (subnet/reduce-subnet inst1 {:type :put-blob :sender domain-pub :blob nexus-blob :now-ms 1200}))
-          nexus-ptr (data/sign-pointer (:private domain-kp)
-                                       {:pointer/authority domain-pub
-                                        :pointer/subnet "bitecho.org/infra"
-                                        :pointer/path "dns/A/nexus.ingress"
-                                        :pointer/seq 1
-                                        :pointer/target (:blob/cid nexus-blob)
-                                        :pointer/proof {:proof/type :zone :serial 1}})
+          nexus-ptr (pointer/sign-pointer (:private domain-kp)
+                                          {:pointer/authority domain-pub
+                                           :pointer/subnet "bitecho.org/infra"
+                                           :pointer/path "dns/A/nexus.ingress"
+                                           :pointer/seq 1
+                                           :pointer/target (:blob/cid nexus-blob)
+                                           :pointer/proof {:proof/type :zone :serial 1}})
           inst3 (:state (subnet/reduce-subnet inst2 {:type :publish-pointer :sender domain-pub :pointer nexus-ptr :now-ms 1250}))
           ;; Publish ACME challenge Pointer: acme/challenge/tok99 -> DNS-01 TXT value
           acme-blob (data/make-blob (fressian/encode-canonical {:token "tok99"
@@ -129,17 +130,17 @@
                                                                 :dns-txt "dns01-digest-val"})
                                     "application/fressian")
           inst4 (:state (subnet/reduce-subnet inst3 {:type :put-blob :sender leader-pub :blob acme-blob :now-ms 1300}))
-          acme-ptr (data/sign-pointer (:private leader-kp)
-                                      {:pointer/authority leader-pub
-                                       :pointer/subnet "bitecho.org/infra"
-                                       :pointer/path "acme/challenge/tok99"
-                                       :pointer/leader-term 1
-                                       :pointer/seq 1
-                                       :pointer/expires 900000
-                                       :pointer/target (:blob/cid acme-blob)
-                                       :pointer/proof {:proof/type :acme-key-auth
-                                                       :token "tok99"
-                                                       :key-auth "tok99.thumb99"}})
+          acme-ptr (pointer/sign-pointer (:private leader-kp)
+                                         {:pointer/authority leader-pub
+                                          :pointer/subnet "bitecho.org/infra"
+                                          :pointer/path "acme/challenge/tok99"
+                                          :pointer/leader-term 1
+                                          :pointer/seq 1
+                                          :pointer/expires 900000
+                                          :pointer/target (:blob/cid acme-blob)
+                                          :pointer/proof {:proof/type :acme-key-auth
+                                                          :token "tok99"
+                                                          :key-auth "tok99.thumb99"}})
           inst5 (:state (subnet/reduce-subnet inst4 {:type :publish-pointer :sender leader-pub :pointer acme-ptr :now-ms 1350}))
           cfg {:domain "bitecho.org"
                :dns {:ttl-seconds 60 :subdomains #{"www"}}
@@ -227,20 +228,20 @@
                                     "application/fressian")
           inst1 (:state (subnet/reduce-subnet inst0 {:type :put-blob :sender domain-pub :blob ns-blob :now-ms 1100}))
           inst2 (:state (subnet/reduce-subnet inst1 {:type :put-blob :sender domain-pub :blob bech-blob :now-ms 1110}))
-          ptr1 (data/sign-pointer (:private domain-kp)
-                                  {:pointer/authority domain-pub
-                                   :pointer/subnet "bitecho.org/infra"
-                                   :pointer/path "dns/NS/nexus.ingress"
-                                   :pointer/seq 1
-                                   :pointer/target (:blob/cid ns-blob)
-                                   :pointer/proof {:proof/type :zone :serial 1}})
-          ptr2 (data/sign-pointer (:private domain-kp)
-                                  {:pointer/authority domain-pub
-                                   :pointer/subnet "bitecho.org/infra"
-                                   :pointer/path (str "dns/NS/" bech-sub)
-                                   :pointer/seq 1
-                                   :pointer/target (:blob/cid bech-blob)
-                                   :pointer/proof {:proof/type :zone :serial 2}})
+          ptr1 (pointer/sign-pointer (:private domain-kp)
+                                     {:pointer/authority domain-pub
+                                      :pointer/subnet "bitecho.org/infra"
+                                      :pointer/path "dns/NS/nexus.ingress"
+                                      :pointer/seq 1
+                                      :pointer/target (:blob/cid ns-blob)
+                                      :pointer/proof {:proof/type :zone :serial 1}})
+          ptr2 (pointer/sign-pointer (:private domain-kp)
+                                     {:pointer/authority domain-pub
+                                      :pointer/subnet "bitecho.org/infra"
+                                      :pointer/path (str "dns/NS/" bech-sub)
+                                      :pointer/seq 1
+                                      :pointer/target (:blob/cid bech-blob)
+                                      :pointer/proof {:proof/type :zone :serial 2}})
           inst3 (:state (subnet/reduce-subnet inst2 {:type :publish-pointer :sender domain-pub :pointer ptr1 :now-ms 1150}))
           inst4 (:state (subnet/reduce-subnet inst3 {:type :publish-pointer :sender domain-pub :pointer ptr2 :now-ms 1160}))
           cfg {:domain "bitecho.org"

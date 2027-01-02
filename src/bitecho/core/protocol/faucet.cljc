@@ -15,17 +15,16 @@
    - Deterministic injected PRNG (`:rng`) and explicit clock (`now-ms` / `epoch`) for Monte Carlo CRN."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cbor :as cbor]
-            [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str])
@@ -1065,7 +1064,7 @@
                  nullifier-blob (data/make-blob (fressian/utf8->bytes (pr-str nullifier-record)) "application/edn")
                  nullifier-cid (:blob/cid nullifier-blob)
                  nullifier-ptr-res (when (and treasury-sk treasury-pk)
-                                     (rc/sign-record-pointer
+                                     (record/sign-record-pointer
                                       treasury-sk
                                       {:pointer/authority   treasury-pk
                                        :pointer/subnet      net-uri
@@ -1125,7 +1124,7 @@
                          receipt-blob (data/make-blob (fressian/utf8->bytes (pr-str receipt)) "application/edn")
                          receipt-cid (:blob/cid receipt-blob)
                          receipt-ptr-res (when (and treasury-sk treasury-pk)
-                                           (rc/sign-record-pointer
+                                           (record/sign-record-pointer
                                             treasury-sk
                                             {:pointer/authority   treasury-pk
                                              :pointer/subnet      net-uri
@@ -1635,7 +1634,7 @@
                                       (data/make-blob (fressian/utf8->bytes (pr-str nullifier-record)) "application/edn"))
                      nullifier-cid (when nullifier-blob (:blob/cid nullifier-blob))
                      nullifier-ptr-res (when nullifier-cid
-                                         (rc/sign-record-pointer
+                                         (record/sign-record-pointer
                                           treasury-sk
                                           {:pointer/authority treasury-pk
                                            :pointer/subnet net-uri

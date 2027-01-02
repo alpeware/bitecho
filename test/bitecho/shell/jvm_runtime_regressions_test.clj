@@ -1,31 +1,31 @@
 (ns bitecho.shell.jvm-runtime-regressions-test
   "Canonical domain test suite: JVM runtime regressions, shaped simulation, anchor cold-blob hydration, ctl drain, faucet/revoke, and UDP ICE-lite parity."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.data :as data]
-               [bitecho.core.infra :as core-infra]
-               [bitecho.core.protocol.faucet :as faucet]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.core.protocol.stun :as stun]
-               [bitecho.core.record :as record]
-               [bitecho.core.subnet :as subnet]
-               [bitecho.core.wave-c :as wave-c]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.economy :as hub-econ]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.light-node.args :as args]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.shell.light-node :as light-shell]
-               [bitecho.shell.light-node-shared :as ln-shared]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.string :as str]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.protocol.faucet :as faucet]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.stun :as stun]
+            [bitecho.core.subnet :as subnet]
+            [bitecho.core.wave-c :as wave-c]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-econ]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.light-node.args :as args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.shell.light-node :as light-shell]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
   (:import [java.net DatagramPacket DatagramSocket InetAddress]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -67,7 +67,7 @@
                        :merkle-root m-root
                        :child-epoch 1}
                 dac (assoc :dac dac))
-        ptr (data/sign-pointer
+        ptr (record/sign-pointer
              (:private signer-kp)
              {:pointer/subnet parent-sub
               :pointer/path (str "anchor/" child-sub)
@@ -250,7 +250,7 @@
           ;; Lumen M1: full read-through hydration (`hydrate-fetched-pointer-and-blob` :bip -> `bip-status`)
           bs (fressian/utf8->bytes bip-md)
           blob (data/make-blob bs "text/markdown")
-          ptr (data/sign-pointer
+          ptr (record/sign-pointer
                (:privkey n)
                {:pointer/subnet "bitecho.org/dev"
                 :pointer/path "bip/BIP-039.md"
@@ -447,7 +447,7 @@
                                                       :expires-epoch 500
                                                       :max-spend-per-epoch 0
                                                       :scopes ["anchor"]})
-                      expected-id (data/canonical-dac-id valid-dac)
+                      expected-id (record/canonical-dac-id valid-dac)
                       bad-id-dac (assoc valid-dac :dac-id "custom-non-canonical-dac-id")
                       bad-sig-dac (assoc valid-dac :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
                       ln-valid (hub-econ/verify-dac valid-dac {:trusted-anchors #{anchor-pk}
@@ -462,9 +462,9 @@
                                                                    :expected-agent-pubkey agent-pk
                                                                    :current-epoch 10
                                                                    :required-scope "anchor"})
-                      data-valid (data/verify-anchor-dac valid-dac agent-pk #{anchor-pk} 10 #{})
-                      data-bad-id (data/verify-anchor-dac bad-id-dac agent-pk #{anchor-pk} 10 #{})
-                      data-bad-sig (data/verify-anchor-dac bad-sig-dac agent-pk #{anchor-pk} 10 #{})]
+                      data-valid (record/verify-anchor-dac valid-dac agent-pk #{anchor-pk} 10 #{})
+                      data-bad-id (record/verify-anchor-dac bad-id-dac agent-pk #{anchor-pk} 10 #{})
+                      data-bad-sig (record/verify-anchor-dac bad-sig-dac agent-pk #{anchor-pk} 10 #{})]
                   (and (= expected-id (:dac-id valid-dac))
                        (true? (:ok? ln-valid))
                        (true? data-valid)

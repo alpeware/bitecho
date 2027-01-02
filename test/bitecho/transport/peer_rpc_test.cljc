@@ -1,34 +1,34 @@
 (ns bitecho.transport.peer-rpc-test
   "Canonical E2EE Peer-RPC, DevOps Admin Idempotency, PQC Grant-v1, and Sandboxed SCI REPL
    test suite (graduated from BIP-053 M1, PR 1 & PR 2)."
-  (:require    [bitecho.config.flags :as flags]
-               [bitecho.core.grant :as grant]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.economy.puzzle-ops :as puzzle-ops]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.ops :as hub-ops]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.light-node.args :as args]
-               [bitecho.light-node.cli :as cli]
-               [bitecho.rpc.envelope-v2 :as env2]
-               [bitecho.rpc.registry :as rpc-reg]
-               #?(:clj [bitecho.shell.light-node :as light-node])
-               [bitecho.shell.server-shared :as server-shared]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [bitecho.transport.peer-rpc :as peer-rpc]
-               [bitecho.transport.rpc :as transport-rpc]
-               [bitecho.transport.sci-repl :as sci-repl]
-               [clojure.string :as str]
-               #?(:clj [clojure.test :refer [deftest is testing]]
-                  :cljs [cljs.test :refer-macros [deftest is testing]])
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.config.flags :as flags]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.light-node.args :as args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.principal :as principal]
+            [bitecho.rpc.registry :as rpc-reg]
+            #?(:clj [bitecho.shell.light-node :as light-node])
+            [bitecho.shell.server-shared :as server-shared]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.transport.sci-repl :as sci-repl]
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Shared Peer-RPC Helpers

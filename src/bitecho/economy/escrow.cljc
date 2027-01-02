@@ -7,10 +7,10 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -319,7 +319,7 @@
                  req-keys-valid?
                  (integer? eff-min-traces) (pos? eff-min-traces)
                  (integer? expires-epoch) (pos? expires-epoch)
-                 (integer? eff-take-bps) (<= 0 eff-take-bps burn/max-settlement-take-bps))
+                 (integer? eff-take-bps) (<= 0 eff-take-bps schema/max-settlement-take-bps))
       {:ok? false
        :error :invalid-bounty-predicate-spec
        :diagnostics [{:fx/type :fx/diagnose
@@ -491,11 +491,11 @@
       (or missing-required-take-bps?
           (not (integer? eff-take-bps))
           (< eff-take-bps 0)
-          (> eff-take-bps burn/max-settlement-take-bps)
+          (> eff-take-bps schema/max-settlement-take-bps)
           (and (integer? min-take-bps) (< (long eff-take-bps) (long min-take-bps))))
       (settlement-failure :invalid-take-bps {:take-bps eff-take-bps
                                              :min-take-bps min-take-bps
-                                             :max-take-bps burn/max-settlement-take-bps})
+                                             :max-take-bps schema/max-settlement-take-bps})
 
       :else
       (let [actual-sha (sha256-utf8-hex src)]

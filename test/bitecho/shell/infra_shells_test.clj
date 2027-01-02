@@ -12,7 +12,6 @@
      + AES-GCM encrypted TLS bundle `Blob` + `\"tls/current-cert\"` follower hot-reload
    - `bitecho.shell.upnp` SSDP `M-SEARCH` + SOAP `WANIPConnection` against mock local gateway + timeout diagnostics"
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.protocol.dns :as dns-proto]
@@ -21,7 +20,8 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.main :as main]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [bitecho.shell.acme :as acme-shell]
             [bitecho.shell.dns :as dns-shell]
             [bitecho.shell.http :as http-shell]
@@ -250,13 +250,13 @@
                              (assoc-in [:subnet/gate :gate/trust-anchors] #{ns1-pub ns2-pub extra-pub}))
                 pol-blob (data/make-blob (fressian/encode-canonical next-pol) "application/fressian")
                 _ (infra/put-blob! rt1 pol-blob {:sender cold-pub :now-ms 1600})
-                pol-ptr (data/sign-pointer (:private cold-kp)
-                                           {:pointer/authority cold-pub
-                                            :pointer/subnet "bitecho.org/infra"
-                                            :pointer/path "subnet/policy"
-                                            :pointer/seq 1
-                                            :pointer/target (:blob/cid pol-blob)
-                                            :pointer/proof {:proof/type :self}})
+                pol-ptr (pointer/sign-pointer (:private cold-kp)
+                                              {:pointer/authority cold-pub
+                                               :pointer/subnet "bitecho.org/infra"
+                                               :pointer/path "subnet/policy"
+                                               :pointer/seq 1
+                                               :pointer/target (:blob/cid pol-blob)
+                                               :pointer/proof {:proof/type :self}})
                 pol-res (infra/submit-event! rt1 {:type :publish-pointer :sender cold-pub :pointer pol-ptr :now-ms 1650})]
             (is (:applied? pol-res))
             (is (contains? (get-in @(:subnet-atom rt1) [:policy :subnet/gate :gate/trust-anchors]) extra-pub)))
@@ -820,8 +820,8 @@
               ;; Check Gap G7: acme/challenge/tok-g7 MUST be tombstoned (:pointer/target nil) right after completion!
               leader-data (:data @(:subnet-atom leader-rt))
               raw-chall-ptr (get-in leader-data [:pointers ["bitecho.org/infra" "acme/challenge/tok-g7"]])
-              active-chall (data/resolve-pointer leader-data "bitecho.org/infra" "acme/challenge/tok-g7" (System/currentTimeMillis))
-              cert-ptr (data/resolve-pointer leader-data "bitecho.org/infra" "tls/current-cert" (System/currentTimeMillis))
+              active-chall (pointer/resolve-pointer leader-data "bitecho.org/infra" "acme/challenge/tok-g7" (System/currentTimeMillis))
+              cert-ptr (pointer/resolve-pointer leader-data "bitecho.org/infra" "tls/current-cert" (System/currentTimeMillis))
               cert-blob-res (infra/resolve-path-blob! leader-rt "tls/current-cert" (System/currentTimeMillis))
               raw-cert-blob-str (fressian/bytes->utf8 (get-in cert-blob-res [:blob :blob/bytes]))]
           (is (some? (:cert-pem res)))
@@ -1359,7 +1359,7 @@
                                :cert-pem cert-pem
                                :key-pem key-pem
                                :fingerprint raw-fp}))]
-          (is (= (env2/normalize-fingerprint raw-fp) (:fingerprint cw1) (:fingerprint cw2))
+          (is (= (crypto/normalize-fingerprint raw-fp) (:fingerprint cw1) (:fingerprint cw2))
               "B1: clj-web DTLS fingerprint preserved across cutover & reload")
           (is (= legacy-ice (:ice-creds cw1) (:ice-creds cw2))
               "B1: clj-web :ice-creds preserved across cutover & reload")

@@ -1,17 +1,12 @@
 (ns bitecho.shell.relay-defense-and-pointers-test
   "Canonical relay defense, shell wiring, FD diagnostics, vault CTL, pointer readthrough, persistence resilience, delta storage pointers, and chain-state VDAC snapshot test suite (graduated from D61, D63–D66, D70, D72, D87)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cache.core :as cache]
             [bitecho.circles.vault :as vault]
-            [bitecho.core.data :as data]
-            [bitecho.core.delta :as delta]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle :as puzzle]
@@ -23,6 +18,9 @@
             [bitecho.index.datalog :as read-index]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.status.core :as status]
@@ -1457,15 +1455,15 @@
   gate1-delta-diff-patch-roundtrip-prop 60
   (prop/for-all [a gen-edn-value
                  b gen-edn-value]
-                (let [ops1 (delta/diff-values a b)
-                      ops2 (delta/diff-values a b)
-                      patched (delta/apply-ops a ops1)
-                      env (delta/build-delta-envelope
+                (let [ops1 (cache/diff-values a b)
+                      ops2 (cache/diff-values a b)
+                      patched (cache/apply-ops a ops1)
+                      env (cache/build-delta-envelope
                            {:anchor-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                             :prev-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                             :ops ops1
                             :post-state b})
-                      unpacked (delta/apply-delta-envelope a env)]
+                      unpacked (cache/apply-delta-envelope a env)]
                   (and (= ops1 ops2)
                        (= b patched)
                        (true? (:ok? unpacked))
@@ -1478,60 +1476,60 @@
           b (-> a
                 (update :items #(vec (concat (subvec % 0 10) [{:id 999 :v "inserted"}] (subvec % 11 25) (subvec % 27))))
                 (assoc :flag true))
-          ops (delta/diff-values a b)
-          env (delta/build-delta-envelope {:anchor-cid "1111111111111111111111111111111111111111111111111111111111111111"
+          ops (cache/diff-values a b)
+          env (cache/build-delta-envelope {:anchor-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                            :prev-cid "1111111111111111111111111111111111111111111111111111111111111111"
                                            :ops ops
                                            :post-state b})]
-      (is (= b (delta/apply-ops a ops)))
-      (is (true? (:ok? (delta/apply-delta-envelope a env))))
+      (is (= b (cache/apply-ops a ops)))
+      (is (true? (:ok? (cache/apply-delta-envelope a env))))
       ;; Tampered post-sha256 fails closed
-      (let [bad-hash (delta/apply-delta-envelope a (assoc env :delta/post-sha256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))]
+      (let [bad-hash (cache/apply-delta-envelope a (assoc env :delta/post-sha256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))]
         (is (false? (:ok? bad-hash)))
         (is (= :delta-post-hash-mismatch (:error bad-hash))))
       ;; Unsupported delta kind fails closed
-      (let [bad-kind (delta/apply-delta-envelope a (assoc env :delta/kind :binary-v99))]
+      (let [bad-kind (cache/apply-delta-envelope a (assoc env :delta/kind :binary-v99))]
         (is (false? (:ok? bad-kind)))
         (is (= :unsupported-delta-kind (:error bad-kind))))
       ;; Sorted-map/set with heterogeneous keys never throws CompareError / ClassCastException
       (let [sm-a (sorted-map "a" 1 "b" (sorted-set "x"))
             hm-b {"a" 1 "b" #{"x" :y} :kw 2}
-            sm-ops (delta/diff-values sm-a hm-b)]
-        (is (= hm-b (delta/apply-ops sm-a sm-ops)))))))
+            sm-ops (cache/diff-values sm-a hm-b)]
+        (is (= hm-b (cache/apply-ops sm-a sm-ops)))))))
 
 (deftest gate2-pointer-v1-compat-and-v2-fail-closed-test
   (testing "reset! produces bit-exact bitecho-pointer-v1; swap! produces bitecho-pointer-v2 rejected by v1-only verifiers"
     (let [{:keys [priv pub]} (make-kp)
           cid1 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           cid2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-          p-full (data/sign-pointer priv {:pointer/authority pub
-                                          :pointer/subnet "devnet.bitecho.org"
-                                          :pointer/path (str "storage/" pub "/prefs")
-                                          :pointer/seq 1
-                                          :pointer/target cid1
-                                          :pointer/proof {:proof/type :self}})
-          p-delta (data/sign-pointer priv {:pointer/authority pub
-                                           :pointer/subnet "devnet.bitecho.org"
-                                           :pointer/path (str "storage/" pub "/prefs")
-                                           :pointer/seq 2
-                                           :pointer/target cid2
-                                           :pointer/mode :delta
-                                           :pointer/prev-cid cid1
-                                           :pointer/anchor-cid cid1
-                                           :pointer/chain-depth 1
-                                           :pointer/proof {:proof/type :self}})]
-      (is (and (= "bitecho-pointer-v1" (first (data/canonical-pointer-signing-payload p-full)))
-               (= "bitecho-pointer-v2" (first (data/canonical-pointer-signing-payload p-delta)))
-               (true? (:ok? (data/verify-pointer p-full)))
-               (true? (:ok? (data/verify-pointer p-delta)))))
+          p-full (record/sign-pointer priv {:pointer/authority pub
+                                            :pointer/subnet "devnet.bitecho.org"
+                                            :pointer/path (str "storage/" pub "/prefs")
+                                            :pointer/seq 1
+                                            :pointer/target cid1
+                                            :pointer/proof {:proof/type :self}})
+          p-delta (record/sign-pointer priv {:pointer/authority pub
+                                             :pointer/subnet "devnet.bitecho.org"
+                                             :pointer/path (str "storage/" pub "/prefs")
+                                             :pointer/seq 2
+                                             :pointer/target cid2
+                                             :pointer/mode :delta
+                                             :pointer/prev-cid cid1
+                                             :pointer/anchor-cid cid1
+                                             :pointer/chain-depth 1
+                                             :pointer/proof {:proof/type :self}})]
+      (is (and (= "bitecho-pointer-v1" (first (record/canonical-pointer-signing-payload p-full)))
+               (= "bitecho-pointer-v2" (first (record/canonical-pointer-signing-payload p-delta)))
+               (true? (:ok? (record/verify-pointer p-full)))
+               (true? (:ok? (record/verify-pointer p-delta)))))
       ;; Simulated legacy v1 verifier (stripping :delta fields and verifying with v1 tag) rejects v2 signature!
       (let [legacy-stripped (dissoc p-delta :pointer/mode :pointer/prev-cid :pointer/anchor-cid :pointer/chain-depth)
-            legacy-res (data/verify-pointer legacy-stripped)]
+            legacy-res (record/verify-pointer legacy-stripped)]
         (is (false? (:ok? legacy-res)))
         (is (= :invalid-pointer-signature (:error legacy-res))))
       ;; Invalid delta depth > 16 rejected fail-closed
-      (let [over-depth (data/sign-pointer priv (assoc p-delta :pointer/chain-depth (inc delta/max-delta-depth)))]
-        (is (false? (:ok? (data/verify-pointer over-depth))))))))
+      (let [over-depth (record/sign-pointer priv (assoc p-delta :pointer/chain-depth (inc record/max-delta-depth)))]
+        (is (false? (:ok? (record/verify-pointer over-depth))))))))
 
 (defspec ^{:doc "Gate 3: Model-based property over apply-pointer verifying delta-chain pinning, CAS :delta-prev-mismatch, and atomic reset! unpinning."}
   gate3-validator-chain-pinning-cas-and-compaction-prop 40
@@ -1542,18 +1540,18 @@
                       mk-blob (fn [n]
                                 (let [s (str n)
                                       hex (str (apply str (repeat (- 64 (count s)) "0")) s)]
-                                  (data/make-blob (basalt/hex->bytes hex) "application/x-bitecho-e2ee-fressian")))
+                                  (cache/make-blob (basalt/hex->bytes hex) "application/x-bitecho-e2ee-fressian")))
                       b0 (mk-blob 1)
-                      st0 (-> (data/init-data-state {:max-unpinned-bytes 0 :max-hot-bytes 1000000})
-                              (data/put-data-blob b0 100)
+                      st0 (-> (cache/init-data-state {:max-unpinned-bytes 0 :max-hot-bytes 1000000})
+                              (cache/put-data-blob b0 100)
                               :state)
-                      p0 (data/sign-pointer priv {:pointer/authority pub
-                                                  :pointer/subnet sub
-                                                  :pointer/path path
-                                                  :pointer/seq 1
-                                                  :pointer/target (:blob/cid b0)
-                                                  :pointer/proof {:proof/type :self}})
-                      r0 (data/apply-pointer st0 p0 nil)]
+                      p0 (record/sign-pointer priv {:pointer/authority pub
+                                                    :pointer/subnet sub
+                                                    :pointer/path path
+                                                    :pointer/seq 1
+                                                    :pointer/target (:blob/cid b0)
+                                                    :pointer/proof {:proof/type :self}})
+                      r0 (cache/apply-pointer st0 p0 nil)]
                   (loop [rem ops-seq
                          st (:state r0)
                          seq-num 1
@@ -1566,24 +1564,24 @@
                       (every? #(pos? (long (get-in st [:blobs :entries % :pins] 0))) chain-cids)
                       (let [op (first rem)
                             nb (mk-blob blob-idx)
-                            st-b (:state (data/put-data-blob st nb (+ 100 blob-idx)))
+                            st-b (:state (cache/put-data-blob st nb (+ 100 blob-idx)))
                             ncid (:blob/cid nb)
                             next-seq (inc seq-num)]
                         (case op
                           :swap
                           (let [next-depth (inc depth)
-                                pd (data/sign-pointer priv {:pointer/authority pub
-                                                            :pointer/subnet sub
-                                                            :pointer/path path
-                                                            :pointer/seq next-seq
-                                                            :pointer/target ncid
-                                                            :pointer/mode :delta
-                                                            :pointer/prev-cid prev-cid
-                                                            :pointer/anchor-cid anchor-cid
-                                                            :pointer/chain-depth next-depth
-                                                            :pointer/proof {:proof/type :self}})
-                                res (data/apply-pointer st-b pd nil)]
-                            (if (> next-depth delta/max-delta-depth)
+                                pd (record/sign-pointer priv {:pointer/authority pub
+                                                              :pointer/subnet sub
+                                                              :pointer/path path
+                                                              :pointer/seq next-seq
+                                                              :pointer/target ncid
+                                                              :pointer/mode :delta
+                                                              :pointer/prev-cid prev-cid
+                                                              :pointer/anchor-cid anchor-cid
+                                                              :pointer/chain-depth next-depth
+                                                              :pointer/proof {:proof/type :self}})
+                                res (cache/apply-pointer st-b pd nil)]
+                            (if (> next-depth record/max-delta-depth)
                               (and (false? (:applied? res))
                                    (recur (rest rem) st-b seq-num anchor-cid prev-cid depth chain-cids (inc blob-idx)))
                               (let [st' (:state res)
@@ -1594,29 +1592,29 @@
 
                           :stale-swap
                           (let [bad-prev "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                                pd-bad (data/sign-pointer priv {:pointer/authority pub
-                                                                :pointer/subnet sub
-                                                                :pointer/path path
-                                                                :pointer/seq next-seq
-                                                                :pointer/target ncid
-                                                                :pointer/mode :delta
-                                                                :pointer/prev-cid bad-prev
-                                                                :pointer/anchor-cid anchor-cid
-                                                                :pointer/chain-depth (inc depth)
-                                                                :pointer/proof {:proof/type :self}})
-                                res (data/apply-pointer st-b pd-bad nil)]
+                                pd-bad (record/sign-pointer priv {:pointer/authority pub
+                                                                  :pointer/subnet sub
+                                                                  :pointer/path path
+                                                                  :pointer/seq next-seq
+                                                                  :pointer/target ncid
+                                                                  :pointer/mode :delta
+                                                                  :pointer/prev-cid bad-prev
+                                                                  :pointer/anchor-cid anchor-cid
+                                                                  :pointer/chain-depth (inc depth)
+                                                                  :pointer/proof {:proof/type :self}})
+                                res (cache/apply-pointer st-b pd-bad nil)]
                             (and (false? (:applied? res))
                                  (= :delta-prev-mismatch (:error res))
                                  (recur (rest rem) st-b seq-num anchor-cid prev-cid depth chain-cids (inc blob-idx))))
 
                           :reset
-                          (let [pf (data/sign-pointer priv {:pointer/authority pub
-                                                            :pointer/subnet sub
-                                                            :pointer/path path
-                                                            :pointer/seq next-seq
-                                                            :pointer/target ncid
-                                                            :pointer/proof {:proof/type :self}})
-                                res (data/apply-pointer st-b pf nil)
+                          (let [pf (record/sign-pointer priv {:pointer/authority pub
+                                                              :pointer/subnet sub
+                                                              :pointer/path path
+                                                              :pointer/seq next-seq
+                                                              :pointer/target ncid
+                                                              :pointer/proof {:proof/type :self}})
+                                res (cache/apply-pointer st-b pf nil)
                                 st' (:state res)
                                 old-pinned-zero? (every? #(zero? (long (get-in st' [:blobs :entries % :pins] 0))) chain-cids)]
                             (and (true? (:applied? res))
@@ -1672,16 +1670,16 @@
         (is (= :missing-delta-ancestor (:error miss))))
 
       ;; Non-full anchor at B_0 fails closed (:delta-anchor-not-full)
-      (let [bad-anchor-ptr (data/sign-pointer priv {:pointer/authority pub
-                                                    :pointer/subnet "devnet"
-                                                    :pointer/path (str "storage/" pub "/work")
-                                                    :pointer/seq 2
-                                                    :pointer/target (:cid r1)
-                                                    :pointer/mode :delta
-                                                    :pointer/prev-cid (:cid r1)
-                                                    :pointer/anchor-cid (:cid r1)
-                                                    :pointer/chain-depth 1
-                                                    :pointer/proof {:proof/type :self}})
+      (let [bad-anchor-ptr (record/sign-pointer priv {:pointer/authority pub
+                                                      :pointer/subnet "devnet"
+                                                      :pointer/path (str "storage/" pub "/work")
+                                                      :pointer/seq 2
+                                                      :pointer/target (:cid r1)
+                                                      :pointer/mode :delta
+                                                      :pointer/prev-cid (:cid r1)
+                                                      :pointer/anchor-cid (:cid r1)
+                                                      :pointer/chain-depth 1
+                                                      :pointer/proof {:proof/type :self}})
             res-anc (storage/unpack-delta-chain {:privkey priv :pubkey pub :pointer bad-anchor-ptr :blobs-by-cid blobs})]
         (is (false? (:ok? res-anc)))
         (is (= :delta-anchor-not-full (:error res-anc)))))))
@@ -1709,7 +1707,7 @@
                                                  :chain-bytes (:chain-bytes r1)})
           _ (is (= :full (:mode r-churn)))
           ;; Depth == 16 -> compacts back to :full
-          p16 (assoc (:pointer r1) :pointer/chain-depth delta/max-delta-depth)
+          p16 (assoc (:pointer r1) :pointer/chain-depth record/max-delta-depth)
           r-depth (storage/pack-encrypted-state {:privkey priv :pubkey pub :subnet-id "devnet" :slot "auto"
                                                  :mode :auto :state-data (assoc doc1 :k1 "x") :prev-state doc1
                                                  :prev-pointer p16
@@ -1794,45 +1792,45 @@
     ;; H1: Same-CID reset! keeps pin count at 1 without leaking, and delta cycle rejects duplicate CID
     (let [{:keys [priv pub]} (make-kp)
           mk-blob (fn [seed]
-                    (data/make-blob (basalt/hex->bytes (str "0" seed "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) "application/octet-stream"))
+                    (cache/make-blob (basalt/hex->bytes (str "0" seed "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) "application/octet-stream"))
           b-a (mk-blob 1)
           b-b (mk-blob 2)
           b-c (mk-blob 3)
           cid-a (:blob/cid b-a)
           cid-b (:blob/cid b-b)
           cid-c (:blob/cid b-c)
-          st-init (-> (data/init-data-state {:max-unpinned-bytes 0 :max-hot-bytes 1000000})
-                      (data/put-data-blob b-a 100) :state
-                      (data/put-data-blob b-b 101) :state
-                      (data/put-data-blob b-c 102) :state)
-          mk-ptr (fn [m] (data/sign-pointer priv (merge {:pointer/authority pub
-                                                         :pointer/subnet "devnet"
-                                                         :pointer/path (str "storage/" pub "/pins")
-                                                         :pointer/proof {:proof/type :self}} m)))
-          s1 (:state (data/apply-pointer st-init (mk-ptr {:pointer/seq 1 :pointer/target cid-a}) nil))
+          st-init (-> (cache/init-data-state {:max-unpinned-bytes 0 :max-hot-bytes 1000000})
+                      (cache/put-data-blob b-a 100) :state
+                      (cache/put-data-blob b-b 101) :state
+                      (cache/put-data-blob b-c 102) :state)
+          mk-ptr (fn [m] (record/sign-pointer priv (merge {:pointer/authority pub
+                                                           :pointer/subnet "devnet"
+                                                           :pointer/path (str "storage/" pub "/pins")
+                                                           :pointer/proof {:proof/type :self}} m)))
+          s1 (:state (cache/apply-pointer st-init (mk-ptr {:pointer/seq 1 :pointer/target cid-a}) nil))
           _ (is (= 1 (get-in s1 [:blobs :entries cid-a :pins])))
           ;; Same-CID reset! must keep pin count = 1 (zero leak)
-          s2 (:state (data/apply-pointer s1 (mk-ptr {:pointer/seq 2 :pointer/target cid-a}) nil))
+          s2 (:state (cache/apply-pointer s1 (mk-ptr {:pointer/seq 2 :pointer/target cid-a}) nil))
           _ (is (= 1 (get-in s2 [:blobs :entries cid-a :pins])))
           ;; Replace with cid-b -> cid-a completely unpinned/evicted!
-          s3 (:state (data/apply-pointer s2 (mk-ptr {:pointer/seq 3 :pointer/target cid-b}) nil))
+          s3 (:state (cache/apply-pointer s2 (mk-ptr {:pointer/seq 3 :pointer/target cid-b}) nil))
           _ (is (zero? (long (get-in s3 [:blobs :entries cid-a :pins] 0))))
           _ (is (= 1 (get-in s3 [:blobs :entries cid-b :pins])))
           ;; Delta hop cid-b -> cid-c, then attempt cyclic delta -> cid-b fails closed
-          s4 (:state (data/apply-pointer s3 (mk-ptr {:pointer/seq 4
-                                                     :pointer/target cid-c
-                                                     :pointer/mode :delta
-                                                     :pointer/prev-cid cid-b
-                                                     :pointer/anchor-cid cid-b
-                                                     :pointer/chain-depth 1})
-                                         nil))
-          cyc-res (data/apply-pointer s4 (mk-ptr {:pointer/seq 5
-                                                  :pointer/target cid-b
-                                                  :pointer/mode :delta
-                                                  :pointer/prev-cid cid-c
-                                                  :pointer/anchor-cid cid-b
-                                                  :pointer/chain-depth 2})
-                                      nil)]
+          s4 (:state (cache/apply-pointer s3 (mk-ptr {:pointer/seq 4
+                                                      :pointer/target cid-c
+                                                      :pointer/mode :delta
+                                                      :pointer/prev-cid cid-b
+                                                      :pointer/anchor-cid cid-b
+                                                      :pointer/chain-depth 1})
+                                          nil))
+          cyc-res (cache/apply-pointer s4 (mk-ptr {:pointer/seq 5
+                                                   :pointer/target cid-b
+                                                   :pointer/mode :delta
+                                                   :pointer/prev-cid cid-c
+                                                   :pointer/anchor-cid cid-b
+                                                   :pointer/chain-depth 2})
+                                       nil)]
       (is (false? (:ok? cyc-res)))
       (is (= :delta-cycle-detected (:error cyc-res))))
 
@@ -1929,8 +1927,8 @@
           m-fwd (into {} entries)
           m-rev (into {} (reverse entries))
           target {:nested #{{:z 1 :a 2} {:m 3 :b 4}} :ok true}
-          ops1 (delta/diff-values m-fwd (assoc m-fwd {:id 99 :tag "new"} target))
-          ops2 (delta/diff-values m-rev (assoc m-rev {:id 99 :tag "new"} target))]
+          ops1 (cache/diff-values m-fwd (assoc m-fwd {:id 99 :tag "new"} target))
+          ops2 (cache/diff-values m-rev (assoc m-rev {:id 99 :tag "new"} target))]
       (is (= ops1 ops2)))))
 
 ;; =============================================================================

@@ -5,8 +5,8 @@
    shell-boundary pre-verification (Decision A(i))."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.util.platform :as platform]))
 
 (defn- signing-bytes

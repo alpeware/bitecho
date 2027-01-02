@@ -14,21 +14,20 @@
    - Bounded positional disk CAS chunk read + semaphore (`max=2`)
    - Closure `:advanced` safety & 3-runtime wiring invariants."
   (:require [bitecho.basalt.core :as basalt]
-            #?@(:clj [[bitecho.core.data :as data]
-                      [bitecho.shell.http :as http-shell]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as cc]
+            [bitecho.primitive.principal :as principal]
+            [bitecho.shell.driver :as kernel-exec]
+            #?@(:clj [[bitecho.shell.http :as http-shell]
                       [bitecho.shell.infra :as infra]
                       [bitecho.shell.mesh :as mesh-shell]
                       [bitecho.shell.updater :as updater-shell]
                       [clojure.java.io :as io]
                       [datachannel.api :as dc-api]])
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
-            [bitecho.fressian :as fressian]
-            [bitecho.shell.driver :as kernel-exec]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as cc]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -623,7 +622,7 @@
                                               :trust-anchors #{pk1}
                                               :threshold 1})
              payload (make-payload 4096 "H")
-             blob (data/make-blob payload {:mime "application/octet-stream"})
+             blob (cc/make-blob payload {:mime "application/octet-stream"})
              cid (:blob/cid blob)
              rt (infra/start-subnet-runtime! {:policy pol
                                               :state-dir (str tmp-dir)
@@ -683,7 +682,7 @@
      (testing "JVM positional FileChannel chunk read serves exact slice from disk CAS without full-file allocation"
        (let [tmp-dir (.toFile (Files/createTempDirectory "bitecho-d52-cas-" (into-array FileAttribute [])))
              payload (byte-array (map #(unchecked-byte (mod % 251)) (range 4096)))
-             blob (data/make-blob payload {:mime "application/octet-stream"})
+             blob (cc/make-blob payload {:mime "application/octet-stream"})
              cid (:blob/cid blob)]
          (try
            (let [wres (infra/write-blob! (str tmp-dir) blob)]

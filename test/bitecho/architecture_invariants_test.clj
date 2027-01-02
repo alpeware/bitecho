@@ -29,7 +29,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.homoiconic-compression-ratchet-test :as ratchet]
             [bitecho.kernel :as kernel]
-            [bitecho.rpc.correlate :as correlate]
+            [bitecho.primitive.envelope :as correlate]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.jvm :as jvm-shell]
@@ -65,9 +65,9 @@
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 145
+   :max-dup-names-ge2 139
    :max-re-export-aliases 19
-   :max-diag-writes 451
+   :max-diag-writes 449
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -99,10 +99,10 @@
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 1
    :max-unverified-order-calls 0
-   :max-distinct-domain-tags 181
+   :max-distinct-domain-tags 180
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6/W7/W8 Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 199019
+   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W2a Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 190457
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
@@ -210,7 +210,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-082-W1")
+  "BIP-082-W2a")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -316,16 +316,16 @@
 
 (def target-primitives
   "Declared target-architecture primitives tracked by `primitive-prod-callers`."
-  {:envelope-v2-msg-id {:ns 'bitecho.rpc.envelope-v2 :names #{"envelope-v2-msg-id"}}
-   :advance-hop {:ns 'bitecho.rpc.envelope-v2 :names #{"advance-hop"}}
-   :tree-v1-adapter {:ns 'bitecho.storage.chunk-constants
+  {:envelope-v2-msg-id {:ns 'bitecho.primitive.envelope :names #{"envelope-v2-msg-id"}}
+   :advance-hop {:ns 'bitecho.primitive.envelope :names #{"advance-hop"}}
+   :tree-v1-adapter {:ns 'bitecho.primitive.blob
                      :names #{"chunk-manifest-v1->tree-v1"
                               "tree-v1->chunk-manifest-v1"
                               "validate-tree-v1"
                               "tree-v1-cid"}}
    :record->entity-envelope {:ns 'bitecho.index.entity-envelope :names #{"record->entity-envelope"}}
-   :principal/prove {:ns 'bitecho.crypto.principal :names #{"prove"}}
-   :grant/issue-grant {:ns 'bitecho.core.grant :names #{"issue-grant"}}
+   :principal/prove {:ns 'bitecho.primitive.principal :names #{"prove"}}
+   :grant/issue-grant {:ns 'bitecho.primitive.grant :names #{"issue-grant"}}
    :create-runtime {:ns 'bitecho.shell.driver :names #{"create-driver"}}
    :step-and-exec! {:ns 'bitecho.shell.driver :names #{"step-and-exec!"}}})
 
@@ -602,15 +602,15 @@
    that MUST remain byte-identical for live devnet rolling-upgrade compatibility.
    Every legacy pipe-delimited signature builder has been deleted; any other
    `bitecho-*-vN|` string anywhere in `src/bitecho/` fails CI immediately."
-  {"src/bitecho/core/grant.cljc" #{"bitecho-dac-v1|"}
-   "src/bitecho/crypto/pqc.cljc" #{"bitecho-mldsa65-pk-bind-v2|" "bitecho-pid-v1|"}
-   "src/bitecho/crypto/principal.cljc" #{"bitecho-pid-v1|" "bitecho-pid-rotate-v1|" "bitecho-ctx-v1|"}
+  {"src/bitecho/crypto/pqc.cljc" #{"bitecho-mldsa65-pk-bind-v2|" "bitecho-pid-v1|"}
    "src/bitecho/crypto/sealed.cljc" #{"bitecho-offer-x25519-v1|" "bitecho-offer-mlkem768-v2|" "bitecho-sealed-offer-v1|"}
    "src/bitecho/crypto/subnet_broadcast.cljc" #{"bitecho-bcast-sender-v1|" "bitecho-bcast-msg-v1|" "bitecho-bcast-inner-id-v1|" "bitecho-keybox-v1|"}
    "src/bitecho/economy/escrow.cljc" #{"bitecho-escrow-v1|"}
    "src/bitecho/hub/messaging.cljc" #{"bitecho-broadcast-id-v1|"}
    "src/bitecho/observability/telemetry_archive.cljc" #{"bitecho-snap-dek-wrap-v1|"}
-   "src/bitecho/rpc/envelope_v2.cljc" #{"bitecho-env-v2|"}})
+   "src/bitecho/primitive/envelope.cljc" #{"bitecho-env-v2|"}
+   "src/bitecho/primitive/grant.cljc" #{"bitecho-dac-v1|"}
+   "src/bitecho/primitive/principal.cljc" #{"bitecho-pid-v1|" "bitecho-pid-rotate-v1|" "bitecho-ctx-v1|"}})
 
 (def ^:private non-store-revocation-keywords
   "BIP-081 W5 (CC-5.2): Closed, audited set of non-store keywords whose name matches
@@ -638,11 +638,9 @@
    - Any map using a disguised alias key in `legacy-kind-alias-keys` without canonical
      `:fx/type` is ALWAYS counted (zero exceptions)."
   {"src/bitecho/cap/witness.cljc" #{:committee :batch}
-   "src/bitecho/core/grant.cljc" #{:none :cap-ech :bps :vault-spend}
    "src/bitecho/core/infra.cljc" #{:static-public-web :public-blob-cid
                                    :public-web-pointer-target :authenticated-keybox-target}
    "src/bitecho/core/storage.cljc" #{:raw-bytes}
-   "src/bitecho/crypto/principal.cljc" #{:pubkey :threshold :self-path-owner :any-of}
    "src/bitecho/host/core.cljc" #{:os :runtime :app}
    "src/bitecho/hub/messaging.cljc" #{:broadcast}
    "src/bitecho/hub/session.cljc" #{:direct}
@@ -652,10 +650,12 @@
                                     :capability-resolve :capability :capability-list :ok}
    "src/bitecho/index/artifact_browser.cljc" #{:cid :pointer}
    "src/bitecho/index/tracker.cljc" #{:gap :issue}
-   "src/bitecho/rpc/envelope_v2.cljc" #{:validator :peer :subnet :broadcast
-                                        :receive-gossip :data :vote
-                                        :env2 :env2-wire :env2-consensus
-                                        :env2-signed :env2-v1-retired :env2-negative}
+   "src/bitecho/primitive/envelope.cljc" #{:validator :peer :subnet :broadcast
+                                           :receive-gossip :data :vote
+                                           :env2 :env2-wire :env2-consensus
+                                           :env2-signed :env2-v1-retired :env2-negative}
+   "src/bitecho/primitive/grant.cljc" #{:none :cap-ech :bps :vault-spend}
+   "src/bitecho/primitive/principal.cljc" #{:pubkey :threshold :self-path-owner :any-of}
    "src/bitecho/rpc/pipeline.cljc" #{:release :reserve :commit :escrow-settled}
    "src/bitecho/rpc/server_ctx.cljc" #{:reserve :commit}
    "src/bitecho/shell/server_shared.cljc" #{:enforcement :pressure :staged-missing :quota :auth}
@@ -926,11 +926,11 @@
     @hits))
 
 (defn scan-quorum-counters
-  "BIP-073 Report #3 invariant: flags top-level fns outside `crypto/principal.cljc`
+  "BIP-073 Report #3 invariant: flags top-level fns outside `primitive/principal.cljc`
    implementing custom quorum signature counting/verification instead of `principal/verify-threshold`."
   [path forms]
   (if (or (not (str/starts-with? path "src/bitecho/"))
-          (= path "src/bitecho/crypto/principal.cljc"))
+          (= path "src/bitecho/primitive/principal.cljc"))
     []
     (let [hits (volatile! [])]
       (doseq [d (expand-top-level-defs forms)
@@ -1012,12 +1012,12 @@
 
 (defn scan-wire-ingress-decoder-bypasses
   "BIP-062 Wave 2: Pure AST scanner returning distinct `[path def-name callee]` triples
-   for any prod function outside `src/bitecho/rpc/envelope_v2.cljc` that directly calls
+   for any prod function outside `src/bitecho/primitive/envelope.cljc` that directly calls
    `decode-envelope-v2-wire` or `unwrap-authenticated-agent-event-detailed` instead of
    routing through the single canonical `admit-wire-frame` ingress fold."
   [path forms]
   (if (or (not (str/starts-with? path "src/bitecho/"))
-          (= path "src/bitecho/rpc/envelope_v2.cljc"))
+          (= path "src/bitecho/primitive/envelope.cljc"))
     []
     (let [top-defs (expand-top-level-defs forms)
           hits (volatile! #{})]
@@ -1096,9 +1096,10 @@
         src-bitecho? (str/starts-with? path "src/bitecho/")
         config-file? (str/starts-with? path "src/bitecho/config/")
         crypto-file? (or (= path "src/bitecho/crypto.cljc")
+                         (= path "src/bitecho/primitive/principal.cljc")
                          (str/starts-with? path "src/bitecho/crypto/"))
-        record-file? (= path "src/bitecho/core/record.cljc")
-        env2-file? (= path "src/bitecho/rpc/envelope_v2.cljc")
+        record-file? (= path "src/bitecho/primitive/pointer.cljc")
+        env2-file? (= path "src/bitecho/primitive/envelope.cljc")
         boot-file? (contains? persistence-boot-paths path)
         cons-file? (consensus-file? path)
         [ns-sym alias->ns] (or (extract-ns-aliases forms) [nil {}])
@@ -1568,12 +1569,13 @@
    'bitecho.shell.mesh 'bitecho.main])
 
 (def ^:private v32-tracked-primitives
-  {:admit {:ns-set #{'bitecho.core.admit 'bitecho.rpc.pipeline 'bitecho.rpc.envelope-v2 'bitecho.cap.witness 'bitecho.crypto.subnet-broadcast}
+  {:admit {:ns-set #{'bitecho.primitive.envelope 'bitecho.rpc.pipeline 'bitecho.cap.witness 'bitecho.crypto.subnet-broadcast}
            :names #{"admit" "admit-call" "admit-wire-frame" "admit-witness-pointer" "admit-keybox-fetch"}}
-   :authorized? {:ns-set #{'bitecho.core.grant} :names #{"authorized?"}}
-   :verify-threshold {:ns-set #{'bitecho.crypto.principal} :names #{"verify-threshold"}}
-   :prove {:ns-set #{'bitecho.crypto.principal} :names #{"prove"}}
-   :correlate {:ns-set #{'bitecho.rpc.correlate} :names :any}
+   :authorized? {:ns-set #{'bitecho.primitive.grant} :names #{"authorized?"}}
+   :verify-threshold {:ns-set #{'bitecho.primitive.principal} :names #{"verify-threshold"}}
+   :prove {:ns-set #{'bitecho.primitive.principal} :names #{"prove"}}
+   :correlate {:ns-set #{'bitecho.primitive.envelope}
+               :names #{"init-correlate-state" "peer-generation" "bump-generation" "transition"}}
    :registry {:ns-set #{'bitecho.util.registry} :names :any}})
 
 (defn file-has-host-interop-or-handles?
@@ -1642,7 +1644,7 @@
   "BIP-081 §4.9: Returns sorted vector of `\"ns/name\"` for bespoke admission defn/defn-s
    outside a canonical `admit` combinator namespace."
   [ns-sym forms]
-  (if (or (nil? ns-sym) (= 'bitecho.core.admit ns-sym))
+  (if (or (nil? ns-sym) (= 'bitecho.primitive.envelope ns-sym))
     []
     (->> forms
          (keep (fn [f]
@@ -1833,7 +1835,7 @@
          core-host-interop (vec (sort-by first (mapcat :core-host-interop file-metrics)))
          core-mutation (vec (sort-by first (mapcat :core-mutation file-metrics)))
          core-io (vec (sort-by first (mapcat :core-io-calls file-metrics)))
-         env2-forms (some (fn [[p fs]] (when (= p "src/bitecho/rpc/envelope_v2.cljc") fs)) parsed-files)
+         env2-forms (some (fn [[p fs]] (when (= p "src/bitecho/primitive/envelope.cljc") fs)) parsed-files)
          tt-readers (if env2-forms (scan-type-table-field-readers env2-forms) #{})
          adm-stacks (cat-sort :admission-stacks)
          quorum-ctrs (cat-sort :quorum-counters)
@@ -1999,18 +2001,24 @@
      :atoms atoms
      :volatiles vols}))
 
+(def frozen-primitive-paths
+  "BIP-082-W2a: Exact frozen 5-file membership of Layer-2 `src/bitecho/primitive/` (Blueprint §5 & §5.1)."
+  #{"src/bitecho/primitive/principal.cljc"
+    "src/bitecho/primitive/grant.cljc"
+    "src/bitecho/primitive/pointer.cljc"
+    "src/bitecho/primitive/blob.cljc"
+    "src/bitecho/primitive/envelope.cljc"})
+
 (defn- allowed-strata-bitecho-require?
   [stratum sym]
   (let [nm (name sym)]
     (or (not (str/starts-with? nm "bitecho."))
         (case stratum
           :primitive (or (= nm "bitecho.schema") (= nm "bitecho.crypto") (= nm "bitecho.fressian")
-                         (= nm "bitecho.bech32m") (= nm "bitecho.basalt.core")
                          (str/starts-with? nm "bitecho.primitive.")
                          (str/starts-with? nm "bitecho.crypto.")
                          (str/starts-with? nm "bitecho.util."))
           :codec (or (= nm "bitecho.schema") (= nm "bitecho.crypto") (= nm "bitecho.fressian")
-                     (= nm "bitecho.bech32m") (= nm "bitecho.basalt.core")
                      (str/starts-with? nm "bitecho.primitive.")
                      (str/starts-with? nm "bitecho.codec.")
                      (str/starts-with? nm "bitecho.crypto.")
@@ -2022,8 +2030,35 @@
                    (str/starts-with? nm "bitecho.util."))
           true))))
 
+(defn audit-primitive-dag-acyclic
+  "BIP-082-W2a: Verifies `bitecho.primitive.*` namespaces form a strict acyclic internal DAG."
+  [prim-ns->deps]
+  (let [prim-nses (set (keys prim-ns->deps))
+        adj (into {}
+                  (map (fn [[n deps]]
+                         [n (set (filter #(and (str/starts-with? (name %) "bitecho.primitive.")
+                                               (contains? prim-nses %))
+                                         deps))]))
+                  prim-ns->deps)
+        reachable? (fn [start target]
+                     (loop [q (conj clojure.lang.PersistentQueue/EMPTY start)
+                            seen #{}]
+                       (if (empty? q)
+                         false
+                         (let [cur (peek q)
+                               nxt (get adj cur #{})]
+                           (if (contains? nxt target)
+                             true
+                             (let [unseen (remove seen nxt)]
+                               (recur (into (pop q) unseen) (into seen unseen))))))))
+        cycles (->> (sort prim-nses)
+                    (filter #(reachable? % %))
+                    vec)]
+    {:ok? (empty? cycles)
+     :cycle-nodes cycles}))
+
 (defn audit-end-arch-strata-file
-  "BIP-082-W1 R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` strictly obeys
+  "BIP-082-W1/W2a R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` strictly obeys
    Blueprint §5.1 downward requires and `0` atoms/volatiles/wall-clock/RNG/IO."
   [path forms]
   (let [stratum (cond
@@ -2046,12 +2081,19 @@
          :io-calls io-hits}))))
 
 (defn audit-repo-end-architecture-w1
-  "Runs all 3 BIP-082-W1 R4 invariants over the live repository."
+  "Runs all BIP-082-W1/W2a End-Architecture DAG, Frozen-5 Primitives, and Zero-Skew invariants over the live repository."
   []
   (let [ms-keys (audit-zero-wallclock-skew-policy crypto/protocol-skew-policy)
         shell-res (audit-shell-cljc-contract (ratchet/read-parsed-forms "src/bitecho/shell.cljc"))
         src-paths (ratchet/list-source-paths ["src"])
         prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
+        prim-parsed (mapv (fn [p] [p (ratchet/read-parsed-forms p)]) prim-paths)
+        prim-ns->deps (into {}
+                            (keep (fn [[_ fs]]
+                                    (let [[ns-s reqs] (ratchet/extract-ns-requires fs)]
+                                      (when ns-s [ns-s (set reqs)]))))
+                            prim-parsed)
+        prim-dag (audit-primitive-dag-acyclic prim-ns->deps)
         strata-paths (filterv #(or (str/starts-with? % "src/bitecho/primitive/")
                                    (str/starts-with? % "src/bitecho/codec/")
                                    (str/starts-with? % "src/bitecho/sci/"))
@@ -2060,10 +2102,17 @@
                                (map #(assoc (audit-end-arch-strata-file % (ratchet/read-parsed-forms %)) :path %))
                                (remove :ok?)
                                vec)]
-    {:ok? (and (empty? ms-keys) (:ok? shell-res) (<= (count prim-paths) 5) (empty? strata-violations))
+    {:ok? (and (empty? ms-keys)
+               (:ok? shell-res)
+               (= 5 (count prim-paths))
+               (= frozen-primitive-paths (set prim-paths))
+               (:ok? prim-dag)
+               (empty? strata-violations))
      :skew-ms-keys ms-keys
      :shell-contract shell-res
      :primitive-file-count (count prim-paths)
+     :primitive-paths (vec (sort prim-paths))
+     :primitive-dag prim-dag
      :strata-violations strata-violations}))
 
 (defn- parse-src [s] (e/parse-string-all s ratchet/parse-opts))
@@ -2139,8 +2188,8 @@
                                   (:principal/prove (scan-primitive-callers ns-s al fs target-primitives)))]
                   (= [1 0 0]
                      (mapv scan-one
-                           [(str "(ns bitecho.caller (:require [bitecho.crypto.principal :as " alias-sym "]))\n(defn f [x] (" alias-sym "/prove x))")
-                            "(ns bitecho.crypto.principal)\n(defn g [x] (bitecho.crypto.principal/prove x))"
+                           [(str "(ns bitecho.caller (:require [bitecho.primitive.principal :as " alias-sym "]))\n(defn f [x] (" alias-sym "/prove x))")
+                            "(ns bitecho.primitive.principal)\n(defn g [x] (bitecho.primitive.principal/prove x))"
                             "(ns bitecho.other (:require [bitecho.unrelated :as u]))\n(defn h [x] (u/prove x))"])))))
 
 (defspec ^{:fast true
@@ -2216,9 +2265,9 @@
   prop-legacy-kind-scanner-anti-gaming-and-domain-separation 50
   (prop/for-all [alias-key (gen/elements (vec (sort legacy-kind-alias-keys)))
                  eff-kw (gen/elements [:send :persist :timer :dial-failed :ignored-stale :redial-exhausted])
-                 [domain-path domain-kw] (gen/elements [["src/bitecho/rpc/envelope_v2.cljc" :peer]
-                                                        ["src/bitecho/crypto/principal.cljc" :pubkey]
-                                                        ["src/bitecho/core/grant.cljc" :cap-ech]
+                 [domain-path domain-kw] (gen/elements [["src/bitecho/primitive/envelope.cljc" :peer]
+                                                        ["src/bitecho/primitive/principal.cljc" :pubkey]
+                                                        ["src/bitecho/primitive/grant.cljc" :cap-ech]
                                                         ["src/bitecho/index/tracker.cljc" :gap]
                                                         ["src/bitecho/host/core.cljc" :os]])]
                 (let [scan #(:legacy-kind-maps (scan-legacy-effect-shapes %1 (parse-src %2)))
@@ -2298,7 +2347,7 @@
   (prop/for-all [alias-sym (gen/elements ["env2" "e2"])]
                 (let [scan-p (fn [s] (let [fs (parse-src s) [ns-s al] (extract-ns-aliases fs)]
                                        (:advance-hop (scan-primitive-callers ns-s al fs target-primitives))))
-                      hdr (str "(ns bitecho.caller (:require [bitecho.rpc.envelope-v2 :as " alias-sym "]))\n")
+                      hdr (str "(ns bitecho.caller (:require [bitecho.primitive.envelope :as " alias-sym "]))\n")
                       dup? #(:duplicate-shell-state-root? (analyze-v3-file "src/bitecho/shell/demo.clj" (parse-src %)))]
                   (= [0 0 1 true false]
                      [(scan-p (str hdr "(defn f [e] (do (" alias-sym "/advance-hop e) :ok))"))
@@ -2487,12 +2536,13 @@
         (is (:ok? r4) (pr-str r4))))))
 
 (defspec ^{:fast true
-           :doc "BIP-082-W1 R4: End-Architecture Layer-DAG & Zero Wall-Clock Skew Gate verifies live repo invariants and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, and upward/impure primitive/codec/sci code."}
+           :doc "BIP-082-W1/W2a R4: End-Architecture Layer-DAG, Frozen-5 Primitives, & Zero Wall-Clock Skew Gate verifies live repo invariants (including exact 5 frozen primitive/* files and acyclic internal DAG) and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, retired bech32m/basalt.core or upward/impure primitive/codec/sci code, and cyclic primitive DAGs."}
   prop-bip082-w1-end-architecture-dag-and-zero-wallclock-skew 40
   (prop/for-all [bad-ms-k (gen/elements [:pointer/default-skew-ms :relay/max-skew-ms :http-read-auth/max-skew-ms])
                  bad-shell-req (gen/elements ["bitecho.hub.common" "bitecho.shell.jvm" "bitecho.rpc.pipeline"])
                  stratum-dir (gen/elements ["primitive" "codec" "sci"])
-                 upward-req (gen/elements ["bitecho.kernel" "bitecho.shell" "bitecho.hub.storage" "bitecho.rpc.pipeline"])]
+                 upward-req (gen/elements ["bitecho.kernel" "bitecho.shell" "bitecho.hub.storage" "bitecho.rpc.pipeline"
+                                           "bitecho.bech32m" "bitecho.basalt.core"])]
                 (let [live (audit-repo-end-architecture-w1)
                       bad-pol (audit-zero-wallclock-skew-policy (assoc crypto/protocol-skew-policy bad-ms-k 60000))
                       bad-sh-req (audit-shell-cljc-contract
@@ -2510,7 +2560,16 @@
                                       (parse-src (str "(ns bitecho.demo (:require [" upward-req " :as u])) (defn f [x] x)")))
                       bad-strata-impure (audit-end-arch-strata-file
                                          strata-path
-                                         (parse-src "(ns bitecho.demo) (defn f [] [(atom 0) (System/currentTimeMillis)])"))]
+                                         (parse-src "(ns bitecho.demo) (defn f [] [(atom 0) (System/currentTimeMillis)])"))
+                      good-dag (audit-primitive-dag-acyclic
+                                {'bitecho.primitive.principal #{}
+                                 'bitecho.primitive.grant #{'bitecho.primitive.principal}
+                                 'bitecho.primitive.pointer #{'bitecho.primitive.principal 'bitecho.primitive.grant}
+                                 'bitecho.primitive.blob #{'bitecho.primitive.principal 'bitecho.primitive.pointer}
+                                 'bitecho.primitive.envelope #{'bitecho.primitive.principal 'bitecho.primitive.grant}})
+                      cyclic-dag (audit-primitive-dag-acyclic
+                                  {'bitecho.primitive.grant #{'bitecho.primitive.pointer}
+                                   'bitecho.primitive.pointer #{'bitecho.primitive.grant}})]
                   (and (:ok? live)
                        (= [bad-ms-k] bad-pol)
                        (not (:ok? bad-sh-req))
@@ -2518,7 +2577,9 @@
                        (not (:ok? bad-sh-atoms))
                        (:ok? clean-strata)
                        (not (:ok? bad-strata-req))
-                       (not (:ok? bad-strata-impure))))))
+                       (not (:ok? bad-strata-impure))
+                       (:ok? good-dag)
+                       (not (:ok? cyclic-dag))))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W4 (CC-2): :fx/exec is deleted; :fx/http is canonical; P7 Call + :fx/emit :reply preserve wire bytes & :durable state."}
@@ -2570,8 +2631,8 @@
                 (let [a #(-> (analyze-v3-file %1 (parse-src %2)) :pipe-signing-strings)]
                   (and (= 1 (a "src/bitecho/hub/demo.cljc" (str "(defn f [x] (str \"" legacy-tag "\" x))")))
                        (= 1 (a "src/bitecho/hub/demo.cljc" "(defn f [x] (str \"bitecho-pid-v1|\" x))"))
-                       (= 0 (a "src/bitecho/crypto/principal.cljc" "(def p \"bitecho-pid-v1|\")"))
-                       (= 0 (a "src/bitecho/rpc/envelope_v2.cljc" "(defn d [t] (str \"bitecho-env-v2|\" t))"))))))
+                       (= 0 (a "src/bitecho/primitive/principal.cljc" "(def p \"bitecho-pid-v1|\")"))
+                       (= 0 (a "src/bitecho/primitive/envelope.cljc" "(defn d [t] (str \"bitecho-env-v2|\" t))"))))))
 
 (deftest ^:fast w6-1-node-main-sync-io-map-key-regression-test
   (testing "W6.1/W7.1/W7.2 hotfix guards: node_main sync IO key, TLSSocket listener cleanup & full_node_main :event pointer-save gate"

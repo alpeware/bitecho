@@ -8,10 +8,9 @@
      re-registering Service B NEVER bumps Service A's generation (closing `plugin_rpc` H2b).
    - Single canonical Fressian `canonical-payload-sha256` (`0` `pr-str` hashes).
    - `0` atoms, `0` wall-clock, `0` SCI/Edamame/puzzle requires, `0` direct `:diagnostics` updates."
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -45,42 +44,12 @@
     (let [lc (str/lower-case s)]
       (when (schema/valid-cid64? lc) lc))))
 
-(defn- canonical-key-cmp
-  [a b]
-  (let [ta (cond (keyword? a) 0 (string? a) 1 (number? a) 2 (boolean? a) 3 :else 4)
-        tb (cond (keyword? b) 0 (string? b) 1 (number? b) 2 (boolean? b) 3 :else 4)]
-    (if (not= ta tb)
-      (compare ta tb)
-      (compare (str a) (str b)))))
-
-(defn canonicalize-call-payload
-  "Deterministic canonical payload normalizer shared across `:wire`, `:http`, and `BPR1:`
-   preserving map key type distinction (e.g. `1` vs `\"1\"` never collide; Axiom 2852 L2)."
-  [x]
-  (cond
-    (map? x)
-    (into (sorted-map-by canonical-key-cmp)
-          (map (fn [[k v]]
-                 [k (canonicalize-call-payload v)]))
-          x)
-
-    (vector? x)
-    (mapv canonicalize-call-payload x)
-
-    (set? x)
-    (vec (sort-by #(str (type %) ":" %) (map canonicalize-call-payload x)))
-
-    (sequential? x)
-    (mapv canonicalize-call-payload x)
-
-    :else x))
-
 (defn canonical-payload-sha256
   "Computes lowercase 64-hex SHA-256 over canonical Fressian bytes of `payload` (`0` `pr-str`)."
   [payload]
   (str/lower-case
-   (basalt/bytes->hex
-    (crypto/sha256 (fressian/encode-canonical (canonicalize-call-payload payload))))))
+   (fressian/bytes->hex
+    (crypto/sha256 (fressian/encode-canonical (schema/canonicalize-call-payload payload))))))
 
 (defn init-registry
   "Initializes an empty pure Sans-IO service registry with node `:role`."

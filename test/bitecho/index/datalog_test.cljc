@@ -9,8 +9,7 @@
              ever transacted into `clj-datalog`)
    - Gate 4: CLJS comparator & normalization safety across heterogeneous inputs
    - Verified-once capability guarantee & `light_node/core` end-to-end read-path parity."
-  (:require [bitecho.core.record :as record]
-            [bitecho.core.storage :as storage]
+  (:require [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -18,6 +17,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.index.datalog :as ridx]
             [bitecho.kernel :as kernel]
+            [bitecho.primitive.pointer :as record]
             [bitecho.status.core :as status-core]
             [clojure.set :as set]
             [clojure.string :as str]

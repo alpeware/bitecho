@@ -8,20 +8,21 @@
      sync-pointer replication, tombstone/duplicate idempotency, and `process-jsonl-line`.
    - Architectural purity gate: 0 atoms, 0 I/O, 0 wall-clock, 0 circular requires, 0 inline
      `update-in [:diagnostics ...]` (Rule 5 `bump-diag` ratchet)."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.data :as data]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.hub.sync :as hub-sync]
-               [bitecho.hub.wire-ingress :as hub-wire]
-               [bitecho.rpc.envelope-v2 :as env2]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.sync :as hub-sync]
+            [bitecho.hub.wire-ingress :as hub-wire]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as pointer]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (defn- mk-kp [label] (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes label))))
 (def ^:private alice-kp (mk-kp "wave8a-wire-ingress-alice-seed"))
@@ -47,7 +48,7 @@
   (let [auth-hex (basalt/bytes->hex (:public kp))
         blob (when-not tombstone?
                (data/make-blob (fressian/utf8->bytes payload-str) "text/plain"))
-        ptr (data/sign-pointer
+        ptr (pointer/sign-pointer
              (:private kp)
              (cond-> {:pointer/subnet subnet
                       :pointer/path path

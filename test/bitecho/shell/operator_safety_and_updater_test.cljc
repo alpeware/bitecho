@@ -3,14 +3,11 @@
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as flags]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
@@ -24,6 +21,9 @@
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.http :as shell-http])
@@ -2362,7 +2362,7 @@
                       ;; Optionally test 88-char SPKI-DER sender / authority parity
                       ptr (if use-spki?
                             (let [raw-ptr (assoc (:pointer packed) :pointer/authority owner-spki-hex)]
-                              (data/sign-pointer (:private (crypto/pure-ed25519-keypair seed-owner)) raw-ptr))
+                              (record/sign-pointer (:private (crypto/pure-ed25519-keypair seed-owner)) raw-ptr))
                             (:pointer packed))
                       blob-res (subnet/reduce-subnet inst
                                                      {:type :put-blob
@@ -2392,7 +2392,7 @@
                     (let [policy (core-infra/default-infra-policy {:trust-anchors #{admin-hex} :threshold 1})
                           inst (:instance (subnet/init-subnet-instance policy))
                           blob (data/make-blob "spoof" "application/octet-stream")
-                          spoof-ptr (data/sign-pointer
+                          spoof-ptr (record/sign-pointer
                                      (:private (crypto/pure-ed25519-keypair seed-a))
                                      {:pointer/subnet (:subnet/id policy)
                                       :pointer/path (backup/backup-pointer-path pub-b)
@@ -2401,7 +2401,7 @@
                                       :pointer/leader-term 1
                                       :pointer/target (:blob/cid blob)
                                       :pointer/proof {:proof/type :self}})
-                          dist-ptr (data/sign-pointer
+                          dist-ptr (record/sign-pointer
                                     (:private (crypto/pure-ed25519-keypair seed-a))
                                     {:pointer/subnet (:subnet/id policy)
                                      :pointer/path "dist/evil.js"

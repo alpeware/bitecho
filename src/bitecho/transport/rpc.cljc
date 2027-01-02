@@ -11,18 +11,17 @@
      counted `:diagnose` effect."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as core-data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.rollup :as rollup]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as core-data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -916,7 +915,7 @@
        #{}
        (reduce
         (fn [acc rule]
-          (let [m (core-data/match-path-pattern (:pattern rule) path)]
+          (let [m (spend-dac/match-path-pattern (:pattern rule) path)]
             (if-not (:matched? m)
               acc
               (let [principal (:principal rule)
@@ -1765,8 +1764,8 @@
   ([rpc-res opts]
    (let [req-id (let [s (str (:req-id rpc-res))] (if (str/blank? s) "unknown" s))
          op (let [o (or (:op opts) (:op rpc-res) :rpc-reply)] (if (keyword? o) o (keyword (str o))))]
-     (env2/canonical-envelope-v2-bytes
-      {:v 2 :t :rpc/reply :id req-id :net (or (:net opts) env2/default-net-uri)
+     (admit/canonical-envelope-v2-bytes
+      {:v 2 :t :rpc/reply :id req-id :net (or (:net opts) admit/default-net-uri)
        :to {:kind :peer :id (or (:to-id opts) "client")}
        :body (merge {:in-reply-to req-id :op op :ok? (boolean (:ok? rpc-res))}
                     (select-keys rpc-res [:data :error :settlement-receipt :diagnose]))}))))
@@ -1779,7 +1778,7 @@
    transport continue to decode cleanly with zero wire break."
   [raw-bytes]
   (when (and (fressian/bytes? raw-bytes) (pos? (fressian/count-bytes raw-bytes)))
-    (let [[_ {:keys [ok? envelope]} _] (admit/admit :wire nil {:raw-bytes raw-bytes :ctx (assoc env2/consensus-wire-decode-opts :mode :rpc-reply :verify? :optional :allow-v0? true)} env2/wire-stages)
+    (let [[_ {:keys [ok? envelope]} _] (admit/admit :wire nil {:raw-bytes raw-bytes :ctx (assoc admit/consensus-wire-decode-opts :mode :rpc-reply :verify? :optional :allow-v0? true)} admit/wire-stages)
           res (when (and ok? (= :rpc/reply (:t envelope)))
                 (let [b (:body envelope)]
                   (merge (make-rpc-res (:in-reply-to b) (boolean (:ok? b)) (:data b {}) (:error b))
@@ -1795,7 +1794,7 @@
   ([raw-env opts]
    (when-let [raw-input (normalize-relay-rpc-input raw-env)]
      (let [opts-m (if (map? opts) opts {})
-           net-uri (or (:net-uri opts-m) (:network-uri opts-m) env2/default-net-uri)
+           net-uri (or (:net-uri opts-m) (:network-uri opts-m) admit/default-net-uri)
            [_ u-res _] (admit/admit
                         :wire nil
                         {:raw-bytes raw-input
@@ -1806,7 +1805,7 @@
                                                           (boolean (:envelope-v2-read? opts-m))
                                                           true)
                                      :net-uri net-uri)}
-                        env2/wire-stages)
+                        admit/wire-stages)
            inner (when (:ok? u-res) (:event u-res))]
        (when (and (map? inner) (= :rpc-req (:type inner)) (= :blob-get-chunk (:op inner)))
          (let [payload (:payload inner)
@@ -1839,7 +1838,7 @@
                    {:raw-bytes raw-input
                     :ctx (cond-> (assoc (or opts {}) :mode :agent-event :channel :http :envelope-v2-read? ev2-read?)
                            net-uri (assoc :net-uri net-uri))}
-                   env2/wire-stages)))
+                   admit/wire-stages)))
          inner (when (:ok? u-res) (:event u-res))]
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        (cond-> {:handled? false}
@@ -1849,7 +1848,7 @@
              rpc-res (dispatch-rpc-request :http inner
                                            (assoc (normalize-rpc-ctx-handlers (or rpc-ctx {}))
                                                   :verified-sender sender :require-verified-sender? true))
-             res-bytes (encode-rpc-res-v2-bytes rpc-res {:op (:op inner) :net (or net-uri env2/default-net-uri)})
+             res-bytes (encode-rpc-res-v2-bytes rpc-res {:op (:op inner) :net (or net-uri admit/default-net-uri)})
              async-mode? (boolean (or async? (:async? inner)))
              err (:error rpc-res)
              status (cond

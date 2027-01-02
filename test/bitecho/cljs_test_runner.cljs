@@ -51,7 +51,6 @@
             [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
             [bitecho.light-node.unification-test]
             [bitecho.live-tracker-artifact-fold-test]
-            [bitecho.lumen0196-sync-stale-pointer-cache-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.mcp-bridge-test]
             [bitecho.murmur.core-test]
@@ -74,7 +73,6 @@
             [bitecho.storage-pr4-client-voucher-test]
             [bitecho.storage-rpc-multichunk-put-test]
             [bitecho.storage.app-release-test]
-            [bitecho.storage.chunk-fetch-test]
             [bitecho.storage.rpc-test]
             [bitecho.storage.sync-and-pinning-regressions-test]
             [bitecho.streamlet.core-test]
@@ -150,7 +148,6 @@
                'bitecho.shell.server-shared-test
                'bitecho.state-machine-portability-test
                'bitecho.storage.app-release-test
-               'bitecho.storage.chunk-fetch-test
                'bitecho.wire-negotiation-test
                'bitecho.fractal-federation-test
                'bitecho.core.anchoring-test
@@ -179,7 +176,6 @@
                'bitecho.http-compression-test
                'bitecho.live-tracker-artifact-fold-test
                'bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test
-               'bitecho.lumen0196-sync-stale-pointer-cache-test
                'bitecho.economy.bootstrap-sunset-test
                'bitecho.node-mesh-open-peers-test
                'bitecho.capability-publish-and-cross-subnet-query-test

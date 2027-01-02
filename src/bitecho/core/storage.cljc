@@ -7,12 +7,11 @@
    - Zero plaintext leakage to Nexus / storage subnets
    - Fractal capability advertising for UOp kernels, GPU access, relay, and weights."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.core.data :as data]
-            [bitecho.core.delta :as delta]
-            [bitecho.core.record-codec :as rc]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as delta]
+            [bitecho.primitive.pointer :as rc]
+            [bitecho.primitive.principal :as principal]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -113,7 +112,7 @@
                                            (crypto/sha256 (fressian/encode ["bitecho-storage-siv-v1" sym-key sub-id path seq-num bs]))
                                            0 24))
                                 enc (encrypt-storage-payload sym-key nonce bs)]
-                            (data/make-blob enc "application/x-bitecho-e2ee-fressian")))]
+                            (delta/make-blob enc "application/x-bitecho-e2ee-fressian")))]
         (case req-mode
           :full
           (let [blob (encrypt-doc state-data)
@@ -147,7 +146,7 @@
             (or (nil? prev-pointer) (not has-prev-state?))
             {:ok? false :error :missing-delta-base}
 
-            (>= prev-depth delta/max-delta-depth)
+            (>= prev-depth rc/max-delta-depth)
             {:ok? false :error :delta-depth-exceeded :chain-depth prev-depth}
 
             :else
@@ -197,7 +196,7 @@
           (if (or (nil? prev-pointer)
                   (not has-prev-state?)
                   raw-bytes?
-                  (>= prev-depth delta/max-delta-depth))
+                  (>= prev-depth rc/max-delta-depth))
             (let [blob (encrypt-doc state-data)
                   b-len (fressian/count-bytes (:blob/bytes blob))
                   ptr-template {:pointer/subnet sub-id
@@ -341,7 +340,7 @@
    snapshot fail-closed. Uses `cached-entry` (`{:cid ... :data ...}`) for 1-RTT warm
    reads, otherwise walks backward via `:delta/prev-cid` up to `delta/max-delta-depth`."
   [{:keys [privkey pubkey pointer blob blobs-by-cid cached-entry min-expected-seq context]}]
-  (let [v-ptr (data/verify-pointer pointer)
+  (let [v-ptr (rc/verify-pointer pointer)
         ptr (or (:pointer v-ptr) pointer)]
     (cond
       (or (not (:ok? v-ptr))
@@ -368,7 +367,7 @@
                               (nil? b)
                               {:ok? false :error :missing-delta-ancestor :cid cid}
 
-                              (or (not (data/verify-blob b))
+                              (or (not (delta/verify-blob b))
                                   (not= (:blob/cid b) cid))
                               {:ok? false :error :invalid-blob-cid :cid cid}
 
@@ -429,7 +428,7 @@
                               (not (contains? delta/supported-delta-kinds (:delta/kind decoded)))
                               {:ok? false :error :unsupported-delta-kind :kind (:delta/kind decoded)}
 
-                              (>= (count hops) delta/max-delta-depth)
+                              (>= (count hops) rc/max-delta-depth)
                               {:ok? false :error :delta-depth-exceeded :chain-depth (inc (count hops))}
 
                               (and (empty? hops)
@@ -482,10 +481,10 @@
   (if (= :delta (:pointer/mode pointer))
     (unpack-delta-chain opts)
     (cond
-      (not (data/verify-blob blob))
+      (not (delta/verify-blob blob))
       {:ok? false :error :invalid-blob-cid}
 
-      (let [v-ptr (data/verify-pointer pointer)]
+      (let [v-ptr (rc/verify-pointer pointer)]
         (or (not (:ok? v-ptr))
             (not= (:pointer/authority pointer) (str pubkey))))
       {:ok? false :error :invalid-pointer-signature}
@@ -609,7 +608,7 @@
                     :reason :capability-descriptor-too-large
                     :size-bytes (fressian/count-bytes cap-bytes)
                     :max-bytes max-capability-descriptor-bytes}}
-        (let [blob (data/make-blob cap-bytes "application/x-bitecho-capability")
+        (let [blob (delta/make-blob cap-bytes "application/x-bitecho-capability")
               ptr-template {:pointer/subnet sub-id
                             :pointer/path cap-path
                             :pointer/authority pubkey-str
@@ -664,8 +663,8 @@
       (fail :capability-descriptor-too-large
             {:size-bytes (fressian/count-bytes (:blob/bytes blob)) :max-bytes max-capability-descriptor-bytes})
 
-      (not (data/verify-blob blob)) (fail :invalid-blob-cid)
-      (not (:ok? (data/verify-pointer pointer))) (fail :invalid-pointer-signature)
+      (not (delta/verify-blob blob)) (fail :invalid-blob-cid)
+      (not (:ok? (rc/verify-pointer pointer))) (fail :invalid-pointer-signature)
       (not= (:pointer/target pointer) (:blob/cid blob)) (fail :pointer-target-mismatch)
 
       (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))

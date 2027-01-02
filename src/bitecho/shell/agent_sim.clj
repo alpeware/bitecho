@@ -1,14 +1,12 @@
 (ns bitecho.shell.agent-sim
   "Light Agent Swarm Simulator: pure envelope builders and WebRTC DataChannel swarm runner."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.principal :as principal]
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]
             [datachannel.api :as api])
@@ -131,7 +129,7 @@
       (throw (ex-info "Usage: fund-agent <bootstrap.edn> <keypair.edn> <recipient-pubkey-hex> <amount> [--seq S] [--deps D] [--burn B]"
                       {:args args})))
     (let [resolved-recipient (if (str/starts-with? (str/lower-case recipient) "ech1")
-                               (or (:spki-hex (bech32m/bech32m->pubkey recipient))
+                               (or (:spki-hex (crypto/bech32m->pubkey recipient))
                                    (throw (ex-info (str "Invalid Bech32m recipient address: " recipient) {:recipient recipient})))
                                recipient)
           amount (try (let [v (Long/parseLong amount-str)]
@@ -166,7 +164,7 @@
           ready-prom (promise)
           remote-sdp {:ip (:ip validator-cfg)
                       :port (int (or (:agent-port validator-cfg) 5010))
-                      :fingerprint (env2/normalize-fingerprint (:fingerprint validator-cfg))
+                      :fingerprint (crypto/normalize-fingerprint (:fingerprint validator-cfg))
                       :remote-ice-ufrag (:ice-ufrag validator-cfg)
                       :remote-ice-pwd (:ice-pwd validator-cfg)}
           callbacks {:on-open (fn [evt]

@@ -1,21 +1,21 @@
 (ns bitecho.mcp-bridge-test
   "Strict TDD generative, fail-closed, and CLJS integration tests for Browser Narrow
    Capability-Gated MCP App Bridge (`FEAT-BROWSER-MCP-APP-BRIDGE`, Rules 1-6)."
-  (:require #?(:clj [clojure.java.io :as io])
-            #?(:cljs [bitecho.basalt.core :as basalt])
+  (:require #?(:cljs [bitecho.basalt.core :as basalt])
             #?(:cljs [bitecho.browser-main :as browser-main])
-            #?(:cljs [bitecho.core.data :as data])
             #?(:cljs [bitecho.crypto :as crypto])
             #?(:cljs [bitecho.fressian :as fressian])
-            #?(:cljs [goog.object :as gobj])
             [bitecho.light-node.mcp-bridge :as bridge]
+            #?(:cljs [bitecho.primitive.pointer :as data])
+            #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing] #?@(:cljs [:include-macros true])]
             [clojure.test.check :as tc]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop])
+            [clojure.test.check.properties :as prop]
+            #?(:cljs [goog.object :as gobj]))
   #?(:cljs (:require-macros [cljs.test :refer [async]])))
 
 (deftest prop-bridge-origin-fail-closed-test

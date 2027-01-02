@@ -4,7 +4,7 @@
    - HTLC lock/claim/refund timelock boundaries, duplicate hashlock, active cap, pruning & conservation model.
    - Domain-bound signed quotes, atomic `:bridge/swap` kernel conservation, two-domain HTLC trace,
      anti-spoof `:bridge/config`, zero-secret persistence, and single-reducer generation fencing."
-  (:require [bitecho.basalt.core :as basalt]            [bitecho.bech32m :as bech32m]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.crypto :as crypto]
             [bitecho.economy.rollup :as rollup]
@@ -23,7 +23,7 @@
 ;; =============================================================================
 
 (defn- sample-pid [hex-digit]
-  (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-digit)))))
+  (:principal-id (crypto/principal->bech32m (apply str (repeat 64 hex-digit)))))
 
 (def ^:private p-alice (sample-pid "1"))
 (def ^:private p-bob (sample-pid "2"))

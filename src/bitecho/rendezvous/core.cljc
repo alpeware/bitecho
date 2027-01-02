@@ -2,31 +2,11 @@
   "Multi-homed Callee registration, home node selection, and DeliveryAck vouchers.
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.fressian :as fressian]
-            [bitecho.util.platform :as platform]))
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.principal :as principal]))
 
 (defrecord ^{:doc "Delivery acknowledgment voucher record."} DeliveryAck [callee home-node epoch offer-hash seq cumulative-debit signature])
-
-(defn normalize-home-node
-  "Normalizes a home-node identifier to a string (converting keywords/symbols via name, or non-nil values via str)."
-  [hn]
-  (cond
-    (nil? hn) nil
-    (string? hn) hn
-    (or (keyword? hn) (symbol? hn)) (name hn)
-    :else (str hn)))
-
-(defn ack-payload-data
-  "Extracts canonical payload tuple for DeliveryAck signature."
-  [ack]
-  [(:callee ack)
-   (:home-node ack)
-   (:epoch ack)
-   (:offer-hash ack)
-   (:seq ack)
-   (:cumulative-debit ack)])
 
 (defn register-home-set
   "Registers a home set of nodes for Callee B.
@@ -37,7 +17,7 @@
   [candidates p-b p-b-max]
   (let [candidates (mapv (fn [c]
                            (if (contains? c :node-id)
-                             (assoc c :node-id (normalize-home-node (:node-id c)))
+                             (assoc c :node-id (envelope/normalize-home-node (:node-id c)))
                              c))
                          candidates)
         at-max (filterv #(<= (:price %) p-b-max) candidates)
@@ -103,7 +83,7 @@
       :else
       (let [unsigned-ack (map->DeliveryAck
                           {:callee (:callee offer-ctx)
-                           :home-node (normalize-home-node (:home-node offer-ctx))
+                           :home-node (envelope/normalize-home-node (:home-node offer-ctx))
                            :epoch (:epoch offer-ctx)
                            :offer-hash (:offer-hash offer-ctx)
                            :seq seq-num
@@ -126,7 +106,7 @@
   [privkey callee home-node epoch offer-hash seq-num cumulative-debit]
   (let [unsigned-ack (map->DeliveryAck
                       {:callee callee
-                       :home-node (normalize-home-node home-node)
+                       :home-node (envelope/normalize-home-node home-node)
                        :epoch epoch
                        :offer-hash offer-hash
                        :seq seq-num
@@ -143,35 +123,6 @@
              :signature (:sig (principal/prove-wire (fressian/to-bytes privkey) "bitecho-rendezvous-ack-v1"
                                                     signing-payload))))))
 
-(defn verify-delivery-ack
-  "Verifies the cryptographic signature of a DeliveryAck.
-   Supports N/N-1 canonical Fressian and BIP-070 dual-verify (`bitecho-rendezvous-ack-v1`).
-   Accepts [ack] (using (:callee ack) as public key) or [ack callee-pubkey]."
-  ([ack]
-   (verify-delivery-ack ack (:callee ack)))
-  ([ack callee-pubkey]
-   (platform/safe-try (fn [] (let [pub-bytes (fressian/to-bytes (or callee-pubkey (:callee ack)))
-                                   sig-bytes (fressian/to-bytes (:signature ack))
-                                   verify-data (fn [data]
-                                                 (platform/safe-try #(boolean
-                                                                      (or (:ok? (principal/verify pub-bytes data sig-bytes))
-                                                                          (:ok? (principal/verify-wire
-                                                                                 pub-bytes "bitecho-rendezvous-ack-v1"
-                                                                                 {:callee (:callee ack)
-                                                                                  :home-node (normalize-home-node (:home-node ack))
-                                                                                  :epoch (:epoch ack)
-                                                                                  :offer-hash (:offer-hash ack)
-                                                                                  :seq (:seq ack)
-                                                                                  :cumulative-debit (:cumulative-debit ack)}
-                                                                                 sig-bytes)))) false))]
-                               (boolean
-                                (or (verify-data (ack-payload-data ack))
-                                    (when (and (:home-node ack) (or (string? (:home-node ack)) (keyword? (:home-node ack))))
-                                      (let [norm (normalize-home-node (:home-node ack))
-                                            kw (keyword norm)]
-                                        (or (verify-data (ack-payload-data (assoc ack :home-node kw)))
-                                            (verify-data (ack-payload-data (assoc ack :home-node norm)))))))))) false)))
-
 (defn verify-ack-for-settlement
   "Verifies a DeliveryAck voucher for epoch boundary settlement.
    Validates replay protection, epoch matching, positive sequence number,
@@ -180,7 +131,7 @@
   [ack settlement-ctx]
   (let [callee (:callee ack)
         raw-home-node (:home-node ack)
-        home-node (normalize-home-node raw-home-node)
+        home-node (envelope/normalize-home-node raw-home-node)
         epoch (:epoch ack)
         seq-num (:seq ack)
         debit (:cumulative-debit ack)
@@ -211,7 +162,7 @@
           (not= debit (* (long seq-num) (long reg-price))))
       {:valid? false :error :invalid-debit}
 
-      (not (verify-delivery-ack ack))
+      (not (envelope/verify-delivery-ack ack))
       {:valid? false :error :invalid-signature}
 
       :else
@@ -240,7 +191,7 @@
   [coordinator-pubkey coordinator-privkey opts]
   (let [coord-pub (if (string? coordinator-pubkey)
                     coordinator-pubkey
-                    (basalt/bytes->hex coordinator-pubkey))
+                    (fressian/bytes->hex coordinator-pubkey))
         sub-id (str (or (:subnet-id opts) "global"))
         topic (str (or (:topic opts) (str "subnet/" sub-id)))
         econ? (boolean (get opts :economy-enabled? true))

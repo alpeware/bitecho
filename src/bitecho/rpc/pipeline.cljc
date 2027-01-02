@@ -16,14 +16,14 @@
      `:replay-hits-count` + `:rpc-idempotent-replay-hit` diagnose).
    - `0` atoms, `0` wall-clock, `0` private keys in state, `0` `pr-str`, `0` SCI/Edamame,
      `0` direct `:diagnostics` updates."
-  (:require [bitecho.core.grant :as grant]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.registry :as registry]
             [bitecho.schema :as schema]
             [bitecho.util.bucket :as bucket]
@@ -1056,7 +1056,7 @@
        (let [auth-res (check-grant-authorization req ctx sender svc op cur-ep payment)]
          (if-not (:ok? auth-res)
            [state (:effects auth-res)]
-           (let [canon-payload (registry/canonicalize-call-payload (:payload req))
+           (let [canon-payload (schema/canonicalize-call-payload (:payload req))
                  payload-sha (registry/canonical-payload-sha256 canon-payload)
                  idemp-key [sender sid op req-id]
                  retention (:retention svc)

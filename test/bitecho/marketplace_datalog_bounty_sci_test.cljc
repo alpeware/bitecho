@@ -2,15 +2,16 @@
   "Strict TDD generative & unit tests for HIVE-BIP-004 Step 3 marketplace live-gap improvements:
    1. Cross-subnet capability projection & Datalog demand query (`bitecho.index.datalog`)
    2. Generalized bounty SCI predicate bridge & conservation settlement (`bitecho.economy.escrow`)."
-  (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [bitecho.economy.burn :as burn]
+  (:require [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle]
             [bitecho.index.datalog :as didx]
+            [bitecho.schema :as schema]
             [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -295,7 +296,7 @@
     extra-traces (gen/choose 0 2)
     expires-epoch (gen/choose 10 10000)
     epoch-delta (gen/choose 1 9)
-    take-bps (gen/choose 0 burn/max-settlement-take-bps)
+    take-bps (gen/choose 0 schema/max-settlement-take-bps)
     amount-ech (gen/choose 1 1000000)
     include-head-hash? gen/boolean]
    (let [current-epoch (- expires-epoch epoch-delta)
@@ -361,7 +362,7 @@
     req-keys (gen/vector-distinct gen-required-key {:min-elements 1 :max-elements 3})
     min-traces (gen/choose 1 3)
     expires-epoch (gen/choose 10 5000)
-    take-bps (gen/choose 1 (dec burn/max-settlement-take-bps))
+    take-bps (gen/choose 1 (dec schema/max-settlement-take-bps))
     amount-ech (gen/choose 100 500000)]
    (let [wrong-pk (if (= other-pk claimant)
                     (str (if (= \a (first claimant)) "b" "a") (subs claimant 1))

@@ -2,9 +2,7 @@
   "Cross-runtime (JVM + Node/CLJS) generative and unit tests for `bitecho.core.subnet`,
    multiplexer integration (`init-multi-subnet-multiplexer`), and thin Pointer adapters."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
-            #?(:clj [bitecho.core.record :as record])
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -12,6 +10,8 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
             #?(:clj [bitecho.shell.light-node :as jvm-light])
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -149,28 +149,28 @@
           evil-policy (assoc-in infra-base [:subnet/gate :gate/trust-anchors] #{ns1-pub})
           evil-blob (data/make-blob (fressian/encode-canonical evil-policy) "application/fressian")
           s2 (:state (subnet/reduce-subnet s1 {:type :put-blob :sender ns1-pub :blob evil-blob :now-ms 1200}))
-          evil-ptr (data/sign-pointer (:private ns1-kp)
-                                      {:pointer/authority ns1-pub
-                                       :pointer/subnet "bitecho.org/infra"
-                                       :pointer/path "subnet/policy"
-                                       :pointer/seq 1
-                                       :pointer/target (:blob/cid evil-blob)
-                                       :pointer/proof {:proof/type :self}})
+          evil-ptr (record/sign-pointer (:private ns1-kp)
+                                        {:pointer/authority ns1-pub
+                                         :pointer/subnet "bitecho.org/infra"
+                                         :pointer/path "subnet/policy"
+                                         :pointer/seq 1
+                                         :pointer/target (:blob/cid evil-blob)
+                                         :pointer/proof {:proof/type :self}})
           res-evil (subnet/reduce-subnet s2 {:type :publish-pointer :sender ns1-pub :pointer evil-ptr :now-ms 1250})
           ;; Authorized 2-of-3 quorum (ns1 + ns2) updates "subnet/policy" -> SUCCEEDS!
           next-policy (assoc-in infra-base [:subnet/gate :gate/trust-anchors] #{ns1-pub ns2-pub ns3-pub nexus-pub})
           next-blob (data/make-blob (fressian/encode-canonical next-policy) "application/fressian")
           s3 (:state (subnet/reduce-subnet (:state res-evil) {:type :put-blob :sender ns1-pub :blob next-blob :now-ms 1300}))
-          q-proof (data/create-quorum-proof [{:pubkey ns1-pub :privkey (:private ns1-kp)}
-                                             {:pubkey ns2-pub :privkey (:private ns2-kp)}]
-                                            "bitecho.org/infra" "subnet/policy" 1 (:blob/cid next-blob))
-          good-ptr (data/sign-pointer (:private ns1-kp)
-                                      {:pointer/authority ns1-pub
-                                       :pointer/subnet "bitecho.org/infra"
-                                       :pointer/path "subnet/policy"
-                                       :pointer/seq 1
-                                       :pointer/target (:blob/cid next-blob)
-                                       :pointer/proof q-proof})
+          q-proof (record/create-quorum-proof [{:pubkey ns1-pub :privkey (:private ns1-kp)}
+                                               {:pubkey ns2-pub :privkey (:private ns2-kp)}]
+                                              "bitecho.org/infra" "subnet/policy" 1 (:blob/cid next-blob))
+          good-ptr (record/sign-pointer (:private ns1-kp)
+                                        {:pointer/authority ns1-pub
+                                         :pointer/subnet "bitecho.org/infra"
+                                         :pointer/path "subnet/policy"
+                                         :pointer/seq 1
+                                         :pointer/target (:blob/cid next-blob)
+                                         :pointer/proof q-proof})
           res-good (subnet/reduce-subnet s3 {:type :publish-pointer :sender ns1-pub :pointer good-ptr :now-ms 1350})
           ;; Instance #4: chat/simon-nexus-axiom with DAC admission & zero-burn eager-push
           dac (hub-econ/create-dac (:private simon-anchor-kp)
@@ -194,13 +194,13 @@
           msg-blob (data/make-blob (fressian/utf8->bytes "Hello 3-way zero-burn subnet!") "application/octet-stream")
           chat-r1 (subnet/reduce-subnet (:instance chat-init)
                                         {:type :put-blob :sender nexus-pub :dac dac :epoch 50 :blob msg-blob :now-ms 2100})
-          head-ptr (data/sign-pointer (:private nexus-hot-kp)
-                                      {:pointer/authority nexus-pub
-                                       :pointer/subnet "chat/simon-nexus-axiom"
-                                       :pointer/path (str "head/" nexus-pub "/room")
-                                       :pointer/seq 1
-                                       :pointer/target (:blob/cid msg-blob)
-                                       :pointer/proof {:proof/type :self}})
+          head-ptr (record/sign-pointer (:private nexus-hot-kp)
+                                        {:pointer/authority nexus-pub
+                                         :pointer/subnet "chat/simon-nexus-axiom"
+                                         :pointer/path (str "head/" nexus-pub "/room")
+                                         :pointer/seq 1
+                                         :pointer/target (:blob/cid msg-blob)
+                                         :pointer/proof {:proof/type :self}})
           chat-r2 (subnet/reduce-subnet (:state chat-r1)
                                         {:type :publish-pointer :sender nexus-pub :dac dac :epoch 50 :pointer head-ptr :now-ms 2200})]
       (is (false? (:ok? bad-init)))
@@ -314,30 +314,30 @@
           inst0 (:instance init-res)
           next-policy (assoc-in base-policy [:subnet/gate :gate/trust-anchors] #{ns1-pub ns2-pub ns3-pub new-pub})
           next-blob (data/make-blob (fressian/encode-canonical next-policy) "application/fressian")
-          q-proof (data/create-quorum-proof [{:pubkey ns1-pub :privkey (:private ns1-kp)}
-                                             {:pubkey ns2-pub :privkey (:private ns2-kp)}]
-                                            "bitecho.org/infra" "subnet/policy" 1 (:blob/cid next-blob))
-          policy-ptr (data/sign-pointer (:private ns1-kp)
-                                        {:pointer/authority ns1-pub
-                                         :pointer/subnet "bitecho.org/infra"
-                                         :pointer/path "subnet/policy"
-                                         :pointer/seq 1
-                                         :pointer/target (:blob/cid next-blob)
-                                         :pointer/proof q-proof})
+          q-proof (record/create-quorum-proof [{:pubkey ns1-pub :privkey (:private ns1-kp)}
+                                               {:pubkey ns2-pub :privkey (:private ns2-kp)}]
+                                              "bitecho.org/infra" "subnet/policy" 1 (:blob/cid next-blob))
+          policy-ptr (record/sign-pointer (:private ns1-kp)
+                                          {:pointer/authority ns1-pub
+                                           :pointer/subnet "bitecho.org/infra"
+                                           :pointer/path "subnet/policy"
+                                           :pointer/seq 1
+                                           :pointer/target (:blob/cid next-blob)
+                                           :pointer/proof q-proof})
           ;; 1. Publish valid quorum-signed subnet/policy Pointer BEFORE its target Blob is present
           res-missing (subnet/reduce-subnet inst0 {:type :publish-pointer :sender ns1-pub :pointer policy-ptr :now-ms 1100})
           inst-after-miss (:state res-missing)
           ;; 2. Tombstone (:pointer/target nil) on subnet/policy is also rejected without consuming seq
-          tomb-proof (data/create-quorum-proof [{:pubkey ns1-pub :privkey (:private ns1-kp)}
-                                                {:pubkey ns2-pub :privkey (:private ns2-kp)}]
-                                               "bitecho.org/infra" "subnet/policy" 1 nil)
-          tomb-ptr (data/sign-pointer (:private ns1-kp)
-                                      {:pointer/authority ns1-pub
-                                       :pointer/subnet "bitecho.org/infra"
-                                       :pointer/path "subnet/policy"
-                                       :pointer/seq 1
-                                       :pointer/target nil
-                                       :pointer/proof tomb-proof})
+          tomb-proof (record/create-quorum-proof [{:pubkey ns1-pub :privkey (:private ns1-kp)}
+                                                  {:pubkey ns2-pub :privkey (:private ns2-kp)}]
+                                                 "bitecho.org/infra" "subnet/policy" 1 nil)
+          tomb-ptr (record/sign-pointer (:private ns1-kp)
+                                        {:pointer/authority ns1-pub
+                                         :pointer/subnet "bitecho.org/infra"
+                                         :pointer/path "subnet/policy"
+                                         :pointer/seq 1
+                                         :pointer/target nil
+                                         :pointer/proof tomb-proof})
           res-tomb (subnet/reduce-subnet inst-after-miss {:type :publish-pointer :sender ns1-pub :pointer tomb-ptr :now-ms 1150})
           ;; 3. Deliver target Blob via :put-blob, then re-publish the EXACT SAME Pointer at seq = 1
           res-put (subnet/reduce-subnet (:state res-tomb) {:type :put-blob :sender ns1-pub :blob next-blob :now-ms 1200})
@@ -347,7 +347,7 @@
                (= :get (:op (first (:effects res-missing))))
                (= (:blob/cid next-blob) (:cid (first (:effects res-missing))))
                (= 1 (get-in inst-after-miss [:data :blobs :diagnostics :cache-misses]))))
-      (is (nil? (data/resolve-pointer (:data inst-after-miss) "bitecho.org/infra" "subnet/policy"))
+      (is (nil? (record/resolve-pointer (:data inst-after-miss) "bitecho.org/infra" "subnet/policy"))
           "Missing policy Blob must never leave a dangling Pointer in the pointer table")
       (is (and (false? (data/blob-pinned? (get-in inst-after-miss [:data :blobs]) (:blob/cid next-blob)))
                (= (:policy inst0) (:policy inst-after-miss))
@@ -356,7 +356,7 @@
                (:applied? res-put)))
       (is (:applied? res-retry) "Re-publishing the same Pointer at seq 1 after put-blob must succeed")
       (is (and (= (:blob/cid next-blob)
-                  (:pointer/target (data/resolve-pointer (get-in res-retry [:state :data]) "bitecho.org/infra" "subnet/policy")))
+                  (:pointer/target (record/resolve-pointer (get-in res-retry [:state :data]) "bitecho.org/infra" "subnet/policy")))
                (data/blob-pinned? (get-in res-retry [:state :data :blobs]) (:blob/cid next-blob))
                (contains? (get-in res-retry [:state :policy :subnet/gate :gate/trust-anchors]) new-pub))))))
 
@@ -389,20 +389,20 @@
           inst0 (:instance (subnet/init-subnet-instance base-policy {:now-ms 1000}))
           b1 (data/make-blob (fressian/utf8->bytes "msg-at-epoch-7") "application/octet-stream")
           b2 (data/make-blob (fressian/utf8->bytes "msg-at-epoch-11") "application/octet-stream")
-          ptr1 (data/sign-pointer (:private agent-kp)
-                                  {:pointer/authority agent-pub
-                                   :pointer/subnet "chat/dac-expiry-test"
-                                   :pointer/path (str "head/" agent-pub "/chat")
-                                   :pointer/seq 1
-                                   :pointer/target (:blob/cid b1)
-                                   :pointer/proof {:proof/type :self}})
-          ptr2 (data/sign-pointer (:private agent-kp)
-                                  {:pointer/authority agent-pub
-                                   :pointer/subnet "chat/dac-expiry-test"
-                                   :pointer/path (str "head/" agent-pub "/chat")
-                                   :pointer/seq 2
-                                   :pointer/target (:blob/cid b2)
-                                   :pointer/proof {:proof/type :self}})
+          ptr1 (record/sign-pointer (:private agent-kp)
+                                    {:pointer/authority agent-pub
+                                     :pointer/subnet "chat/dac-expiry-test"
+                                     :pointer/path (str "head/" agent-pub "/chat")
+                                     :pointer/seq 1
+                                     :pointer/target (:blob/cid b1)
+                                     :pointer/proof {:proof/type :self}})
+          ptr2 (record/sign-pointer (:private agent-kp)
+                                    {:pointer/authority agent-pub
+                                     :pointer/subnet "chat/dac-expiry-test"
+                                     :pointer/path (str "head/" agent-pub "/chat")
+                                     :pointer/seq 2
+                                     :pointer/target (:blob/cid b2)
+                                     :pointer/proof {:proof/type :self}})
           ;; Epoch 7 (within DAC window): put-blob and :self-path-owner publish-pointer succeed
           r-put-ok (subnet/reduce-subnet inst0 {:type :put-blob :sender agent-pub :dac dac :epoch 7 :blob b1 :now-ms 1100})
           r-ptr-ok (subnet/reduce-subnet (:state r-put-ok) {:type :publish-pointer :sender agent-pub :dac dac :epoch 7 :pointer ptr1 :now-ms 1150})
@@ -469,14 +469,14 @@
           cert-der (fressian/utf8->bytes "leaf-der-for-fb4")
           cert-fp (basalt/bytes->hex (crypto/sha256 cert-der))
           cert-blob (data/make-blob (fressian/encode-canonical {:cert-der cert-der}) "application/fressian")
-          cert-ptr (data/sign-pointer (:private leader-kp)
-                                      {:pointer/authority leader-pub
-                                       :pointer/subnet "bitecho.org/infra"
-                                       :pointer/path "tls/current-cert"
-                                       :pointer/leader-term 1
-                                       :pointer/seq 1
-                                       :pointer/target (:blob/cid cert-blob)
-                                       :pointer/proof {:proof/type :cert :fingerprint cert-fp}})
+          cert-ptr (record/sign-pointer (:private leader-kp)
+                                        {:pointer/authority leader-pub
+                                         :pointer/subnet "bitecho.org/infra"
+                                         :pointer/path "tls/current-cert"
+                                         :pointer/leader-term 1
+                                         :pointer/seq 1
+                                         :pointer/target (:blob/cid cert-blob)
+                                         :pointer/proof {:proof/type :cert :fingerprint cert-fp}})
           miss-res (subnet/reduce-subnet infra-inst {:type :publish-pointer :sender leader-pub :pointer cert-ptr :now-ms 1200})
           put-res (subnet/reduce-subnet (:state miss-res) {:type :put-blob :sender leader-pub :blob cert-blob :now-ms 1250})
           ok-res (subnet/reduce-subnet (:state put-res) {:type :publish-pointer :sender leader-pub :pointer cert-ptr :now-ms 1300})]
@@ -486,7 +486,7 @@
       (is (false? (:applied? miss-res)) "F-B4: :cert Pointer without target Blob must not apply prematurely")
       (is (and (= :missing-target-blob (:error miss-res))
                (= :get (:op (first (:effects miss-res))))
-               (nil? (data/resolve-pointer (get-in miss-res [:state :data]) "bitecho.org/infra" "tls/current-cert"))))
+               (nil? (record/resolve-pointer (get-in miss-res [:state :data]) "bitecho.org/infra" "tls/current-cert"))))
       (is (:applied? ok-res) "Retrying same :cert Pointer at seq 1 after put-blob succeeds semantically"))))
 
 ;; =============================================================================
@@ -508,7 +508,7 @@
 
 (defn- d58-make-signed-ptr
   [kp subnet-id path target-cid seq-num]
-  (data/sign-pointer
+  (record/sign-pointer
    (:privkey-bytes kp)
    {:pointer/authority (:pubkey-hex kp)
     :pointer/subnet subnet-id

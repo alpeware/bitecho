@@ -13,18 +13,18 @@
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.bip041 :as bip041]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as kernel-exec]
@@ -596,7 +596,7 @@
   [rt now-ms]
   (let [inst @(:subnet-atom rt)
         sid (:subnet-id inst)]
-    (->> (data/list-pointers inst {:subnet sid :now-ms now-ms})
+    (->> (record/list-pointers inst {:subnet sid :now-ms now-ms})
          (keep (fn [ptr]
                  (let [ppath (str (:pointer/path ptr))]
                    (when (or (str/starts-with? ppath "bip/")

@@ -6,20 +6,20 @@
    - Mounted into `bitecho.kernel` at `[:durable :hub/economy]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.core.executor :as executor]
-            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.bundle :as bundle]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
@@ -562,7 +562,7 @@
                                      (err-reply (common/bump-diag state :invalid-bounty-escrow-lock) "invalid-bounty-id")
 
                                      (and has-tb? (or (= tb-val :invalid) (not (integer? tb-val))
-                                                      (< (long tb-val) floor-bps) (> (long tb-val) burn/max-settlement-take-bps)))
+                                                      (< (long tb-val) floor-bps) (> (long tb-val) schema/max-settlement-take-bps)))
                                      (err-reply (common/bump-diag state :invalid-bounty-escrow-lock) "invalid-take-bps")
 
                                      :else
@@ -820,7 +820,7 @@
                                                  :cumulative-debit (schema/long0 (schema/kget raw "cumulative_debit" "cumulative-debit" :cumulative-debit))
                                                  :signature (schema/kget raw "signature" :signature)})
                                       ack (platform/safe-try #(rendezvous/map->DeliveryAck ack-map))]
-                                  (when (and ack (rendezvous/verify-delivery-ack ack))
+                                  (when (and ack (envelope/verify-delivery-ack ack))
                                     ack))))
                         bundle/compact-vouchers)]
      (if (empty? compacted)
@@ -1095,8 +1095,8 @@
        (and (some? allowed-ops) (empty? allowed-ops)) (err-reply state "empty-allowed-ops")
 
        :else
-       (let [eff-allowed-ops (if (some? allowed-ops) allowed-ops spend-dac/default-faucet-allowed-ops)
-             rec (spend-dac/issue-spend-dac
+       (let [eff-allowed-ops (if (some? allowed-ops) allowed-ops grant/default-faucet-allowed-ops)
+             rec (grant/issue-spend-dac
                   (:pubkey state) crypto-mode
                   {:dac-id (str dac-id) :holder (str holder-pk) :cap cap
                    :issued-epoch cur-ep :expiry-epoch exp-ep :allowed-ops eff-allowed-ops})]
@@ -1201,12 +1201,12 @@
                  op-kw (if (keyword? raw-op) raw-op (keyword (str/replace (str/trim (str raw-op)) #"^:+" "")))
                  burn-fee (cmd-long cmd-map 0 "burn_fee" "burn-fee" "burn" :burn-fee :burn)
                  nonce (str (or (schema/kget cmd-map "nonce" :nonce) (str "sdac-" cur-ep "-" amount)))
-                 intent (spend-dac/sign-spend-dac-intent
+                 intent (grant/sign-spend-dac-intent
                          holder-priv {:dac-id (str dac-id) :holder (:holder rec) :op op-kw
                                       :recipient recip-pk :amount amount :burn-fee burn-fee :epoch cur-ep :nonce nonce})
                  issuer-pk (:issuer rec)
                  issuer-bal (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) (:cap rec) 0))
-                 res (spend-dac/validate-and-apply-spend-dac-debit
+                 res (grant/validate-and-apply-spend-dac-debit
                       {:epoch cur-ep :ledger {issuer-pk {:balance issuer-bal}}
                        :spend-dacs (:spend-dacs state) :used-spend-dac-nonces (or (:used-spend-dac-nonces state) #{})}
                       intent)]
@@ -1247,8 +1247,8 @@
                           "dac_id" (str dac-id) "vault_id" (str vault-id) "pending_revocation" true}
                    [(common/wrap-agent-event payload (:pubkey state) :defer-crypto nil opts)]))
        :else
-       (let [res (spend-dac/revoke-spend-dac {:spend-dacs (or (:spend-dacs state) {}) :epoch cur-ep}
-                                             (:pubkey state) crypto-mode (str dac-id) cur-ep)]
+       (let [res (grant/revoke-spend-dac {:spend-dacs (or (:spend-dacs state) {}) :epoch cur-ep}
+                                         (:pubkey state) crypto-mode (str dac-id) cur-ep)]
          (if (:ok? res)
            (ok-reply (assoc state :spend-dacs (get-in res [:state :spend-dacs]))
                      {"ok" true "mode" "local-only" "dac_id" (str dac-id) "revoked" true})

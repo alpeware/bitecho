@@ -4,6 +4,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.primitive.envelope :as envelope]
             [bitecho.rendezvous.core :as rdv]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -101,7 +102,7 @@
                  (= offer-hash (:offer-hash ack))
                  (= 1 (:seq ack))
                  (= 100 (:cumulative-debit ack))))
-        (is (true? (rdv/verify-delivery-ack ack)))))
+        (is (true? (envelope/verify-delivery-ack ack)))))
 
     (testing "Falls back to :home-node-privkey if :callee-privkey is absent"
       (let [fallback-ctx (-> base-ctx
@@ -111,7 +112,7 @@
             ack (:delivery-ack res)]
         (is (and (= :ok (:status res))
                  (some? ack)
-                 (true? (rdv/verify-delivery-ack ack))))))
+                 (true? (envelope/verify-delivery-ack ack))))))
 
     (testing "Rejects offer when caller is not in callee's allowlist"
       (let [disallowed-ctx (assoc base-ctx :caller "unauthorized-caller")

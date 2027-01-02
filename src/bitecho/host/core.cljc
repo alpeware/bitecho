@@ -13,10 +13,10 @@
    - `P-HOST-6`: Unified dynamic rolling upgrade pure reducer (single config-pointer advance rolling
      both `:host-target` binpackages and full-node code host-then-node, with atomic combined mechanical
      rollback on failure in either layer and counted `:diagnose` effects)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
+  (:require [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as app-rel]
             [clojure.string :as str]))

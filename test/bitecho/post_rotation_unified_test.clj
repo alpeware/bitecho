@@ -6,26 +6,26 @@
    3. Light-node ML-DSA-65 `:principal-proof` signing in `exec-transfer` (without storing private keys in state).
    4. No orphan signaling burn when gossip carries a rejected `:transfer`.
    5. Fail-closed DTLS fingerprint pinning in `connect-validators!` + truthful `:transport` in `build-serve-ready-event`."
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.config :as config]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.crypto :as crypto]
-               [bitecho.crypto.pqc :as pqc]
-               [bitecho.crypto.principal :as principal]
-               [bitecho.economy.account :as account]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.light-node.conn :as light-rt]
-               [bitecho.shell.agent-sim :as agent-sim]
-               [bitecho.shell.light-node-shared :as ln-shared]
-               [bitecho.state-machine :as sm]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.economy.account :as account]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.light-node.conn :as light-rt]
+            [bitecho.primitive.principal :as principal]
+            [bitecho.shell.agent-sim :as agent-sim]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.state-machine :as sm]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private stub-dsa (pqc/default-mldsa65-provider))
 

@@ -8,7 +8,7 @@
      or socket failure (Rule 5)."
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.dns :as dns-proto]
-            [bitecho.core.record :as record]
+            [bitecho.primitive.pointer :as record]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.infra :as infra]
             [clojure.string :as str])

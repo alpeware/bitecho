@@ -8,11 +8,9 @@
             [bitecho.config :as config]
             [bitecho.contagion.core :as contagion]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
@@ -27,6 +25,9 @@
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.murmur.core :as murmur]
+            [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             [bitecho.sieve.core :as sieve]
@@ -547,7 +548,7 @@
         voucher-tuples (reduce (fn [acc v]
                                  (let [c (resolve-ledger-id state (let [c' (:callee v)] (if (string? c') c' (when c' (basalt/bytes->hex c')))))]
                                    (if (= c pk)
-                                     (let [caller (or (:caller v) (when-let [hn (:home-node v)] (rendezvous/normalize-home-node hn)) (:sender v))
+                                     (let [caller (or (:caller v) (when-let [hn (:home-node v)] (envelope/normalize-home-node hn)) (:sender v))
                                            s-id (or (:session-id v) (:session_id v) (:offer-hash v) (:epoch v))
                                            k [caller s-id]
                                            prev (get acc k 0)
@@ -684,7 +685,7 @@
   "Checks if a home-node is present in the registered home set."
   [home-node home-set]
   (let [nodes (or (:home-nodes home-set) (:nodes home-set) (:candidates home-set))
-        norm rendezvous/normalize-home-node]
+        norm envelope/normalize-home-node]
     (boolean
      (some (fn [n]
              (let [id (cond
@@ -699,7 +700,7 @@
    underfunded vouchers in :retry-vouchers for retry in subsequent epochs."
   [acc ack closing-epoch min-epoch]
   (let [callee (:callee ack)
-        home-node (rendezvous/normalize-home-node (:home-node ack))
+        home-node (envelope/normalize-home-node (:home-node ack))
         ack (if (contains? ack :home-node) (assoc ack :home-node home-node) ack)
         ack-epoch (:epoch ack)
         tuple [callee home-node ack-epoch]
@@ -2478,7 +2479,7 @@
 
       (and has-tb? (or (not (integer? tb))
                        (< (long tb) floor-bps)
-                       (> (long tb) burn/max-settlement-take-bps)))
+                       (> (long tb) schema/max-settlement-take-bps)))
       {:ok? false :error :invalid-take-bps}
 
       :else
@@ -2493,7 +2494,7 @@
       {:ok? true :take-bps floor-bps}
       (let [tb (:take-bps escrow)]
         (if (and (integer? tb)
-                 (<= floor-bps (long tb) burn/max-settlement-take-bps))
+                 (<= floor-bps (long tb) schema/max-settlement-take-bps))
           {:ok? true :take-bps (long tb)}
           {:ok? false :error :invalid-take-bps})))))
 
@@ -3013,21 +3014,21 @@
 
                                        :register-home-set
                                        (let [tuple [(:callee r) (or (:epoch r) closing-ep)]
-                                             cands (mapv (fn [c] (if (contains? c :node-id) (assoc c :node-id (rendezvous/normalize-home-node (:node-id c))) c)) (:candidates r))
+                                             cands (mapv (fn [c] (if (contains? c :node-id) (assoc c :node-id (envelope/normalize-home-node (:node-id c))) c)) (:candidates r))
                                              reg-res (rendezvous/register-home-set cands (:price r) (schema/kget r :price-max :price))]
                                          (assoc-in s [:home-sets tuple] reg-res))
 
                                        :voucher
-                                       (let [home-node (rendezvous/normalize-home-node (:home-node r))
+                                       (let [home-node (envelope/normalize-home-node (:home-node r))
                                              tuple [(:callee r) home-node (:epoch r)]
                                              raw-ack (try-delivery-ack (:ack r))
                                              ack (when raw-ack
                                                    (if (contains? raw-ack :home-node)
-                                                     (assoc raw-ack :home-node (rendezvous/normalize-home-node (:home-node raw-ack)))
+                                                     (assoc raw-ack :home-node (envelope/normalize-home-node (:home-node raw-ack)))
                                                      raw-ack))
                                              seq-val (long (or (:seq ack) (:seq r) 0))
                                              debit (long (or (:cumulative-debit ack) (:cumulative-debit r) 0))]
-                                         (if (and ack (rendezvous/verify-delivery-ack ack)
+                                         (if (and ack (envelope/verify-delivery-ack ack)
                                                   (valid-voucher-home-set? (get-in s [:home-sets [(:callee r) (:epoch r)]]) home-node seq-val debit)
                                                   (> seq-val (long (get-in s [:voucher-seqs tuple] 0))))
                                            (-> s (assoc-in [:voucher-seqs tuple] seq-val) (update :pending-vouchers (fnil conj []) ack))
@@ -3678,7 +3679,7 @@
       {:state state :commands []}
       (let [current-epoch (or (:epoch event) (:epoch state) 0)
             raw-candidates (or (:candidates event) [])
-            candidates (mapv (fn [c] (if (contains? c :node-id) (assoc c :node-id (rendezvous/normalize-home-node (:node-id c))) c)) raw-candidates)
+            candidates (mapv (fn [c] (if (contains? c :node-id) (assoc c :node-id (envelope/normalize-home-node (:node-id c))) c)) raw-candidates)
             p-b (or (:price event) (:p-b event) 0)
             p-b-max (or (:price-max event) (:p-b-max event) p-b)
             tuple [callee current-epoch]
@@ -3707,10 +3708,10 @@
 (defn- pending-tuple-voucher-max
   [state tuple k]
   (let [[callee home-node epoch] tuple
-        norm-tuple [callee (rendezvous/normalize-home-node home-node) epoch]]
+        norm-tuple [callee (envelope/normalize-home-node home-node) epoch]]
     (reduce (fn [mx r]
               (if (and (= (:type r) :voucher)
-                       (= [(:callee r) (rendezvous/normalize-home-node (:home-node r)) (:epoch r)] norm-tuple))
+                       (= [(:callee r) (envelope/normalize-home-node (:home-node r)) (:epoch r)] norm-tuple))
                 (max mx (schema/long0 (get r k)))
                 mx))
             0 (or (:pending-receipts state) []))))
@@ -3732,7 +3733,7 @@
    Rejects offer header if callee is absent from ledger or underfunded for cumulative debit."
   [state event]
   (let [callee (:callee event)
-        home-node (rendezvous/normalize-home-node (:home-node event))
+        home-node (envelope/normalize-home-node (:home-node event))
         current-epoch (or (:epoch event) (:epoch state) 0)
         home-set (get-in state [:home-sets [callee current-epoch]])
         tuple [callee home-node current-epoch]
@@ -3792,17 +3793,17 @@
         compacted (->> raw-vouchers
                        (keep (fn [raw]
                                (when-let [ack (try-delivery-ack raw)]
-                                 (when (rendezvous/verify-delivery-ack ack)
-                                   (assoc ack :home-node (rendezvous/normalize-home-node (:home-node ack)))))))
-                       (group-by (fn [ack] [(:callee ack) (rendezvous/normalize-home-node (:home-node ack)) (schema/long0 (:epoch ack))]))
+                                 (when (envelope/verify-delivery-ack ack)
+                                   (assoc ack :home-node (envelope/normalize-home-node (:home-node ack)))))))
+                       (group-by (fn [ack] [(:callee ack) (envelope/normalize-home-node (:home-node ack)) (schema/long0 (:epoch ack))]))
                        vals
                        (mapv (fn [group] (apply max-key (comp long :seq) group)))
-                       (sort-by (juxt (comp long :epoch) (comp str :callee) (comp str rendezvous/normalize-home-node :home-node) (comp long :seq))))
+                       (sort-by (juxt (comp long :epoch) (comp str :callee) (comp str envelope/normalize-home-node :home-node) (comp long :seq))))
         [final-state gossip-cmds]
         (reduce
          (fn [[curr-st cmds] ack]
            (let [callee (:callee ack)
-                 home-node (rendezvous/normalize-home-node (:home-node ack))
+                 home-node (envelope/normalize-home-node (:home-node ack))
                  ack-epoch (schema/long0 (:epoch ack))
                  seq-num (schema/long0 (:seq ack))
                  debit (schema/long0 (:cumulative-debit ack))
@@ -4300,7 +4301,7 @@
                               (and (some? sender) (= sender-id receiver-id) sender-auth-ok?))))))
 
            :voucher
-           (boolean (when-let [ack (try-delivery-ack (:ack receipt))] (rendezvous/verify-delivery-ack ack)))
+           (boolean (when-let [ack (try-delivery-ack (:ack receipt))] (envelope/verify-delivery-ack ack)))
 
            :bounty-create
            (let [bounty-id (:bounty-id receipt)
@@ -4485,7 +4486,7 @@
             next-state (if (and (:ok? staged) (= :register-home-set (:type receipt)))
                          (let [cands (mapv (fn [c]
                                              (if (contains? c :node-id)
-                                               (assoc c :node-id (rendezvous/normalize-home-node (:node-id c)))
+                                               (assoc c :node-id (envelope/normalize-home-node (:node-id c)))
                                                c))
                                            (:candidates receipt))
                                reg-res (rendezvous/register-home-set cands

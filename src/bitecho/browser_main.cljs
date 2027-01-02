@@ -4,13 +4,10 @@
    on js/globalThis.BitechoLightNode conforming to Rules 1-6."
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.browser-ui :as browser-ui]
-            [bitecho.cache.core :as cache]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -18,7 +15,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
@@ -44,7 +40,10 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as cache]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.browser-shell :as browser-shell]
@@ -52,8 +51,6 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-rel]
-            [bitecho.storage.chunk-constants :as chunk-const]
-            [bitecho.storage.chunk-fetch :as chunk-fetch]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.platform :as platform]
@@ -493,7 +490,7 @@
     (let [saved-pub (or (get-in loaded [:light-state :pubkey])
                         (:pubkey loaded))]
       (if (schema/non-blank-str? saved-pub)
-        (let [saved-addr (bech32m/pubkey->bech32m saved-pub "ech")
+        (let [saved-addr (crypto/pubkey->bech32m saved-pub "ech")
               pub-bytes (basalt/hex->bytes saved-pub)
               obs-gen-cid (or (get-in @node-atom [:light-state :bootstrap :network-genesis-cid])
                               (:network-genesis-cid default-bootstrap-descriptor))
@@ -759,12 +756,12 @@
 (defn encode-bech32m-cmd
   "Encodes raw bytes or hex into a Bech32m address."
   [bytes-or-hex & [hrp]]
-  (bech32m/pubkey->bech32m bytes-or-hex (or hrp "ech")))
+  (crypto/pubkey->bech32m bytes-or-hex (or hrp "ech")))
 
 (defn decode-bech32m-cmd
   "Decodes a Bech32m address into a JavaScript object."
   [bech-str]
-  (clj->js (bech32m/decode-address bech-str)))
+  (clj->js (crypto/decode-address bech-str)))
 
 (defn run-anchor-end-to-end-demo
   "Executes a complete self-contained Human Anchor lifecycle demo and returns results."
@@ -5134,7 +5131,7 @@
                 (resolve out))
               (let [raw-bytes (:bytes raw-res)
                     u8 (when raw-bytes (try (crypto/compact-u8 raw-bytes) (catch :default _ raw-bytes)))
-                    mval (when u8 (chunk-const/try-parse-chunk-manifest-bytes u8))]
+                    mval (when u8 (cache/try-parse-chunk-manifest-bytes u8))]
                 (if-not mval
                   (let [out #js {"ok" true "cid" (:cid raw-res) "bytes" u8 "contentType" (:content-type raw-res) "error" nil}]
                     (when-let [tr (:transport raw-res)] (gobj/set out "transport" tr))
@@ -5543,7 +5540,7 @@
                                                   [rt []])))]
                                      (emit-diag! d)))
                                  (dispatch-ev! [ev]
-                                   (let [[ns fx] (chunk-fetch/transition (:st (get-fetch)) ev)]
+                                   (let [[ns fx] (cache/transition (:st (get-fetch)) ev)]
                                      (swap! browser-runtime-atom assoc-in (conj fp :st) ns)
                                      (run-effects! fx)))
                                  (rec-err! [m pg g idx st rsn]
@@ -5596,7 +5593,7 @@
                                          (dispatch-ev! {:type :digest-final :generation (:generation eff)
                                                         :sha256 (crypto/sha256-hex (concat-uint8-arrays (:ordered-chunks cur) (get-in cur [:st :total-bytes])))})
                                          nil))))]
-                           (let [[st1 se] (chunk-fetch/transition (:st (get-fetch)) {:type :start :generation 1})]
+                           (let [[st1 se] (cache/transition (:st (get-fetch)) {:type :start :generation 1})]
                              (swap! browser-runtime-atom assoc-in (conj fp :st) st1)
                              (run-effects! (into (:effects init-res) se))))))))))))))))))
 

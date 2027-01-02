@@ -8,11 +8,11 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
-            [bitecho.util.platform :as platform]
             #?(:clj [bitecho.state.root-manifest :as rm])
+            [bitecho.util.platform :as platform]
             [clojure.string :as str])
   #?(:cljs (:require-macros [bitecho.state.root-manifest :as rm])))
 

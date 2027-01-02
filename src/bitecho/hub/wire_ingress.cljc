@@ -4,10 +4,6 @@
    - All diagnostic counters flow exclusively through `bitecho.hub.common/bump-diag`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
-            [bitecho.core.record :as record]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as hub-common]
@@ -17,7 +13,10 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -98,7 +97,7 @@
                                 :reason :env2-v1-wire-retired
                                 :wire-version :v1}}
          verify-v2 (fn [raw-or-map]
-                     (let [r (second (admit/admit :wire nil {:raw-bytes raw-or-map :ctx (assoc eff-opts :mode :agent-event)} env2/wire-stages))
+                     (let [r (second (admit/admit :wire nil {:raw-bytes raw-or-map :ctx (assoc eff-opts :mode :agent-event)} admit/wire-stages))
                            u (:event r)]
                        (if (and (:ok? r) (map? u) (= 2 (:envelope-version u)))
                          (if-let [unwrapped (unwrap-wire-message (fressian/strip-untrusted-crypto-tags u))]
@@ -370,7 +369,7 @@
                       (record/state-min-seq state subnet path))
         subnet-mismatch? (replication-pointer-subnet-mismatch? subnet ptr)
         ptr-ver (when (and (map? ptr) (or (not strip-path?) (not (str/blank? path))) (not subnet-mismatch?))
-                  (data/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))
+                  (record/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))
         valid-ptr? (boolean (and (not subnet-mismatch?) (:ok? ptr-ver)))
         tombstone? (boolean (and (not require-blob?) valid-ptr? (nil? (:pointer/target ptr))))
         valid-blob? (boolean (and (map? blob) (data/verify-blob blob)))
@@ -493,7 +492,7 @@
             apply-gov-ptr (fn [op-str ptr blob cid gov-k item-id item cap?]
                             (let [sm? (replication-pointer-subnet-mismatch? subnet ptr)
                                   pv (when (and ptr (not sm?))
-                                       (data/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))]
+                                       (record/verify-pointer ptr (replication-pointer-verify-ctx state subnet ptr)))]
                               (if (and ptr (or sm? (not (:ok? pv))))
                                 (reject-ptr op-str sm? pv)
                                 (let [gov-st' (-> gov-st0

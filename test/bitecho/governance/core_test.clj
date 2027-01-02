@@ -2,12 +2,12 @@
   "Generative and unit tests for Milestone D20: Autonomous Development & Tri-Circle
    Sociocratic Governance Protocol (`INV-D20-1`..`INV-D20-4`, `A-CARB-D20-1`..`A-CARB-D20-3`, `A-D20-1`..`A-D20-3`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.governance.integrity :as integrity]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.pointer :as record]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -53,8 +53,8 @@
                                 :capability-schemas [:capability/uop-kernel :capability/oracle]
                                 :settlement-take-bps 50})
                       st1 (:state reg-res)
-                      root1 (gov/compute-rfc6962-merkle-root leaves)
-                      root2 (gov/compute-rfc6962-merkle-root leaves)
+                      root1 (record/compute-rfc6962-merkle-root leaves)
+                      root2 (record/compute-rfc6962-merkle-root leaves)
                       ;; Verify RFC 6962 domain separation: single leaf hash must equal SHA-256(0x00 || utf8(leaf))
                       single-leaf (first leaves)
                       expected-single (basalt/bytes->hex
@@ -65,7 +65,7 @@
                   (and (:ok? reg-res)
                        (= root1 root2)
                        (= 64 (count root1))
-                       (= expected-single (gov/compute-rfc6962-merkle-root [single-leaf]))
+                       (= expected-single (record/compute-rfc6962-merkle-root [single-leaf]))
                        ;; Modifying a leaf or duplicating to internal node never collides with single leaf
                        (or (= 1 (count leaves))
                            (not= expected-single root1))

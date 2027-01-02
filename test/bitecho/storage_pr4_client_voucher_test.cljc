@@ -1,16 +1,16 @@
 (ns bitecho.storage-pr4-client-voucher-test
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.data :as core-data]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.record :as record]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as core-data]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.server-ctx :as rpc-server-ctx]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as driver]
@@ -873,7 +873,7 @@
                                    :spki88-upper (str/upper-case (:pubkey-spki bob)))
                         path (str "storage/" (:pubkey-raw64 bob) "/state-backup-v1")
                         target-cid (core-data/compute-cid (fressian/utf8->bytes (str "b4-payload-" seq-num)))
-                        base-ptr (core-data/sign-pointer
+                        base-ptr (record/sign-pointer
                                   (:privkey-bytes bob)
                                   {:pointer/authority auth-str
                                    :pointer/subnet "bitecho.org/infra"
@@ -887,11 +887,11 @@
                                     :privkey-bytes (:privkey-bytes bob)
                                     :mldsa65-signer (:mldsa65-signer bob)})
                         ;; 1. Positive: valid unrotated inline binding passes verifier + pointer-sender-authorized? + verify-artifact-pointer
-                        ver-ptr (core-data/verify-pointer
+                        ver-ptr (record/verify-pointer
                                  bound-ptr
                                  {:subnet "bitecho.org/infra"
                                   :path-acl [{:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}]})
-                        ok-binding? (core-data/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id bob) nil)
+                        ok-binding? (record/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id bob) nil)
                         ok-auth? (rpc/pointer-sender-authorized? bound-ptr (:principal-id bob) {})
                         ;; 2. Adversarial negative 1: Alice forges Bob (Alice signs binding over Bob's authority)
                         alice-forge-sig (str/lower-case
@@ -918,19 +918,19 @@
                          (= (:dsa-pk-hex bob) (get-in ver-ptr [:pointer :pointer/mldsa65-pk]))
                          (= (:mldsa65-pk-sig bob) (get-in ver-ptr [:pointer :pointer/mldsa65-pk-sig]))
                          ;; Negative 1: Alice forging Bob rejected fail-closed
-                         (false? (core-data/pointer-inline-mldsa65-binding-valid? alice-forged-ptr (:principal-id alice) nil))
+                         (false? (record/pointer-inline-mldsa65-binding-valid? alice-forged-ptr (:principal-id alice) nil))
                          (false? (rpc/pointer-sender-authorized? alice-forged-ptr (:principal-id alice) {}))
                          ;; Negative 2: Retired pre-rotation key trying to bind new echp1 rejected fail-closed
-                         (false? (core-data/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id bob) retired-rot-reg))
+                         (false? (record/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id bob) retired-rot-reg))
                          (false? (rpc/pointer-sender-authorized? bound-ptr (:principal-id bob) {:rotation-registry retired-rot-reg}))
                          ;; Negative 3a: Tampered binding sig rejected fail-closed
-                         (false? (core-data/pointer-inline-mldsa65-binding-valid? tampered-ptr (:principal-id bob) nil))
+                         (false? (record/pointer-inline-mldsa65-binding-valid? tampered-ptr (:principal-id bob) nil))
                          (false? (rpc/pointer-sender-authorized? tampered-ptr (:principal-id bob) {}))
                          ;; Negative 3b: Bob's valid binding replayed by Alice's echp1 sender (mismatched dsa-pk -> sender)
-                         (false? (core-data/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id alice) nil))
+                         (false? (record/pointer-inline-mldsa65-binding-valid? bound-ptr (:principal-id alice) nil))
                          (false? (rpc/pointer-sender-authorized? bound-ptr (:principal-id alice) {}))
                          ;; Negative 3c: Multisig pointer never bypasses quorum ACL via inline binding
-                         (false? (core-data/pointer-inline-mldsa65-binding-valid? ms-ptr (:principal-id bob) nil))
+                         (false? (record/pointer-inline-mldsa65-binding-valid? ms-ptr (:principal-id bob) nil))
                          (false? (rpc/pointer-sender-authorized? ms-ptr (:principal-id bob) {})))))))
 
 (deftest b4-end-to-end-server-ctx-infra-backup-put-and-restore-unrotated-v2-test
@@ -1033,7 +1033,7 @@
           backup-bytes (fressian/utf8->bytes "encrypted-backup-payload-v1-unrotated-browser")
           backup-blob (core-data/make-blob backup-bytes "application/x-bitecho-e2ee-fressian")
           backup-path (str "storage/" (:pubkey-raw64 user) "/state-backup-v1")
-          backup-ptr (core-data/sign-pointer
+          backup-ptr (record/sign-pointer
                       (:privkey-bytes user)
                       {:pointer/authority (:pubkey-spki user)
                        :pointer/subnet "bitecho.org/infra"
@@ -1094,7 +1094,7 @@
                                                               :sender (:pubkey-spki circle-member)
                                                               :blob doc-blob
                                                               :now-ms 1798312500000}))))
-            doc-ptr (core-data/sign-pointer
+            doc-ptr (record/sign-pointer
                      (:privkey-bytes circle-member)
                      {:pointer/authority (:pubkey-spki circle-member)
                       :pointer/subnet "bitecho.org/infra"
@@ -1167,7 +1167,7 @@
       (let [rotated-new (make-b4-unrotated-identity "b4-e2e-rotated-target")
             _ (reset! rot-reg-atom {:prev->new {(:pubkey-spki user) {:v1-id (:principal-id rotated-new) :epoch 365999}}
                                     :new->prev {(:principal-id rotated-new) {:prev-id (:pubkey-spki user) :epoch 365999}}})
-            ptr-seq2 (core-data/sign-pointer
+            ptr-seq2 (record/sign-pointer
                       (:privkey-bytes user)
                       {:pointer/authority (:pubkey-spki user)
                        :pointer/subnet "bitecho.org/infra"
@@ -1202,7 +1202,7 @@
                      :relay-url "https://ns1.bitecho.org"
                      :relay-only? true
                      :wire-available? false})
-          ptr (core-data/sign-pointer
+          ptr (record/sign-pointer
                (:privkey-bytes user)
                {:pointer/authority (:pubkey-spki user)
                 :pointer/subnet "bitecho.org/infra"

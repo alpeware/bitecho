@@ -3,10 +3,10 @@
    (`bitecho.keystore/v1`) shared across Browser, Node.js Light, JVM Light, and Full Node (Rules 2, 4, 5)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str])

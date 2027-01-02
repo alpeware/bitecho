@@ -9,16 +9,15 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record :as record]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
-            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]
             [clojure.string :as str]))
@@ -367,8 +366,8 @@
 
        :else
        (let [v (if verify-ctx
-                 (data/verify-pointer norm-ptr verify-ctx)
-                 (data/verify-pointer norm-ptr))]
+                 (record/verify-pointer norm-ptr verify-ctx)
+                 (record/verify-pointer norm-ptr))]
          (if (:ok? v)
            (cond-> {:ok? true :pointer (:pointer v)}
              (:principal-type v) (assoc :principal-type (:principal-type v)))
@@ -1072,7 +1071,7 @@
                  (string? raw-bytes)
                  (fressian/utf8->bytes raw-bytes)
                  :else nil)
-            blob (when (fressian/bytes? bs) (data/make-blob bs media))
+            blob (when (fressian/bytes? bs) (chunk-const/make-blob bs media))
             declared-cid (or (:blob/cid b) (get b "blob/cid") (:cid b) (get b "cid"))]
         (when blob
           (if (and (string? declared-cid) (not (str/blank? declared-cid))
@@ -2212,7 +2211,7 @@
   (let [ptrs (vals (or snap-ptrs {}))
         res (record/fold-pointer-records (or data-st {}) ptrs {:strict-delta? false})]
     (assoc (:state res) :blobs
-           (reduce (fn [bs p] (if-let [t (:pointer/target p)] (data/pin-blob bs t) bs))
+           (reduce (fn [bs p] (if-let [t (:pointer/target p)] (chunk-const/pin-blob bs t) bs))
                    (:blobs data-st) ptrs))))
 
 (defn authoritative-hosted-pointers
@@ -2582,7 +2581,7 @@
                 (and (map? pointer)
                      (not (str/blank? owner-seg))
                      (principal/principal-equal? owner-seg (:pointer/authority pointer) rot-reg)
-                     (data/pointer-inline-mldsa65-binding-valid? pointer reader-pubkey rot-reg))))))))))
+                     (record/pointer-inline-mldsa65-binding-valid? pointer reader-pubkey rot-reg))))))))))
 
 (defn evaluate-artifact-read-acl
   "Pure Sans-IO BIP A Wave 2 (U5) read-ACL evaluator for `/artifact/v1/{list,pointer,blob}`.
@@ -2881,9 +2880,9 @@
                                                 (boolean (:scan-resistant-admission? http-cfg))
                                                 true)
                    :max-hot-blob-bytes (or (:max-hot-blob-bytes http-cfg)
-                                           data/default-infra-max-hot-blob-bytes)
+                                           chunk-const/default-infra-max-hot-blob-bytes)
                    :max-pinned-app-bytes (or (:max-pinned-app-bytes http-cfg)
-                                             data/default-pinned-app-max-bytes)})
+                                             chunk-const/default-pinned-app-max-bytes)})
         sid (or (:subnet/id default-pol) "bitecho.org/infra")
         persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
                             (get-in snap [:pointers [sid "subnet/policy"]]))

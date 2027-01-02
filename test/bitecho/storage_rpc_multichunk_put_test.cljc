@@ -3,23 +3,23 @@
    (Option 1): transparent > 192 KiB multi-chunk uploads over signed `:blob-put-chunk`
    + BIP-017a chunk manifest + `:pointer-put` Storage RPC, fail-closed partial chunk
    failure handling, and transparent reassembly on read (Rules 1, 2, 5)."
-  (:require    [bitecho.core.data :as data]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.storage :as hub-storage]
-               [bitecho.shell.light-node-shared :as shared]
-               #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
-               [bitecho.storage.chunk-constants :as chunk-const]
-               [bitecho.transport.rpc :as rpc]
-               #?(:clj [clojure.string :as str])
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check :as tc]
-               #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-                  :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop]))
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.shell.light-node-shared :as shared]
+            #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            [bitecho.transport.rpc :as rpc]
+            #?(:clj [clojure.string :as str])
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (defn- make-bytes
   [n seed-byte]

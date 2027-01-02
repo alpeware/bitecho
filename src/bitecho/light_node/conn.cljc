@@ -3,7 +3,6 @@
    Consumed identically by Node.js (`node_main.cljs`), JVM (`shell/light_node.clj`),
    and browser/sim shells so zero connection state-machine logic is duplicated across shells."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cache.core :as cache]
             [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -17,6 +16,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as cache]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.peer-rpc :as peer-rpc]

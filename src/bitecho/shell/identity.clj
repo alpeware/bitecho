@@ -7,7 +7,6 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
             [bitecho.observability.telemetry-archive :as tarchive]
-            [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [clojure.java.io :as io]
@@ -40,7 +39,7 @@
   ([node-id fingerprint]
    (let [name-str (name (or node-id :node))
          seed-str (if (schema/non-blank-str? fingerprint)
-                    (str name-str "-" (env2/normalize-fingerprint fingerprint))
+                    (str name-str "-" (crypto/normalize-fingerprint fingerprint))
                     name-str)
          ufrag (subs (crypto/sha256-hex (.getBytes (str "ufrag-" seed-str) StandardCharsets/UTF_8)) 0 8)
          pwd (subs (crypto/sha256-hex (.getBytes (str "pwd-" seed-str) StandardCharsets/UTF_8)) 0 24)]
@@ -181,7 +180,7 @@
       (let [cert-data (dtls/generate-cert)
             cert (:cert cert-data)
             key (:key cert-data)
-            fp (env2/normalize-fingerprint (:fingerprint cert-data))
+            fp (crypto/normalize-fingerprint (:fingerprint cert-data))
             cert-pem (encode-cert-pem cert)
             key-pem (encode-private-key-pem key)
             ice-creds (crypto/generate-random-ice-creds node-id fp)
@@ -330,7 +329,7 @@
                           prov (kp/make-memory-key-provider seed tier)
                           km (crypto/pure-ed25519-keypair seed)
                           cd (dtls/generate-cert)
-                          fp (env2/normalize-fingerprint (:fingerprint cd))
+                          fp (crypto/normalize-fingerprint (:fingerprint cd))
                           ice (crypto/generate-random-ice-creds node-id fp)]
                       {:seed seed :provider prov :cert-data cd :fp fp :ice-creds ice
                        :res (build-jvm-kp-identity-result node-id prov tier km fp ice cd diagnostics
@@ -357,9 +356,9 @@
                  restored (when (and (string? (:cert-pem meta-m)) (string? (:key-pem meta-m)))
                             (when-let [c (parse-cert-pem (:cert-pem meta-m))]
                               (when-let [k (parse-private-key-pem (:key-pem meta-m))]
-                                {:cert c :key k :fingerprint (env2/normalize-fingerprint (:fingerprint meta-m))})))
+                                {:cert c :key k :fingerprint (crypto/normalize-fingerprint (:fingerprint meta-m))})))
                  cd (or restored (dtls/generate-cert))
-                 fp (or (:fingerprint meta-m) (env2/normalize-fingerprint (:fingerprint cd)))
+                 fp (or (:fingerprint meta-m) (crypto/normalize-fingerprint (:fingerprint cd)))
                  ice (or (:ice-creds meta-m) (crypto/generate-random-ice-creds node-id fp))
                  mr (:mldsa65-res res) kr (:kem-res res)]
              (build-jvm-kp-identity-result

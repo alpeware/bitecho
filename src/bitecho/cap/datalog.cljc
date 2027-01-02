@@ -6,11 +6,11 @@
    - Zero edits to `state_machine.cljc` or `streamlet/core.cljc` (`100% KEEP-NATIVE`).
    - All `:fx/diagnose` rejections carry `:phase`, `:generation`, `:last-error`, `:dropped`."
   (:require [bitecho.cap.witness :as witness]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.pointer :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 

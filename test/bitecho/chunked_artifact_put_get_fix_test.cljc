@@ -15,9 +15,9 @@
             #?(:clj [bitecho.fressian :as fressian])
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
-            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.primitive.blob :as chunk-const]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
-            [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [clojure.data.json :as json])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [clojure.string :as str])

@@ -10,8 +10,8 @@
        2. Subnet Pointer Linearizability & Leader-Term Fencing (check-pointer-linearizability)
        3. Tokenomics v2.1 Exact Conservation & Deflation Fold (check-tokenomics-conservation)
    - Zero-pollution non-vacuity mutation testing gate (MUT-01..MUT-08 via with-redefs)"
-  (:require [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.primitive.pointer :as data]
             [bitecho.sim.vopr :as vopr]
             [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]

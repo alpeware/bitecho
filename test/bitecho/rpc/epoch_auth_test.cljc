@@ -1,11 +1,9 @@
 (ns bitecho.rpc.epoch-auth-test
   "Canonical epoch-anchored freshness, poll auth, HTTP auth, and epoch expiry/faucet bucket test suite (graduated from S2 & Waves 10a–10c)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.storage :as storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
@@ -16,6 +14,8 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.index.datalog :as datalog]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as rc]
             [bitecho.transport.peer-rpc :as peer-rpc]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
@@ -170,7 +170,7 @@
           priv (:private kp)
           now-ms 1798400000000
           blob (data/make-blob (fressian/utf8->bytes "epoch-fresh-payload"))
-          ptr-ep (data/sign-pointer
+          ptr-ep (rc/sign-pointer
                   priv
                   {:pointer/authority pk-hex
                    :pointer/subnet "sub-s2"
@@ -187,10 +187,10 @@
           app-ep (data/apply-pointer st0 ptr-ep ctx-ep)]
       (is (and (true? (:ok? app-ep))
                (true? (:applied? app-ep))))
-      (is (some? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 950 :now-ms (+ now-ms 10000000)})))
-      (is (nil? (data/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 1000 :now-ms (- now-ms 10000000)})))
+      (is (some? (rc/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 950 :now-ms (+ now-ms 10000000)})))
+      (is (nil? (rc/resolve-pointer (:state app-ep) "sub-s2" "doc/a" {:anchor-epoch 1000 :now-ms (- now-ms 10000000)})))
       ;; Mixed-version rolling safety: legacy :pointer/expires-only pointer (even 10_000_000 ms in the past) is NOT rejected on wall-clock now-ms
-      (let [ptr-legacy (data/sign-pointer
+      (let [ptr-legacy (rc/sign-pointer
                         priv
                         {:pointer/authority pk-hex
                          :pointer/subnet "sub-s2"
@@ -240,7 +240,7 @@
                     :capability/provider pk-hex
                     :capability/metadata {:transports [{:url "https://peer.example" :expires (- now-ms 10000000) :expires-epoch 600}]}}
             blob-ep (data/make-blob (fressian/encode-canonical cap-ep))
-            ptr-ep (data/sign-pointer
+            ptr-ep (rc/sign-pointer
                     priv
                     {:pointer/authority pk-hex
                      :pointer/subnet "bitecho.org/infra"
@@ -254,7 +254,7 @@
                      :capability/provider pk-hex
                      :capability/metadata {:transports [{:url "https://peer.example" :expires (- now-ms 10000000)}]}}
             blob-leg (data/make-blob (fressian/encode-canonical cap-leg))
-            ptr-leg (data/sign-pointer
+            ptr-leg (rc/sign-pointer
                      priv
                      {:pointer/authority pk-hex
                       :pointer/subnet "bitecho.org/infra"
@@ -1034,7 +1034,7 @@
                    :pointer/expires (- base-ms 999999999)
                    :pointer/expires-epoch exp-ep
                    :pointer/proof {:proof/type :self}}))
-         res (data/verify-pointer
+         res (rc/verify-pointer
               signed
               {:subnet "bitecho.org/dev"
                :replication-pin-only? true
@@ -1076,8 +1076,8 @@
                :replication-pin-only? true
                :current-epoch 100
                :now-ms base-ms}
-          res-ok (data/verify-pointer signed-ok ctx)
-          res-exp (data/verify-pointer signed-exp ctx)]
+          res-ok (rc/verify-pointer signed-ok ctx)
+          res-exp (rc/verify-pointer signed-exp ctx)]
       (is (true? (:ok? res-ok)))
       (is (false? (:ok? res-exp)))
       (is (= :pointer-expired (:error res-exp))))))
@@ -1119,8 +1119,8 @@
                 :pointer/expires (if in-skew? (- now-ms 10000000) (+ now-ms 10000000))
                 :pointer/expires-epoch ptr-exp-ep
                 :pointer/proof {:proof/type :self}}))
-         ptr-res (data/verify-pointer ptr {:subnet "bitecho.org/infra" :replication-pin-only? true
-                                           :current-epoch srv-ep :now-ms now-ms})
+         ptr-res (rc/verify-pointer ptr {:subnet "bitecho.org/infra" :replication-pin-only? true
+                                         :current-epoch srv-ep :now-ms now-ms})
          ;; 3. HTTP blob-auth v2 & read-auth v2
          blob-max (:http-blob-auth/max-skew-epochs crypto/protocol-skew-policy)
          http-ep (if in-skew? (- srv-ep (quot blob-max 2)) (+ srv-ep blob-max 5))

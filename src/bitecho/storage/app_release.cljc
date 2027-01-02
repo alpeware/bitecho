@@ -8,10 +8,10 @@
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as cc]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
-            [bitecho.storage.chunk-constants :as cc]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 

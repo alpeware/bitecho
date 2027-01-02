@@ -5,17 +5,17 @@
    - 0 circular requires (never requires `bitecho.light-node.core` or `bitecho.kernel`).
    - 0 inline diagnostic map mutations."
   (:require [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.core.executor :as executor]
-            [bitecho.core.grant :as grant]
-            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.messaging :as hub-msg]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 

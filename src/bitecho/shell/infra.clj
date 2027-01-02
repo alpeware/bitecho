@@ -11,20 +11,19 @@
       effects (`F1`) + real `clj-datachannel` mutual-DTLS full-mesh (`start-datachannel-peer-mesh!`).
    5. Idempotent pre-cutover `clj-web` state migration (`migrate-clj-web-state!`) and mail CLI helpers."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
-            [bitecho.core.record :as record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
-            [bitecho.crypto.principal :as principal]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.driver :as kernel-exec]
@@ -756,7 +755,7 @@
                              :pointer/proof (or proof {:proof/type :self})}
                       (some? le-term) (assoc :pointer/leader-term (long le-term))
                       (some? expires) (assoc :pointer/expires (long expires)))
-            ptr-res (rc/sign-record-pointer authority-privkey ptr-map)]
+            ptr-res (record/sign-record-pointer authority-privkey ptr-map)]
         (if-not (:ok? ptr-res)
           ptr-res
           (submit-event! rt (cond-> {:type :publish-pointer
@@ -1037,7 +1036,7 @@
       (let [d (fressian/read-edn-bounded (slurp legacy-file))
             cert (identity/parse-cert-pem (:cert-pem d))
             k (identity/parse-private-key-pem (:key-pem d))
-            fp (env2/normalize-fingerprint (:fingerprint d))
+            fp (crypto/normalize-fingerprint (:fingerprint d))
             ice-creds (:ice-creds d)
             has-legacy-ed? (or (contains? d :pubkey-hex) (contains? d :privkey-hex))]
         (when (or (nil? cert) (nil? k))
@@ -1118,7 +1117,7 @@
         scheduler (Executors/newSingleThreadScheduledExecutor)
         peer-conns-atom (mcur :peer-conns)
         local-ident (load-or-create-infra-peer-identity! state-dir node-id)
-        local-fp (env2/normalize-fingerprint (:fingerprint local-ident))
+        local-fp (crypto/normalize-fingerprint (:fingerprint local-ident))
         send-to-conn! (fn [pid conn msg]
                         (when-let [dc-node (:node conn)]
                           (let [ch-map (get-in @mesh-root-atom [:peer-channels pid])
@@ -1135,7 +1134,7 @@
                            (apply-shell-event! shell-atom {:fx/type :fx/diagnose :reason :peer-dc-send-failed :peer pid :detail (.getMessage e)})))))
         connect-peer! (fn [pid]
                         (let [peer-cfg (get nodes-cfg pid)
-                              peer-fp (try (env2/normalize-fingerprint (:fingerprint peer-cfg))
+                              peer-fp (try (crypto/normalize-fingerprint (:fingerprint peer-cfg))
                                            (catch Exception _ nil))]
                           (if-not peer-fp
                             (do
@@ -1322,7 +1321,7 @@
          publish-if-changed! (fn publish-if-changed!
                                ([b path] (publish-if-changed! b path nil))
                                ([b path proof]
-                                (let [cur (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
+                                (let [cur (record/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms)]
                                   (when-not (= (:blob/cid b) (:pointer/target cur))
                                     (publish-blob-at! b path proof)))))
 
@@ -1340,7 +1339,7 @@
             (when (and cert-pem key-pem tls-secret)
               (when-let [leaf-der (acme-proto/extract-first-pem-cert-der cert-pem)]
                 (let [fp (acme-proto/cert-der-sha256-hex leaf-der)
-                      existing (data/resolve-pointer (:data @(:subnet-atom rt)) sid "tls/current-cert" now-ms)]
+                      existing (record/resolve-pointer (:data @(:subnet-atom rt)) sid "tls/current-cert" now-ms)]
                   (when-not (= fp (get-in existing [:pointer/proof :fingerprint]))
                     (let [b (data/make-blob (fressian/encode-canonical {:cert-pem cert-pem
                                                                         :encrypted-key (encrypt-tls-key-pem tls-secret key-pem)})
@@ -1357,7 +1356,7 @@
                     :let [raw (slurp f)
                           rcpt (or (:recipient (parse-eml-headers-and-body raw)) (str "postmaster@" domain))
                           path (str "mail/" rcpt "/" (str/replace (.getName f) #"\.eml$" ""))]
-                    :when (and (not (data/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms))
+                    :when (and (not (record/resolve-pointer (:data @(:subnet-atom rt)) sid path now-ms))
                                (:applied? (publish-blob-at! (data/make-blob (fressian/utf8->bytes raw) "message/rfc822") path nil)))]
                 true))
              0))
@@ -1445,7 +1444,7 @@
                   (keep (fn [[[psub ppath] _]]
                           (when (and (= psub sid)
                                      (str/starts-with? ppath "mail/")
-                                     (some? (data/resolve-pointer (:data inst) sid ppath now-ms)))
+                                     (some? (record/resolve-pointer (:data inst) sid ppath now-ms)))
                             ppath)))
                   sort)]
     (mapv (fn [path]
@@ -1491,7 +1490,7 @@
         auth-priv (:node-privkey rt)
         deleted-ids (reduce
                      (fn [acc m]
-                       (let [tomb-res (rc/sign-record-pointer
+                       (let [tomb-res (record/sign-record-pointer
                                        auth-priv
                                        (cond-> {:pointer/authority auth-pub
                                                 :pointer/subnet sid

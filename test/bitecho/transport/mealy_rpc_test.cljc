@@ -2,7 +2,6 @@
   "Canonical Mealy Agent RPC, Hosted HTML Web-App Bridge, and Artifact Browser test suite
    (graduated from BIP-054 PR 1, PR 2 & BIP-055 PR 1)."
   (:require [bitecho.browser-cli :as browser-cli]
-            [bitecho.core.data :as data]
             #?(:clj [bitecho.crypto :as crypto])
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -13,6 +12,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.primitive.blob :as data]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]

@@ -6,31 +6,32 @@
    3. `prop-dns-smtp-and-artifact-pointer-parity` (authoritative DNS, SMTP relay-denial, artifact pointer normalization)
    4. `test-nodejs-infra-node-full-parity-e2e` (live `node dist/bitecho-full-node.cjs infra-node <config.edn>` E2E across HTTP, HTTPS, UDP DNS, Relay, Artifact, CONNECT, SMTP)
    5. `test-ops-run-node-preflight-and-cluster-script-parity` (Rule 6 ops script preflight verification)"
-  (:require    [bitecho.basalt.core :as basalt]
-               [bitecho.core.data :as data]
-               [bitecho.core.infra :as core-infra]
-               [bitecho.core.mesh :as core-mesh]
-               [bitecho.core.protocol.dns :as dns-proto]
-               [bitecho.core.protocol.relay :as relay]
-               [bitecho.core.protocol.smtp :as smtp-proto]
-               [bitecho.crypto :as crypto]
-               [bitecho.fressian :as fressian]
-               [bitecho.hub.common :as hub-common]
-               [bitecho.hub.dispatch :as hub-dispatch]
-               [bitecho.hub.persistence :as hub-pers]
-               [bitecho.shell.http :as http-shell]
-               [bitecho.shell.infra :as jvm-infra]
-               [bitecho.shell.light-node :as light-node]
-               [bitecho.streamlet.core :as streamlet]
-               [bitecho.test-envelope-helpers :as env2-h]
-               [clojure.data.json :as json]
-               [clojure.edn :as edn]
-               [clojure.java.io :as io]
-               [clojure.string :as str]
-               [clojure.test :refer [deftest is testing]]
-               [clojure.test.check.clojure-test :refer [defspec]]
-               [clojure.test.check.generators :as gen]
-               [clojure.test.check.properties :as prop])
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.dns :as dns-proto]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.smtp :as smtp-proto]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-pers]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.shell.http :as http-shell]
+            [bitecho.shell.infra :as jvm-infra]
+            [bitecho.shell.light-node :as light-node]
+            [bitecho.streamlet.core :as streamlet]
+            [bitecho.test-envelope-helpers :as env2-h]
+            [clojure.data.json :as json]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
   (:import [java.io BufferedReader BufferedWriter InputStreamReader OutputStreamWriter]
            [java.net DatagramPacket DatagramSocket InetAddress ServerSocket Socket URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
@@ -183,12 +184,12 @@
          rcpt-res (smtp-proto/handle-smtp-line s2 (if relay-attack? "RCPT TO:<victim@evil.com>" "RCPT TO:<admin@bitecho.org>"))
          ;; 3. Artifact pointer normalization + verification parity
          blob (data/make-blob (.getBytes (str "payload-" seed) StandardCharsets/UTF_8) "text/plain")
-         ptr (data/sign-pointer sk {:pointer/authority pk
-                                    :pointer/subnet "bitecho.org/infra"
-                                    :pointer/path (str "web/test-" seed ".txt")
-                                    :pointer/seq 1
-                                    :pointer/target (:blob/cid blob)
-                                    :pointer/proof {:proof/type :self}})
+         ptr (pointer/sign-pointer sk {:pointer/authority pk
+                                       :pointer/subnet "bitecho.org/infra"
+                                       :pointer/path (str "web/test-" seed ".txt")
+                                       :pointer/seq 1
+                                       :pointer/target (:blob/cid blob)
+                                       :pointer/proof {:proof/type :self}})
          norm-ptr (core-infra/normalize-artifact-pointer
                    {"authority" (:pointer/authority ptr)
                     "subnet" (:pointer/subnet ptr)
@@ -203,7 +204,7 @@
             (and (some #(str/starts-with? % "550") (:responses rcpt-res))
                  (some #(= :fx/diagnose (:fx/type %)) (:effects rcpt-res)))
             (some #(str/starts-with? % "250") (:responses rcpt-res)))
-          (true? (:ok? (data/verify-pointer norm-ptr)))))))
+          (true? (:ok? (pointer/verify-pointer norm-ptr)))))))
 
 (defspec ^{:doc "Pure validator Fressian snapshot round-trip (strip -> encode -> decode -> restore), authenticated agent envelope unwrapping, and validator chain-state snapshot signing preserve 100% invariant parity."}
   prop-validator-fressian-snapshot-and-agent-envelope-parity 50
@@ -321,12 +322,12 @@
               tls-blob-dir (io/file state-dir "blobs" (subs tls-cid 0 2))
               _ (.mkdirs tls-blob-dir)
               _ (Files/write (.toPath (io/file tls-blob-dir tls-cid)) ^bytes (:blob/bytes tls-blob) (into-array java.nio.file.OpenOption []))
-              tls-ptr (data/sign-pointer auth-sk {:pointer/authority auth-pk
-                                                  :pointer/subnet "bitecho.org/infra"
-                                                  :pointer/path "tls/current-cert"
-                                                  :pointer/seq 1
-                                                  :pointer/target tls-cid
-                                                  :pointer/proof {:proof/type :self}})
+              tls-ptr (pointer/sign-pointer auth-sk {:pointer/authority auth-pk
+                                                     :pointer/subnet "bitecho.org/infra"
+                                                     :pointer/path "tls/current-cert"
+                                                     :pointer/seq 1
+                                                     :pointer/target tls-cid
+                                                     :pointer/proof {:proof/type :self}})
               policy (core-infra/default-infra-policy {:trust-anchors #{auth-pk} :threshold 1})
               snap-bytes (fressian/encode-canonical
                           {:subnet-id "bitecho.org/infra"
@@ -475,12 +476,12 @@
                                          (.build))
                                      (HttpResponse$BodyHandlers/ofString))
                     blob-json (json/read-str (.body blob-resp))
-                    art-ptr (data/sign-pointer auth-sk {:pointer/authority auth-pk
-                                                        :pointer/subnet "bitecho.org/infra"
-                                                        :pointer/path "web/hello.txt"
-                                                        :pointer/seq 1
-                                                        :pointer/target art-cid
-                                                        :pointer/proof {:proof/type :self}})
+                    art-ptr (pointer/sign-pointer auth-sk {:pointer/authority auth-pk
+                                                           :pointer/subnet "bitecho.org/infra"
+                                                           :pointer/path "web/hello.txt"
+                                                           :pointer/seq 1
+                                                           :pointer/target art-cid
+                                                           :pointer/proof {:proof/type :self}})
                     ptr-resp (.send client
                                     (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" http-port "/artifact/v1/pointer")))
                                         (.header "Content-Type" "application/edn")

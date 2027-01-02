@@ -8,12 +8,7 @@
    4. `:http/replicate-pointer` effect emission on `bounty-create` / `bounty-publish` and refreshed
       `:status :settled` capability descriptor (`seq + 1`) on `bounty-settle`.
    5. `bounty-publish` & `bounty-list` CLI and MCP parity."
-  (:require #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
-               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [bitecho.basalt.core :as basalt]
-            [bitecho.core.record :as record]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -23,6 +18,11 @@
             [bitecho.index.datalog :as read-index]
             #?(:clj [bitecho.light-node.cli :as cli])
             #?(:clj [bitecho.light-node.mcp :as mcp])
+            [bitecho.primitive.pointer :as record]
+            #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
+               :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
+            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 

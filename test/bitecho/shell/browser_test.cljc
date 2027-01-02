@@ -12,15 +12,12 @@
             [bitecho.browser-ui :as browser-ui]
             [bitecho.config :as config]
             [bitecho.core.bootstrap-codec :as bc]
-            [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -30,7 +27,11 @@
             [bitecho.index.artifact-browser :as ab]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.primitive.pointer :as pointer]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
@@ -2016,7 +2017,7 @@
           "Published pointer must target manifest blob CID")
       (is (not= "0000" (:pointer/sig @published-ptr))
           "Published pointer signature must be freshly re-signed asynchronously")
-      (is (true? (:ok? (data/verify-pointer @published-ptr)))
+      (is (true? (:ok? (pointer/verify-pointer @published-ptr)))
           "Re-signed multi-chunk pointer MUST verify cleanly under data/verify-pointer!"))))
 
 ;; Graduated from test/bitecho/wave41_relay_auth_and_browser_hardening_test.cljc (Wave 9B)

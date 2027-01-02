@@ -9,10 +9,7 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.executor :as executor]
-            [bitecho.core.grant :as grant]
             [bitecho.core.p2p-ring :as p2p-ring]
-            [bitecho.core.record :as core-record]
-            [bitecho.core.record-codec :as rc]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
@@ -23,6 +20,8 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.primitive.grant :as grant]
+            [bitecho.primitive.pointer :as core-record]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
             [bitecho.transport.peer-rpc :as peer-rpc]
@@ -966,7 +965,7 @@
                     ts (schema/long0 (some #(common/parse-long-safe % nil) [now-ms (:now-ms parsed) (:now-ms state)]))
                     replicas (when (sequential? (:artifact-replicas state)) (mapv str (:artifact-replicas state)))
                     ptr-prep (when (and (not local-only?) crypto-mode)
-                               (rc/prepare-record-pointer-unsigned
+                               (core-record/prepare-record-pointer-unsigned
                                 (cond-> {:pointer/subnet subnet :pointer/path ptr-path :pointer/authority my-pub
                                          :pointer/seq seq-num :pointer/leader-term 1 :pointer/target tree-cid
                                          :pointer/proof (hub-storage/artifact-put-pointer-proof state ptr-path)

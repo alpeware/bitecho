@@ -4,9 +4,10 @@
    - §5.7 Acyclicity invariant: ZERO requires of `bitecho.rpc.*`, `bitecho.hub.*`,
      `bitecho.storage.*`, or `sci.core`.
    - 0 atoms, 0 I/O, 0 wall-clock calls."
-  (:require [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
@@ -29,25 +30,7 @@
 (defn bytes->lower-hex
   "Encodes a byte array into lowercase hexadecimal."
   [bs]
-  (str/lower-case (fressian/bytes->hex bs)))
-
-(def ^:private boot-fingerprint-pattern
-  #"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
-
-(defn normalize-fingerprint
-  "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs,
-   stripping optional leading `sha-256:` prefix and throwing `ex-info` if invalid."
-  [fp]
-  (when (or (nil? fp) (str/blank? (str fp)))
-    (throw (ex-info "Invalid fingerprint: cannot be nil or blank" {:fingerprint fp})))
-  (let [trimmed (str/trim (str fp))
-        stripped (if (str/starts-with? (str/lower-case trimmed) "sha-256:")
-                   (str/trim (subs trimmed 8))
-                   trimmed)
-        upper (str/upper-case stripped)]
-    (if (re-matches boot-fingerprint-pattern upper)
-      upper
-      (throw (ex-info "Invalid fingerprint format" {:fingerprint fp :normalized upper})))))
+  (fressian/bytes->hex bs))
 
 (defn validate-pubkey!
   "Validates a public key hex string or v1 `echp1...` Principal ID, returning its
@@ -86,7 +69,7 @@
         pubkey (validate-pubkey! (:pubkey node-map) (str "node " node-id))
         raw-fp (:fingerprint node-map)
         fp (try
-             (normalize-fingerprint raw-fp)
+             (crypto/normalize-fingerprint raw-fp)
              (catch #?(:clj Exception :cljs :default) e
                (throw (ex-info (str "Invalid descriptor: invalid fingerprint for node " node-id ": " (ex-message e))
                                {:error :invalid-descriptor
