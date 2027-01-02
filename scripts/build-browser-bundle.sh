@@ -272,7 +272,7 @@ fi
 echo "Running Node.js + pure-Browser (no node:crypto) smoke assertions on :advanced bundle..."
 # Pre-encode real Fressian wire frames (v2 :rpc/reply + legacy v1 :rpc-res) for headless WebRTC DataChannel smoke test
 SMOKE_V2_REPLY_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
-(require (quote [bitecho.rpc.envelope-v2 :as env2]))
+(require (quote [bitecho.primitive.envelope :as env2]))
 (let [bs (env2/encode-wire-rpc-reply {:type :rpc-res :req-id "stz-1700000000000-2" :ok? true :data {:epoch 98765 :node_id "ns1"}} {:op :statusz :to "client"})]
   (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
 SMOKE_V1_REPLY_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
@@ -280,12 +280,12 @@ SMOKE_V1_REPLY_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
 (let [bs (fressian/encode-wire {:type :rpc-res :req-id "stz-1700000000000-2" :ok? true :data {:epoch 11111}})]
   (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
 SMOKE_V2_SNAP_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
-(require (quote [bitecho.rpc.envelope-v2 :as env2]))
+(require (quote [bitecho.primitive.envelope :as env2]))
 (let [snap {:bitecho/type :chain-state-snapshot :type :chain-state-snapshot :validator-pubkey "aa" :pubkey "bb" :finalized-epoch 98765 :balance 0 :spendable 0 :seq 0 :deps [] :escrows [] :nonce "snap-1" :signature "00"}
       bs (env2/encode-wire-rpc-reply {:req-id "snap-1" :ok? true :data snap} {:op :chain-state-snapshot :to "client"})]
   (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"
 SMOKE_V2_CHUNK_B64="$(java -cp "${SORTED_CP}" clojure.main -e '
-(require (quote [bitecho.rpc.envelope-v2 :as env2]) (quote [bitecho.fressian :as fressian]))
+(require (quote [bitecho.primitive.envelope :as env2]) (quote [bitecho.fressian :as fressian]))
 (let [chk {:type :artifact-blob-chunk-res :ok? true :req-id "chk-1" :cid "cid-smoke" :offset 0 :eof? true :bytes (fressian/encode-wire "ok")}
       bs (env2/encode-wire-rpc-reply {:req-id "chk-1" :ok? true :data chk} {:op :artifact-blob-chunk-res :to "client"})]
   (print (.encodeToString (java.util.Base64/getEncoder) bs)))')"

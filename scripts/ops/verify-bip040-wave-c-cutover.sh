@@ -29,7 +29,7 @@ if [[ -n "${REVERT_POINTER_FILE:-}" ]]; then
   echo "[wave-c-gate] Cryptographically verifying pre-signed seq+2 (:quorum) revert pointer at ${REVERT_POINTER_FILE}..."
   [[ -s "${REVERT_POINTER_FILE}" ]] || { echo "FATAL: Pre-signed seq+2 revert pointer missing or empty at ${REVERT_POINTER_FILE}!" >&2; exit 1; }
   clojure -M -e "
-    (require '[clojure.edn :as edn] '[bitecho.core.data :as data] '[bitecho.core.wave-c :as wc])
+    (require '[clojure.edn :as edn] '[bitecho.primitive.pointer :as pointer] '[bitecho.core.wave-c :as wc])
     (let [ptr (edn/read-string (slurp \"${REVERT_POINTER_FILE}\"))
           q wc/founding-devnet-root-quorum
           acl [{:pattern \"subnet/policy\"
@@ -37,7 +37,7 @@ if [[ -n "${REVERT_POINTER_FILE:-}" ]]; then
                             :governance {:governance/type :quorum
                                          :signers (:signers q)
                                          :threshold (:threshold q)}}}]
-          res (data/verify-pointer ptr {:path-acl acl})]
+          res (pointer/verify-pointer ptr {:path-acl acl})]
       (when-not (:ok? res)
         (binding [*out* *err*] (println \"FATAL: Revert pointer verification failed:\" res))
         (System/exit 1))

@@ -2,8 +2,8 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-082-W2a"
- :base-ref "c9e9391e96b2960dd879fca4bc35cd72a0b8df56"
+{:wave "BIP-082-W2a.1"
+ :base-ref "36f5e364f6917cf16224a2dfd53f36142b45fc08"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -116,5 +116,5 @@
                  "migrate-a2-allowance-to-a1"
                  "verify-a2-co-signed-receipt"
                  "canonical-a2-receipt-signing-payload"]
- :min-delta-total-sexprs -1103
- :note "BIP-082-W2a: Consolidate frozen 5 Layer-2 protocol primitives (primitive/{principal,grant,pointer,blob,envelope}.cljc, strict acyclic internal DAG, 0 basalt.core/bech32m/upward requires), fold bech32m into crypto.cljc & delta/cache/chunk_constants/chunk_fetch into primitive/blob.cljc (-10 net namespaces: 153 -> 143), and isolate non-barrier exec-fx! throws in shell.cljc."}
+ :min-delta-total-sexprs 0
+ :note "BIP-082-W2a.1: Update inline clojure -M -e requires in scripts/build-browser-bundle.sh, scripts/cluster.sh, and scripts/ops/verify-bip040-wave-c-cutover.sh to consolidated primitive/* & crypto namespaces, and add audit-script-deleted-nses CI guard."}

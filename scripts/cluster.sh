@@ -1928,7 +1928,7 @@ cmd_fund() {
 
   if [[ "${recipient,,}" == echp1* ]]; then
     local canonical_pid
-    canonical_pid="$(cd "${ROOT_DIR}" && clojure -M -e "(require '[bitecho.crypto.principal :as p]) (let [r (p/normalize-id \"${recipient}\" {:allow-v0? false})] (if (:ok? r) (println (:principal-id r)) (System/exit 1)))" 2>/dev/null || echo "")"
+    canonical_pid="$(cd "${ROOT_DIR}" && clojure -M -e "(require '[bitecho.primitive.principal :as p]) (let [r (p/normalize-id \"${recipient}\" {:allow-v0? false})] (if (:ok? r) (println (:principal-id r)) (System/exit 1)))" 2>/dev/null || echo "")"
     if [[ -z "$canonical_pid" ]]; then
       echo "Error: Invalid v1 echp1... Principal ID recipient: ${recipient}" >&2
       return 1
@@ -1937,7 +1937,7 @@ cmd_fund() {
   elif [[ "${recipient,,}" == ech1* ]]; then
     echo "--> Auto-decoding Bech32m address ${recipient} to SPKI hex..."
     local decoded_hex
-    decoded_hex="$(cd "${ROOT_DIR}" && clojure -M -e "(require '[bitecho.bech32m :as b]) (if-let [d (b/bech32m->pubkey \"${recipient}\")] (println (:spki-hex d)) (System/exit 1))" 2>/dev/null || echo "")"
+    decoded_hex="$(cd "${ROOT_DIR}" && clojure -M -e "(require '[bitecho.crypto :as c]) (if-let [d (c/bech32m->pubkey \"${recipient}\")] (println (:spki-hex d)) (System/exit 1))" 2>/dev/null || echo "")"
     if [[ -z "$decoded_hex" ]]; then
       echo "Error: Invalid Bech32m recipient address: ${recipient}" >&2
       return 1

@@ -2080,40 +2080,37 @@
          :clock-rng clk
          :io-calls io-hits}))))
 
+(defn audit-script-deleted-nses
+  "Rule 6: Returns sorted `[ns-str]` of deleted namespaces referenced via `[ns ...]` or `-m ns` in `txt`."
+  [deleted-nses txt]
+  (->> deleted-nses
+       (map str)
+       (filter #(re-find (re-pattern (str "(\\[" (java.util.regex.Pattern/quote %) "[\\s\\]]|-m\\s+" (java.util.regex.Pattern/quote %) ")")) txt))
+       sort vec))
+
 (defn audit-repo-end-architecture-w1
-  "Runs all BIP-082-W1/W2a End-Architecture DAG, Frozen-5 Primitives, and Zero-Skew invariants over the live repository."
+  "Runs all BIP-082-W1/W2a End-Architecture DAG, Frozen-5 Primitives, Zero-Skew, and Ops-Script invariants."
   []
   (let [ms-keys (audit-zero-wallclock-skew-policy crypto/protocol-skew-policy)
         shell-res (audit-shell-cljc-contract (ratchet/read-parsed-forms "src/bitecho/shell.cljc"))
         src-paths (ratchet/list-source-paths ["src"])
         prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
-        prim-parsed (mapv (fn [p] [p (ratchet/read-parsed-forms p)]) prim-paths)
-        prim-ns->deps (into {}
-                            (keep (fn [[_ fs]]
-                                    (let [[ns-s reqs] (ratchet/extract-ns-requires fs)]
-                                      (when ns-s [ns-s (set reqs)]))))
-                            prim-parsed)
+        prim-ns->deps (into {} (keep #(let [[s r] (ratchet/extract-ns-requires (ratchet/read-parsed-forms %))]
+                                        (when s [s (set r)]))) prim-paths)
         prim-dag (audit-primitive-dag-acyclic prim-ns->deps)
-        strata-paths (filterv #(or (str/starts-with? % "src/bitecho/primitive/")
-                                   (str/starts-with? % "src/bitecho/codec/")
-                                   (str/starts-with? % "src/bitecho/sci/"))
-                              src-paths)
-        strata-violations (->> strata-paths
+        strata-violations (->> src-paths
+                               (filter #(re-find #"^src/bitecho/(primitive|codec|sci)/" %))
                                (map #(assoc (audit-end-arch-strata-file % (ratchet/read-parsed-forms %)) :path %))
-                               (remove :ok?)
-                               vec)]
-    {:ok? (and (empty? ms-keys)
-               (:ok? shell-res)
-               (= 5 (count prim-paths))
-               (= frozen-primitive-paths (set prim-paths))
-               (:ok? prim-dag)
-               (empty? strata-violations))
-     :skew-ms-keys ms-keys
-     :shell-contract shell-res
-     :primitive-file-count (count prim-paths)
-     :primitive-paths (vec (sort prim-paths))
-     :primitive-dag prim-dag
-     :strata-violations strata-violations}))
+                               (remove :ok?) vec)
+        del-nses (:deleted-nses (ratchet/load-wave-manifest))
+        rd #(with-open [r (io/reader %)] (str/join "\n" (line-seq r)))
+        script-hits (vec (for [^java.io.File f (file-seq (io/file "scripts")) :when (.isFile f)
+                               hit (audit-script-deleted-nses del-nses (rd f))]
+                           [(.getPath f) hit]))]
+    {:ok? (and (empty? ms-keys) (:ok? shell-res) (= frozen-primitive-paths (set prim-paths))
+               (:ok? prim-dag) (empty? strata-violations) (empty? script-hits))
+     :skew-ms-keys ms-keys :shell-contract shell-res :primitive-dag prim-dag
+     :strata-violations strata-violations :script-deleted-ns-hits script-hits}))
 
 (defn- parse-src [s] (e/parse-string-all s ratchet/parse-opts))
 
@@ -2564,22 +2561,15 @@
                       good-dag (audit-primitive-dag-acyclic
                                 {'bitecho.primitive.principal #{}
                                  'bitecho.primitive.grant #{'bitecho.primitive.principal}
-                                 'bitecho.primitive.pointer #{'bitecho.primitive.principal 'bitecho.primitive.grant}
-                                 'bitecho.primitive.blob #{'bitecho.primitive.principal 'bitecho.primitive.pointer}
-                                 'bitecho.primitive.envelope #{'bitecho.primitive.principal 'bitecho.primitive.grant}})
+                                 'bitecho.primitive.pointer #{'bitecho.primitive.grant}})
                       cyclic-dag (audit-primitive-dag-acyclic
                                   {'bitecho.primitive.grant #{'bitecho.primitive.pointer}
-                                   'bitecho.primitive.pointer #{'bitecho.primitive.grant}})]
-                  (and (:ok? live)
-                       (= [bad-ms-k] bad-pol)
-                       (not (:ok? bad-sh-req))
-                       (not (:ok? bad-sh-vol))
-                       (not (:ok? bad-sh-atoms))
-                       (:ok? clean-strata)
-                       (not (:ok? bad-strata-req))
-                       (not (:ok? bad-strata-impure))
-                       (:ok? good-dag)
-                       (not (:ok? cyclic-dag))))))
+                                   'bitecho.primitive.pointer #{'bitecho.primitive.grant}})
+                      bad-scr (audit-script-deleted-nses ['bitecho.rpc.envelope-v2] "(require '[bitecho.rpc.envelope-v2 :as e])")]
+                  (and (:ok? live) (= [bad-ms-k] bad-pol)
+                       (not (:ok? bad-sh-req)) (not (:ok? bad-sh-vol)) (not (:ok? bad-sh-atoms))
+                       (:ok? clean-strata) (not (:ok? bad-strata-req)) (not (:ok? bad-strata-impure))
+                       (:ok? good-dag) (not (:ok? cyclic-dag)) (= ["bitecho.rpc.envelope-v2"] bad-scr)))))
 
 (defspec ^{:fast true
            :doc "BIP-081 W4 (CC-2): :fx/exec is deleted; :fx/http is canonical; P7 Call + :fx/emit :reply preserve wire bytes & :durable state."}
@@ -2601,14 +2591,14 @@
                        (some #(= :reply (:op %)) kfx)
                        (not-any? #(= :light/command-result (:op %)) kfx)))))
 
-(defspec ^{:fast true
-           :doc "BIP-081 W5 (CC-5.2): Revocation-store scanner catches any synthetic scattered :revoked-* / :grant-revocations store key while allowing the closed 10-keyword non-store wire/error set."}
+(defspec ^{:fast true :doc "BIP-081 W5 (CC-5.2): Revocation-store scanner catches scattered :revoked-* / :grant-revocations store keys while allowing non-store wire/error keys."}
   prop-w5-revocation-store-scanner-catches-scattered-keys 40
   (prop/for-all [bad-k (gen/elements [:grant-revocations :revoked-dacs :revoked-dac-ids :revoked-ids :revoked-principals :revoked-signers :revoked-deploy-authorities :revoked-leases])
                  ok-k (gen/elements (vec non-store-revocation-keywords))]
                 (let [a #(-> (analyze-v3-file "src/bitecho/core/demo.cljc" (parse-src %)) :revocation-stores)]
-                  (and (= #{bad-k} (a (str "(defn f [s] (assoc s " bad-k " #{}))")))
-                       (empty? (a (str "(defn f [s] (assoc s " ok-k " 1))")))))))
+                  (= [#{bad-k} #{}]
+                     [(a (str "(defn f [s] (assoc s " bad-k " #{}))"))
+                      (a (str "(defn f [s] (assoc s " ok-k " 1))"))]))))
 
 (defspec ^{:fast true :doc "BIP-081 W7 (CC-6a): Split Ratchet v3.2 scanners separate core-host-interop (allowlisting util/platform, fressian, crypto) from core-mutation (ignoring protocol deref defs)."}
   prop-w7-split-core-host-interop-and-mutation-scanners 30
@@ -2617,11 +2607,12 @@
                 (let [js-fs (parse-src (str "(defn f [] " js-sym ")"))
                       mut-fs (parse-src (str "(defn f [a] " mut-op ")"))
                       proto-fs (parse-src "(deftype P [] IDeref (deref [_] 1))")]
-                  (and (= 1 (count (scan-core-host-interop "src/bitecho/core/demo.cljc" js-fs)))
-                       (zero? (count (scan-core-host-interop "src/bitecho/util/platform.cljc" js-fs)))
-                       (zero? (count (scan-core-mutation "src/bitecho/core/demo.cljc" js-fs)))
-                       (= 1 (count (scan-core-mutation "src/bitecho/core/demo.cljc" mut-fs)))
-                       (zero? (count (scan-core-mutation "src/bitecho/crypto.cljc" proto-fs)))))))
+                  (= [1 0 0 1 0]
+                     [(count (scan-core-host-interop "src/bitecho/core/demo.cljc" js-fs))
+                      (count (scan-core-host-interop "src/bitecho/util/platform.cljc" js-fs))
+                      (count (scan-core-mutation "src/bitecho/core/demo.cljc" js-fs))
+                      (count (scan-core-mutation "src/bitecho/core/demo.cljc" mut-fs))
+                      (count (scan-core-mutation "src/bitecho/crypto.cljc" proto-fs))]))))
 
 (defspec ^{:fast true :doc "BIP-081 W8 (CC-6b): Pipe-signing-string scanner catches any retired or new pipe-delimited signing prefix while allowing only the closed per-file frozen KDF/ID/env2 set."}
   prop-w8-pipe-signing-string-scanner-catches-legacy-pipe-sigs 40
@@ -2629,19 +2620,18 @@
                                            "bitecho-escrow-verdict-v1|" "bitecho-escrow-release-v1|" "bitecho-p2p-link-bind-v1|"
                                            "bitecho-chain-state-snapshot-v1|" "bitecho-rendezvous-header-v1|" "bitecho-bounty-claim-v1|"])]
                 (let [a #(-> (analyze-v3-file %1 (parse-src %2)) :pipe-signing-strings)]
-                  (and (= 1 (a "src/bitecho/hub/demo.cljc" (str "(defn f [x] (str \"" legacy-tag "\" x))")))
-                       (= 1 (a "src/bitecho/hub/demo.cljc" "(defn f [x] (str \"bitecho-pid-v1|\" x))"))
-                       (= 0 (a "src/bitecho/primitive/principal.cljc" "(def p \"bitecho-pid-v1|\")"))
-                       (= 0 (a "src/bitecho/primitive/envelope.cljc" "(defn d [t] (str \"bitecho-env-v2|\" t))"))))))
+                  (= [1 1 0 0]
+                     [(a "src/bitecho/hub/demo.cljc" (str "(defn f [x] (str \"" legacy-tag "\" x))"))
+                      (a "src/bitecho/hub/demo.cljc" "(defn f [x] (str \"bitecho-pid-v1|\" x))")
+                      (a "src/bitecho/primitive/principal.cljc" "(def p \"bitecho-pid-v1|\")")
+                      (a "src/bitecho/primitive/envelope.cljc" "(defn d [t] (str \"bitecho-env-v2|\" t))")]))))
 
 (deftest ^:fast w6-1-node-main-sync-io-map-key-regression-test
-  (testing "W6.1/W7.1/W7.2 hotfix guards: node_main sync IO key, TLSSocket listener cleanup & full_node_main :event pointer-save gate"
-    (let [find-def (fn [fs head nm] (some #(when (and (seq? %) (= head (first %)) (= nm (second %))) %) fs))
-          forms (ratchet/read-parsed-forms "src/bitecho/node_main.cljs")
-          sync-def (find-def forms 'def 'maybe-sync-account-state!)
-          http-def (find-def forms 'defn- 'node-http-exec!)
-          kws (set (ratchet/collect-keywords sync-def))
-          sub-def (find-def (ratchet/read-parsed-forms "src/bitecho/full_node_main.cljs") 'defn- 'submit-subnet-event!)]
-      (is (and (some? sync-def) (contains? kws :fetch-relay-chain-state!) (not (contains? kws :node-fetch-chain-state!))))
-      (is (and (some? http-def) (some #(= '.removeListener %) (tree-seq coll? seq http-def))))
-      (is (and (some? sub-def) (some #(= 'server-shared/pointer-snapshot-save-effect? %) (tree-seq coll? seq sub-def)))))))
+  (let [find-def (fn [fs head nm] (some #(when (and (seq? %) (= head (first %)) (= nm (second %))) %) fs))
+        forms (ratchet/read-parsed-forms "src/bitecho/node_main.cljs")
+        kws (set (ratchet/collect-keywords (find-def forms 'def 'maybe-sync-account-state!)))
+        has-sym? #(some #{%2} (tree-seq coll? seq %1))]
+    (is (and (contains? kws :fetch-relay-chain-state!) (not (contains? kws :node-fetch-chain-state!))
+             (has-sym? (find-def forms 'defn- 'node-http-exec!) '.removeListener)
+             (has-sym? (find-def (ratchet/read-parsed-forms "src/bitecho/full_node_main.cljs") 'defn- 'submit-subnet-event!)
+                       'server-shared/pointer-snapshot-save-effect?)))))
