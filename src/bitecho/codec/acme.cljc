@@ -1,15 +1,15 @@
-(ns bitecho.core.protocol.acme
+(ns bitecho.codec.acme
   "Pure Sans-IO `.cljc` RFC 8555 (ACME v2), RFC 7515 (JWS), RFC 7638 (JWK Thumbprint),
    RFC 4648 §5 (Base64URL), PEM DER extractor, and PKCS#10 DER CSR codec.
    Zero I/O or platform-specific imports — runs identically on JVM and ClojureScript."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
 (defn- ubyte-at
-  [bs ^long idx]
-  #?(:clj  (bit-and (long (aget ^bytes bs (int idx))) 0xff)
-     :cljs (bit-and (aget bs idx) 0xff)))
+  [bs idx]
+  (platform/u8-at bs idx))
 
 (defn bytes->uvec
   "Converts a native byte array into a vector of unsigned byte integers (`0..255`)."
@@ -99,7 +99,7 @@
       (if (>= i n)
         (apply str (persistent! (conj! acc "\"")))
         (let [ch (nth st i)
-              code #?(:clj (int ch) :cljs (.charCodeAt st i))
+              code (platform/char-code-at st i)
               piece (case ch
                       \" "\\\""
                       \\ "\\\\"
@@ -109,7 +109,7 @@
                       \return "\\r"
                       \tab "\\t"
                       (if (< code 0x20)
-                        (let [hex (str/lower-case #?(:clj (Integer/toHexString code) :cljs (.toString code 16)))
+                        (let [hex (platform/int->hex code)
                               padded (str (apply str (repeat (- 4 (count hex)) "0")) hex)]
                           (str "\\u" padded))
                         (str ch)))]

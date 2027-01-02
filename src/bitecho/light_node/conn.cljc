@@ -19,7 +19,6 @@
             [bitecho.primitive.blob :as cache]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
-            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             [bitecho.util.platform :as platform]
             [bitecho.vcs.patch :as vcs-patch]
@@ -1543,10 +1542,10 @@
   [plan res]
   (let [op (:op plan)]
     (cond
-      (:ok? res) {:ok? true :op op :idempotency-key (:idempotency-key plan) :output (peer-rpc/redact-string-secrets (str (:output res)))}
+      (:ok? res) {:ok? true :op op :idempotency-key (:idempotency-key plan) :output (schema/redact-string-secrets (str (:output res)))}
       (schema/kget res :timeout? :timed-out?) {:ok? false :op op :error :devops-admin-exec-timeout}
       :else (cond-> {:ok? false :op op :error (or (:error res) :devops-admin-exec-failed)
-                     :detail (peer-rpc/sanitize-error-detail (peer-rpc/redact-string-secrets (str (schema/kget res :detail :output))))}
+                     :detail (schema/sanitize-error-detail (schema/redact-string-secrets (str (schema/kget res :detail :output))))}
               (some? (:exit-code res)) (assoc :exit-code (:exit-code res))))))
 
 (defn dial-single-node-outcome

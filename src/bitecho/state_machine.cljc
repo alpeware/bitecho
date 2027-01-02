@@ -19,7 +19,6 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -2745,13 +2744,13 @@
         payer-sig (:payer-signature ev)
         sender (:sender ev)
         sender-hex (when sender (if (string? sender) sender (basalt/bytes->hex sender)))
-        htlc-cid (puzzle/standard-htlc-cid)
+        htlc-cid (schema/standard-htlc-cid)
         custom-p? (and (some? p-hash) (not= p-hash htlc-cid))
-        eff-psrc (or (:puzzle-source ev) (when (= p-hash htlc-cid) puzzle/standard-htlc-puzzle-source))
+        eff-psrc (or (:puzzle-source ev) (when (= p-hash htlc-cid) schema/standard-htlc-puzzle-source))
         eff-bps (if (:ok? tb-res) (:take-bps tb-res) cfg-bps)
         env-ctx (build-release-puzzle-env escrow escrow-id amount payer receiver d-hash p-hash cur-ep eff-bps)
         p-res (when (and (:ok? tb-res) replay-ok? (pos? amount) p-hash eff-psrc (some? sol) (<= cur-ep expires-ep))
-                (puzzle/eval-puzzle eff-psrc sol env-ctx))
+                (schema/eval-puzzle eff-psrc sol env-ctx))
         puzzle-auth? (boolean (and p-res (:valid? p-res)
                                    (or (not= :gossip mode) (escrow-conditions-valid? (:conditions p-res)))))
         payer-id (resolve-ledger-id s payer)
@@ -2767,9 +2766,9 @@
                               (or (= :gossip mode) (nil? sender-hex) (= sender-id receiver-id) (= sender-id payer-id)))
         base-ok? (and (:ok? tb-res) replay-ok? (pos? amount) (not puzzle-auth?))
         payer-auth? (and base-ok? payer-sig-ok?
-                         (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
+                         (:valid? (schema/eval-puzzle schema/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
         preimage-auth? (and base-ok? (not payer-auth?) preimage-sig-ok?
-                            (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :preimage :preimage preimage} env-ctx)))]
+                            (:valid? (schema/eval-puzzle schema/standard-htlc-puzzle-source {:mode :preimage :preimage preimage} env-ctx)))]
     {:amount amount :tb-res tb-res :replay-ok? replay-ok? :eff-take-bps eff-bps
      :puzzle-res p-res :puzzle-auth? puzzle-auth? :payer-auth? payer-auth? :preimage-auth? preimage-auth?
      :solution sol :sender-hex sender-hex}))

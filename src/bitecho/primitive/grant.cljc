@@ -7,6 +7,7 @@
    - On-chain `:spend-dac` allowance issuance, holder-signed debit, revocation, and A2->A1 migration.
    - 0 atoms, 0 I/O, 0 wall-clock, 0 upward dependencies (`pointer` / `economy` independent)."
   (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.principal :as principal]
@@ -2047,3 +2048,115 @@
                  :spend-dac updated-allowance
                  :state st2
                  :effects []}))))))))
+
+;; =============================================================================
+;; Anchor Cold-Key DAC Issuance & Escrow Verdict Signatures (`BIP-082-W2b`)
+;; =============================================================================
+
+(defn create-dac
+  "Creates a Delegated Agent Certificate (DAC) signed by an anchor cold key (or deferred `:fx/crypto`)."
+  [anchor-crypto-mode {:keys [anchor-pubkey agent-pubkey issued-epoch expires-epoch max-spend-per-epoch scopes]}]
+  (let [norm-anchor (when (string? anchor-pubkey) (dac-norm-pk anchor-pubkey))
+        norm-agent (when (string? agent-pubkey) (dac-norm-pk agent-pubkey))]
+    (when (and norm-anchor norm-agent (not= norm-anchor norm-agent)
+               (or (nil? issued-epoch) (integer? issued-epoch))
+               (or (nil? expires-epoch) (integer? expires-epoch))
+               (or (nil? max-spend-per-epoch) (integer? max-spend-per-epoch))
+               (>= (schema/long0 issued-epoch) 0)
+               (or (zero? (schema/long0 expires-epoch))
+                   (>= (schema/long0 expires-epoch) (schema/long0 issued-epoch)))
+               (>= (schema/long0 max-spend-per-epoch) 0)
+               (or (nil? scopes)
+                   (and (coll? scopes)
+                        (every? #(and (or (string? %) (keyword? %) (symbol? %))
+                                      (not (str/blank? (name %))))
+                                scopes))))
+      (let [iss-ep (schema/long0 issued-epoch)
+            exp-ep (schema/long0 expires-epoch)
+            max-spend (schema/long0 max-spend-per-epoch)
+            sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %))
+                                                    (or scopes ["broadcast" "gossip" "offer" "settle-intent" "transfer"])))))
+            canonical-str (format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
+            dac-id (crypto/sha256-hex (fressian/utf8->bytes canonical-str))
+            signing-payload {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
+                             :issued-epoch iss-ep :expires-epoch exp-ep
+                             :max-spend-per-epoch max-spend :scopes sorted-scopes}
+            base (assoc signing-payload :bitecho/type :dac :dac-id dac-id)
+            deferred (assoc base
+                            :crypto-effect {:fx/type :fx/crypto :op :sign :mode :sign-and-emit
+                                            :sender norm-anchor :signature-field :signature
+                                            :envelope base :signing-payload signing-payload
+                                            :domain "bitecho-dac-v1"})]
+        (if (or (nil? anchor-crypto-mode) (= :defer-crypto anchor-crypto-mode))
+          deferred
+          (let [kp-inst (cond
+                          (satisfies? kp/IKeyProvider anchor-crypto-mode) anchor-crypto-mode
+                          (and (map? anchor-crypto-mode) (satisfies? kp/IKeyProvider (:key-provider anchor-crypto-mode)))
+                          (:key-provider anchor-crypto-mode)
+                          :else nil)
+                sig-hex (cond
+                          kp-inst
+                          (when (not= :webauthn-locked (kp/security-tier kp-inst))
+                            (let [sig (kp/sign kp-inst (fressian/encode-canonical ["bitecho-dac-v1" signing-payload]))]
+                              (when (fressian/bytes? sig) (str/lower-case (fressian/bytes->hex sig)))))
+
+                          :else
+                          (:sig (principal/prove-wire anchor-crypto-mode "bitecho-dac-v1" signing-payload)))]
+            (if (string? sig-hex)
+              (assoc base :signature sig-hex)
+              deferred)))))))
+
+(defn normalize-verdict
+  "Normalizes an escrow verdict keyword or string (`:pass` / \"PASS\" -> \"PASS\",
+   `:fail` / \"FAIL\" -> \"FAIL\"), returning nil on blank, whitespace, or delimiter-unsafe inputs."
+  [verdict]
+  (let [raw (cond (keyword? verdict) (name verdict) (string? verdict) verdict :else nil)]
+    (when (string? raw)
+      (let [trimmed (str/trim raw)]
+        (when (and (not (str/blank? trimmed)) (not (re-find #"[\|\r\n\s]" trimmed)))
+          (str/upper-case trimmed))))))
+
+(defn- valid-escrow-verdict-inputs?
+  [escrow-id deliverable-hash verdict]
+  (let [norm-id (fn [v allow-blank?]
+                  (let [n (schema/normalize-hex v)]
+                    (cond
+                      (or (nil? n) (str/blank? n)) (when allow-blank? "")
+                      (re-find #"[\|\r\n\s]" n) nil
+                      :else n)))]
+    (boolean (and (string? (norm-id escrow-id false))
+                  (string? (norm-id deliverable-hash true))
+                  (string? (normalize-verdict verdict))))))
+
+(defn- escrow-verdict-payload
+  [escrow-id deliverable-hash verdict]
+  {:escrow-id (str/trim (str escrow-id))
+   :deliverable-hash (if (nil? deliverable-hash) "" (schema/lower-trim (str deliverable-hash)))
+   :verdict (str/upper-case (str/trim (str verdict)))})
+
+(defn sign-escrow-verdict
+  "Signs canonical escrow-bound verdict payload (`bitecho-escrow-verdict-v1`) with verifier private key."
+  ([privkey-bytes escrow-id verdict]
+   (sign-escrow-verdict privkey-bytes escrow-id "" verdict))
+  ([privkey-bytes escrow-id deliverable-hash verdict]
+   (when (and (valid-escrow-verdict-inputs? escrow-id deliverable-hash verdict)
+              (or (fressian/bytes? privkey-bytes) (schema/non-blank-str? privkey-bytes)))
+     (platform/safe-try
+      #(let [sk (if (string? privkey-bytes) (fressian/hex->bytes (str/trim privkey-bytes)) privkey-bytes)]
+         (:sig (principal/prove-wire sk "bitecho-escrow-verdict-v1"
+                                     (escrow-verdict-payload escrow-id deliverable-hash verdict))))))))
+
+(defn verify-escrow-verdict-sig
+  "Verifies a verifier signature strictly against canonical Fressian `[domain payload]`
+   (`bitecho-escrow-verdict-v1`). Fails closed on blank `escrow-id`, delimiter injection, or mismatch."
+  ([verifier-pubkey-hex escrow-id verdict sig-hex]
+   (verify-escrow-verdict-sig verifier-pubkey-hex escrow-id "" verdict sig-hex))
+  ([verifier-pubkey-hex escrow-id deliverable-hash verdict sig-hex]
+   (let [pk (schema/normalize-hex verifier-pubkey-hex)
+         sig (schema/normalize-hex sig-hex)]
+     (boolean
+      (and (schema/non-blank-str? pk) (schema/non-blank-str? sig)
+           (valid-escrow-verdict-inputs? escrow-id deliverable-hash verdict)
+           (:ok? (principal/verify-wire pk "bitecho-escrow-verdict-v1"
+                                        (escrow-verdict-payload escrow-id deliverable-hash verdict) sig)))))))
+

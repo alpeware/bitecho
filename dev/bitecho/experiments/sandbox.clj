@@ -1,7 +1,7 @@
 (ns bitecho.experiments.sandbox
   "Bubblewrap (`bwrap`) filesystem/namespace sandbox builder, EDN experiment schema
    validator, and per-node local UDP DNS allowlist proxy (`INV-D16-1`..`INV-D16-3`)."
-  (:require [bitecho.core.protocol.dns :as dns]
+  (:require [bitecho.codec.dns :as dns]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.net DatagramPacket DatagramSocket InetAddress SocketException]

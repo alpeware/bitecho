@@ -24,11 +24,11 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox :as sandbox]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.util.platform :as platform]
             [clojure.set :as set]
-            [clojure.string :as str]
-            [edamame.core :as edamame]))
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Canonical Constants, Closed Capability Enum & Hard Caps
@@ -53,58 +53,12 @@
 (def ^:private op-name-pattern
   #"^[a-z][a-z0-9-]{0,31}$")
 
-(def ^:const ^{:doc "Max UTF-8 bytes of plugin source."} max-source-bytes 65536)
 (def ^:const ^{:doc "Max UTF-8 bytes of plugin manifest."} max-manifest-bytes 65536)
-(def ^:const ^{:doc "Max AST node count in plugin source."} max-ast-nodes 2048)
 (def ^:const ^{:doc "Max UTF-8 bytes of an invocation payload."} max-payload-bytes 32768)
-(def ^:const ^{:doc "Hard ceiling on serialized plugin output bytes."} max-output-bytes-cap 65536)
-(def ^:const ^{:doc "Default ceiling on serialized plugin output bytes."} default-output-bytes 65536)
-(def ^:const ^{:doc "Hard ceiling on per-plugin ephemeral KV state bytes."} max-state-bytes-cap 262144)
-(def ^:const ^{:doc "Default ceiling on per-plugin ephemeral KV state bytes."} default-state-bytes 262144)
-(def ^:const ^{:doc "Hard ceiling on cumulative allocation bytes per invocation."} max-alloc-bytes-cap 1048576)
-(def ^:const ^{:doc "Default ceiling on cumulative allocation bytes per invocation."} default-alloc-bytes 524288)
-(def ^:const ^{:doc "Hard ceiling on synchronous plugin call depth."} max-call-depth-cap 32)
-(def ^:const ^{:doc "Default ceiling on synchronous plugin call depth."} default-call-depth 32)
-(def ^:const ^{:doc "Hard ceiling on synchronous evaluation steps per invocation."} max-steps-cap 100000)
-(def ^:const ^{:doc "Default ceiling on synchronous evaluation steps per invocation."} default-steps 20000)
-(def ^:const ^{:doc "Hard ceiling on wall-clock evaluation ms per invocation."} max-eval-ms-cap 5000)
-(def ^:const ^{:doc "Default ceiling on wall-clock evaluation ms per invocation."} default-eval-ms 1500)
 (def ^:const ^{:doc "Max queued pending invocations per plugin service."} max-service-queue 8)
-(def ^:const ^{:doc "Max bytes for `:cap/artifact-ro` fetch (single-chunk MTU)."} max-artifact-ro-bytes 196608)
-(def ^:const ^{:doc "Max timeout ms for `:cap/artifact-ro` fetch."} max-artifact-ro-timeout-ms 2000)
-
-(def ^:private special-forms
-  #{'defn 'if 'when 'cond 'case 'and 'or 'not 'let 'do})
-
-(def higher-order-collection-ops
-  "Collection ops permitted ONLY with a top-level acyclic `defn` symbol or an
-   allowlisted core primitive symbol in fn-argument position (`Axiom L1`)."
-  #{'mapv 'filterv 'reduce})
-
-(def allowed-core-symbols
-  "Explicit minimal `clojure.core` + `clojure.string` allowlist (never a `:deny` list).
-   Excludes `fn`/`fn*`, `apply`, `comp`, `partial`, `memoize`, `delay`, `bigint`,
-   `bigdec`, `re-*`, `loop`/`recur`/`while`, `eval`, `atom`, `js/*`, `java/*`."
-  (set/union
-   special-forms
-   higher-order-collection-ops
-   #{'+ '- '* '/ 'quot 'rem 'mod 'inc 'dec 'min 'max 'abs
-     '= 'not= '< '<= '> '>=
-     'nil? 'some? 'boolean? 'number? 'string? 'keyword? 'map? 'vector? 'set?
-     'get 'get-in 'assoc 'assoc-in 'dissoc 'update 'merge 'keys 'vals
-     'count 'empty? 'contains? 'conj 'vec 'into 'concat 'subvec
-     'first 'rest 'second 'nth 'str 'subs
-     'lower-case 'upper-case 'trim 'starts-with? 'ends-with? 'includes? 'split
-     'clojure.string/lower-case 'clojure.string/upper-case 'clojure.string/trim
-     'clojure.string/starts-with? 'clojure.string/ends-with?
-     'clojure.string/includes? 'clojure.string/split}))
-
-(def ^:private pii-snapshot-keys
-  #{"ip" "lan-ip" "lan_ip" "host" "hostname" "remote-addr" "remote_addr"
-    "socket-addr" "socket_addr" "endpoint" "endpoints" "candidates"})
 
 ;; =============================================================================
-;; 2. Byte / Hash / Bounds Helpers
+;; 2. Key / Bounds / Manifest Validation, Dual-CID Pinning & Operator Intersection
 ;; =============================================================================
 
 (defn- norm-pk
@@ -116,518 +70,9 @@
   (let [diag (merge {:fx/type :fx/diagnose :reason reason} detail)]
     {:ok? false :error reason :detail detail :diagnose diag}))
 
-(def ^:private plugin-bound-specs
-  [[:max-eval-ms 50 max-eval-ms-cap default-eval-ms]
-   [:max-steps 10 max-steps-cap default-steps]
-   [:max-call-depth 1 max-call-depth-cap default-call-depth]
-   [:max-alloc-bytes 1024 max-alloc-bytes-cap default-alloc-bytes]
-   [:max-output-bytes 256 max-output-bytes-cap default-output-bytes]
-   [:max-state-bytes 256 max-state-bytes-cap default-state-bytes]])
-
-(defn clamp-plugin-bounds
-  "Clamps plugin execution bounds strictly within BIP-056 hard ceilings."
-  [bounds]
-  (let [b (if (map? bounds) bounds {})]
-    (into {} (map (fn [[k lo hi d]] [k (peer-rpc/clamp-long (get b k) lo hi d)])) plugin-bound-specs)))
-
 (defn- intersect-bounds
   [op-bounds author-bounds]
-  (merge-with min (clamp-plugin-bounds op-bounds) (clamp-plugin-bounds author-bounds)))
-
-;; =============================================================================
-;; 3. Safe Reader (`edamame`) & Static Acyclic AST Validator
-;; =============================================================================
-
-(defn safe-read-forms
-  "Reads EDN/Clojure forms using `edamame` with `#=` read-eval, `\"...\"` regex
-   literals, `#(...)` reader macros, and untrusted tagged literals disabled."
-  ([source-str]
-   (safe-read-forms source-str max-source-bytes))
-  ([source-str max-bytes]
-   (cond
-     (or (not (string? source-str)) (str/blank? source-str))
-     (plugin-fail-diag :plugin-empty-source {})
-
-     (> (fressian/utf8-byte-len source-str) max-bytes)
-     (plugin-fail-diag :plugin-source-too-large {:max-bytes max-bytes})
-
-     :else
-     (try
-       (let [forms (edamame/parse-string-all
-                    source-str
-                    {:read-eval false
-                     :regex false
-                     :fn false
-                     :readers {}
-                     :all false})]
-         {:ok? true :forms (vec forms)})
-       (catch #?(:clj Throwable :cljs :default) e
-         (plugin-fail-diag :plugin-reader-rejected
-                           {:message (peer-rpc/sanitize-error-detail
-                                      (schema/err-msg e))}))))))
-
-(def ^:private reserved-binding-symbols
-  "Symbols that MUST NOT be shadowed by `defn` names or local `defn`/`let` bindings (`Lumen L1` / `Axiom L1`)."
-  (set/union special-forms higher-order-collection-ops allowed-core-symbols #{'& '__enter__ '__exit__}))
-
-(defn- valid-binding-sym?
-  [s]
-  (and (symbol? s)
-       (nil? (namespace s))
-       (not (contains? reserved-binding-symbols s))))
-
-(defn- validate-binding-pattern
-  "Validates a `defn` parameter or `let` LHS destructuring pattern (`Lumen M1`, `L1`).
-   Permits plain non-reserved symbols, vectors of valid patterns, or maps containing ONLY
-   `:keys` (vector of plain non-reserved symbols) and optional `:as` (plain non-reserved symbol).
-   Explicitly forbids `:or` default expressions and shadowing `special-forms`/`higher-order-collection-ops`."
-  [pat]
-  (cond
-    (valid-binding-sym? pat)
-    {:ok? true :syms #{pat}}
-
-    (vector? pat)
-    (reduce
-     (fn [acc elem]
-       (if-not (:ok? acc)
-         (reduced acc)
-         (let [r (validate-binding-pattern elem)]
-           (if-not (:ok? r)
-             (reduced r)
-             {:ok? true :syms (into (:syms acc) (:syms r))}))))
-     {:ok? true :syms #{}}
-     pat)
-
-    (map? pat)
-    (reduce-kv
-     (fn [acc k v]
-       (if-not (:ok? acc)
-         (reduced acc)
-         (cond
-           (and (= :keys k) (vector? v) (every? valid-binding-sym? v))
-           {:ok? true :syms (into (:syms acc) v)}
-
-           (and (= :as k) (valid-binding-sym? v))
-           {:ok? true :syms (conj (:syms acc) v)}
-
-           :else
-           (reduced (plugin-fail-diag :plugin-invalid-binding-pattern
-                                      {:key (pr-str k) :detail "only-plain-keys-and-as-allowed"})))))
-     {:ok? true :syms #{}}
-     pat)
-
-    :else
-    (plugin-fail-diag :plugin-invalid-binding-pattern {:pattern (pr-str pat)})))
-
-(declare validate-ast-form)
-
-(defn- validate-ast-seq
-  [elems locals defn-names init-nodes init-calls]
-  (reduce
-   (fn [acc elem]
-     (if-not (:ok? acc)
-       (reduced acc)
-       (let [r (validate-ast-form elem locals defn-names (:nodes acc))]
-         (if-not (:ok? r)
-           (reduced r)
-           {:ok? true :nodes (:nodes r) :calls (into (:calls acc) (:calls r))}))))
-   {:ok? true :nodes init-nodes :calls init-calls}
-   elems))
-
-(defn- validate-ast-form
-  "Walks a form validating AST node budget, explicit symbol allowlist, `Lumen M1`
-   strict call-head & binding-pattern hygiene, `Axiom L1` `mapv`/`filterv`/`reduce`
-   fn-arg restriction, and collecting calls to top-level `defn`s."
-  [form locals defn-names node-count]
-  (let [c1 (inc node-count)]
-    (cond
-      (> c1 max-ast-nodes)
-      (plugin-fail-diag :plugin-ast-limit {:max-ast-nodes max-ast-nodes})
-
-      ;; Value-position symbol: ONLY local variables are valid in value position!
-      ;; `special-forms`, `higher-order-collection-ops`, `defn-names`, and core fns
-      ;; cannot be aliased or passed around as first-class values (`Lumen M1`, `L3`).
-      (symbol? form)
-      (let [ns-part (namespace form)]
-        (cond
-          (or (and ns-part (str/starts-with? ns-part "js"))
-              (and ns-part (str/starts-with? ns-part "java")))
-          (plugin-fail-diag :plugin-forbidden-symbol {:symbol (str form)})
-
-          (contains? locals form)
-          {:ok? true :nodes c1 :calls #{}}
-
-          :else
-          (plugin-fail-diag :plugin-forbidden-symbol {:symbol (str form)})))
-
-      (seq? form)
-      (if (empty? form)
-        {:ok? true :nodes c1 :calls #{}}
-        (let [head (first form)
-              tail (rest form)]
-          (cond
-            (= 'let head)
-            (let [bindings (first tail)
-                  body (rest tail)]
-              (if-not (and (vector? bindings) (even? (count bindings)))
-                (plugin-fail-diag :plugin-invalid-ast {:detail "invalid-let-bindings"})
-                (let [b-res
-                      (reduce
-                       (fn [acc [lhs rhs]]
-                         (if-not (:ok? acc)
-                           (reduced acc)
-                           (let [pat-res (validate-binding-pattern lhs)]
-                             (if-not (:ok? pat-res)
-                               (reduced pat-res)
-                               (let [r (validate-ast-form rhs (:locals acc) defn-names (:nodes acc))]
-                                 (if-not (:ok? r)
-                                   (reduced r)
-                                   {:ok? true
-                                    :nodes (:nodes r)
-                                    :locals (into (:locals acc) (:syms pat-res))
-                                    :calls (into (:calls acc) (:calls r))}))))))
-                       {:ok? true :nodes c1 :locals locals :calls #{}}
-                       (partition 2 bindings))]
-                  (if-not (:ok? b-res)
-                    b-res
-                    (reduce
-                     (fn [acc expr]
-                       (if-not (:ok? acc)
-                         (reduced acc)
-                         (let [r (validate-ast-form expr (:locals b-res) defn-names (:nodes acc))]
-                           (if-not (:ok? r)
-                             (reduced r)
-                             {:ok? true
-                              :nodes (:nodes r)
-                              :calls (into (:calls acc) (:calls r))}))))
-                     {:ok? true :nodes (:nodes b-res) :calls (:calls b-res)}
-                     body)))))
-
-            (and (contains? higher-order-collection-ops head)
-                 (not (contains? locals head)))
-            (let [fn-arg (first tail)
-                  rest-args (rest tail)
-                  valid-ho-fn? (and (symbol? fn-arg)
-                                    (not (contains? locals fn-arg))
-                                    (or (contains? defn-names fn-arg)
-                                        (and (contains? allowed-core-symbols fn-arg)
-                                             (not (contains? special-forms fn-arg))
-                                             (not (contains? higher-order-collection-ops fn-arg)))))]
-              (if-not valid-ho-fn?
-                (plugin-fail-diag :plugin-invalid-higher-order-fn
-                                  {:op (str head) :fn-arg (pr-str fn-arg)})
-                (validate-ast-seq rest-args locals defn-names (inc c1)
-                                  (if (contains? defn-names fn-arg) #{fn-arg} #{}))))
-
-            ;; Call head MUST be a keyword lookup (`(:k m)`) OR a non-local symbol
-            ;; in `defn-names` or `allowed-core-symbols` (excluding `defn`).
-            ;; Computed heads like `((get p :f) ...)` or local fn aliases fail closed (`Lumen M1`).
-            :else
-            (let [head-ns (when (symbol? head) (namespace head))
-                  js-java-head? (boolean (and head-ns (or (str/starts-with? head-ns "js")
-                                                          (str/starts-with? head-ns "java"))))
-                  valid-sym-head? (and (symbol? head)
-                                       (not js-java-head?)
-                                       (not= 'defn head)
-                                       (not (contains? locals head))
-                                       (or (contains? defn-names head)
-                                           (contains? allowed-core-symbols head)))
-                  valid-kw-head? (keyword? head)]
-              (cond
-                (and (symbol? head) (not valid-sym-head?))
-                (plugin-fail-diag :plugin-forbidden-symbol {:symbol (str head)})
-
-                (not (or valid-sym-head? valid-kw-head?))
-                (plugin-fail-diag :plugin-invalid-call-head {:head (pr-str head)})
-
-                :else
-                (validate-ast-seq tail locals defn-names (inc c1)
-                                  (if (and valid-sym-head? (contains? defn-names head)) #{head} #{})))))))
-
-      (map? form)
-      (validate-ast-seq (mapcat identity form) locals defn-names c1 #{})
-
-      (coll? form)
-      (validate-ast-seq form locals defn-names c1 #{})
-
-      :else
-      {:ok? true :nodes c1 :calls #{}})))
-
-(defn- check-acyclic-call-graph
-  "Verifies that the top-level `defn` call graph is strictly acyclic (DAG).
-   Returns `{:ok? true :topo-order [...]}` or `{:ok? false :error :plugin-recursion-forbidden}`."
-  [call-graph]
-  (let [nodes (vec (keys call-graph))
-        dfs (fn dfs [node visiting visited order]
-              (cond
-                (contains? visiting node)
-                {:ok? false :cycle-node node}
-
-                (contains? visited node)
-                {:ok? true :visited visited :order order}
-
-                :else
-                (let [visiting' (conj visiting node)
-                      res (reduce
-                           (fn [acc dep]
-                             (if-not (:ok? acc)
-                               (reduced acc)
-                               (dfs dep visiting' (:visited acc) (:order acc))))
-                           {:ok? true :visited visited :order order}
-                           (get call-graph node #{}))]
-                  (if-not (:ok? res)
-                    res
-                    {:ok? true
-                     :visited (conj (:visited res) node)
-                     :order (conj (:order res) node)}))))
-        res (reduce
-             (fn [acc n]
-               (if-not (:ok? acc)
-                 (reduced acc)
-                 (dfs n #{} (:visited acc) (:order acc))))
-             {:ok? true :visited #{} :order []}
-             nodes)]
-    (if (:ok? res)
-      {:ok? true :topo-order (:order res)}
-      (plugin-fail-diag :plugin-recursion-forbidden {:symbol (str (:cycle-node res))}))))
-
-(defn validate-plugin-source
-  "Validates plugin `.cljc` source fail-closed:
-   - Safe `edamame` parse (no `#=`, no regex literals, no `#(...)`, no tagged literals).
-   - Every top-level form MUST be `(defn <name> [<args>] <body>...)`.
-   - Total AST nodes `<= 2048`, explicit minimal `clojure.core` allowlist.
-   - Strictly acyclic top-level `defn` call graph (zero direct or mutual recursion)."
-  ([source-str]
-   (validate-plugin-source source-str nil))
-  ([source-str handler-symbol]
-   (let [read-res (safe-read-forms source-str max-source-bytes)]
-     (if-not (:ok? read-res)
-       read-res
-       (let [forms (:forms read-res)]
-         (if (empty? forms)
-           (plugin-fail-diag :plugin-empty-source {})
-           (let [parsed-defns
-                 (reduce
-                  (fn [acc f]
-                    (if-not (:ok? acc)
-                      (reduced acc)
-                      (if-not (and (seq? f) (= 'defn (first f)) (>= (count f) 4))
-                        (reduced (plugin-fail-diag :plugin-invalid-top-level-form
-                                                   {:detail "only-top-level-defn-allowed"}))
-                        (let [fn-name (second f)
-                              rest1 (nnext f)
-                              [params body] (if (string? (first rest1))
-                                              [(second rest1) (nnext rest1)]
-                                              [(first rest1) (next rest1)])]
-                          (cond
-                            (not (valid-binding-sym? fn-name))
-                            (reduced (plugin-fail-diag :plugin-invalid-top-level-form
-                                                       {:detail "invalid-defn-name" :symbol (str fn-name)}))
-
-                            (not (and (vector? params) (seq body)))
-                            (reduced (plugin-fail-diag :plugin-invalid-top-level-form
-                                                       {:detail "invalid-defn-params-or-body"}))
-
-                            (contains? (:names acc) fn-name)
-                            (reduced (plugin-fail-diag :plugin-duplicate-defn {:symbol (str fn-name)}))
-
-                            :else
-                            {:ok? true
-                             :names (conj (:names acc) fn-name)
-                             :defns (conj (:defns acc) {:name fn-name :params params :body body})})))))
-                  {:ok? true :names #{} :defns []}
-                  forms)]
-             (if-not (:ok? parsed-defns)
-               parsed-defns
-               (let [defn-names (:names parsed-defns)
-                     ast-res
-                     (reduce
-                      (fn [acc {:keys [name params body]}]
-                        (if-not (:ok? acc)
-                          (reduced acc)
-                          (let [pat-res (validate-binding-pattern params)]
-                            (if-not (:ok? pat-res)
-                              (reduced pat-res)
-                              (let [locals (:syms pat-res)
-                                    body-res
-                                    (reduce
-                                     (fn [bacc expr]
-                                       (if-not (:ok? bacc)
-                                         (reduced bacc)
-                                         (let [r (validate-ast-form expr locals defn-names (:nodes bacc))]
-                                           (if-not (:ok? r)
-                                             (reduced r)
-                                             {:ok? true
-                                              :nodes (:nodes r)
-                                              :calls (into (:calls bacc) (:calls r))}))))
-                                     {:ok? true :nodes (:nodes acc) :calls #{}}
-                                     body)]
-                                (if-not (:ok? body-res)
-                                  (reduced body-res)
-                                  {:ok? true
-                                   :nodes (:nodes body-res)
-                                   :graph (assoc (:graph acc) name (:calls body-res))}))))))
-                      {:ok? true :nodes 0 :graph {}}
-                      (:defns parsed-defns))]
-                 (if-not (:ok? ast-res)
-                   ast-res
-                   (let [dag-res (check-acyclic-call-graph (:graph ast-res))
-                         req-sym (when (schema/non-blank-str? handler-symbol)
-                                   (symbol handler-symbol))]
-                     (cond
-                       (not (:ok? dag-res)) dag-res
-
-                       (and req-sym (not (contains? defn-names req-sym)))
-                       (plugin-fail-diag :plugin-missing-handler {:handler-symbol handler-symbol})
-
-                       :else
-                       {:ok? true
-                        :defns (mapv :name (:defns parsed-defns))
-                        :ast-nodes (:nodes ast-res)
-                        :topo-order (:topo-order dag-res)}))))))))))))
-
-;; =============================================================================
-;; 4. Synchronous Pure-Eval Metering Primitives (`Axiom M1/L1/L2` + `Lumen H1/L1`)
-;; =============================================================================
-
-(defn make-meter
-  "Creates an invocation-scoped synchronous meter (uses local `volatile!`, zero
-   top-level atoms). Tracks `:steps`, `:depth`, `:alloc-bytes`, and optional `:deadline-ms`."
-  [bounds]
-  (let [b (clamp-plugin-bounds bounds)]
-    {:bounds b
-     :state (volatile! {:steps 0 :depth 0 :alloc-bytes 0})}))
-
-(defn meter-stats
-  "Returns a snapshot map `{:steps :depth :alloc-bytes}` from `meter`."
-  [meter]
-  (vswap! (:state meter) identity))
-
-(defn meter-step!
-  "Synchronously increments step count and enforces `:max-steps` (and optional `:now-ms` deadline)."
-  ([meter] (meter-step! meter 1 nil))
-  ([meter n] (meter-step! meter n nil))
-  ([meter n now-ms]
-   (let [st (vswap! (:state meter) update :steps + (long n))
-         max-s (get-in meter [:bounds :max-steps] default-steps)
-         deadline (:deadline-ms meter)]
-     (when (> (:steps st) max-s)
-       (throw (ex-info "Plugin step budget exceeded"
-                       {:error :plugin-step-limit :steps (:steps st) :max-steps max-s})))
-     (when (and deadline now-ms (> (long now-ms) (long deadline)))
-       (throw (ex-info "Plugin wall-clock deadline exceeded"
-                       {:error :plugin-eval-timeout})))
-     st)))
-
-(defn meter-alloc!
-  "Synchronously accounts `delta-bytes` against `:max-alloc-bytes`, aborting on overflow."
-  [meter delta-bytes]
-  (let [d (max 0 (long delta-bytes))
-        st (vswap! (:state meter) update :alloc-bytes + d)
-        max-a (get-in meter [:bounds :max-alloc-bytes] default-alloc-bytes)]
-    (when (> (:alloc-bytes st) max-a)
-      (throw (ex-info "Plugin allocation budget exceeded"
-                      {:error :plugin-alloc-limit :alloc-bytes (:alloc-bytes st) :max-alloc-bytes max-a})))
-    st))
-
-(defn with-metered-call
-  "Wraps a `defn` invocation enforcing `:max-call-depth` and incrementing `:steps`."
-  [meter f]
-  (meter-step! meter 1)
-  (let [st (vswap! (:state meter) update :depth inc)
-        max-d (get-in meter [:bounds :max-call-depth] default-call-depth)]
-    (when (> (:depth st) max-d)
-      (vswap! (:state meter) update :depth dec)
-      (throw (ex-info "Plugin call depth exceeded"
-                      {:error :plugin-call-depth-limit :depth (:depth st) :max-call-depth max-d})))
-    (try
-      (f)
-      (finally
-        (vswap! (:state meter) update :depth dec)))))
-
-(defn metered-str
-  "Synchronous metered `str` accounting output UTF-8 bytes before/on allocation."
-  [meter & xs]
-  (meter-step! meter (max 1 (count xs)))
-  (let [res (apply str xs)]
-    (meter-alloc! meter (max 1 (fressian/utf8-byte-len res)))
-    res))
-
-(defn- metered-push!
-  [meter acc x]
-  (meter-step! meter 1)
-  (meter-alloc! meter (max 8 (fressian/utf8-byte-len (pr-str x))))
-  (conj acc x))
-
-(defn metered-concat
-  "Strictly realized vector `concat` (`Axiom L1`) accounted inside `step!` and `alloc!`."
-  [meter & colls]
-  (meter-step! meter 1)
-  (reduce (fn [acc coll] (reduce #(metered-push! meter %1 %2) acc coll)) [] colls))
-
-(defn metered-keys
-  "Strictly realized vector `keys` (`Axiom L1`) accounted inside `step!` and `alloc!`."
-  [meter m]
-  (meter-step! meter 1)
-  (reduce-kv (fn [acc k _] (metered-push! meter acc k)) [] (or m {})))
-
-(defn metered-vals
-  "Strictly realized vector `vals` (`Axiom L1`) accounted inside `step!` and `alloc!`."
-  [meter m]
-  (meter-step! meter 1)
-  (reduce-kv (fn [acc _ v] (metered-push! meter acc v)) [] (or m {})))
-
-(defn metered-mapv
-  "Synchronous metered `mapv`."
-  [meter f coll]
-  (meter-step! meter 1)
-  (reduce #(metered-push! meter %1 (f %2)) [] coll))
-
-(defn metered-filterv
-  "Synchronous metered `filterv`."
-  [meter pred coll]
-  (meter-step! meter 1)
-  (reduce (fn [acc elem]
-            (meter-step! meter 1)
-            (if (pred elem)
-              (do (meter-alloc! meter (max 8 (fressian/utf8-byte-len (pr-str elem)))) (conj acc elem))
-              acc))
-          [] coll))
-
-(defn metered-reduce
-  "Synchronous metered `reduce`."
-  ([meter f init coll]
-   (meter-step! meter 1)
-   (reduce
-    (fn [acc elem]
-      (meter-step! meter 1)
-      (f acc elem))
-    init
-    coll)))
-
-(defn metered-split
-  "Literal-substring-only metered `split` (`Lumen L1` / `Axiom L2`).
-   Rejects regex `Pattern` or non-string delimiters fail-closed (`:plugin-split-literal-delimiter-required`),
-   never interprets regex metacharacters, and meters `step!` + `alloc!` across parts."
-  [meter s delim]
-  (meter-step! meter 1)
-  (when-not (and (string? s) (string? delim))
-    (throw (ex-info "Plugin split requires literal string delimiter"
-                    {:error :plugin-split-literal-delimiter-required})))
-  (let [dlen (count delim)
-        slen (count s)]
-    (if (zero? dlen)
-      (do (meter-alloc! meter (max 1 (fressian/utf8-byte-len s))) [s])
-      (loop [start 0 acc []]
-        (meter-step! meter 1)
-        (let [idx (str/index-of s delim start)
-              part (subs s start (or idx slen))
-              acc' (do (meter-alloc! meter (max 4 (fressian/utf8-byte-len part))) (conj acc part))]
-          (if idx (recur (+ idx dlen) acc') acc'))))))
-
-;; =============================================================================
-;; 5. Manifest Validation, Dual-CID Pinning & Operator Policy Intersection
-;; =============================================================================
+  (merge-with min (schema/clamp-plugin-bounds op-bounds) (schema/clamp-plugin-bounds author-bounds)))
 
 (defn- valid-plugin-op-entry?
   [service-id entry]
@@ -668,7 +113,7 @@
 
       :else
       (let [mstr (platform/safe-try #(fressian/bytes->utf8 manifest-bytes))
-            read-res (safe-read-forms mstr max-manifest-bytes)]
+            read-res (sandbox/safe-read-forms mstr max-manifest-bytes)]
         (if-not (and (:ok? read-res) (= 1 (count (:forms read-res))) (map? (first (:forms read-res))))
           (plugin-fail-diag :plugin-manifest-invalid {:detail (:error read-res)})
           (let [m (first (:forms read-res))
@@ -711,7 +156,7 @@
 
               :else
               (let [src-str (platform/safe-try #(fressian/bytes->utf8 source-bytes))
-                    ast-res (validate-plugin-source src-str handler-sym)]
+                    ast-res (sandbox/validate-plugin-source src-str handler-sym)]
                 (if-not (:ok? ast-res)
                   ast-res
                   {:ok? true
@@ -719,7 +164,7 @@
                                     :version (long ver)
                                     :price-ech (long price)
                                     :requested-capabilities req-caps
-                                    :bounds (clamp-plugin-bounds (:bounds m))
+                                    :bounds (schema/clamp-plugin-bounds (:bounds m))
                                     :source-cid src-cid
                                     :handler-symbol handler-sym)
                    :manifest-cid exp-mcid
@@ -829,81 +274,6 @@
 
       :else
       {:ok? true :sender pk :via (if dac-ok? :dac :policy)})))
-
-(defn- safe-artifact-ro-path?
-  "Rejects leading `/`, `..` segments, backslashes, or control characters (`Lumen L2`)."
-  [p]
-  (and (string? p)
-       (not (str/blank? p))
-       (not (str/starts-with? p "/"))
-       (nil? (re-find #"[\u0000-\u001f\\]" p))
-       (not-any? #(= ".." %) (str/split p #"/"))))
-
-(defn- path-matches-prefix?
-  "Segment-boundary prefix match (`Axiom L2`): prefix `\"plans\"` matches `\"plans\"` or
-   `\"plans/x.edn\"`, NEVER `\"plans-evil/x.edn\"`; `\"plans/\"` matches `\"plans/x.edn\"`."
-  [path prefix]
-  (when (and (string? path) (string? prefix) (not (str/blank? prefix)))
-    (if (str/ends-with? prefix "/")
-      (str/starts-with? path prefix)
-      (or (= path prefix)
-          (str/starts-with? path (str prefix "/"))))))
-
-(defn scope-artifact-ro-request
-  "Validates a `:cap/artifact-ro` fetch request (`Axiom M3/L2`, `Prism M2`, `Lumen L2`):
-   - Enforces CID XOR path (never both).
-   - Enforces subnet authorized for BOTH operator and caller.
-   - Rejects `..` traversal / leading `/` / control chars and requires non-empty
-     operator `:allowed-prefixes` with segment-boundary match when `:path` is used (fail-closed).
-   - Clamps `:max-bytes <= 192 KiB` and `:timeout-ms <= 2,000 ms`."
-  [operator-artifact-policy caller-authorized-subnets {:keys [cid path subnet max-bytes timeout-ms]}]
-  (let [op-subs (set (or (:allowed-subnets operator-artifact-policy) #{}))
-        caller-subs (set (or caller-authorized-subnets #{}))
-        eff-subs (set/intersection op-subs caller-subs)
-        prefixes (vec (or (:allowed-prefixes operator-artifact-policy) []))
-        has-cid? (some? (schema/normalize-cid64 cid))
-        has-path? (schema/non-blank-str? path)]
-    (cond
-      (or (and has-cid? has-path?) (and (not has-cid?) (not has-path?)))
-      (plugin-fail-diag :plugin-artifact-ro-ambiguous-ref {:has-cid? has-cid? :has-path? has-path?})
-
-      (not (contains? eff-subs subnet))
-      (plugin-fail-diag :plugin-artifact-ro-subnet-denied {:subnet subnet})
-
-      (and has-path? (not (safe-artifact-ro-path? path)))
-      (plugin-fail-diag :plugin-artifact-ro-invalid-path {:path path})
-
-      (and has-path? (or (empty? prefixes) (not (some #(path-matches-prefix? path %) prefixes))))
-      (plugin-fail-diag :plugin-artifact-ro-prefix-denied {:path path})
-
-      :else
-      {:ok? true
-       :subnet subnet
-       :cid (when has-cid? (schema/normalize-cid64 cid))
-       :path (when has-path? path)
-       :max-bytes (peer-rpc/clamp-long max-bytes 256 max-artifact-ro-bytes max-artifact-ro-bytes)
-       :timeout-ms (peer-rpc/clamp-long timeout-ms 100 max-artifact-ro-timeout-ms max-artifact-ro-timeout-ms)})))
-
-(defn sanitize-plugin-snapshot
-  "Sanitizes a `:cap/snapshot-ro` snapshot via `peer-rpc/sanitize-repl-snapshot` AND
-   explicitly strips peer IPs/hostnames/endpoints (PII rule, `Axiom M3`)."
-  [snapshot]
-  (letfn [(strip-pii [v depth]
-            (cond
-              (> depth 12) "[TRUNCATED-DEPTH]"
-              (map? v)
-              (reduce-kv
-               (fn [acc k val]
-                 (let [ks (str/lower-case (if (keyword? k) (name k) (str k)))]
-                   (if (contains? pii-snapshot-keys ks)
-                     acc
-                     (assoc acc k (strip-pii val (inc depth))))))
-               {}
-               v)
-              (or (vector? v) (seq? v)) (mapv #(strip-pii % (inc depth)) v)
-              (set? v) (into #{} (map #(strip-pii % (inc depth))) v)
-              :else v))]
-    (strip-pii (peer-rpc/sanitize-repl-snapshot snapshot) 0)))
 
 ;; =============================================================================
 ;; 6. Single-Authority Generation-Tagged Plugin Registry Reducer (Rule 4 & 5)
@@ -1417,11 +787,11 @@
             :else
             (let [op (:op inflight)
                   kv-granted? (contains? (get-in p [:active :effective-capabilities]) :cap/kv-scoped)
-                  max-st-bytes (get-in p [:active :effective-bounds :max-state-bytes] default-state-bytes)
-                  max-out-bytes (get-in p [:active :effective-bounds :max-output-bytes] default-output-bytes)
+                  max-st-bytes (get-in p [:active :effective-bounds :max-state-bytes] schema/default-plugin-state-bytes)
+                  max-out-bytes (get-in p [:active :effective-bounds :max-output-bytes] schema/max-sci-output-bytes)
                   next-st (:next-state event)
                   redacted-data (when (true? (:ok? event))
-                                  (peer-rpc/sanitize-repl-snapshot (or (:data event) {})))
+                                  (schema/sanitize-repl-snapshot (or (:data event) {})))
                   output-too-big? (and (true? (:ok? event))
                                        (> (fressian/utf8-byte-len (pr-str redacted-data)) max-out-bytes))
                   next-st-too-big? (and (true? (:ok? event))

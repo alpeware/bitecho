@@ -12,15 +12,15 @@
      + AES-GCM encrypted TLS bundle `Blob` + `\"tls/current-cert\"` follower hot-reload
    - `bitecho.shell.upnp` SSDP `M-SEARCH` + SOAP `WANIPConnection` against mock local gateway + timeout diagnostics"
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.acme :as acme-proto]
+            [bitecho.codec.dns :as dns-proto]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.acme :as acme-proto]
-            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.main :as main]
             [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as pointer]
             [bitecho.shell.acme :as acme-shell]
             [bitecho.shell.dns :as dns-shell]
@@ -1051,12 +1051,12 @@
           anchor-pub (basalt/bytes->hex (:public anchor-kp))
           client-cert-bundle (http-shell/generate-ed25519-client-cert "dac-client.local" 7)
           client-spki-hex (:pubkey-hex client-cert-bundle)
-          dac (hub-econ/create-dac (:private anchor-kp)
-                                   {:anchor-pubkey anchor-pub
-                                    :agent-pubkey client-spki-hex
-                                    :scopes ["web"]
-                                    :issued-epoch 10
-                                    :expires-epoch 100})
+          dac (grant/create-dac (:private anchor-kp)
+                                {:anchor-pubkey anchor-pub
+                                 :agent-pubkey client-spki-hex
+                                 :scopes ["web"]
+                                 :issued-epoch 10
+                                 :expires-epoch 100})
           dac-hdr (acme-proto/base64url-encode (fressian/encode-canonical dac))]
       (try
         ;; 1. F-B2: multi-node (:all-nodes #{:ns1 :ns2}) with TLS/ACME enabled and NO :tls-secret MUST fail fast!

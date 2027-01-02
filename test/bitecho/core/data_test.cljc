@@ -20,6 +20,7 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as chunk-const]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -488,9 +489,9 @@
                                       sig (fressian/bytes->hex (crypto/sign (:priv anchor) (fressian/utf8->bytes cstr)))]
                                   {:bitecho/type :dac :dac-id cid :anchor-pubkey (:pub anchor) :agent-pubkey (:pub anchor)
                                    :issued-epoch iss :expires-epoch exp :max-spend-per-epoch 0 :scopes ["anchor"] :signature sig})
-                                (hub-econ/create-dac (:priv anchor)
-                                                     {:anchor-pubkey (:pub anchor) :agent-pubkey (:pub agent)
-                                                      :issued-epoch iss :expires-epoch exp :max-spend-per-epoch 0 :scopes ["anchor"]}))
+                                (grant/create-dac (:priv anchor)
+                                                  {:anchor-pubkey (:pub anchor) :agent-pubkey (:pub agent)
+                                                   :issued-epoch iss :expires-epoch exp :max-spend-per-epoch 0 :scopes ["anchor"]}))
                       dac (case mode
                             :bad-dac-id (assoc raw-dac :dac-id "dac-custom-non-canonical")
                             :bad-sig (assoc raw-dac :signature "0000deadbeef")
@@ -572,14 +573,14 @@
                       anchor-key (if raw-anchor? (spki->raw-32-hex (:pub anchor)) (:pub anchor))
                       agent-key (if raw-agent? (spki->raw-32-hex (:pub agent)) (:pub agent))
                       expected-agent (if raw-expected? (spki->raw-32-hex (:pub agent)) (:pub agent))
-                      dac (hub-econ/create-dac (:priv anchor)
-                                               {:anchor-pubkey (:pub anchor) :agent-pubkey (:pub agent)
-                                                :issued-epoch iss :expires-epoch (+ iss 10) :max-spend-per-epoch 1000 :scopes ["anchor" "offer"]})
+                      dac (grant/create-dac (:priv anchor)
+                                            {:anchor-pubkey (:pub anchor) :agent-pubkey (:pub agent)
+                                             :issued-epoch iss :expires-epoch (+ iss 10) :max-spend-per-epoch 1000 :scopes ["anchor" "offer"]})
                       r-spki (record/verify-dac dac {:expected-agent-pubkey (:pub agent) :trust-anchors #{(:pub anchor)} :current-epoch (+ iss 2) :required-scope "anchor"})
                       r-mixed (record/verify-dac dac {:expected-agent-pubkey expected-agent :trust-anchors #{anchor-key} :current-epoch (+ iss 2) :required-scope "anchor"})
-                      dac-raw-fields (hub-econ/create-dac (:priv anchor)
-                                                          {:anchor-pubkey anchor-key :agent-pubkey agent-key
-                                                           :issued-epoch iss :expires-epoch (+ iss 10) :max-spend-per-epoch 1000 :scopes ["anchor" "offer"]})
+                      dac-raw-fields (grant/create-dac (:priv anchor)
+                                                       {:anchor-pubkey anchor-key :agent-pubkey agent-key
+                                                        :issued-epoch iss :expires-epoch (+ iss 10) :max-spend-per-epoch 1000 :scopes ["anchor" "offer"]})
                       r-raw-dac (record/verify-dac dac-raw-fields {:expected-agent-pubkey expected-agent :trust-anchors #{(:pub anchor)} :current-epoch (+ iss 2) :required-scope "anchor"})]
                   (and (:ok? r-spki) (:ok? r-mixed) (:ok? r-raw-dac)))))
 
@@ -679,9 +680,9 @@
   (testing "both DAC minters produce canonical dac_id and :allowlist :pubkeys rejects trust-anchor strangers"
     (let [anchor (env2-h/make-kp-pub-priv "minter-anchor")
           agent (env2-h/make-kp-pub-priv "minter-agent")
-          d1 (hub-econ/create-dac (:priv anchor)
-                                  {:anchor-pubkey (:pub anchor) :agent-pubkey (:pub agent)
-                                   :issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 500 :scopes ["anchor"]})
+          d1 (grant/create-dac (:priv anchor)
+                               {:anchor-pubkey (:pub anchor) :agent-pubkey (:pub agent)
+                                :issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 500 :scopes ["anchor"]})
           {:keys [blob pointer dac]} (subnet/sign-dac-pointer (:priv anchor) (:pub anchor) (:pub agent) ["anchor"]
                                                               {:subnet "bitecho.org/infra" :issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 500 :seq 1})
           allowed-kp (env2-h/make-kp-pub-priv "allow-pk-1")

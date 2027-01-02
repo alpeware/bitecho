@@ -7,16 +7,16 @@
             [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
+            #?(:cljs [bitecho.codec.bootstrap :as boot-codec])
+            [bitecho.codec.dns :as dns-proto]
+            [bitecho.codec.smtp :as smtp]
+            [bitecho.codec.stun :as stun-proto]
             [bitecho.config.flags :as flags]
-            #?(:cljs [bitecho.core.bootstrap-codec :as boot-codec])
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.p2p-ring :as p2p-ring]
-            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.protocol.smtp :as smtp]
-            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -68,7 +68,6 @@
             [bitecho.storage.app-release :as app-rel]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as rpc]
             [bitecho.util.registry :as ureg]
             [bitecho.util.window :as uwin]
@@ -3051,7 +3050,7 @@
                    :statusz {} "req-2" "idem-2"
                    (fn [_plan] (throw (ex-info "Bearer supersecret-token-12345" {}))))]
       (when (:ok? ok-res)
-        (is (= (peer-rpc/redact-string-secrets "Bearer supersecret-token-12345")
+        (is (= (schema/redact-string-secrets "Bearer supersecret-token-12345")
                (:output ok-res))))
       (is (false? (:ok? err-res)))
       (when (:detail err-res)

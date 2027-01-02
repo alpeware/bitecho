@@ -23,7 +23,6 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.hub.ops :as hub-ops]
@@ -2674,7 +2673,7 @@
                          "     (verify-signature \"" oracle-pub "\" (get solution :uop-kernel-source) (get solution :oracle-sig))\n"
                          "     [ {:type :release :receiver \"" author-pub "\" :amount 900}\n"
                          "       {:type :release :receiver \"" oracle-pub "\" :amount 100} ])")
-        puzzle-hash (puzzle/puzzle-cid puzzle-code)
+        puzzle-hash (schema/puzzle-cid puzzle-code)
         escrow-id (escrow/compute-escrow-id client-pub author-pub 1000 kernel-hash 1 100 "sim-escrow-1")
 
         lock-evt {:type :lock-intent
@@ -2739,7 +2738,7 @@
 
         overspend-code (str "[{:type :release :receiver \"" author-pub "\" :amount 900}\n"
                             " {:type :release :receiver \"" oracle-pub "\" :amount 200}]")
-        overspend-hash (puzzle/puzzle-cid overspend-code)
+        overspend-hash (schema/puzzle-cid overspend-code)
         os-escrow-id (escrow/compute-escrow-id client-pub author-pub 1000 kernel-hash 1 100 "sim-overspend-escrow")
         st-os-locked (:state (sm/handle-event init-st {:type :lock-intent
                                                        :escrow-id os-escrow-id
@@ -2763,7 +2762,7 @@
                                     (get-in (:state adv-overspend-res) [:diagnostics :last-puzzle-error])))
 
         fuel-dos-code "(reduce + 0 (range 1000))"
-        fuel-dos-hash (puzzle/puzzle-cid fuel-dos-code)
+        fuel-dos-hash (schema/puzzle-cid fuel-dos-code)
         fuel-escrow-id (escrow/compute-escrow-id client-pub author-pub 1000 kernel-hash 1 100 "sim-fuel-escrow")
         st-fuel-locked (:state (sm/handle-event init-st {:type :lock-intent
                                                          :escrow-id fuel-escrow-id

@@ -17,19 +17,20 @@
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as puzzle]
+            [bitecho.sci.sandbox]
             [bitecho.shell.browser :as browser]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -1310,13 +1311,13 @@
   (let [stranger (env2-h/make-ed-id "u4-stranger")
         anchor (env2-h/make-ed-id "u4-anchor")
         dac-holder (env2-h/make-ed-id "u4-dac-holder")
-        valid-dac (hub-econ/create-dac (:privkey-bytes anchor)
-                                       {:anchor-pubkey (:pubkey-hex anchor)
-                                        :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))
-                                        :issued-epoch 1
-                                        :expires-epoch 1000
-                                        :max-spend-per-epoch 1000
-                                        :scopes ["broadcast"]})
+        valid-dac (grant/create-dac (:privkey-bytes anchor)
+                                    {:anchor-pubkey (:pubkey-hex anchor)
+                                     :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))
+                                     :issued-epoch 1
+                                     :expires-epoch 1000
+                                     :max-spend-per-epoch 1000
+                                     :scopes ["broadcast"]})
         ;; Fresh cold-boot relay state with ZERO explicit :subnet-policies passed!
         st-cold (relay/init-relay-state {:min-signaling-burn 100})]
     (testing "U4 Cold-boot fail-closed: fresh 0-ECH/0-DAC stranger CANNOT speak on any private Circle subnet"
@@ -1386,13 +1387,13 @@
         (is (= 0 (count (get-in (:state r-spoof) [:broadcasts]))))))
 
     (testing "Axiom 1a M2: expired DAC with attacker-spoofed old inner :epoch (and cold-boot unsynced epoch 0) fails closed"
-      (let [expired-dac (hub-econ/create-dac (:privkey-bytes anchor)
-                                             {:anchor-pubkey (:pubkey-hex anchor)
-                                              :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))
-                                              :issued-epoch 1
-                                              :expires-epoch 50
-                                              :max-spend-per-epoch 1000
-                                              :scopes ["broadcast"]})
+      (let [expired-dac (grant/create-dac (:privkey-bytes anchor)
+                                          {:anchor-pubkey (:pubkey-hex anchor)
+                                           :agent-pubkey (:principal-id (env2-h/signer-for-key (:privkey-bytes dac-holder)))
+                                           :issued-epoch 1
+                                           :expires-epoch 50
+                                           :max-spend-per-epoch 1000
+                                           :scopes ["broadcast"]})
             env-spoof-ep (make-signed-broadcast-gossip dac-holder "bitecho.org/team" 0 "expired dac" :dac expired-dac)
             st-unsynced (relay/init-relay-state
                          {:min-signaling-burn 100

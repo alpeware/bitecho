@@ -1,7 +1,7 @@
 (ns bitecho.experiments-test
   "Unit, integration, and clojure.test.check generative property tests for Milestone D16:
    Bubblewrap-sandboxed headless `agy` multi-agent experiments (`INV-D16-1` .. `INV-D16-5`)."
-  (:require [bitecho.core.protocol.dns :as dns]
+  (:require [bitecho.codec.dns :as dns]
             [bitecho.experiments.runner :as runner]
             [bitecho.experiments.sandbox :as sandbox]
             [clojure.edn :as edn]

@@ -4,10 +4,11 @@
    - `bitecho.core.protocol.dns` (RFC 1035 packet codec, Subnet-backed zone resolver, G8 liveness/fallback, token-bucket RRL, & :443 stream classifier)
    - `bitecho.core.protocol.smtp` (RFC 5321 session state machine, open-relay block, size limits, dot-unstuffing, STARTTLS)
    - `bitecho.core.protocol.acme` (RFC 4648 Base64URL, PEM DER extraction, RFC 7638 JWK thumbprint, RFC 8555 key-auth/DNS-01/JWS, PKCS#10 DER CSR, renewal backoff)"
-  (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.protocol.acme :as acme]
-            [bitecho.core.protocol.dns :as dns]
-            [bitecho.core.protocol.smtp :as smtp]
+  (:require #?(:clj [clojure.java.io :as io])
+            [bitecho.basalt.core :as basalt]
+            [bitecho.codec.acme :as acme]
+            [bitecho.codec.dns :as dns]
+            [bitecho.codec.smtp :as smtp]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -90,85 +91,61 @@
                        (:tc? trunc-dec)
                        (empty? (:answers trunc-dec))))))
 
+(defn- infra-dns-policy [anchors extra-acls]
+  {:subnet/id "bitecho.org/infra"
+   :subnet/parent-id "global"
+   :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors (set anchors)}
+   :subnet/path-acl (into [{:pattern "dns/*" :principal {:type :pubkey :pubkey (last anchors)}}] extra-acls)
+   :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
+   :subnet/replication {:replication/pointers :leader-election :replication/blobs :eager-push}})
+
+(defn- publish-infra-ptr [inst kp pub path payload extra now-ms]
+  (let [blob (data/make-blob (fressian/encode-canonical payload) "application/fressian")
+        st1 (:state (subnet/reduce-subnet inst {:type :put-blob :sender pub :blob blob :now-ms now-ms}))
+        ptr (pointer/sign-pointer (:private kp)
+                                  (merge {:pointer/authority pub :pointer/subnet "bitecho.org/infra"
+                                          :pointer/path path :pointer/seq 1 :pointer/target (:blob/cid blob)}
+                                         extra))]
+    (:state (subnet/reduce-subnet st1 {:type :publish-pointer :sender pub :pointer ptr :now-ms (+ now-ms 10)}))))
+
+(defn- dns-q [qname qtype & [rd?]]
+  {:id 10 :rd? (not (false? rd?)) :questions [{:qname qname :qtype qtype :qclass :IN}]})
+
 (deftest test-dns-subnet-zone-resolver-and-g8-liveness-fallback
-  (testing "Gap G8 & Subnet DNS Pointers: resolves healthy multi-A IPs, falls back to all configured static IPs when healthy set is empty, and serves dynamic dns/* and acme/challenge/* Pointers"
+  (testing "Gap G8 & Subnet DNS Pointers: healthy multi-A IPs, empty-healthy static fallback, and dynamic dns/* + acme/challenge/* Pointers"
     (let [leader-kp (crypto/generate-keypair)
           domain-kp (crypto/generate-keypair)
           leader-pub (basalt/bytes->hex (:public leader-kp))
           domain-pub (basalt/bytes->hex (:public domain-kp))
-          policy {:subnet/id "bitecho.org/infra"
-                  :subnet/parent-id "global"
-                  :subnet/gate {:gate/mode :permissioned
-                                :gate/admission :allowlist
-                                :gate/trust-anchors #{leader-pub domain-pub}}
-                  :subnet/path-acl [{:pattern "dns/*" :principal {:type :pubkey :pubkey domain-pub}}
-                                    {:pattern "acme/challenge/*" :principal {:type :leader}}]
-                  :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                  :subnet/replication {:replication/pointers :leader-election
-                                       :replication/blobs :eager-push}}
-          inst0 (:instance (subnet/init-subnet-instance policy {:node-id :ns1
-                                                                :all-nodes #{:ns1 :ns2 :ns3}
-                                                                :now-ms 1000}))
-          ;; Bring :ns2 online -> healthy-nodes #{:ns1 :ns2}, :ns1 elected leader at term 1
+          policy (infra-dns-policy [leader-pub domain-pub] [{:pattern "acme/challenge/*" :principal {:type :leader}}])
+          inst0 (:instance (subnet/init-subnet-instance policy {:node-id :ns1 :all-nodes #{:ns1 :ns2 :ns3} :now-ms 1000}))
           inst1 (-> (:state (subnet/reduce-subnet inst0 {:type :leader-heartbeat :from :ns2 :term 0 :now-ms 1100}))
                     (assoc-in [:leader-election :leader-id] leader-pub)
                     (assoc-in [:leader-election :term] 1))
-          ;; Publish dynamic delegated ingress record: dns/A/nexus.ingress -> ["203.0.113.77"]
-          nexus-blob (data/make-blob (fressian/encode-canonical {:records ["203.0.113.77"] :ttl 45}) "application/fressian")
-          inst2 (:state (subnet/reduce-subnet inst1 {:type :put-blob :sender domain-pub :blob nexus-blob :now-ms 1200}))
-          nexus-ptr (pointer/sign-pointer (:private domain-kp)
-                                          {:pointer/authority domain-pub
-                                           :pointer/subnet "bitecho.org/infra"
-                                           :pointer/path "dns/A/nexus.ingress"
-                                           :pointer/seq 1
-                                           :pointer/target (:blob/cid nexus-blob)
-                                           :pointer/proof {:proof/type :zone :serial 1}})
-          inst3 (:state (subnet/reduce-subnet inst2 {:type :publish-pointer :sender domain-pub :pointer nexus-ptr :now-ms 1250}))
-          ;; Publish ACME challenge Pointer: acme/challenge/tok99 -> DNS-01 TXT value
-          acme-blob (data/make-blob (fressian/encode-canonical {:token "tok99"
-                                                                :key-auth "tok99.thumb99"
-                                                                :dns-txt "dns01-digest-val"})
-                                    "application/fressian")
-          inst4 (:state (subnet/reduce-subnet inst3 {:type :put-blob :sender leader-pub :blob acme-blob :now-ms 1300}))
-          acme-ptr (pointer/sign-pointer (:private leader-kp)
-                                         {:pointer/authority leader-pub
-                                          :pointer/subnet "bitecho.org/infra"
-                                          :pointer/path "acme/challenge/tok99"
-                                          :pointer/leader-term 1
-                                          :pointer/seq 1
-                                          :pointer/expires 900000
-                                          :pointer/target (:blob/cid acme-blob)
-                                          :pointer/proof {:proof/type :acme-key-auth
-                                                          :token "tok99"
-                                                          :key-auth "tok99.thumb99"}})
-          inst5 (:state (subnet/reduce-subnet inst4 {:type :publish-pointer :sender leader-pub :pointer acme-ptr :now-ms 1350}))
+          inst3 (publish-infra-ptr inst1 domain-kp domain-pub "dns/A/nexus.ingress"
+                                   {:records ["203.0.113.77"] :ttl 45}
+                                   {:pointer/proof {:proof/type :zone :serial 1}} 1200)
+          inst5 (publish-infra-ptr inst3 leader-kp leader-pub "acme/challenge/tok99"
+                                   {:token "tok99" :key-auth "tok99.thumb99" :dns-txt "dns01-digest-val"}
+                                   {:pointer/leader-term 1 :pointer/expires 900000
+                                    :pointer/proof {:proof/type :acme-key-auth :token "tok99" :key-auth "tok99.thumb99"}} 1300)
           cfg {:domain "bitecho.org"
                :dns {:ttl-seconds 60 :subdomains #{"www"}}
-               :cluster {:nodes {:ns1 {:ip4 "34.19.71.246"}
-                                 :ns2 {:ip4 "34.56.253.255"}
-                                 :ns3 {:ip4 "136.108.244.159"}}}}
-          ;; 1. Apex A query with :ns1 & :ns2 healthy -> returns only those 2 IPs (excludes dead :ns3)
-          apex-resp (dns/resolve-query cfg inst5 {:id 10 :rd? true :questions [{:qname "BiTeChO.oRg" :qtype :A :qclass :IN}]} 2000)
-          ;; 2. Empty healthy set -> fail-safe fallback returns all 3 configured static node IPs!
-          empty-healthy-inst (assoc-in inst5 [:leader-election :healthy-nodes] #{})
-          fallback-resp (dns/resolve-query cfg empty-healthy-inst {:id 11 :rd? true :questions [{:qname "bitecho.org" :qtype :A :qclass :IN}]} 2000)
-          ;; 3. Dynamic Pointer record: nexus.ingress.bitecho.org -> 203.0.113.77 (TTL 45)
-          nexus-resp (dns/resolve-query cfg inst5 {:id 12 :rd? true :questions [{:qname "nexus.ingress.bitecho.org" :qtype :A :qclass :IN}]} 2000)
-          ;; 4. Dynamic ACME DNS-01 TXT record via acme/challenge/* Pointer
-          acme-txt-resp (dns/resolve-query cfg inst5 {:id 13 :rd? false :questions [{:qname "_acme-challenge.bitecho.org" :qtype :TXT :qclass :IN}]} 2000)
-          ;; 5. Out-of-zone query -> REFUSED + :ra? false
-          refused-resp (dns/resolve-query cfg inst5 {:id 14 :rd? true :questions [{:qname "example.com" :qtype :A :qclass :IN}]} 2000)]
-      (is (= :noerror (:rcode apex-resp)))
-      (is (= "BiTeChO.oRg" (get-in apex-resp [:answers 0 :name])) "0x20 casing preserved")
-      (is (= #{"34.19.71.246" "34.56.253.255"} (set (map :rdata (:answers apex-resp)))))
-      (is (= #{"34.19.71.246" "34.56.253.255" "136.108.244.159"}
-             (set (map :rdata (:answers fallback-resp))))
-          "Empty healthy-set must fall back to all configured static IPs")
-      (is (and (= ["203.0.113.77"] (mapv :rdata (:answers nexus-resp)))
+               :cluster {:nodes {:ns1 {:ip4 "34.19.71.246"} :ns2 {:ip4 "34.56.253.255"} :ns3 {:ip4 "136.108.244.159"}}}}
+          apex-resp (dns/resolve-query cfg inst5 (dns-q "BiTeChO.oRg" :A) 2000)
+          fallback-resp (dns/resolve-query cfg (assoc-in inst5 [:leader-election :healthy-nodes] #{}) (dns-q "bitecho.org" :A) 2000)
+          nexus-resp (dns/resolve-query cfg inst5 (dns-q "nexus.ingress.bitecho.org" :A) 2000)
+          acme-txt-resp (dns/resolve-query cfg inst5 (dns-q "_acme-challenge.bitecho.org" :TXT false) 2000)
+          refused-resp (dns/resolve-query cfg inst5 (dns-q "example.com" :A) 2000)]
+      (is (and (= :noerror (:rcode apex-resp))
+               (= "BiTeChO.oRg" (get-in apex-resp [:answers 0 :name]))
+               (= #{"34.19.71.246" "34.56.253.255"} (set (map :rdata (:answers apex-resp))))
+               (= #{"34.19.71.246" "34.56.253.255" "136.108.244.159"} (set (map :rdata (:answers fallback-resp))))
+               (= ["203.0.113.77"] (mapv :rdata (:answers nexus-resp)))
                (= 45 (get-in nexus-resp [:answers 0 :ttl]))
                (= [["dns01-digest-val"]] (mapv :rdata (:answers acme-txt-resp)))
-               (= :refused (:rcode refused-resp))))
-      (is (false? (:ra? refused-resp))))))
+               (= :refused (:rcode refused-resp))
+               (false? (:ra? refused-resp)))))))
 
 (defspec ^{:doc "Property (M3 Step 15B): Delegated *.ingress.<domain> zones return RFC 1035 non-authoritative NS + glue A referrals for all child queries and direct A answers for the glue host"}
   prop-dns-delegated-ingress-referral 50
@@ -182,88 +159,49 @@
                       zone-fqdn (str subzone "." domain)
                       ns-host (str "ns1." zone-fqdn)
                       cfg {:domain domain
-                           :dns {:ttl-seconds ttl
-                                 :delegated-ingress {subzone {:ns ns-host
-                                                              :ip4 glue-ip
-                                                              :ttl ttl}}}
+                           :dns {:ttl-seconds ttl :delegated-ingress {subzone {:ns ns-host :ip4 glue-ip :ttl ttl}}}
                            :cluster {:nodes {:ns1 {:ip4 "34.19.71.246"}}}}
-                      target-qname (if child-label
-                                     (str child-label "." zone-fqdn)
-                                     zone-fqdn)
-                      ref-resp (dns/resolve-query cfg {} {:id 77 :rd? true :questions [{:qname target-qname :qtype qtype :qclass :IN}]} 2000)
-                      glue-resp (dns/resolve-query cfg {} {:id 78 :rd? true :questions [{:qname ns-host :qtype :A :qclass :IN}]} 2000)]
-                  (and (= :noerror (:rcode ref-resp))
+                      target-qname (if child-label (str child-label "." zone-fqdn) zone-fqdn)
+                      ref-resp (dns/resolve-query cfg {} (dns-q target-qname qtype) 2000)
+                      glue-resp (dns/resolve-query cfg {} (dns-q ns-host :A) 2000)]
+                  (and (= :noerror (:rcode ref-resp) (:rcode glue-resp))
                        (false? (:aa? ref-resp))
                        (empty? (:answers ref-resp))
-                       (= [{:name zone-fqdn :type :NS :class :IN :ttl ttl :rdata ns-host}]
-                          (:authority ref-resp))
+                       (= [{:name zone-fqdn :type :NS :class :IN :ttl ttl :rdata ns-host}] (:authority ref-resp))
                        (= [{:name ns-host :type :A :class :IN :ttl ttl :rdata glue-ip}]
-                          (:additional ref-resp))
-                       (= :noerror (:rcode glue-resp))
-                       (= [{:name ns-host :type :A :class :IN :ttl ttl :rdata glue-ip}]
-                          (:answers glue-resp))))))
+                          (:additional ref-resp) (:answers glue-resp))))))
 
 (deftest test-dns-delegated-ingress-subnet-pointers
-  (testing "M3 Step 15B: Subnet Pointers dns/NS/nexus.ingress and dns/NS/<bech32m>.ingress emit NS + glue A referrals for zone and _acme-challenge queries"
+  (testing "M3 Step 15B: Subnet Pointers dns/NS/nexus.ingress and dns/NS/<bech32m>.ingress emit NS + glue A referrals"
     (let [domain-kp (crypto/generate-keypair)
           domain-pub (basalt/bytes->hex (:public domain-kp))
           bech-sub "ech1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc9778c.ingress"
-          policy {:subnet/id "bitecho.org/infra"
-                  :subnet/parent-id "global"
-                  :subnet/gate {:gate/mode :permissioned
-                                :gate/admission :allowlist
-                                :gate/trust-anchors #{domain-pub}}
-                  :subnet/path-acl [{:pattern "dns/*" :principal {:type :pubkey :pubkey domain-pub}}]
-                  :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                  :subnet/replication {:replication/pointers :leader-election
-                                       :replication/blobs :eager-push}}
-          inst0 (:instance (subnet/init-subnet-instance policy {:node-id :ns1 :all-nodes #{:ns1} :now-ms 1000}))
-          ns-blob (data/make-blob (fressian/encode-canonical {:records ["ns1.nexus.ingress.bitecho.org"]
-                                                              :glue {"ns1.nexus.ingress.bitecho.org" "136.62.15.220"}
-                                                              :ttl 60})
-                                  "application/fressian")
-          bech-blob (data/make-blob (fressian/encode-canonical {:records [(str "ns1." bech-sub ".bitecho.org")]
-                                                                :glue {(str "ns1." bech-sub ".bitecho.org") "136.62.15.220"}
-                                                                :ttl 60})
-                                    "application/fressian")
-          inst1 (:state (subnet/reduce-subnet inst0 {:type :put-blob :sender domain-pub :blob ns-blob :now-ms 1100}))
-          inst2 (:state (subnet/reduce-subnet inst1 {:type :put-blob :sender domain-pub :blob bech-blob :now-ms 1110}))
-          ptr1 (pointer/sign-pointer (:private domain-kp)
-                                     {:pointer/authority domain-pub
-                                      :pointer/subnet "bitecho.org/infra"
-                                      :pointer/path "dns/NS/nexus.ingress"
-                                      :pointer/seq 1
-                                      :pointer/target (:blob/cid ns-blob)
-                                      :pointer/proof {:proof/type :zone :serial 1}})
-          ptr2 (pointer/sign-pointer (:private domain-kp)
-                                     {:pointer/authority domain-pub
-                                      :pointer/subnet "bitecho.org/infra"
-                                      :pointer/path (str "dns/NS/" bech-sub)
-                                      :pointer/seq 1
-                                      :pointer/target (:blob/cid bech-blob)
-                                      :pointer/proof {:proof/type :zone :serial 2}})
-          inst3 (:state (subnet/reduce-subnet inst2 {:type :publish-pointer :sender domain-pub :pointer ptr1 :now-ms 1150}))
-          inst4 (:state (subnet/reduce-subnet inst3 {:type :publish-pointer :sender domain-pub :pointer ptr2 :now-ms 1160}))
-          cfg {:domain "bitecho.org"
-               :dns {:ttl-seconds 60}
-               :cluster {:nodes {:ns1 {:ip4 "34.19.71.246"}}}}
-          r-nexus-a (dns/resolve-query cfg inst4 {:id 21 :rd? true :questions [{:qname "nexus.ingress.bitecho.org" :qtype :A :qclass :IN}]} 2000)
-          r-nexus-acme (dns/resolve-query cfg inst4 {:id 22 :rd? true :questions [{:qname "_acme-challenge.nexus.ingress.bitecho.org" :qtype :TXT :qclass :IN}]} 2000)
-          r-bech-a (dns/resolve-query cfg inst4 {:id 23 :rd? true :questions [{:qname (str bech-sub ".bitecho.org") :qtype :A :qclass :IN}]} 2000)]
+          bech-ns (str "ns1." bech-sub ".bitecho.org")
+          inst0 (:instance (subnet/init-subnet-instance (infra-dns-policy [domain-pub] []) {:node-id :ns1 :all-nodes #{:ns1} :now-ms 1000}))
+          inst2 (publish-infra-ptr inst0 domain-kp domain-pub "dns/NS/nexus.ingress"
+                                   {:records ["ns1.nexus.ingress.bitecho.org"] :glue {"ns1.nexus.ingress.bitecho.org" "136.62.15.220"} :ttl 60}
+                                   {:pointer/proof {:proof/type :zone :serial 1}} 1100)
+          inst4 (publish-infra-ptr inst2 domain-kp domain-pub (str "dns/NS/" bech-sub)
+                                   {:records [bech-ns] :glue {bech-ns "136.62.15.220"} :ttl 60}
+                                   {:pointer/proof {:proof/type :zone :serial 2}} 1150)
+          cfg {:domain "bitecho.org" :dns {:ttl-seconds 60} :cluster {:nodes {:ns1 {:ip4 "34.19.71.246"}}}}
+          r-nexus-a (dns/resolve-query cfg inst4 (dns-q "nexus.ingress.bitecho.org" :A) 2000)
+          r-nexus-acme (dns/resolve-query cfg inst4 (dns-q "_acme-challenge.nexus.ingress.bitecho.org" :TXT) 2000)
+          r-bech-a (dns/resolve-query cfg inst4 (dns-q (str bech-sub ".bitecho.org") :A) 2000)]
       (is (and (false? (:aa? r-nexus-a))
                (empty? (:answers r-nexus-a))
-               (= "ns1.nexus.ingress.bitecho.org" (get-in r-nexus-a [:authority 0 :rdata]))
-               (= "136.62.15.220" (get-in r-nexus-a [:additional 0 :rdata]))
                (false? (:aa? r-nexus-acme))
-               (= "ns1.nexus.ingress.bitecho.org" (get-in r-nexus-acme [:authority 0 :rdata]))))
-      (is (= "136.62.15.220" (get-in r-bech-a [:additional 0 :rdata]))))))
+               (= "ns1.nexus.ingress.bitecho.org"
+                  (get-in r-nexus-a [:authority 0 :rdata])
+                  (get-in r-nexus-acme [:authority 0 :rdata]))
+               (= "136.62.15.220"
+                  (get-in r-nexus-a [:additional 0 :rdata])
+                  (get-in r-bech-a [:additional 0 :rdata])))))))
 
 (deftest test-port-443-stream-classifier-and-rate-limiter
   (testing "Gap G17: pure port :443 classifier distinguishes RFC 4571 DTLS, RFC 4571 STUN, HTTP CONNECT, *.ingress SNI, and standard HTTPS"
-    (let [dtls-frame #?(:clj (byte-array (map unchecked-byte [0x00 0x20 0x16 0xFE 0xFD 0x00]))
-                        :cljs (js/Uint8Array. #js [0x00 0x20 0x16 0xFE 0xFD 0x00]))
-          stun-frame #?(:clj (byte-array (map unchecked-byte [0x00 0x14 0x00 0x01 0x00 0x00 0x21 0x12 0xA4 0x42]))
-                        :cljs (js/Uint8Array. #js [0x00 0x14 0x00 0x01 0x00 0x00 0x21 0x12 0xA4 0x42]))
+    (let [dtls-frame (fressian/to-byte-array [0x00 0x20 0x16 0xFE 0xFD 0x00])
+          stun-frame (fressian/to-byte-array [0x00 0x14 0x00 0x01 0x00 0x00 0x21 0x12 0xA4 0x42])
           connect-bytes (fressian/utf8->bytes "CONNECT nexus.ingress.bitecho.org:443 HTTP/1.1\r\nHost: nexus.ingress.bitecho.org:443\r\n\r\n")
           rl0 (dns/init-limiter {:capacity 2.0 :refill-per-sec 1.0})
           r1 (dns/check-and-consume rl0 (dns/ip->subnet-key "198.51.100.42") 1.0 1000)
@@ -273,11 +211,11 @@
                (true? (dns/ingress-stream? stun-frame (fressian/count-bytes stun-frame) "bitecho.org"))
                (= {:host "nexus.ingress.bitecho.org" :port 443}
                   (dns/parse-http-connect-request connect-bytes (fressian/count-bytes connect-bytes)))
-               (and (= "198.51.100.0/24" (dns/ip->subnet-key "198.51.100.42:54321"))
-                    (= "2001:db8:85a3:0::/64" (dns/ip->subnet-key "[2001:db8:85a3:0:1:2:3:4]:443"))
-                    (:allowed? r1)
-                    (:allowed? r2))))
-      (is (false? (:allowed? r3)) "Same /24 shares bucket and exhausts capacity 2.0"))))
+               (= "198.51.100.0/24" (dns/ip->subnet-key "198.51.100.42:54321"))
+               (= "2001:db8:85a3:0::/64" (dns/ip->subnet-key "[2001:db8:85a3:0:1:2:3:4]:443"))
+               (:allowed? r1)
+               (:allowed? r2)
+               (false? (:allowed? r3)))))))
 
 ;; =============================================================================
 ;; 3. `bitecho.core.protocol.smtp` Generative & Unit Tests
@@ -352,3 +290,66 @@
                                             1000))
                (= 120000 (acme/compute-backoff-ms 60000 1))
                (= 240000 (acme/compute-backoff-ms 60000 2)))))))
+
+;; =============================================================================
+;; 5. Ingress DNS Option A Precedence & Glue Validation (`bitecho.codec.dns`)
+;; =============================================================================
+
+(defn- query-a-in [qname] {:id 42 :questions [{:qname qname :qtype :A :qclass :IN}]})
+
+(defspec ^{:doc "Property: node1..node3.ingress resolves validator IP (:ip4/:ip) first, then :http :connect-routes, and falls back to ns1..ns3 ONLY when both are absent or invalid."}
+  prop-node-ingress-resolves-validator-ip-first 50
+  (prop/for-all [[node-idx val-ip route-ip ns-ip val-key ns-key]
+                 (gen/tuple (gen/elements [1 2 3]) gen-ipv4 gen-ipv4 gen-ipv4
+                            (gen/elements [:ip4 :ip]) (gen/elements [:ip4 :ip]))]
+                (let [relative (str "node" node-idx ".ingress")
+                      qname (str relative ".bitecho.org")
+                      route-key (str qname ":443")
+                      node-kw (keyword (str "node" node-idx))
+                      ns-kw (keyword (str "ns" node-idx))
+                      base {:domain "bitecho.org" :dns {:zone "bitecho.org" :ttl-seconds 60}}
+                      r-all (dns/resolve-query (assoc base :cluster {:nodes {node-kw {val-key val-ip} ns-kw {ns-key ns-ip}}}
+                                                      :http {:connect-routes {route-key {:host route-ip :port 5010}}})
+                                               {} (query-a-in qname) 1000)
+                      r-route (dns/resolve-query (assoc base :cluster {:nodes {ns-kw {ns-key ns-ip}}}
+                                                        :http {:connect-routes {route-key {:host route-ip :port 5010}}})
+                                                 {} (query-a-in qname) 1000)
+                      r-fb (dns/resolve-query (assoc base :cluster {:nodes {ns-kw {ns-key ns-ip}}})
+                                              {} (query-a-in qname) 1000)]
+                  (and (= :noerror (:rcode r-all) (:rcode r-route) (:rcode r-fb))
+                       (= [val-ip] (mapv :rdata (:answers r-all)))
+                       (= [route-ip] (mapv :rdata (:answers r-route)))
+                       (= [ns-ip] (mapv :rdata (:answers r-fb)))))))
+
+(deftest ingress-dns-precedence-glue-and-ops-firewall-test
+  (testing "Dynamic subnet pointer overrides static ingress, malformed IPv4 falls through cleanly, and ns glue validates IPv4"
+    (let [cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          path "dns/A/node1.ingress"
+          blob-bytes (fressian/encode-canonical {:records ["198.51.100.77"] :ttl 90})
+          ptr-st {:bitecho.subnet/unified? true
+                  :subnet-id "bitecho.org/infra"
+                  :data {:pointers {["bitecho.org/infra" path] {:pointer/subnet "bitecho.org/infra" :pointer/path path :pointer/seq 1 :pointer/target cid}}
+                         :blobs {:entries {cid {:blob/cid cid :media-type "application/fressian" :bytes blob-bytes :blob/bytes blob-bytes}}}}}
+          cfg {:domain "bitecho.org" :dns {:zone "bitecho.org" :ttl-seconds 60}
+               :cluster {:nodes {:node1 {:ip4 "not-an-ipv4" :ip "999.0.0.1"} :ns1 {:ip4 "35.212.172.159"}}}
+               :http {:connect-routes {"node1.ingress.bitecho.org:443" {:host "35.212.129.138" :port 5010}}}}
+          r-ptr (dns/resolve-query cfg ptr-st (query-a-in "node1.ingress.bitecho.org") 1000)
+          r-ft (dns/resolve-query cfg {} (query-a-in "node1.ingress.bitecho.org") 1000)
+          r-glue-ok (dns/resolve-query {:domain "bitecho.org" :dns {:zone "bitecho.org"} :cluster {:nodes {:ns1 {:ip "35.212.172.159"}}}}
+                                       {} (query-a-in "ns1.bitecho.org") 1000)
+          r-glue-bad (dns/resolve-query {:domain "bitecho.org" :dns {:zone "bitecho.org"} :cluster {:nodes {:ns1 {:ip4 "bad-ip"}}}}
+                                        {} (query-a-in "ns1.bitecho.org") 1000)]
+      (is (and (= ["198.51.100.77"] (mapv :rdata (:answers r-ptr)))
+               (= ["35.212.129.138"] (mapv :rdata (:answers r-ft)))
+               (= ["35.212.172.159"] (mapv :rdata (:answers r-glue-ok)))
+               (empty? (:answers r-glue-bad))
+               (= 1 (count (:authority r-glue-bad)))))))
+  #?(:clj
+     (testing "Rule 6: scripts/cluster.sh bitecho-agent firewall rule allows udp:5010,tcp:5010,tcp:443,udp:3478"
+       (let [agent-lines (with-open [r (io/reader (io/file "scripts/cluster.sh"))]
+                           (filterv #(str/includes? % "\"bitecho-agent\"") (line-seq r)))]
+         (is (seq agent-lines))
+         (is (every? #(and (str/includes? % "udp:5010") (str/includes? % "tcp:5010")
+                           (str/includes? % "tcp:443") (str/includes? % "udp:3478"))
+                     agent-lines))))))
+

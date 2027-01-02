@@ -1,4 +1,4 @@
-(ns bitecho.core.protocol.smtp
+(ns bitecho.codec.smtp
   "Pure Sans-IO `.cljc` RFC 5321 inbound SMTP session state machine.
    Enforces strict open-relay prevention, message size caps (`128 KB` default),
    RFC 5321 §4.5.2 leading-dot unstuffing, `STARTTLS` state resets, command-sequence rules,

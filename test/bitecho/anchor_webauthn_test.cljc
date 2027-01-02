@@ -4,13 +4,12 @@
    WebAuthn discoverable credential seed recovery, non-extractable WebCrypto specs,
    cold-certifies-hot DAC delegation, and Human Anchor workflows (Milestone 11)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cbor :as cbor]
+            [bitecho.codec.webauthn :as webauthn]
             [bitecho.crypto :as crypto]
-            [bitecho.fido :as fido]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
-            [bitecho.webauthn :as webauthn]
+            [bitecho.primitive.grant :as grant]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -125,8 +124,8 @@
             b (gen/vector (gen/choose 0 255) 0 32)
             bool gen/boolean]
            (let [val {:count n :name s :bytes b :active? bool :nested [n s bool]}
-                 encoded (cbor/encode val)
-                 decoded (cbor/decode encoded)]
+                 encoded (webauthn/encode val)
+                 decoded (webauthn/decode encoded)]
              (and (map? decoded)
                   (= n (get decoded :count (get decoded "count")))
                   (= s (get decoded :name (get decoded "name")))
@@ -134,7 +133,7 @@
 
 (deftest test-yubikey-hardware-captures
   (testing "YubiKey 91-byte COSE key + credProtect concatenated CBOR sequence parses completely"
-    (let [seq-res (cbor/decode-sequence yubikey-cose-credprotect-fixture)]
+    (let [seq-res (webauthn/decode-sequence yubikey-cose-credprotect-fixture)]
       (is (= 2 (count seq-res)))
       (let [[cose-key ext] seq-res]
         (is (= 2 (get cose-key 1)))     ;; kty: 2 = EC2
@@ -162,13 +161,13 @@
 
 (deftest test-fido-mds-unverified-evaluations
   (testing "AAGUID lookup and strength evaluation strictly returns UNVERIFIED per Standing Constraint 6"
-    (let [meta (fido/lookup-aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a")]
+    (let [meta (webauthn/lookup-aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a")]
       (is (and (= "Yubico" (:vendor meta))
                (= :cross-platform-hardware (:authenticator-type meta))
                (contains? (set (:key-protection meta)) :secure-element))))
 
-    (let [eval-result (fido/evaluate-authenticator-strength {:aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
-                                                             :up? true :uv? true})]
+    (let [eval-result (webauthn/evaluate-authenticator-strength {:aaguid "2fc0579f-8113-47ea-b116-bb5a8db9202a"
+                                                                 :up? true :uv? true})]
       ;; Standing Constraint 6 assertions:
       (is (and (= "UNVERIFIED" (:verification-status eval-result))
                (= "UNVERIFIED" (:label eval-result))
@@ -181,7 +180,7 @@
           payload "eyJub25jZSI6MTIzNDUsImVudHJpZXMiOltdfQ"
           sig "dummy-signature"
           jwt (str header "." payload "." sig)
-          parsed (fido/parse-mds-jwt-unverified jwt)]
+          parsed (webauthn/parse-mds-jwt-unverified jwt)]
       (is (and (= "UNVERIFIED" (:verification-status parsed))
                (= "UNVERIFIED" (:label parsed))
                (= 12345 (get-in parsed [:payload :nonce])))))))
@@ -278,8 +277,8 @@
           anchor-pub (basalt/bytes->hex (:public-key cold-kp))
           agent-pub (basalt/bytes->hex (:public-key hot-kp))
           st0 (hub-dispatch/init-anchor-state {:pubkey anchor-pub})
-          dac (hub-econ/create-dac (:private-key cold-kp)
-                                   {:anchor-pubkey anchor-pub :agent-pubkey agent-pub :max-spend-per-epoch 5000})
+          dac (grant/create-dac (:private-key cold-kp)
+                                {:anchor-pubkey anchor-pub :agent-pubkey agent-pub :max-spend-per-epoch 5000})
           st1 (hub-fed/register-supervised-agent st0 {:agent-id "agent-worker-1"
                                                       :hot-pubkey agent-pub
                                                       :max-spend 5000

@@ -21,6 +21,7 @@
             #?(:cljs [bitecho.light-node.conn :as conn-core])
             #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.primitive.envelope :as envelope]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.principal :as principal]
             [bitecho.sieve.core :as sieve]
             [bitecho.state-machine :as sm]
@@ -210,12 +211,12 @@
           _ (is (true? (:valid? desc-res)))
 
           ;; 3. DAC creation and verification
-          dac (hub-econ/create-dac anc-priv {:anchor-pubkey anc-pub-hex
-                                             :agent-pubkey pub-hex
-                                             :issued-epoch 10
-                                             :expires-epoch 30
-                                             :max-spend-per-epoch 1000
-                                             :scopes ["transfer" "lock-intent" "offer"]})
+          dac (grant/create-dac anc-priv {:anchor-pubkey anc-pub-hex
+                                          :agent-pubkey pub-hex
+                                          :issued-epoch 10
+                                          :expires-epoch 30
+                                          :max-spend-per-epoch 1000
+                                          :scopes ["transfer" "lock-intent" "offer"]})
           _ (is (some? dac))
           dac-res (hub-econ/verify-dac dac {:expected-agent-pubkey pub-hex
                                             :current-epoch 15

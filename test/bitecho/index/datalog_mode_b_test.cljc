@@ -13,7 +13,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
             [bitecho.hub.common :as hub-common]
@@ -31,6 +30,8 @@
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.grant :as spend-dac]
             [bitecho.primitive.pointer :as pointer]
+            [bitecho.schema :as puzzle]
+            [bitecho.sci.sandbox]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.http :as http])
             #?(:clj [bitecho.shell.identity :as jvm-id])

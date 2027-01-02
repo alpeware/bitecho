@@ -1,4 +1,4 @@
-(ns bitecho.core.protocol.dns
+(ns bitecho.codec.dns
   "Pure Sans-IO `.cljc` Authoritative DNS & Edge Ingress Protocol Module:
    1. RFC 1035 binary DNS packet decoder and encoder (label pointer compression, loop guard,
       `0x20` case preservation, `A`/`AAAA`/`NS`/`CNAME`/`SOA`/`MX`/`TXT`/`CAA`, `TC=1` truncation).
@@ -15,9 +15,8 @@
             [clojure.string :as str]))
 
 (defn- u8
-  [buf ^long idx]
-  #?(:clj  (bit-and (long (aget ^bytes buf (int idx))) 0xff)
-     :cljs (bit-and (aget buf idx) 0xff)))
+  [buf idx]
+  (platform/u8-at buf idx))
 
 (defn- parse-int-radix
   [s radix]
@@ -109,9 +108,7 @@
                                    [best-start best-len])]
                      (recur (inc idx) nil 0 bs bl)))))
         [z-start z-len] best
-        hex-str (fn [h]
-                  (str/lower-case #?(:clj (Integer/toHexString (int h))
-                                     :cljs (.toString h 16))))]
+        hex-str platform/int->hex]
     (if (and z-start (>= z-len 2))
       (let [left (subvec hextets 0 z-start)
             right (subvec hextets (+ z-start z-len))]
@@ -1175,10 +1172,8 @@
             (str (nth v4 0) "." (nth v4 1) "." (nth v4 2) ".0/24")
             (if-let [v6 (parse-ipv6 cleaned)]
               (let [hextets (for [i (range 0 8 2)]
-                              (let [h (bit-or (bit-shift-left (nth v6 i) 8)
-                                              (nth v6 (inc i)))]
-                                (str/lower-case #?(:clj (Integer/toHexString (int h))
-                                                   :cljs (.toString h 16)))))]
+                              (platform/int->hex (bit-or (bit-shift-left (nth v6 i) 8)
+                                                         (nth v6 (inc i)))))]
                 (str (str/join ":" hextets) "::/64"))
               cleaned)))))))
 
@@ -1241,7 +1236,7 @@
        (let [missing (- req-toks tokens-before)
              retry-ms (if (<= refill-rate 0.0)
                         999999999
-                        (long (Math/ceil (/ (* missing 1000.0) refill-rate))))
+                        (long (platform/ceil (/ (* missing 1000.0) refill-rate))))
              ub (assoc (or bucket {}) :tokens tokens-before :last-refill-ms now-l)]
          {:allowed? false
           :state (put-bucket-lru state bucket-key ub max-b)

@@ -6,10 +6,10 @@
    - Non-circular callback injection via `opts` (`:init-light-state`, `:handle-command`,
      `:handle-wire-payload`, `:init-light-state-fn`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.bootstrap-codec :as boot-codec]
+            [bitecho.codec.bootstrap :as boot-codec]
+            [bitecho.codec.webauthn :as fido]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as bech32m]
-            [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.util.platform :as platform]

@@ -5,17 +5,17 @@
    - Rule 4: Single-authority lifecycle state over shared connection pools.
    - Rule 5: Zero silent failures on unroutable or mismatched subnets."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.bootstrap :as boot-codec]
             [bitecho.config :as config]
-            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.shell.browser :as browser-shell]
@@ -125,10 +125,10 @@
         pub-nexus (basalt/bytes->hex (:public kp-nexus))
         pub-axiom (basalt/bytes->hex (:public kp-axiom))
         issue-dac (fn [delegate-pub]
-                    (hub-econ/create-dac (:private kp-anchor)
-                                         {:anchor-pubkey anchor-pub :agent-pubkey delegate-pub
-                                          :issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 1000
-                                          :scopes ["broadcast" "gossip" "offer" "send"]}))
+                    (grant/create-dac (:private kp-anchor)
+                                      {:anchor-pubkey anchor-pub :agent-pubkey delegate-pub
+                                       :issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 1000
+                                       :scopes ["broadcast" "gossip" "offer" "send"]}))
         init-peer (fn [pub dac]
                     (-> (hub-pers/init-light-state {:pubkey-hex pub}
                                                    {:subnet-id subnet-id :economy-enabled? false :burn-floor 0
@@ -517,13 +517,13 @@
                  pub-axiom (basalt/bytes->hex (:public kp-axiom))
                  pub-intruder (basalt/bytes->hex (:public kp-intruder))
                  subnet-id "chat/simon-nexus-axiom"
-                 dac-simon (hub-econ/create-dac (:private kp-anchor)
-                                                {:anchor-pubkey pub-anchor
-                                                 :agent-pubkey pub-simon
-                                                 :issued-epoch 0
-                                                 :expires-epoch 1000
-                                                 :max-spend-per-epoch 0
-                                                 :scopes ["broadcast" "gossip" "offer"]})
+                 dac-simon (grant/create-dac (:private kp-anchor)
+                                             {:anchor-pubkey pub-anchor
+                                              :agent-pubkey pub-simon
+                                              :issued-epoch 0
+                                              :expires-epoch 1000
+                                              :max-spend-per-epoch 0
+                                              :scopes ["broadcast" "gossip" "offer"]})
                  simon-0 (-> (hub-pers/init-light-state {:pubkey-hex pub-simon}
                                                         {:subnet-id subnet-id
                                                          :economy-enabled? false
@@ -872,19 +872,19 @@
           kp-agent (crypto/generate-keypair)
           anc-pub (basalt/bytes->hex (:public kp-anc))
           agent-pub (basalt/bytes->hex (:public kp-agent))
-          dac-default (hub-econ/create-dac (:private kp-anc)
-                                           {:anchor-pubkey anc-pub
-                                            :agent-pubkey agent-pub
-                                            :issued-epoch 1
-                                            :expires-epoch 100
-                                            :max-spend-per-epoch 1000})
-          dac-nobroadcast (hub-econ/create-dac (:private kp-anc)
-                                               {:anchor-pubkey anc-pub
-                                                :agent-pubkey agent-pub
-                                                :issued-epoch 1
-                                                :expires-epoch 100
-                                                :max-spend-per-epoch 1000
-                                                :scopes ["gossip" "offer"]})
+          dac-default (grant/create-dac (:private kp-anc)
+                                        {:anchor-pubkey anc-pub
+                                         :agent-pubkey agent-pub
+                                         :issued-epoch 1
+                                         :expires-epoch 100
+                                         :max-spend-per-epoch 1000})
+          dac-nobroadcast (grant/create-dac (:private kp-anc)
+                                            {:anchor-pubkey anc-pub
+                                             :agent-pubkey agent-pub
+                                             :issued-epoch 1
+                                             :expires-epoch 100
+                                             :max-spend-per-epoch 1000
+                                             :scopes ["gossip" "offer"]})
           st0 (-> (hub-pers/init-light-state {:pubkey-hex agent-pub} {:epoch 5})
                   (assoc :trusted-dac-anchors #{anc-pub}))
           st-with-nobroadcast (assoc st0 :dac dac-nobroadcast)

@@ -1,4 +1,4 @@
-(ns bitecho.core.bootstrap-codec
+(ns bitecho.codec.bootstrap
   "BIP-059-S6-4: Leaf pure `.cljc` bootstrap descriptor parser (`bootstrap.txt` & `bootstrap.edn`)
    shared identically across JVM (`bitecho.shell.discovery`) and Node.js (`bitecho.node-main`).
    - §5.7 Acyclicity invariant: ZERO requires of `bitecho.rpc.*`, `bitecho.hub.*`,
@@ -309,15 +309,11 @@
                      (not (re-matches #"^[A-Za-z0-9+/]+={0,2}$" b64)))
              (throw (ex-info "Invalid descriptor: malformed bitecho-bootstrap-v1 base64 payload"
                              {:error :invalid-descriptor})))
-           (let [decoded #?(:clj
-                            (try
-                              (String. (.decode (java.util.Base64/getDecoder) ^String b64)
-                                       java.nio.charset.StandardCharsets/UTF_8)
-                              (catch Exception e
-                                (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
-                                                {:error :invalid-descriptor} e))))
-                            :cljs
-                            (platform/decode-utf8 (platform/base64-decode b64)))]
+           (let [decoded (try
+                           (platform/decode-utf8 (platform/base64-decode b64))
+                           (catch #?(:clj Exception :cljs :default) e
+                             (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
+                                             {:error :invalid-descriptor} e))))]
              (parse-bootstrap-edn decoded opts)))
 
          (str/starts-with? trimmed ";;")
@@ -371,9 +367,7 @@
 
 (defn- bootstrap-valid-long?
   [x]
-  (and (integer? x)
-       #?(:clj (<= Long/MIN_VALUE x Long/MAX_VALUE)
-          :cljs (and (>= x -9007199254740991) (<= x 9007199254740991)))))
+  (schema/safe-long-int? x))
 
 (defn- normalize-bootstrap-authority
   "Normalizes classical hex authority pubkeys to lowercase, and strictly validates

@@ -259,14 +259,14 @@
      :sandbox-mode (or (:sandbox-mode o) :none)
      :allow-unsandboxed? (boolean (:allow-unsandboxed? o))
      :allowed-models (when-let [am (:allowed-models o)] (set (map str am)))
-     :max-sessions (peer-rpc/clamp-long (:max-sessions o) 1 32 default-max-sessions)
-     :max-sessions-per-owner (peer-rpc/clamp-long (:max-sessions-per-owner o) 1 16 default-max-sessions-per-owner)
-     :max-message-bytes (peer-rpc/clamp-long (:max-message-bytes o) 32 262144 default-max-message-bytes)
-     :max-reply-bytes (peer-rpc/clamp-long (:max-reply-bytes o) 256 262144 default-max-reply-bytes)
-     :max-traces-per-session (peer-rpc/clamp-long (:max-traces-per-session o) 1 1000 default-max-traces-per-session)
-     :max-trace-bytes (peer-rpc/clamp-long (:max-trace-bytes o) 256 65536 default-max-trace-bytes)
-     :rate-window-ms (peer-rpc/clamp-long (:rate-window-ms o) 1000 600000 default-rate-window-ms)
-     :max-ops-per-owner-per-window (peer-rpc/clamp-long (:max-ops-per-owner-per-window o) 1 500 default-max-ops-per-owner-per-window)
+     :max-sessions (schema/clamp-long (:max-sessions o) 1 32 default-max-sessions)
+     :max-sessions-per-owner (schema/clamp-long (:max-sessions-per-owner o) 1 16 default-max-sessions-per-owner)
+     :max-message-bytes (schema/clamp-long (:max-message-bytes o) 32 262144 default-max-message-bytes)
+     :max-reply-bytes (schema/clamp-long (:max-reply-bytes o) 256 262144 default-max-reply-bytes)
+     :max-traces-per-session (schema/clamp-long (:max-traces-per-session o) 1 1000 default-max-traces-per-session)
+     :max-trace-bytes (schema/clamp-long (:max-trace-bytes o) 256 65536 default-max-trace-bytes)
+     :rate-window-ms (schema/clamp-long (:rate-window-ms o) 1000 600000 default-rate-window-ms)
+     :max-ops-per-owner-per-window (schema/clamp-long (:max-ops-per-owner-per-window o) 1 500 default-max-ops-per-owner-per-window)
      :generation 1
      :sessions {}
      :owner-rate-windows {}
@@ -307,11 +307,11 @@
 
 (defn- sanitize-trace-entry
   [raw-trace max-bytes]
-  (let [sanitized (peer-rpc/sanitize-repl-snapshot raw-trace)
+  (let [sanitized (schema/sanitize-repl-snapshot raw-trace)
         redacted (if (string? sanitized)
-                   (peer-rpc/redact-string-secrets sanitized)
+                   (schema/redact-string-secrets sanitized)
                    (walk/postwalk
-                    (fn [x] (if (string? x) (peer-rpc/redact-string-secrets x) x))
+                    (fn [x] (if (string? x) (schema/redact-string-secrets x) x))
                     sanitized))
         rendered (pr-str redacted)]
     (if (> (fressian/utf8-byte-len rendered) max-bytes)
@@ -325,7 +325,7 @@
         h-res (normalize-harness (or (:harness p) :mock))
         m-res (validate-model (:model p) (:allowed-models st))
         ws-res (validate-workspace-dir (:workspace-dir p) (:workspace-roots st))
-        ttl-ms (peer-rpc/clamp-long (:ttl-ms p) min-session-ttl-ms max-session-ttl-ms default-session-ttl-ms)
+        ttl-ms (schema/clamp-long (:ttl-ms p) min-session-ttl-ms max-session-ttl-ms default-session-ttl-ms)
         owner-count (count (filter #(= authenticated-sender (:owner-pubkey (val %))) (:sessions st)))
         sandbox-ok? (or (= :mock (:harness h-res))
                         (contains? #{:bwrap :container} (:sandbox-mode st))
@@ -376,7 +376,7 @@
         sid (:session-id p)
         msg (:message p)
         sess (get-in st [:sessions sid])
-        timeout-ms (peer-rpc/clamp-long (:timeout-ms p) min-turn-timeout-ms max-turn-timeout-ms default-turn-timeout-ms)]
+        timeout-ms (schema/clamp-long (:timeout-ms p) min-turn-timeout-ms max-turn-timeout-ms default-turn-timeout-ms)]
     (cond
       (nil? sess) (deny st req-id :mealy/chat :mealy-session-not-found nil)
       (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/chat :mealy-session-owner-mismatch :owner-mismatch)
@@ -418,8 +418,8 @@
   (let [p (if (map? payload) payload {})
         sid (:session-id p)
         sess (get-in st [:sessions sid])
-        since-seq (peer-rpc/clamp-long (:since-seq p) 0 1000000000 0)
-        lim (peer-rpc/clamp-long (:limit p) 1 max-traces-limit default-traces-limit)]
+        since-seq (schema/clamp-long (:since-seq p) 0 1000000000 0)
+        lim (schema/clamp-long (:limit p) 1 max-traces-limit default-traces-limit)]
     (cond
       (nil? sess) (deny st req-id :mealy/traces :mealy-session-not-found nil)
       (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/traces :mealy-session-owner-mismatch :owner-mismatch)
@@ -479,7 +479,7 @@
          :session-id session-id :generation generation :turn-id turn-id}]]
       (let [req-id (:in-flight-req-id sess)
             max-rb (:max-reply-bytes st default-max-reply-bytes)
-            redacted-reply (when (some? reply) (peer-rpc/redact-string-secrets (str reply)))
+            redacted-reply (when (some? reply) (schema/redact-string-secrets (str reply)))
             truncated? (boolean (and redacted-reply (> (fressian/utf8-byte-len redacted-reply) max-rb)))
             clean-reply (if truncated?
                           (str (subs redacted-reply 0 (min (count redacted-reply) (max 64 (quot max-rb 2)))) "...[TRUNCATED]")

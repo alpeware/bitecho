@@ -11,11 +11,11 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def max-supply-cap-ech
@@ -497,7 +497,7 @@
                          :vault-id vault-id :vault-seq (:vault-seq v) :epoch ep
                          :network-uri net-uri :network-genesis-cid gen-cid
                          :oracle-attestations (:attestations att-res) :spend-digest digest}
-                eval-res (puzzle/eval-puzzle puzzle-source solution env-ctx)]
+                eval-res (schema/eval-puzzle puzzle-source solution env-ctx)]
             (if-not (:valid? eval-res)
               (fail (or (:error eval-res) :vault-puzzle-rejected))
               (let [{relocks :relock allocs :allocate releases :release} (group-by :type (:conditions eval-res))

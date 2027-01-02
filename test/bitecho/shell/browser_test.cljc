@@ -10,8 +10,8 @@
             [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
+            [bitecho.codec.bootstrap :as bc]
             [bitecho.config :as config]
-            [bitecho.core.bootstrap-codec :as bc]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]

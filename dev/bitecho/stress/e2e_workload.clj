@@ -11,11 +11,11 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as pointer]
-            [bitecho.rendezvous.core :as rendezvous]))
+            [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as puzzle]))
 
 ;; =============================================================================
 ;; 1. Deterministic Topology & Identities

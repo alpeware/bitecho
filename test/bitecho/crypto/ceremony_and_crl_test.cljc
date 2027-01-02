@@ -3,9 +3,9 @@
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.circles.vault :as vault]
+            [bitecho.codec.bootstrap :as bootstrap-codec]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.bootstrap-codec :as bootstrap-codec]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]

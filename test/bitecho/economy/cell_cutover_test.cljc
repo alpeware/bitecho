@@ -15,8 +15,6 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell]
-            [bitecho.economy.puzzle :as puzzle]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -28,6 +26,8 @@
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.schema :as puzzle]
+            [bitecho.sci.sandbox]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.driver :as driver]
             #?(:clj [bitecho.shell.identity :as shell-identity])
@@ -124,7 +124,7 @@
                        (true? (:healthy? sh-lk)) (true? (:healthy? sh-end))
                        (nil? (get-in st-locked [:durable :bridge/htlc :htlcs]))
                        (nil? (get-in st-end [:durable :bridge/htlc :htlcs]))
-                       (= puzzle-ops/standard-htlc-cid-hex (:puzzle-cid c-echo))
+                       (= puzzle/standard-htlc-cid-hex (:puzzle-cid c-echo))
                        (= amt-echo (get-in sh-lk [:totals-by-origin [:htlc :ECHO]]))
                        (= amt-usdc (get-in sh-lk [:totals-by-origin [:htlc usdc-asset]]))
                        (= amt-echo (get-in sz ["totals_by_origin" "htlc"]))

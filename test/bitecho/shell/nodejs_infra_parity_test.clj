@@ -7,11 +7,11 @@
    4. `test-nodejs-infra-node-full-parity-e2e` (live `node dist/bitecho-full-node.cjs infra-node <config.edn>` E2E across HTTP, HTTPS, UDP DNS, Relay, Artifact, CONNECT, SMTP)
    5. `test-ops-run-node-preflight-and-cluster-script-parity` (Rule 6 ops script preflight verification)"
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.dns :as dns-proto]
+            [bitecho.codec.smtp :as smtp-proto]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.protocol.smtp :as smtp-proto]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]

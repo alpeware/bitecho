@@ -10,8 +10,8 @@
    - Encrypts the issued private key with AES-256-GCM (`bitecho.shell.infra/encrypt-tls-key-pem`)
      before storing the `\"tls/current-cert\"` Blob, signing its Pointer with a semantic `:cert`
      leaf DER SHA-256 fingerprint proof (`F2`) so followers verify and hot-reload TLS automatically."
-  (:require [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.acme :as acme-proto]
+  (:require [bitecho.codec.acme :as acme-proto]
+            [bitecho.core.infra :as core-infra]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as record]

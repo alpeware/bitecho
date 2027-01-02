@@ -6,13 +6,11 @@
    - Mounted into `bitecho.kernel` at `[:durable :hub/economy]` via `bitecho.schema/mount`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.core.executor :as executor]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.bundle :as bundle]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.sync :as hub-sync]
@@ -96,50 +94,6 @@
      {:envelope (common/build-gossip-envelope sender-pub-hex sender-priv-bytes payload-or-map burn-amount)
       :transfer signed
       :transfer-hash (account/transfer-hash signed)})))
-
-(defn create-dac
-  "Creates a Delegated Agent Certificate (DAC) signed by an anchor cold key."
-  [anchor-crypto-mode {:keys [anchor-pubkey agent-pubkey issued-epoch expires-epoch max-spend-per-epoch scopes]}]
-  (when (and (string? anchor-pubkey)
-             (common/valid-pubkey-hex? anchor-pubkey)
-             (string? agent-pubkey)
-             (common/valid-pubkey-hex? agent-pubkey)
-             (not= (common/normalize-pubkey-hex anchor-pubkey) (common/normalize-pubkey-hex agent-pubkey))
-             (or (nil? issued-epoch) (integer? issued-epoch))
-             (or (nil? expires-epoch) (integer? expires-epoch))
-             (or (nil? max-spend-per-epoch) (integer? max-spend-per-epoch))
-             (>= (schema/long0 issued-epoch) 0)
-             (or (zero? (schema/long0 expires-epoch))
-                 (>= (schema/long0 expires-epoch) (schema/long0 issued-epoch)))
-             (>= (schema/long0 max-spend-per-epoch) 0)
-             (or (nil? scopes)
-                 (and (coll? scopes)
-                      (every? (fn [x] (and (or (string? x) (keyword? x) (symbol? x))
-                                           (not (str/blank? (name x)))))
-                              scopes))))
-    (let [norm-anchor (common/normalize-pubkey-hex anchor-pubkey)
-          norm-agent (common/normalize-pubkey-hex agent-pubkey)
-          iss-ep (schema/long0 issued-epoch)
-          exp-ep (schema/long0 expires-epoch)
-          max-spend (schema/long0 max-spend-per-epoch)
-          sorted-scopes (vec (sort (distinct (map (fn [s] (str/lower-case (name s)))
-                                                  (or scopes ["broadcast" "gossip" "offer" "settle-intent" "transfer"])))))
-          canonical-str (grant/format-dac-v1-signing-str norm-anchor norm-agent iss-ep exp-ep max-spend sorted-scopes)
-          dac-id (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
-          base {:bitecho/type :dac
-                :dac-id dac-id
-                :anchor-pubkey norm-anchor
-                :agent-pubkey norm-agent
-                :issued-epoch iss-ep
-                :expires-epoch exp-ep
-                :max-spend-per-epoch max-spend
-                :scopes sorted-scopes}]
-      (common/sign-or-defer-envelope
-       base anchor-crypto-mode norm-anchor
-       {:anchor-pubkey norm-anchor :agent-pubkey norm-agent
-        :issued-epoch iss-ep :expires-epoch exp-ep
-        :max-spend-per-epoch max-spend :scopes sorted-scopes}
-       :signature "bitecho-dac-v1"))))
 
 (defn issue-hub-grant
   "Pure BIP-070 Wave 1 root `:grant-v1` issuer delegating directly to `bitecho.core.grant/issue-grant`."
@@ -499,8 +453,8 @@
            expires-epoch (if (some? raw-expires) (common/parse-long-safe raw-expires :invalid) (+ curr-ep 10))
            has-ph? (schema/non-blank-str? raw-ph)
            has-psrc? (schema/non-blank-str? raw-psrc)
-           sci-missing? (and has-psrc? (not (puzzle/sci-loaded?)))
-           ph-cid (when (and has-psrc? (not sci-missing?)) (puzzle/puzzle-cid (str raw-psrc)))
+           sci-missing? (and has-psrc? (not (schema/sci-loaded?)))
+           ph-cid (when (and has-psrc? (not sci-missing?)) (schema/puzzle-cid (str raw-psrc)))
            norm-ph (when has-ph? (schema/normalize-hex (str raw-ph)))
         ;; BIP-039 Wave B (welcome-01 Friction #3): custom SCI puzzles may omit --receiver
         ;; (e.g. bearer invites where receiver is supplied at claim time in solution).
@@ -656,13 +610,13 @@
                d-hash (or (when local-escrow (:deliverable-hash local-escrow))
                           (schema/kget cmd-map "deliverable_hash" "deliverable-hash" :deliverable_hash :deliverable-hash))
                p-src? (schema/non-blank-str? raw-psrc)
-               sci-missing? (and p-src? (not (puzzle/sci-loaded?)))
+               sci-missing? (and p-src? (not (schema/sci-loaded?)))
                p-hash (or (when local-escrow (:puzzle-hash local-escrow))
                           (schema/kget cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash)
-                          (when (and p-src? (not sci-missing?)) (puzzle/puzzle-cid raw-psrc)))
+                          (when (and p-src? (not sci-missing?)) (schema/puzzle-cid raw-psrc)))
                eff-psrc (or (when p-src? raw-psrc)
                             (when local-escrow (:puzzle-source local-escrow))
-                            (when (= p-hash (puzzle/standard-htlc-cid)) puzzle/standard-htlc-puzzle-source))
+                            (when (= p-hash (schema/standard-htlc-cid)) schema/standard-htlc-puzzle-source))
                is-puzzle? (or p-src? (some? p-hash))
                eff-amount (long (or (when local-escrow (:amount local-escrow)) (schema/kget cmd-map "amount" :amount) 0))
                eff-receiver (or (when local-escrow (:receiver local-escrow))
@@ -672,7 +626,7 @@
                                       (common/parse-long-safe (schema/kget cmd-map "take_bps" :take-bps) nil)
                                       burn/default-settlement-take-bps))
                local-eval (when (and (not replay-mismatch?) eff-psrc (not sci-missing?))
-                            (executor/eval-puzzle-via-boundary
+                            (schema/eval-puzzle-via-boundary
                              eff-psrc
                              (or solution {})
                              (cond-> {:amount eff-amount

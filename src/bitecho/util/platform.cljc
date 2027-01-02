@@ -3,7 +3,8 @@
    The ONLY `.cljc` core leaf allowed host interop outside `bitecho.fressian`,
    `bitecho.crypto*`, and the shell boundary. Zero Bitecho dependencies."
   (:refer-clojure :exclude [bytes? parse-long parse-double abs])
-  (:require #?(:clj [clojure.data.json :as json])
+  (:require #?(:clj [clojure.data.json :as json]
+               :cljs [goog.object :as gobj])
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
                    [java.nio.charset StandardCharsets]
@@ -459,4 +460,60 @@
   [x]
   #?(:clj (if (instance? clojure.lang.IDeref x) (.deref ^clojure.lang.IDeref x) x)
      :cljs (if (satisfies? IDeref x) (-deref x) x)))
+
+(defn u8-at
+  "Reads unsigned byte (`0..255`) at `idx` from platform byte array `ba`."
+  [ba idx]
+  #?(:clj (bit-and (long (aget ^bytes ba (int idx))) 0xff)
+     :cljs (bit-and (aget ba idx) 0xff)))
+
+(defn int->hex
+  "Formats non-negative integer `n` as a lowercase base-16 string without leading pad."
+  [n]
+  (str/lower-case
+   #?(:clj (Long/toHexString (long n))
+      :cljs (.toString (long n) 16))))
+
+(defn bytes->hex
+  "Formats platform byte array or byte sequence `ba` as a lowercase hex string."
+  [ba]
+  (let [u8s (bytes->u8-vec ba)]
+    (apply str (map (fn [b] (let [h (int->hex b)] (if (= 1 (count h)) (str "0" h) h))) u8s))))
+
+(defn char-code-at
+  "Returns integer UTF-16 code unit at index `idx` of string `s`."
+  [s idx]
+  (let [st (str s)]
+    #?(:clj (int (.charAt st (int idx)))
+       :cljs (.charCodeAt st idx))))
+
+(defn js-obj?
+  "Returns true on CLJS for non-nil native JS objects (excluding CLJS maps); always false on JVM."
+  [_obj]
+  #?(:clj false
+     :cljs (and (some? _obj) (= "object" (js* "typeof ~{}" _obj)) (not (map? _obj)))))
+
+(defn js-prop
+  "Externs-safe property lookup on native JS/DOM objects under Closure `:advanced` (nil on JVM)."
+  [_obj _k]
+  #?(:clj nil
+     :cljs (when (js-obj? _obj) (gobj/get _obj _k))))
+
+(defn js-call-0
+  "Externs-safe 0-arg method call on native JS/DOM objects under Closure `:advanced` (nil on JVM)."
+  [_obj _method-name]
+  #?(:clj nil
+     :cljs (when (js-obj? _obj)
+             (when-let [f (gobj/get _obj _method-name)]
+               (when (fn? f) (.call f _obj))))))
+
+(defn js-ctor-name
+  "Externs-safe JS constructor name for native JS objects (nil on JVM)."
+  [_obj]
+  #?(:clj nil
+     :cljs (when (js-obj? _obj)
+             (or (when-let [ctor (gobj/get _obj "constructor")]
+                   (gobj/get ctor "name"))
+                 "Object"))))
+
 

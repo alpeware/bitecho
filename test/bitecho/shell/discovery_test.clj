@@ -1,7 +1,7 @@
 (ns bitecho.shell.discovery-test
   "Tests and generative invariants for bootstrap descriptor parsing and discovery."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.bootstrap-codec :as boot-codec]
+            [bitecho.codec.bootstrap :as boot-codec]
             [bitecho.core.storage :as storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]

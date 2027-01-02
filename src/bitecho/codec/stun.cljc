@@ -1,4 +1,4 @@
-(ns bitecho.core.protocol.stun
+(ns bitecho.codec.stun
   "Pure Sans-IO RFC 5389 STUN Binding responder/client codec, light-node P2P candidate
    builder, and canonical home-node vs light-node P2P/ingress capability taxonomy.
 
@@ -63,12 +63,7 @@
   (cond
     (nil? bs) []
     (vector? bs) (mapv #(bit-and (int %) 0xff) bs)
-    :else
-    #?(:clj (let [^bytes arr bs
-                  n (alength arr)]
-              (mapv #(bit-and (int (aget arr %)) 0xff) (range n)))
-       :cljs (let [n (.-length bs)]
-               (mapv #(bit-and (aget bs %) 0xff) (range n))))))
+    :else (platform/bytes->u8-vec bs)))
 
 (defn- u16-be [v idx]
   (bit-or (bit-shift-left (nth v idx) 8)
@@ -135,11 +130,7 @@
   (str/join "." bs))
 
 (defn- format-ipv6-bytes [bs]
-  (let [groups (for [i (range 0 16 2)]
-                 (let [v (u16-be bs i)]
-                   #?(:clj (Integer/toHexString v)
-                      :cljs (.toString v 16))))]
-    (str/join ":" groups)))
+  (str/join ":" (for [i (range 0 16 2)] (platform/int->hex (u16-be bs i)))))
 
 (defn stun-binding-request?
   "Returns true iff `raw-bytes` is a structurally valid RFC 5389 STUN Binding Request."

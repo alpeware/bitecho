@@ -12,10 +12,10 @@
             [bitecho.governance.integrity :as integrity]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as pointer]
             [bitecho.shell.infra :as shell-infra]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -60,13 +60,13 @@
                 (let [anchor (env2-h/make-kp-pub-priv (str "rev-anc-" iss "-" (name admission)))
                       agent (env2-h/make-kp-pub-priv (str "rev-agt-" iss "-" (name admission)))
                       cur-ep (+ iss 5)
-                      dac (hub-econ/create-dac (:priv anchor)
-                                               {:anchor-pubkey (:pub anchor)
-                                                :agent-pubkey (:pub agent)
-                                                :issued-epoch iss
-                                                :expires-epoch (+ iss 20)
-                                                :max-spend-per-epoch 10
-                                                :scopes ["read" "publish"]})
+                      dac (grant/create-dac (:priv anchor)
+                                            {:anchor-pubkey (:pub anchor)
+                                             :agent-pubkey (:pub agent)
+                                             :issued-epoch iss
+                                             :expires-epoch (+ iss 20)
+                                             :max-spend-per-epoch 10
+                                             :scopes ["read" "publish"]})
                       policy {:subnet/id "sub/rev-test"
                               :subnet/gate {:gate/mode :permissioned
                                             :gate/admission admission

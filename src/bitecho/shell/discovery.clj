@@ -1,8 +1,8 @@
 (ns bitecho.shell.discovery
   "Bootstrap peer and WebRTC connection descriptor discovery and parsing.
    Supports both canonical EDN (devnet/bootstrap.edn) and text (devnet/bootstrap.txt) formats."
-  (:require [bitecho.config :as config]
-            [bitecho.core.bootstrap-codec :as boot-codec]
+  (:require [bitecho.codec.bootstrap :as boot-codec]
+            [bitecho.config :as config]
             [bitecho.fressian :as fressian]
             [clojure.data.json :as json]
             [clojure.java.io :as io]

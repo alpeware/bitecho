@@ -14,7 +14,7 @@
    - Unlinkable blinded voucher onboarding with earmarked faucet balance & funded redemption (`F10`).
    - Deterministic injected PRNG (`:rng`) and explicit clock (`now-ms` / `epoch`) for Monte Carlo CRN."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cbor :as cbor]
+            [bitecho.codec.webauthn :as cbor]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.economy.account :as account]

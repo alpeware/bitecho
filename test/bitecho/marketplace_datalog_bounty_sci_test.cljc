@@ -4,9 +4,9 @@
    2. Generalized bounty SCI predicate bridge & conservation settlement (`bitecho.economy.escrow`)."
   (:require [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle]
             [bitecho.index.datalog :as didx]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])

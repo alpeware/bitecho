@@ -8,7 +8,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.burn :as burn]
-            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
@@ -65,73 +64,6 @@
    (let [s (canonical-escrow-id-str payer receiver amount deliverable-hash created-epoch expires-epoch nonce network-uri)
          b (fressian/utf8->bytes s)]
      (basalt/bytes->hex (crypto/sha256 b)))))
-
-(defn normalize-verdict
-  "Normalizes an escrow verdict keyword or string (`:pass` / \"PASS\" -> \"PASS\",
-   `:fail` / \"FAIL\" -> \"FAIL\"), returning nil on blank, whitespace-containing,
-   or delimiter-unsafe inputs (`|`, CR, LF)."
-  [verdict]
-  (let [raw (cond
-              (keyword? verdict) (name verdict)
-              (string? verdict) verdict
-              :else nil)]
-    (when (string? raw)
-      (let [trimmed (str/trim raw)]
-        (when (and (not (str/blank? trimmed))
-                   (not (re-find #"[\|\r\n\s]" trimmed)))
-          (str/upper-case trimmed))))))
-
-(defn- normalize-verdict-id-component
-  [v allow-blank?]
-  (let [norm (schema/normalize-hex v)]
-    (cond
-      (or (nil? norm) (str/blank? norm))
-      (when allow-blank? "")
-
-      (re-find #"[\|\r\n\s]" norm)
-      nil
-
-      :else
-      norm)))
-
-(defn- valid-escrow-verdict-inputs?
-  [escrow-id deliverable-hash verdict]
-  (let [eid (normalize-verdict-id-component escrow-id false)
-        dh (normalize-verdict-id-component deliverable-hash true)
-        v (normalize-verdict verdict)]
-    (boolean (and (string? eid) (string? dh) (string? v)))))
-
-(defn- escrow-verdict-payload
-  [escrow-id deliverable-hash verdict]
-  {:escrow-id (str/trim (str escrow-id))
-   :deliverable-hash (if (nil? deliverable-hash) "" (schema/lower-trim (str deliverable-hash)))
-   :verdict (str/upper-case (str/trim (str verdict)))})
-
-(defn sign-escrow-verdict
-  "Signs canonical escrow-bound verdict payload with verifier private key bytes/hex.
-   Returns lowercase hex signature string, or nil if inputs are invalid."
-  ([privkey-bytes escrow-id verdict]
-   (sign-escrow-verdict privkey-bytes escrow-id "" verdict))
-  ([privkey-bytes escrow-id deliverable-hash verdict]
-   (when (and (valid-escrow-verdict-inputs? escrow-id deliverable-hash verdict)
-              (or (fressian/bytes? privkey-bytes) (schema/non-blank-str? privkey-bytes)))
-     (platform/safe-try #(let [sk (if (string? privkey-bytes) (basalt/hex->bytes (str/trim privkey-bytes)) privkey-bytes)]
-                           (:sig (principal/prove-wire sk "bitecho-escrow-verdict-v1" (escrow-verdict-payload escrow-id deliverable-hash verdict))))))))
-
-(defn verify-escrow-verdict-sig
-  "Verifies a verifier signature strictly against canonical Fressian `[domain payload]`
-   (`bitecho-escrow-verdict-v1`). Fails closed (false) on blank `escrow-id`, delimiter injection,
-   bare \"PASS\" signatures, deliverable mismatch, verdict mismatch, or invalid key/signature bytes."
-  ([verifier-pubkey-hex escrow-id verdict sig-hex]
-   (verify-escrow-verdict-sig verifier-pubkey-hex escrow-id "" verdict sig-hex))
-  ([verifier-pubkey-hex escrow-id deliverable-hash verdict sig-hex]
-   (let [pk (schema/normalize-hex verifier-pubkey-hex)
-         sig (schema/normalize-hex sig-hex)]
-     (boolean
-      (and (schema/non-blank-str? pk) (schema/non-blank-str? sig)
-           (valid-escrow-verdict-inputs? escrow-id deliverable-hash verdict)
-           (:ok? (principal/verify-wire pk "bitecho-escrow-verdict-v1"
-                                        (escrow-verdict-payload escrow-id deliverable-hash verdict) sig)))))))
 
 (defn sign-escrow-release
   "Signs canonical outcome release payload using payer's private key bytes. Returns hex string."
@@ -398,14 +330,14 @@
                  "      [[:release gross expected-claimant]]\n"
                  "      false)))")
             sha256-hex (sha256-utf8-hex pred-src)]
-        (if-not (puzzle/sci-loaded?)
+        (if-not (schema/sci-loaded?)
           {:ok? false
            :error :sci-runtime-not-loaded
            :diagnostics [{:fx/type :fx/diagnose :code :sci-runtime-not-loaded :count 1 :detail {:bounty-id bid}}]}
           {:ok? true
            :predicate-src pred-src
            :predicate-sha256 sha256-hex
-           :puzzle-cid (puzzle/puzzle-cid pred-src)
+           :puzzle-cid (schema/puzzle-cid pred-src)
            :spec {:bounty-id bid
                   :claimant-pubkey norm-claimant
                   :required-keys norm-req-keys
@@ -521,7 +453,7 @@
                            (assoc :deliverable (:deliverable c))
                            (or (contains? c :traces) (contains? sol-base :traces))
                            (assoc :traces (normalize-traces-for-eval (if (contains? c :traces) (:traces c) (:traces sol-base)))))
-                eval-res (puzzle/eval-puzzle src solution env-ctx (:eval-opts c))]
+                eval-res (schema/eval-puzzle src solution env-ctx (:eval-opts c))]
             (if-not (:valid? eval-res)
               (settlement-failure (or (:error eval-res) :bounty-predicate-rejected)
                                   {:steps (:steps eval-res)
@@ -552,5 +484,5 @@
                      :conditions conds
                      :steps (:steps eval-res)
                      :predicate-sha256 actual-sha
-                     :puzzle-cid (puzzle/puzzle-cid src)
+                     :puzzle-cid (schema/puzzle-cid src)
                      :diagnostics []}))))))))))

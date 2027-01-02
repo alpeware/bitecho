@@ -7,6 +7,7 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.circles.vault :as vault]
+            [bitecho.codec.webauthn :as webauthn]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
@@ -32,7 +33,6 @@
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.webauthn :as webauthn]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]

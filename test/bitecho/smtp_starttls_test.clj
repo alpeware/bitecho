@@ -2,8 +2,8 @@
   "Strict-TDD (Rule 1) generative & contract tests for inbound SMTP STARTTLS
    fail-closed capability advertisement, Node.js TLSSocket upgrade wiring in
    `full_node_main.cljs`, and dual `.eml` + `mail/*` pointer delivery."
-  (:require [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.smtp :as smtp]
+  (:require [bitecho.codec.smtp :as smtp]
+            [bitecho.core.infra :as core-infra]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]

@@ -872,7 +872,7 @@
 
     (testing "exec-dac-revoke preserves legacy bitecho-dac-revoke-v1 compatibility"
       (let [ap {:anchor-pubkey (:spki-hex issuer) :agent-pubkey (:spki-hex holder)}
-            leg-dac (hub-econ/create-dac (:private issuer) (assoc ap :issued-epoch 1 :expires-epoch 100 :max-spend-per-epoch 100 :scopes [:relay]))
+            leg-dac (caretaker/create-dac (:private issuer) (assoc ap :issued-epoch 1 :expires-epoch 100 :max-spend-per-epoch 100 :scopes [:relay]))
             leg-rev (hub-econ/create-dac-revocation (:private issuer) (assoc ap :dac-id (:dac-id leg-dac) :revoked-epoch 10))
             [st-out fx-out] (hub-econ/exec-dac-revoke (assoc st0 :dac leg-dac) {"revocation" leg-rev})]
         (is (and (= {"ok" true "dac_id" (:dac-id leg-dac)} (select-keys (:payload (first fx-out)) ["ok" "dac_id"]))
@@ -984,7 +984,7 @@
                 (let [k1 (env2-h/kp-from-seed seed) k2 (env2-h/kp-from-seed (inc seed))
                       p1 (:spki-hex k1) p2 (:spki-hex k2) sk (:private k1) sl #(:sig (principal/prove sk %))
                       c? #(= :canonical (:wire-format (principal/verify-wire p1 %1 %2 %3)))
-                      dac (hub-econ/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
+                      dac (caretaker/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
                       dl (caretaker/format-dac-v1-signing-str p1 p2 ep (+ ep 10) 5 ["broadcast"])
                       rm {:anchor-pubkey p1 :agent-pubkey p2 :dac-id (:dac-id dac) :revoked-epoch ep}
                       rev (hub-econ/create-dac-revocation sk rm)
@@ -1006,7 +1006,7 @@
                        (c? "bitecho-p2p-hub-relay-v1" {:subnet-id "global" :sender p1 :target-pubkey p2 :session-id "s1"} (:signature hr))
                        (c? "bitecho-directory-pop-v1" (assoc pm :prev-pubkey "") (:pop-signature pop))
                        (:ok? (hub-id/verify-directory-descriptor desc p1 ep))
-                       (c? "bitecho-escrow-verdict-v1" (assoc em :verdict "PASS") (escrow/sign-escrow-verdict sk "e1" dh "PASS"))
+                       (c? "bitecho-escrow-verdict-v1" (assoc em :verdict "PASS") (caretaker/sign-escrow-verdict sk "e1" dh "PASS"))
                        (c? "bitecho-escrow-release-v1" em (escrow/sign-escrow-release sk "e1" dh))
                        (relay/verify-chain-state-snapshot-signature snap) (relay/verify-chain-state-snapshot-signature msnap)
                        (:ok? (hub-econ/issue-hub-grant sk spec)) (:ok? (subnet/issue-subnet-grant sk spec))))))
@@ -1040,7 +1040,7 @@
   (prop/for-all [seed (gen/choose 1 5000) ep (gen/choose 1 500)]
                 (let [k1 (env2-h/kp-from-seed seed) k2 (env2-h/kp-from-seed (inc seed))
                       p1 (:spki-hex k1) p2 (:spki-hex k2) sk (:private k1) sl #(:sig (principal/prove sk %))
-                      dac (hub-econ/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
+                      dac (caretaker/create-dac sk {:anchor-pubkey p1 :agent-pubkey p2 :issued-epoch ep :expires-epoch (+ ep 10) :max-spend-per-epoch 5 :scopes ["broadcast"]})
                       dl (caretaker/format-dac-v1-signing-str p1 p2 ep (+ ep 10) 5 ["broadcast"])
                       r-dac-c (caretaker/verify-dac-v1 dac)
                       r-dac-l (caretaker/verify-dac-v1 (assoc dac :signature (sl dl)))

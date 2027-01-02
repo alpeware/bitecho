@@ -4,7 +4,6 @@
             [bitecho.anchor-webauthn-test]
             [bitecho.basalt.core-test]
             [bitecho.bridge.htlc-test]
-            [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.browser-multichunk-reassembly-test]
@@ -16,7 +15,6 @@
             [bitecho.core.data-test]
             [bitecho.core.genesis-and-schema-test]
             [bitecho.core.protocol-test]
-            [bitecho.core.protocol.dns-test]
             [bitecho.core.protocol.relay-test]
             [bitecho.core.relay-and-read-isolation-test]
             [bitecho.core.subnet-test]
@@ -32,7 +30,6 @@
             [bitecho.economy.burn-test]
             [bitecho.economy.cell-cutover-test]
             [bitecho.economy.cell-shadow-test]
-            [bitecho.economy.puzzle]
             [bitecho.economy.rollup-test]
             [bitecho.economy.treasury-test]
             [bitecho.fast-test-plan-test]
@@ -59,6 +56,8 @@
             [bitecho.rpc.envelope-pipeline-test]
             [bitecho.rpc.epoch-auth-test]
             [bitecho.rpc.paid-service-test]
+            [bitecho.sci-sandbox-test]
+            [bitecho.sci.sandbox]
             [bitecho.shell-test]
             [bitecho.shell.browser-and-cli-ux-test]
             [bitecho.shell.browser-test]
@@ -154,7 +153,6 @@
                'bitecho.core.genesis-and-schema-test
                'bitecho.core.data-test
                'bitecho.core.protocol-test
-               'bitecho.core.protocol.dns-test
                'bitecho.core.protocol.relay-test
                'bitecho.core.relay-and-read-isolation-test
                'bitecho.core.subnet-test
@@ -172,7 +170,7 @@
                'bitecho.shell.mcp-orchestrator-parity-test
                'bitecho.shell.browser-and-cli-ux-test
                'bitecho.dave-pilot-mcp-ux-and-redaction-test
-               'bitecho.browser-bundle-sci-split-test
+               'bitecho.sci-sandbox-test
                'bitecho.http-compression-test
                'bitecho.live-tracker-artifact-fold-test
                'bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test

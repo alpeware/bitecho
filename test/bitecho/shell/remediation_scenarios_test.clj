@@ -1,11 +1,11 @@
 (ns bitecho.shell.remediation-scenarios-test
   "Canonical domain test suite: JVM remediation, publishing, autosync/p2p ack, and artifact publishing integration scenarios."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.bootstrap :as bootstrap-codec]
+            [bitecho.codec.dns :as dns-proto]
             [bitecho.config :as config]
-            [bitecho.core.bootstrap-codec :as bootstrap-codec]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]

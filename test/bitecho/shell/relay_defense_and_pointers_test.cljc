@@ -9,7 +9,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -22,6 +21,7 @@
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox]
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.status.core :as status]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -897,7 +897,7 @@
                       recv-pk (env2-h/kp->pk-hex recv-kp)
                       src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret)
                                ") [[:release (:amount env) (:receiver env)]] []))")
-                      ph (puzzle/puzzle-cid src)
+                      ph (schema/puzzle-cid src)
                       st0 (-> (hub-pers/init-light-state {:pubkey-hex payer-pk} {:subnet-id "devnet.bitecho.org"})
                               (assoc :epoch 100
                                      :account {:balance 1000000 :spendable 1000000 :seq 1}))
@@ -1057,7 +1057,7 @@
     (let [root-kp (crypto/generate-keypair "d65-vault-root")
           root-pk (env2-h/kp->pk-hex root-kp)
           root-ms {:threshold 1 :pubkeys [root-pk]}
-          p-hash (puzzle/puzzle-cid (vault/canonical-multisig-treasury-puzzle-source 1 [root-pk]))
+          p-hash (schema/puzzle-cid (vault/canonical-multisig-treasury-puzzle-source 1 [root-pk]))
           vst0 (assoc (account/init-vaults-state {:network-uri "devnet.bitecho.org"
                                                   :network-genesis-cid "gen-d65"
                                                   :genesis-custody-supply 42000000000

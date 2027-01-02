@@ -4,7 +4,6 @@
   (:require [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -16,12 +15,13 @@
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.registry :as rpc-reg]
+            [bitecho.schema :as schema]
+            [bitecho.sci.sandbox]
             #?(:clj [bitecho.shell.light-node :as light-node])
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
-            [bitecho.transport.sci-repl :as sci-repl]
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -235,12 +235,12 @@
              (= ["df" "-h"] (:cmd-argv (peer-rpc/build-structured-devops-plan :devops/disk-free {} {:enable-peer-devops-admin? true})))
              (= ["free" "-m"] (:cmd-argv (peer-rpc/build-structured-devops-plan :devops/mem-info {} {:enable-peer-devops-admin? true})))
              (= :devops-idempotency-key-required (:error (peer-rpc/build-structured-devops-plan :devops/service-restart {:service "bitecho-indexer"} {:enable-peer-devops-admin? true})))
-             (false? (:ok? (peer-rpc/validate-devops-admin-op {:verb :service-restart :service "sshd" :idempotency-key "k1"})))
-             (false? (:ok? (peer-rpc/validate-devops-admin-op {:verb :service-restart :service "bitecho-infra"})))
-             (= ["/sbin/rc-service" "bitecho-infra" "restart"] (:argv (peer-rpc/validate-devops-admin-op {:verb :service-restart :service "bitecho-infra" :idempotency-key "k1"})))
-             (= ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" "@world"] (:argv (peer-rpc/validate-devops-admin-op {:verb :gentoo-emerge-update})))
-             (false? (:ok? (peer-rpc/validate-devops-admin-op {:verb :gentoo-emerge-update :dry-run? false})))
-             (false? (:ok? (peer-rpc/validate-devops-admin-op {:verb :gentoo-emerge-update :target "; rm -rf /"})))
+             (false? (:ok? (schema/validate-devops-admin-op {:verb :service-restart :service "sshd" :idempotency-key "k1"})))
+             (false? (:ok? (schema/validate-devops-admin-op {:verb :service-restart :service "bitecho-infra"})))
+             (= ["/sbin/rc-service" "bitecho-infra" "restart"] (:argv (schema/validate-devops-admin-op {:verb :service-restart :service "bitecho-infra" :idempotency-key "k1"})))
+             (= ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" "@world"] (:argv (schema/validate-devops-admin-op {:verb :gentoo-emerge-update})))
+             (false? (:ok? (schema/validate-devops-admin-op {:verb :gentoo-emerge-update :dry-run? false})))
+             (false? (:ok? (schema/validate-devops-admin-op {:verb :gentoo-emerge-update :target "; rm -rf /"})))
              (= ["/sbin/rc-service" ["bitecho-infra" "restart"]] ((juxt :bin :argv) (peer-rpc/build-devops-admin-argv {:verb :service-restart :service "bitecho-infra" :idempotency-key "idem-1"})))
              (= "/usr/bin/emerge" (:bin (peer-rpc/build-devops-admin-argv {:verb :gentoo-emerge-check :idempotency-key "idem-2"})))
              (= :devops-admin-service-not-allowed (:error (peer-rpc/build-devops-admin-argv {:verb :service-restart :service "bitecho-infra; rm -rf /" :idempotency-key "idem-3"})))
@@ -272,25 +272,25 @@
                   "(pmap inc [1 2])" "(pcalls (fn [] 1))" "(pvalues 1 2)" "(re-find #\"a\" \"abc\")" "(re-matches #\"a\" \"a\")"
                   "(re-seq #\"a\" \"aaa\")" "(re-pattern \"a\")" "(apply + [1 2])" "(comp inc inc)" "(partial + 1)"
                   "(memoize inc)" "(delay 1)" "(force 1)" "(bigint 1)" "(bigdec 1)" "(read-string \"1\")" "(volatile! 1)" "(vswap! x inc)"]]
-      (is (false? (:ok? (sci-repl/eval-repl {:expr evil :tier :readonly :snapshot {:epoch 1}}))) (str "Must reject: " evil)))
+      (is (false? (:ok? (schema/eval-repl {:expr evil :tier :readonly :snapshot {:epoch 1}}))) (str "Must reject: " evil)))
     (let [dirty-snap {:epoch 316999 :version "0.23.28" :status {:connected true} :webrtc-stats {:open-peers 6}
                       :privkey-bytes "deadbeef" :seed-hex "0123" :kem-member-keys {:x25519-priv "secret-x25519"}
                       :ratchet {:root-key "secret-rk"} :passphrase "my-pass" :control-token "tok-123" :token "t1" "token" "t2"}
-          clean (peer-rpc/sanitize-repl-snapshot dirty-snap)
-          r-ro (puzzle-ops/eval-repl {:expr "{:ep (repl/epoch) :st (repl/status) :help (repl/help)}" :tier :readonly :snapshot dirty-snap})
-          r-browser (puzzle-ops/eval-repl {:expr "(repl/webrtc-stats)" :tier :browser-diag :snapshot dirty-snap})
-          r-step (sci-repl/eval-repl {:expr (str "[" (str/join " " (repeat 15 "(repl/epoch)")) "]") :tier :readonly :snapshot {:epoch 7} :bounds {:max-steps 10}})
-          r-log (sci-repl/eval-repl {:expr "(repl/log-tail 50)" :tier :devops-ro :snapshot {} :bounds {:max-output-bytes 1024}
-                                     :host-ops {:log-tail (fn [_] (apply str (repeat 2000 "token=SUPERSECRET1234567890 line ")))}})]
+          clean (schema/sanitize-repl-snapshot dirty-snap)
+          r-ro (schema/eval-repl {:expr "{:ep (repl/epoch) :st (repl/status) :help (repl/help)}" :tier :readonly :snapshot dirty-snap})
+          r-browser (schema/eval-repl {:expr "(repl/webrtc-stats)" :tier :browser-diag :snapshot dirty-snap})
+          r-step (schema/eval-repl {:expr (str "[" (str/join " " (repeat 15 "(repl/epoch)")) "]") :tier :readonly :snapshot {:epoch 7} :bounds {:max-steps 10}})
+          r-log (schema/eval-repl {:expr "(repl/log-tail 50)" :tier :devops-ro :snapshot {} :bounds {:max-output-bytes 1024}
+                                   :host-ops {:log-tail (fn [_] (apply str (repeat 2000 "token=SUPERSECRET1234567890 line ")))}})]
       (is (and (every? #(not (contains? clean %)) [:token "token" :control-token :passphrase :privkey-bytes])
                (= 316999 (get-in r-ro [:result :ep]))
                (not (str/includes? (:result-str r-ro) "secret-x25519"))
                (= {:open-peers 6} (:result r-browser))
-               (false? (:ok? (puzzle-ops/eval-repl {:expr "(repl/webrtc-stats)" :tier :readonly :snapshot dirty-snap})))
+               (false? (:ok? (schema/eval-repl {:expr "(repl/webrtc-stats)" :tier :readonly :snapshot dirty-snap})))
                (= :sci-eval-step-limit (:error r-step))))
       (is (and (true? (:ok? r-log)) (<= (count (:result-str r-log)) 1024) (not (str/includes? (:result-str r-log) "SUPERSECRET1234567890")))))
-    (binding [puzzle-ops/*disable-auto-clj-sci* true]
-      (is (= :sci-runtime-not-loaded (:error (puzzle-ops/eval-repl {:expr "(repl/epoch)" :tier :readonly :snapshot {:epoch 1}})))))))
+    (binding [schema/*disable-auto-clj-sci* true]
+      (is (= :sci-runtime-not-loaded (:error (schema/eval-repl {:expr "(repl/epoch)" :tier :readonly :snapshot {:epoch 1}})))))))
 
 ;; =============================================================================
 ;; 3. Live E2EE Peer-RPC, DevOps Replay & CLI/Flags/Statusz Parity

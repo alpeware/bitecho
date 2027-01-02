@@ -8,10 +8,8 @@
   (:require [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.executor :as executor]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as common]
             [bitecho.hub.economy :as hub-econ]
@@ -360,13 +358,13 @@
       (or (nil? src) (and (string? src) (str/blank? src)))
       (common/hub-ok state {"ok" false "error" "missing-puzzle-source"})
 
-      (not (puzzle/sci-loaded?))
+      (not (schema/sci-loaded?))
       (common/hub-ok state {"ok" false "error" "sci-runtime-not-loaded"})
 
       :else
       (let [src-str (str src)]
         (common/hub-ok state {"ok" true
-                              "puzzle_hash" (puzzle/puzzle-cid src-str)
+                              "puzzle_hash" (schema/puzzle-cid src-str)
                               "size_bytes" (fressian/count-bytes (fressian/utf8->bytes src-str))})))))
 
 (defn exec-puzzle-eval
@@ -377,7 +375,7 @@
       (or (nil? src) (and (string? src) (str/blank? src)))
       (common/hub-ok state {"ok" false "error" "missing-puzzle-source"})
 
-      (not (puzzle/sci-loaded?))
+      (not (schema/sci-loaded?))
       (common/hub-ok state {"ok" false "error" "sci-runtime-not-loaded"})
 
       :else
@@ -393,7 +391,7 @@
                        (or (:pubkey (common/resolve-counterparty state raw-recv)) raw-recv)
                        (or (:pubkey state) "1111111111111111111111111111111111111111111111111111111111111111"))
             raw-dh (schema/kget cmd-map "deliverable_hash" "deliverable-hash" :deliverable_hash :deliverable-hash)
-            src-cid (puzzle/puzzle-cid (str src))
+            src-cid (schema/puzzle-cid (str src))
             puzzle-hash (or (schema/kget cmd-map "puzzle_hash" "puzzle-hash" :puzzle_hash :puzzle-hash) src-cid)
             d-hash (or raw-dh puzzle-hash)
             to-epoch (schema/long0 (schema/kget cmd-map "timeout_epoch" "timeout-epoch" "expires_epoch" "expires-epoch" :timeout_epoch :timeout-epoch) 100)
@@ -405,16 +403,16 @@
                                    (schema/kget cmd-map "fuel_budget" "fuel-budget" "max_steps" "max-steps"
                                                 :fuel_budget :fuel-budget :max_steps :max-steps)
                                    nil)
-                                  puzzle/default-max-steps))
-            req (executor/make-exec-request
+                                  schema/default-max-steps))
+            req (schema/make-exec-request
                  {:behavior-cid puzzle-hash
                   :behavior-source (str src)
                   :state-ref {:epoch epoch :subnet-id (:subnet-id state)}
                   :message solution
                   :env env-ctx
                   :fuel-budget fuel-budget})
-            outcome (executor/execute-sci-puzzle req)
-            committed (executor/commit-executor-outcome state outcome)
+            outcome (schema/execute-sci-puzzle req)
+            committed (schema/commit-executor-outcome state outcome)
             valid? (true? (:committed? committed))
             conds (get-in committed [:proposal :conditions])]
         (common/hub-ok (:state committed)
@@ -580,14 +578,14 @@
   (let [sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
         caps (:rows (common/query-capabilities-for state (cond-> {} sub-filter (assoc :subnet (str sub-filter)))))
         b-cid (or (schema/normalize-cid64 (:behavior-cid state))
-                  (executor/compute-behavior-cid {:runtime-role :light-node
-                                                  :version config/version
-                                                  :verbs schema/supported-cli-verbs}))]
+                  (schema/compute-behavior-cid {:runtime-role :light-node
+                                                :version config/version
+                                                :verbs schema/supported-cli-verbs}))]
     (common/hub-ok state
                    {"ok" true
                     "schema_version" "bitecho.protocols/v1"
                     "behavior_cid" b-cid
-                    "executor_contract" executor/executor-contract-version
+                    "executor_contract" schema/executor-contract-version
                     "verbs" schema/supported-cli-verbs
                     "command_specs" (vec (sort (keys (schema/supported-command-specs))))
                     "wire_versions" {"min" common/min-supported-wire-version
@@ -1258,7 +1256,7 @@
 (defn build-peer-rpc-snapshot
   "Builds an immutable secret-redacted state snapshot for `:status`/`:sci-eval` peer-RPC."
   [state]
-  (peer-rpc/sanitize-repl-snapshot
+  (schema/sanitize-repl-snapshot
    {:status {:pubkey (:pubkey state)
              :finalized-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
              :epoch (schema/long0 (:epoch state))
@@ -1330,7 +1328,7 @@
     (common/hub-ok state
                    (if (some? entry)
                      {"ok" true "found" true "req_id" (str/trim req-id)
-                      "response" (peer-rpc/sanitize-repl-snapshot entry)}
+                      "response" (schema/sanitize-repl-snapshot entry)}
                      {"ok" true "found" false "req_id" req-id}))))
 
 (defn- format-peer-rpc-op-str
@@ -1484,7 +1482,7 @@
 
        :else
        (let [is-devops? (peer-rpc/devops-op? op)
-             sanitized-res (when ok? ((if is-devops? peer-rpc/redact-devops-response peer-rpc/sanitize-repl-snapshot) raw-res))
+             sanitized-res (when ok? ((if is-devops? schema/redact-devops-response schema/sanitize-repl-snapshot) raw-res))
              cur-epoch (resolve-peer-rpc-epoch state cmd-map opts)
              trunc (gv "truncated" :truncated?)
              dur (gv "duration_ms" :duration-ms)
@@ -1586,8 +1584,8 @@
       (contains? #{:status :peers :diagnostics :subnets :epoch} op) {:ok? true :result (get snap op)}
       (= op :sci-eval)
       (let [tier (:sci-tier auth-fx)]
-        (if (and (puzzle/repl-loaded?) (contains? #{:readonly :browser-diag} tier))
-          (puzzle/eval-repl {:expr (:expr frame) :tier tier :snapshot snap :bounds (:bounds auth-fx)})
+        (if (and (schema/repl-loaded?) (contains? #{:readonly :browser-diag} tier))
+          (schema/eval-repl {:expr (:expr frame) :tier tier :snapshot snap :bounds (:bounds auth-fx)})
           {:async? true :tier tier :bounds (:bounds auth-fx) :snapshot snap}))
       :else {:async? true :tier (:sci-tier auth-fx) :bounds (:bounds auth-fx)})))
 

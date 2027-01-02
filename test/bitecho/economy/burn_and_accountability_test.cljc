@@ -1,7 +1,7 @@
 (ns bitecho.economy.burn-and-accountability-test
   "Canonical burn receipt catchup, accountability, Spend-DAC COSE closeout, and broadcast burn enforcement test suite (graduated from D59, D60, D62, D84)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.cbor :as cbor]
+            [bitecho.codec.webauthn :as cbor]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
@@ -11,7 +11,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.primitive.grant :as spend-dac]
@@ -835,20 +834,20 @@
         priv-a (:privkey-bytes alice)
         pub-a (:pubkey-hex alice)
         anc-pub (:pubkey-hex anchor)
-        dac-bcast (hub-econ/create-dac (:privkey-bytes anchor)
-                                       {:anchor-pubkey anc-pub
-                                        :agent-pubkey pub-a
-                                        :issued-epoch 1
-                                        :expires-epoch 100
-                                        :max-spend-per-epoch 1000
-                                        :scopes ["broadcast"]})
-        dac-nobcast (hub-econ/create-dac (:privkey-bytes anchor)
-                                         {:anchor-pubkey anc-pub
-                                          :agent-pubkey pub-a
-                                          :issued-epoch 1
-                                          :expires-epoch 100
-                                          :max-spend-per-epoch 1000
-                                          :scopes ["gossip" "offer"]})
+        dac-bcast (spend-dac/create-dac (:privkey-bytes anchor)
+                                        {:anchor-pubkey anc-pub
+                                         :agent-pubkey pub-a
+                                         :issued-epoch 1
+                                         :expires-epoch 100
+                                         :max-spend-per-epoch 1000
+                                         :scopes ["broadcast"]})
+        dac-nobcast (spend-dac/create-dac (:privkey-bytes anchor)
+                                          {:anchor-pubkey anc-pub
+                                           :agent-pubkey pub-a
+                                           :issued-epoch 1
+                                           :expires-epoch 100
+                                           :max-spend-per-epoch 1000
+                                           :scopes ["gossip" "offer"]})
         st-paid (-> (hub-pers/init-light-state (:identity alice)
                                                {:subnet-id "homebrew-cafe"
                                                 :epoch 10

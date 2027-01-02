@@ -13,7 +13,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.wire-ingress :as wire-ingress]
@@ -2035,7 +2034,7 @@
                       med (env2-h/make-ed-id (str "me-" seed)) mp (make-mldsa-id (str "mp-" seed))
                       hld (env2-h/make-ed-id (str "h-" seed)) strg (env2-h/make-ed-id (str "s-" seed))
                       rot (merge-with merge (make-rotation-registry aed ap 1) (make-rotation-registry med mp 1))
-                      mkd #(hub-econ/create-dac (:privkey-bytes aed) {:anchor-pubkey (:pubkey-hex aed) :agent-pubkey (:ed-pid hld) :issued-epoch 1 :expires-epoch (+ ep 100) :max-spend-per-epoch 1000 :scopes [%]})
+                      mkd #(grant/create-dac (:privkey-bytes aed) {:anchor-pubkey (:pubkey-hex aed) :agent-pubkey (:ed-pid hld) :issued-epoch 1 :expires-epoch (+ ep 100) :max-spend-per-epoch 1000 :scopes [%]})
                       st (assoc (relay/init-relay-state {:current-epoch ep :subnet-policies {sub {:speak-policy :allowlist :read-policy :allowlist :allowlist #{(:principal-id mp)} :trust-anchors #{(:principal-id ap)}}}}) :rotation-registry rot)
                       spk #(relay/check-subnet-speak-admission st sub %1 %2 ep)
                       rd #(relay/check-subnet-read-admission st sub %1 %2 ep)

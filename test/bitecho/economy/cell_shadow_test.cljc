@@ -15,8 +15,6 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -34,6 +32,7 @@
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox :as puzzle]
             [bitecho.shell.server-shared :as server-shared]
             #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
             [bitecho.state-machine :as sm]
@@ -120,12 +119,12 @@
 (deftest prop-puzzle-cid-strict-determinism-and-rejection-test
   (testing "D1: Pinned canonical CIDs preserved verbatim under strict subset, formatting/comment/; fn* perturbations invariant, non-portable ASTs fail closed"
     ;; Existing pinned CIDs MUST remain bit-identical
-    (let [htlc-res (puzzle/puzzle-cid-strict puzzle-ops/standard-htlc-puzzle-source)
-          bounty-res (puzzle/puzzle-cid-strict puzzle-ops/canonical-bounty-puzzle-source)]
+    (let [htlc-res (puzzle/puzzle-cid-strict schema/standard-htlc-puzzle-source)
+          bounty-res (puzzle/puzzle-cid-strict schema/canonical-bounty-puzzle-source)]
       (is (and (true? (:ok? htlc-res))
-               (= puzzle-ops/standard-htlc-cid-hex (:cid htlc-res))
+               (= schema/standard-htlc-cid-hex (:cid htlc-res))
                (true? (:ok? bounty-res))))
-      (is (= puzzle-ops/canonical-bounty-cid-hex (:cid bounty-res))))
+      (is (= schema/canonical-bounty-cid-hex (:cid bounty-res))))
 
     ;; Comment + "; fn*" + whitespace + map/set reordering invariance
     (let [base "(fn [env sol] {:b 2 :a #{1 2 3} :ok true :x nil :s \"hi\" :n -9007199254740991 :m 9007199254740991})"
@@ -154,20 +153,20 @@
         (is (= :non-portable-puzzle-ast (:error res)) (str "Wrong error for: " bad-src))))
 
     ;; Comment containing "; fn*" MUST NOT trigger raw-text fn* censorship when strict AST check is used
-    (let [commented-htlc (str ";; note: fn* is banned at AST level\n" puzzle-ops/standard-htlc-puzzle-source)
-          ev-res (puzzle/eval-puzzle commented-htlc
+    (let [commented-htlc (str ";; note: fn* is banned at AST level\n" schema/standard-htlc-puzzle-source)
+          ev-res (schema/eval-puzzle commented-htlc
                                      {:mode :payer-authorized}
-                                     {:amount 100 :receiver "r1" :puzzle-hash puzzle-ops/standard-htlc-cid-hex}
+                                     {:amount 100 :receiver "r1" :puzzle-hash schema/standard-htlc-cid-hex}
                                      {:strict-ast? true})]
       (is (true? (:valid? ev-res)) (pr-str ev-res)))
 
-    ;; Non-throwing `puzzle-ops/try-puzzle-cid` fast-paths precomputed CIDs even when SCI is unloaded
-    (binding [puzzle-ops/*disable-auto-clj-sci* true]
-      (is (= {:ok? true :cid puzzle-ops/standard-htlc-cid-hex :precomputed? true}
-             (puzzle-ops/try-puzzle-cid puzzle-ops/standard-htlc-puzzle-source)))
-      (is (= {:ok? true :cid puzzle-ops/canonical-bounty-cid-hex :precomputed? true}
-             (puzzle-ops/try-puzzle-cid puzzle-ops/canonical-bounty-puzzle-source)))
-      (let [unloaded (puzzle-ops/try-puzzle-cid "(fn [e s] [])")]
+    ;; Non-throwing `schema/try-puzzle-cid` fast-paths precomputed CIDs even when SCI is unloaded
+    (binding [schema/*disable-auto-clj-sci* true]
+      (is (= {:ok? true :cid schema/standard-htlc-cid-hex :precomputed? true}
+             (schema/try-puzzle-cid schema/standard-htlc-puzzle-source)))
+      (is (= {:ok? true :cid schema/canonical-bounty-cid-hex :precomputed? true}
+             (schema/try-puzzle-cid schema/canonical-bounty-puzzle-source)))
+      (let [unloaded (schema/try-puzzle-cid "(fn [e s] [])")]
         (is (false? (:ok? unloaded)))
         (is (= :sci-runtime-not-loaded (:error unloaded)))))))
 
@@ -250,7 +249,7 @@
                                                        :owner owner
                                                        :amount esc-amt
                                                        :asset-id :ECHO
-                                                       :puzzle-cid puzzle-ops/standard-htlc-cid-hex
+                                                       :puzzle-cid schema/standard-htlc-cid-hex
                                                        :epoch 10
                                                        :expires-epoch 50})
                   ;; 2. Bounty create -> settle (verbatim legacy profile)
@@ -260,7 +259,7 @@
                                                        :owner owner
                                                        :amount bnt-amt
                                                        :asset-id :ECHO
-                                                       :puzzle-cid puzzle-ops/canonical-bounty-cid-hex
+                                                       :puzzle-cid schema/canonical-bounty-cid-hex
                                                        :epoch 10
                                                        :meta {:legacy-profile :bounty-v1-gross-split}})
                   ;; 3. Vault create (:bootstrap custody) -> DAC spend (seq unchanged, shadow-rev increments!)
@@ -293,7 +292,7 @@
                                                        :owner owner
                                                        :amount htlc-amt
                                                        :asset-id sub-asset
-                                                       :puzzle-cid puzzle-ops/standard-htlc-cid-hex
+                                                       :puzzle-cid schema/standard-htlc-cid-hex
                                                        :epoch 11
                                                        :expires-epoch 40})
                   ;; 5. Voucher-channel lock + N sequential O(1) HWM rollup settlements (gross delta d, 25/0 floor)
@@ -303,7 +302,7 @@
                                                        :owner owner
                                                        :amount vc-cap
                                                        :asset-id :ECHO
-                                                       :puzzle-cid puzzle-ops/standard-htlc-cid-hex
+                                                       :puzzle-cid schema/standard-htlc-cid-hex
                                                        :seq 0
                                                        :epoch 11
                                                        :expires-epoch 200})
@@ -366,18 +365,18 @@
                                              :max-nullifiers 2
                                              :max-settled-cells 2))
           ;; Non-string origin-id fails visible (L1: never silently coerce 1 -> "1")
-          [sh-bad-id fx-bad-id] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id 1 :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 1})
+          [sh-bad-id fx-bad-id] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id 1 :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid schema/standard-htlc-cid-hex :epoch 1})
           ;; Oversized meta fails visible (L1)
           big-meta (into {} (map (fn [i] [(keyword (str "k" i)) i]) (range 12)))
-          [_ fx-meta] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id "e-meta" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 1 :meta big-meta})
+          [_ fx-meta] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id "e-meta" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid schema/standard-htlc-cid-hex :epoch 1 :meta big-meta})
           ;; Per-principal cap saturation (cap = 2)
-          [s1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id "e1" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 1})
-          [s2 _] (cell/apply-shadow-op s1 {:op :lock :origin-kind :escrow :origin-id "e2" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 1})
-          [s3 fx-cap] (cell/apply-shadow-op s2 {:op :lock :origin-kind :escrow :origin-id "e3" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 1})
+          [s1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :escrow :origin-id "e1" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid schema/standard-htlc-cid-hex :epoch 1})
+          [s2 _] (cell/apply-shadow-op s1 {:op :lock :origin-kind :escrow :origin-id "e2" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid schema/standard-htlc-cid-hex :epoch 1})
+          [s3 fx-cap] (cell/apply-shadow-op s2 {:op :lock :origin-kind :escrow :origin-id "e3" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid schema/standard-htlc-cid-hex :epoch 1})
           ;; Nullifier window saturation (cap = 2, all young < 168 epochs)
           [s2a _] (cell/apply-shadow-op s2 {:op :consume :origin-kind :escrow :origin-id "e1" :spend-kind :release :released-net 9 :burn-amount 1 :epoch 2})
           [s2b _] (cell/apply-shadow-op s2a {:op :consume :origin-kind :escrow :origin-id "e2" :spend-kind :release :released-net 9 :burn-amount 1 :epoch 2})
-          [s2c _] (cell/apply-shadow-op s2b {:op :lock :origin-kind :escrow :origin-id "e4" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid puzzle-ops/standard-htlc-cid-hex :epoch 3})
+          [s2c _] (cell/apply-shadow-op s2b {:op :lock :origin-kind :escrow :origin-id "e4" :owner "o1" :amount 10 :asset-id :ECHO :puzzle-cid schema/standard-htlc-cid-hex :epoch 3})
           [s2d fx-null-sat] (cell/apply-shadow-op s2c {:op :consume :origin-kind :escrow :origin-id "e4" :spend-kind :release :released-net 9 :burn-amount 1 :epoch 3})
           ;; Consensus rehydration detects corrupt cell tampering loudly
           [s-tamper fx-tamper] (cell/rehydrate-shadow-from-consensus-cells
@@ -408,7 +407,7 @@
                                                            :owner owner
                                                            :amount 100
                                                            :asset-id :ECHO
-                                                           :puzzle-cid puzzle-ops/standard-htlc-cid-hex
+                                                           :puzzle-cid schema/standard-htlc-cid-hex
                                                            :epoch 5})))
                         sh0
                         kinds)
@@ -2044,7 +2043,7 @@
                   ep (gen/choose 10 500000)
                   custody (gen/elements [nil :ecosystem :partners])]
                  (let [d-hash (det-cid64 (str "deliv-" ep))
-                       p-hash puzzle-ops/standard-htlc-cid-hex
+                       p-hash schema/standard-htlc-cid-hex
                        hl (det-cid64 (str "hl-" ep))
                        leg-escrow {:escrow-id "esc-1" :payer "alice" :receiver "bob"
                                    :amount esc-amt :deliverable-hash d-hash :puzzle-hash p-hash

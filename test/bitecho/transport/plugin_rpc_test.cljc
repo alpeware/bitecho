@@ -1,6 +1,6 @@
 (ns bitecho.transport.plugin-rpc-test
   "Consolidated generative & property test suite for Plugin RPC (`bitecho.transport.plugin-rpc`
-   and `bitecho.transport.sci-plugin`): manifest dual-CID/authority pinning, static AST/reader
+   and `bitecho.sci.sandbox`): manifest dual-CID/authority pinning, static AST/reader
    escape & acyclicity guards, synchronous metering, registry lifecycle/idempotency/rollback,
    operator-tightened dual-key AuthZ & capabilities, live metered SCI evaluation, PQC pointer
    rotation/expiry, Rule 6 flags, and DAC grant enforcement."
@@ -16,11 +16,11 @@
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox :as sci-plugin]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as prpc]
-            [bitecho.transport.sci-plugin :as sci-plugin]
             [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -366,10 +366,10 @@
              ["defn-__enter__" "(defn __enter__ [] nil) (defn handle [ctx p] {:ok? true})" :plugin-invalid-top-level-form]
              ["param-__enter__" "(defn f1 [__enter__ __exit__] 1) (defn handle [ctx p] {:ok? true})" :plugin-invalid-binding-pattern]
              ["defn-str" "(defn str [x] x) (defn handle [ctx p] {:ok? true})" :plugin-invalid-top-level-form]]]
-      (let [r (prpc/validate-plugin-source src)]
+      (let [r (sci-plugin/validate-plugin-source src)]
         (is (false? (:ok? r)) (str label " must fail"))
         (is (= expected (:error r)) (str label " got " (pr-str r)))))
-    (is (true? (:ok? (prpc/validate-plugin-source
+    (is (true? (:ok? (sci-plugin/validate-plugin-source
                       "(defn double-it [x] (* x 2))
                        (defn sum2 [a b] (+ a b))
                        (defn handle [ctx p]
@@ -377,32 +377,32 @@
                           :data {:doubled (mapv double-it [1 2 3])
                                  :incd (mapv inc [1 2 3])
                                  :total (reduce sum2 0 [1 2 3])}})"))))
-    (is (true? (:ok? (prpc/validate-plugin-source "(defn handle [handle p] {:ok? true :data {:v (+ handle 1)}})")))))
+    (is (true? (:ok? (sci-plugin/validate-plugin-source "(defn handle [handle p] {:ok? true :data {:v (+ handle 1)}})")))))
 
   (testing "Synchronous metering: alloc/depth/step aborts, literal split, and strict vector concat/keys/vals"
     (let [catch-err (fn [f]
                       (try (f) nil
                            (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
                              (:error (ex-data e)))))
-          m-alloc (prpc/make-meter {:max-steps 20000 :max-call-depth 32 :max-alloc-bytes 65536})
-          m-depth (prpc/make-meter {:max-steps 20000 :max-call-depth 32 :max-alloc-bytes 524288})
-          m-step (prpc/make-meter {:max-steps 5 :max-call-depth 32 :max-alloc-bytes 524288})
-          m-ok (prpc/make-meter {:max-steps 1000 :max-call-depth 32 :max-alloc-bytes 65536})]
+          m-alloc (sci-plugin/make-meter {:max-steps 20000 :max-call-depth 32 :max-alloc-bytes 65536})
+          m-depth (sci-plugin/make-meter {:max-steps 20000 :max-call-depth 32 :max-alloc-bytes 524288})
+          m-step (sci-plugin/make-meter {:max-steps 5 :max-call-depth 32 :max-alloc-bytes 524288})
+          m-ok (sci-plugin/make-meter {:max-steps 1000 :max-call-depth 32 :max-alloc-bytes 65536})]
       (is (and (= :plugin-alloc-limit
                   (catch-err #(loop [i 0 s "abcdefghij"]
-                                (if (= i 30) s (recur (inc i) (prpc/metered-str m-alloc s s))))))
+                                (if (= i 30) s (recur (inc i) (sci-plugin/metered-str m-alloc s s))))))
                (= :plugin-call-depth-limit
                   (catch-err #((fn dive [n]
-                                 (prpc/with-metered-call m-depth (fn [] (if (zero? n) :ok (dive (dec n))))))
+                                 (sci-plugin/with-metered-call m-depth (fn [] (if (zero? n) :ok (dive (dec n))))))
                                40)))
-               (and (= :plugin-step-limit (catch-err #(prpc/metered-mapv m-step inc (vec (range 20)))))
-                    (= ["a" "b" "c"] (prpc/metered-split m-ok "a.b.c" "."))
-                    (= ["x" "y"] (prpc/metered-split m-ok "x(a+)+$y" "(a+)+$"))
-                    (= :plugin-split-literal-delimiter-required (catch-err #(prpc/metered-split m-ok "a,b" #","))))))
-      (let [c (prpc/metered-concat m-ok [1 2] [3 4])
-            ks (prpc/metered-keys m-ok {:a 1 :b 2})
-            vs (prpc/metered-vals m-ok {:a 1 :b 2})]
-        (is (and (vector? c) (= [1 2 3 4] c) (vector? ks) (vector? vs) (pos? (:alloc-bytes (prpc/meter-stats m-ok)))))))))
+               (and (= :plugin-step-limit (catch-err #(sci-plugin/metered-mapv m-step inc (vec (range 20)))))
+                    (= ["a" "b" "c"] (sci-plugin/metered-split m-ok "a.b.c" "."))
+                    (= ["x" "y"] (sci-plugin/metered-split m-ok "x(a+)+$y" "(a+)+$"))
+                    (= :plugin-split-literal-delimiter-required (catch-err #(sci-plugin/metered-split m-ok "a,b" #","))))))
+      (let [c (sci-plugin/metered-concat m-ok [1 2] [3 4])
+            ks (sci-plugin/metered-keys m-ok {:a 1 :b 2})
+            vs (sci-plugin/metered-vals m-ok {:a 1 :b 2})]
+        (is (and (vector? c) (= [1 2 3 4] c) (vector? ks) (vector? vs) (pos? (:alloc-bytes (sci-plugin/meter-stats m-ok)))))))))
 
 ;; =============================================================================
 ;; Registry Lifecycle, Idempotency, Serialization, Rollback & Durable Reload
@@ -559,7 +559,7 @@
                  :caller-policy {:allowed-peers #{pk-caller-1} :allow-dac-scope? false}})
           op-art {:allowed-subnets #{"bitecho.org/dev" "bitecho.org/ops"} :allowed-prefixes ["plans"]}
           cid64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          san (prpc/sanitize-plugin-snapshot
+          san (schema/sanitize-plugin-snapshot
                {:status {:finalized-epoch 100 :lan-ip "192.168.1.5"}
                 :peers {"p1" {:phase :open :ip "10.0.0.1" :hostname "box.local" :endpoint "udp://1.2.3.4:5011"}}})]
       (is (and (and (= :plugin-capability-denied (:error r-denied))
@@ -570,24 +570,24 @@
                     (= #{pk-caller-1} (get-in r-ok [:effective-caller-policy :allowed-peers]))
                     (false? (get-in r-ok [:effective-caller-policy :allow-dac-scope?])))
                (= :plugin-artifact-ro-ambiguous-ref
-                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :cid cid64 :path "plans/x.edn"})))
+                  (:error (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :cid cid64 :path "plans/x.edn"})))
                (= :plugin-artifact-ro-subnet-denied
-                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/ops" :cid cid64})))
+                  (:error (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/ops" :cid cid64})))
                (= :plugin-artifact-ro-prefix-denied
-                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "secrets/k.edn"})))
+                  (:error (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "secrets/k.edn"})))
                (= :plugin-artifact-ro-prefix-denied
-                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans-evil/secret.edn"})))
+                  (:error (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans-evil/secret.edn"})))
                (= :plugin-artifact-ro-invalid-path
-                  (:error (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/../secrets/k.edn"})))
+                  (:error (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/../secrets/k.edn"})))
                (= :plugin-artifact-ro-prefix-denied
-                  (:error (prpc/scope-artifact-ro-request {:allowed-subnets #{"bitecho.org/dev"} :allowed-prefixes []}
-                                                          #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/x.edn"})))
-               (true? (:ok? (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/ok.edn"})))))
-      (let [r-ok-cid (prpc/scope-artifact-ro-request op-art #{"bitecho.org/dev"}
-                                                     {:subnet "bitecho.org/dev" :cid cid64 :max-bytes 999999 :timeout-ms 99999})]
+                  (:error (schema/scope-artifact-ro-request {:allowed-subnets #{"bitecho.org/dev"} :allowed-prefixes []}
+                                                            #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/x.edn"})))
+               (true? (:ok? (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"} {:subnet "bitecho.org/dev" :path "plans/ok.edn"})))))
+      (let [r-ok-cid (schema/scope-artifact-ro-request op-art #{"bitecho.org/dev"}
+                                                       {:subnet "bitecho.org/dev" :cid cid64 :max-bytes 999999 :timeout-ms 99999})]
         (is (and (true? (:ok? r-ok-cid))
-                 (= prpc/max-artifact-ro-bytes (:max-bytes r-ok-cid))
-                 (= prpc/max-artifact-ro-timeout-ms (:timeout-ms r-ok-cid)))))
+                 (= schema/max-artifact-ro-bytes (:max-bytes r-ok-cid))
+                 (= schema/max-artifact-ro-timeout-ms (:timeout-ms r-ok-cid)))))
       (is (and (= 100 (get-in san [:status :finalized-epoch]))
                (nil? (get-in san [:status :lan-ip]))
                (nil? (get-in san [:peers "p1" :ip]))

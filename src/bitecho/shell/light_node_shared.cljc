@@ -3407,7 +3407,7 @@
   (cond-> {"cmd" "rpc-respond" "session_id" sid-wire "req_id" req-id "op" op-str
            "ok" (boolean ok?) "now_ms" (now-ms)}
     idem-key (assoc "idempotency_key" idem-key)
-    ok? (assoc "result" (peer-rpc/redact-devops-response {:op op-kw :idempotency-key idempotency-key :output output}))
+    ok? (assoc "result" (schema/redact-devops-response {:op op-kw :idempotency-key idempotency-key :output output}))
     (not ok?) (assoc "error" (if (keyword? error) (name error) (str (or error "devops-admin-exec-failed"))))))
 
 (defn handle-devops-rpc-exec-request!
@@ -3415,7 +3415,7 @@
   [opts send-reply-fn! req-evt execute-plan!]
   (when (true? (:enable-peer-devops-admin? opts))
     (let [op-str (str (get req-evt "op"))
-          op-kw (peer-rpc/normalize-op op-str)
+          op-kw (schema/normalize-op op-str)
           sid (get req-evt "session_id")
           rid (get req-evt "req_id")
           ik (get req-evt "idempotency_key")

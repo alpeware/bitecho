@@ -10,6 +10,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.util.platform :as platform]
+            [clojure.set :as set]
             [clojure.string :as str]))
 
 (def ^:const ^{:doc "Maximum allowable settlement take in basis points (200 bps = 2.00%)."}
@@ -1849,3 +1850,552 @@
     (set? x) (vec (sort-by #(str (type %) ":" %) (map canonicalize-call-payload x)))
     (sequential? x) (mapv canonicalize-call-payload x)
     :else x))
+
+;; =============================================================================
+;; Zero-SCI Puzzle / Executor / REPL / Plugin Policy Boundary (`BIP-082-W2b`)
+;; =============================================================================
+
+(def default-max-steps "Default step budget limit for pure SCI puzzle evaluation." 10000)
+(def default-max-bytes "Default byte limit for puzzle source and solution payloads." 16384)
+(def executor-contract-version "Canonical isolated executor boundary contract version." "bitecho.executor/v1")
+
+(def forbidden-proposal-effects
+  "Effect keywords an unprivileged executor is never permitted to emit directly."
+  #{:store-write :put-blob-direct :save-state :mutate-store :write-disk})
+
+(def standard-htlc-puzzle-source
+  "Canonical source code of the standard HTLC puzzle."
+  "(fn [env solution]
+     (cond
+       (= (:mode solution) :payer-authorized)
+       [[:release (:amount env) (:receiver env)]]
+
+       (and (= (:mode solution) :preimage)
+            (some? (:deliverable-hash env))
+            (some? (:preimage solution))
+            (= (sha256-hex (:preimage solution)) (:deliverable-hash env)))
+       [[:release (:amount env) (:receiver env)]]
+
+       :else []))")
+
+(def standard-htlc-cid-hex
+  "Precomputed canonical AST CID of `standard-htlc-puzzle-source`."
+  "d7cc160d960b9b63b3e2651dc4d8102d0277aa65d1deec681f9607aeb8559561")
+
+(defn standard-htlc-cid
+  "Returns the canonical CID of the standard HTLC puzzle source."
+  []
+  standard-htlc-cid-hex)
+
+(defn bounty-claim-message
+  "Constructs the canonical signing payload vector for a 3-of-3 bounty settlement claim (`BIP-005`)."
+  [bounty-id bip-cid patch-cid builder-pubkey auditor-pubkey]
+  ["bitecho-bounty-claim-v1" bounty-id bip-cid patch-cid builder-pubkey auditor-pubkey])
+
+(def canonical-bounty-puzzle-source
+  "Canonical ChiaLisp-style SCI puzzle source for 3-of-3 heterogeneous bounty settlement (`BIP-005`)."
+  "(fn [env solution]
+     (let [mode (:mode solution)
+           gross (:amount env)
+           m-pk (or (:maintainer env) (:payer env))]
+       (cond
+         (= mode :settle)
+         (let [b-pk (:builder solution)
+               a-pk (:auditor solution)
+               patch-cid (:patch-cid solution)
+               claim-msg [\"bitecho-bounty-claim-v1\"
+                          (:bounty-id env)
+                          (:bip-cid env)
+                          patch-cid
+                          b-pk
+                          a-pk]
+               distinct-3? (and (string? m-pk) (string? b-pk) (string? a-pk)
+                                (not= m-pk b-pk)
+                                (not= m-pk a-pk)
+                                (not= b-pk a-pk))
+               sigs-ok? (and distinct-3?
+                             (verify-sig m-pk claim-msg (:maintainer-sig solution))
+                             (verify-sig b-pk claim-msg (:builder-sig solution))
+                             (verify-sig a-pk claim-msg (:auditor-sig solution)))]
+           (if sigs-ok?
+             (let [take-bps (min 10000 (max 0 (:take-bps env 50)))
+                   builder-bps (min 10000 (max 0 (:builder-bps env 8500)))
+                   take-amt (if (pos? gross)
+                              (min gross (max 1 (quot (* gross take-bps) 10000)))
+                              0)
+                   net-pool (- gross take-amt)
+                   b-amt (quot (* net-pool builder-bps) 10000)
+                   a-amt (- net-pool b-amt)]
+               [[:release b-amt b-pk]
+                [:release a-amt a-pk]])
+             false))
+
+         (= mode :refund)
+         [{:type :assert-epoch-gte :epoch (:timeout-epoch env)}
+          {:type :refund :receiver m-pk :amount gross}]
+
+         :else false)))")
+
+(def canonical-bounty-cid-hex
+  "Precomputed canonical AST CID of `canonical-bounty-puzzle-source`."
+  "92c028100c56b572b4409ec6174d76c4199c7a3469a83f9eb204da6a4ddda653")
+
+(defn canonical-bounty-cid
+  "Returns the canonical 64-char SHA-256 hex CID of `canonical-bounty-puzzle-source`."
+  []
+  canonical-bounty-cid-hex)
+
+(def ^:dynamic *disable-auto-clj-sci*
+  "Testing seam allowing callers to simulate an unloaded SCI runtime deterministically."
+  false)
+
+(defmulti dispatch-sci-op
+  "Zero-mutable-cell dispatch boundary for lazy SCI/Edamame operations (`FEAT-BROWSER-BUNDLE-SCI-SPLIT`).
+   Populated via `defmethod` when `bitecho.sci.sandbox` loads."
+  (fn [op _args] op))
+
+(defmethod dispatch-sci-op :default [_ _] nil)
+
+(defn- sci-op-method
+  [op]
+  (when-not *disable-auto-clj-sci*
+    (let [m (get-method dispatch-sci-op op)
+          d (get-method dispatch-sci-op :default)]
+      (when (and m (not= m d)) m))))
+
+(defn- ensure-clj-sci!
+  []
+  #?(:clj
+     (when (and (not *disable-auto-clj-sci*) (nil? (sci-op-method :eval-puzzle)))
+       (platform/safe-try #(requiring-resolve 'bitecho.sci.sandbox/eval-plugin-invocation)))
+     :cljs nil))
+
+(defn sci-loaded?
+  "Returns true iff the SCI + Edamame runtime (`bitecho.sci.sandbox`) is loaded and registered."
+  []
+  (ensure-clj-sci!)
+  (boolean (and (sci-op-method :canonicalize-puzzle-ast)
+                (sci-op-method :puzzle-cid)
+                (sci-op-method :eval-puzzle))))
+
+(defn repl-loaded?
+  "Returns true iff the BIP-053 SCI REPL runtime is loaded and registered."
+  []
+  (ensure-clj-sci!)
+  (boolean (sci-op-method :eval-repl)))
+
+(defn canonicalize-puzzle-ast
+  "Delegates AST canonicalization to registered Edamame ops; returns nil if unloaded."
+  [puzzle-source]
+  (ensure-clj-sci!)
+  (when (sci-op-method :canonicalize-puzzle-ast)
+    (dispatch-sci-op :canonicalize-puzzle-ast [puzzle-source])))
+
+(defn- raw-bytes-cid [bs] (str/lower-case (crypto/sha256-hex bs)))
+
+(defn try-puzzle-cid
+  "Non-throwing SCI-safe CID resolver fast-pathing precomputed canonical puzzles."
+  ([puzzle-source] (try-puzzle-cid puzzle-source nil))
+  ([puzzle-source {:keys [strict?]}]
+   (cond
+     (not (string? puzzle-source)) {:ok? true :cid (raw-bytes-cid puzzle-source)}
+     (= puzzle-source standard-htlc-puzzle-source) {:ok? true :cid standard-htlc-cid-hex :precomputed? true}
+     (= puzzle-source canonical-bounty-puzzle-source) {:ok? true :cid canonical-bounty-cid-hex :precomputed? true}
+     :else
+     (do
+       (ensure-clj-sci!)
+       (if strict?
+         (if (sci-op-method :puzzle-cid-strict)
+           (dispatch-sci-op :puzzle-cid-strict [puzzle-source])
+           {:ok? false :error :sci-runtime-not-loaded})
+         (if (sci-op-method :puzzle-cid)
+           {:ok? true :cid (dispatch-sci-op :puzzle-cid [puzzle-source])}
+           {:ok? false :error :sci-runtime-not-loaded}))))))
+
+(defn puzzle-cid
+  "Computes canonical lowercase 64-char SHA-256 hex CID for a puzzle source."
+  [puzzle-source]
+  (if (string? puzzle-source)
+    (do
+      (ensure-clj-sci!)
+      (if (sci-op-method :puzzle-cid)
+        (dispatch-sci-op :puzzle-cid [puzzle-source])
+        (throw (ex-info "SCI/Edamame puzzle runtime not loaded" {:reason :sci-runtime-not-loaded}))))
+    (raw-bytes-cid puzzle-source)))
+
+(defn eval-puzzle
+  "Evaluates a ChiaLisp-style SCI puzzle cleanly through registered SCI ops, failing closed when unloaded."
+  ([puzzle-source solution env-ctx] (eval-puzzle puzzle-source solution env-ctx nil))
+  ([puzzle-source solution env-ctx opts]
+   (ensure-clj-sci!)
+   (if (sci-op-method :eval-puzzle)
+     (dispatch-sci-op :eval-puzzle [puzzle-source solution env-ctx opts])
+     {:valid? false :error :sci-runtime-not-loaded :conditions [] :steps 0
+      :message "SCI/Edamame puzzle runtime not loaded"})))
+
+(defn eval-repl
+  "Delegates BIP-053 tiered SCI REPL evaluation to registered SCI ops, failing closed when unloaded."
+  [req]
+  (ensure-clj-sci!)
+  (if (sci-op-method :eval-repl)
+    (dispatch-sci-op :eval-repl [req])
+    {:ok? false :error :sci-runtime-not-loaded}))
+
+(def sci-direct-verbs
+  "CLI/MCP verbs that always require the SCI/Edamame runtime."
+  #{"puzzle-eval" "puzzle-hash" "settle" "settle-intent" "release-intent" "spend"})
+
+(defn command-requires-sci?
+  "Pure predicate returning true iff `verb` + `params-clj` may invoke SCI/Edamame."
+  [verb params-clj]
+  (let [v (some-> verb str str/trim str/lower-case)
+        has-psrc? (and (map? params-clj)
+                       (boolean (some #(let [val (get params-clj %)]
+                                         (and (some? val) (not (str/blank? (str val)))))
+                                      ["puzzle_source" "puzzle-source" :puzzle_source :puzzle-source])))]
+    (cond
+      (contains? sci-direct-verbs v) true
+      (contains? #{"lock" "lock-intent" "refund" "refund-intent"} v) has-psrc?
+      :else false)))
+
+(defn compute-behavior-cid
+  "Computes canonical 64-hex SHA-256 behavior CID (`#6`) for string source or structured data/bytes."
+  [program]
+  (cond
+    (string? program) (puzzle-cid program)
+    (fressian/bytes? program) (raw-bytes-cid program)
+    :else (raw-bytes-cid (fressian/encode-canonical program))))
+
+(defn make-exec-request
+  "Constructs a canonical `#9` executor boundary request map pinning `:store-write-authority :none`."
+  [{:keys [behavior-cid behavior-source state-ref message env fuel-budget fuel-limit] :as opts}]
+  (let [explicit-cid? (contains? opts :behavior-cid)
+        cid (if explicit-cid?
+              (or (normalize-cid64 behavior-cid) behavior-cid)
+              (when (some? behavior-source)
+                (if (string? behavior-source)
+                  (let [r (try-puzzle-cid behavior-source)] (when (:ok? r) (:cid r)))
+                  (compute-behavior-cid behavior-source))))
+        raw-b (if (contains? opts :fuel-budget) fuel-budget fuel-limit)
+        budget (if (or (contains? opts :fuel-budget) (contains? opts :fuel-limit))
+                 (if (integer? raw-b) (long raw-b) raw-b)
+                 default-max-steps)]
+    {:contract-version executor-contract-version
+     :behavior-cid cid
+     :behavior-source behavior-source
+     :state-ref state-ref
+     :message message
+     :env (or env {})
+     :fuel-budget budget
+     :store-write-authority :none}))
+
+(defn exec-error-outcome
+  "Builds a fail-closed executor error outcome map with a counted `:fx/diagnose` entry."
+  [reason behavior-cid fuel-budget fuel-used extra]
+  (let [safe-b (if (integer? fuel-budget) (long fuel-budget) 0)
+        diag (merge {:fx/type :fx/diagnose :reason reason :behavior-cid behavior-cid
+                     :fuel-budget safe-b :fuel-used fuel-used}
+                    extra)]
+    (merge {:ok? false :status :error :error reason :failure-type reason
+            :behavior-cid behavior-cid :fuel-budget safe-b :fuel-used fuel-used
+            :proposal nil :diagnostics [diag]}
+           extra)))
+
+(defn validate-exec-request
+  "Validates an executor request fail-closed before evaluation."
+  [req]
+  (cond
+    (not (map? req))
+    (exec-error-outcome :invalid-exec-request nil 0 0 {:detail "request-not-a-map"})
+
+    (not= :none (:store-write-authority req))
+    (exec-error-outcome :store-write-denied (:behavior-cid req) (:fuel-budget req) 0
+                        {:detail (str "forbidden-authority:" (pr-str (:store-write-authority req)))})
+
+    (or (not (integer? (:fuel-budget req))) (<= (long (:fuel-budget req)) 0))
+    (exec-error-outcome :invalid-fuel-budget (:behavior-cid req) (:fuel-budget req) 0
+                        {:detail "fuel-budget-must-be-positive"})
+
+    :else {:ok? true}))
+
+(defn execute-sci-puzzle
+  "Executes an untrusted SCI puzzle program behind the `#9` fuel-bounded boundary (lazy-dispatched)."
+  [req]
+  (let [v (validate-exec-request req)]
+    (if-not (:ok? v)
+      v
+      (if-not (non-blank-str? (:behavior-source req))
+        (exec-error-outcome :missing-behavior-source (:behavior-cid req) (long (:fuel-budget req)) 0 {})
+        (do
+          (ensure-clj-sci!)
+          (if (sci-op-method :execute-sci-puzzle)
+            (dispatch-sci-op :execute-sci-puzzle [req])
+            (exec-error-outcome :sci-runtime-not-loaded (:behavior-cid req) (long (:fuel-budget req)) 0 {})))))))
+
+(defn eval-puzzle-via-boundary
+  "Evaluates an SCI puzzle source through the `#9` isolated fuel-bounded executor boundary."
+  ([puzzle-source solution env-ctx] (eval-puzzle-via-boundary puzzle-source solution env-ctx nil))
+  ([puzzle-source solution env-ctx opts]
+   (ensure-clj-sci!)
+   (if (sci-op-method :eval-puzzle-via-boundary)
+     (dispatch-sci-op :eval-puzzle-via-boundary [puzzle-source solution env-ctx opts])
+     {:valid? false :error :sci-runtime-not-loaded :failure-type :sci-runtime-not-loaded
+      :steps 0 :behavior-cid (:puzzle-hash env-ctx)})))
+
+(defn commit-executor-outcome
+  "Pure runtime commit reducer for an executor boundary outcome (`BIP-037` Wave 5 `#9`)."
+  [state outcome]
+  (let [proposal (:proposal outcome)
+        prop-effects (vec (or (:effects proposal) []))
+        bad-eff (first (filter #(contains? forbidden-proposal-effects (or (:op %) (:effect %) (:type %)))
+                               prop-effects))
+        [committed? err-k fx]
+        (cond
+          (not (true? (:ok? outcome)))
+          (let [reason (or (:failure-type outcome) (:error outcome) :executor-failed)]
+            [false reason (vec (or (seq (:diagnostics outcome))
+                                   [{:fx/type :fx/diagnose :reason reason :behavior-cid (:behavior-cid outcome)}]))])
+
+          bad-eff
+          [false :store-write-denied
+           [{:fx/type :fx/diagnose :reason :store-write-denied :behavior-cid (:behavior-cid outcome)
+             :detail (str "forbidden-proposal-effect:" (pr-str (or (:op bad-eff) (:effect bad-eff) (:type bad-eff))))}]]
+
+          :else
+          [true nil prop-effects])]
+    (cond-> {:state (record-diag state (if committed? :executor-ok err-k))
+             :committed? committed?
+             :proposal (when committed? proposal)
+             :effects fx}
+      (not committed?) (assoc :error err-k :failure-type err-k))))
+
+;; Tiered SCI REPL & Plugin Bounds, Redaction & Snapshot Sanitization (`BIP-053` / `BIP-056`)
+
+(def ^:const max-sci-source-bytes "Maximum UTF-8 byte length for untrusted SCI REPL source." 16384)
+(def ^:const max-sci-output-bytes "Maximum serialized UTF-8 byte length for SCI evaluation output." 65536)
+(def ^:private min-eval-ms 50)
+(def ^:private max-eval-ms-cap 5000)
+(def ^:private default-eval-ms 1500)
+(def ^:private min-steps 10)
+(def ^:private max-steps-cap 100000)
+(def ^:const default-steps "Default SCI fuel step ceiling for REPL and plugin evaluation." 20000)
+(def ^:private min-timeout-ms 100)
+(def ^:private max-timeout-ms-cap 30000)
+(def ^:private default-timeout-ms 10000)
+(def ^:private max-error-detail-chars 256)
+(def ^:const default-plugin-call-depth "Default maximum nested call depth for metered SCI plugins." 32)
+(def ^:private max-plugin-call-depth-cap 32)
+(def ^:const default-plugin-alloc-bytes "Default allocation byte ceiling for metered SCI plugins." 524288)
+(def ^:private max-plugin-alloc-bytes-cap 1048576)
+(def ^:const default-plugin-state-bytes "Default serialized KV state byte ceiling for metered SCI plugins." 262144)
+(def ^:private max-plugin-state-bytes-cap 262144)
+(def ^:const max-artifact-ro-bytes "Maximum read-only artifact byte bound for `:cap/artifact-ro`." 196608)
+(def ^:const max-artifact-ro-timeout-ms "Maximum read-only artifact timeout in ms for `:cap/artifact-ro`." 2000)
+
+(def valid-sci-tiers "Recognized sandboxed SCI REPL capability tiers." #{:readonly :browser-diag :devops-ro :devops-admin})
+(def tier-rank "Monotonic numeric privilege rank per SCI REPL capability tier." {:readonly 1 :browser-diag 2 :devops-ro 3 :devops-admin 4})
+(def allowed-devops-services "Allowlisted OpenRC service names permitted in DevOps REPL/admin ops." #{"bitecho-infra" "bitecho-validator" "bitecho-faucet" "bitecho-indexer"})
+(def ^:private allowed-devops-admin-verbs #{:service-restart :gentoo-emerge-check :gentoo-emerge-sync :gentoo-emerge-update :blob-gc})
+(def ^:private allowed-emerge-atoms #{"@world" "net-libs/nodejs" "dev-lang/clojure" "app-misc/ca-certificates" "sys-apps/openrc"})
+
+(def ^:private sensitive-key-patterns
+  ["priv" "secret" "seed" "passphrase" "password" "mnemonic" "token"
+   "ratchet" "kem-member" "mlkem768-dk" "mldsa65-sk" "x25519-priv"
+   "handshake-state" "ephemeral-priv" "offer-nonce" "bearer-token"
+   "control-token" "auth-token" "api-key" "keystore" "hmac-salt"
+   "session-key" "chain-key" "root-key" "message-key" "archival-keybox"])
+
+(def ^:private pii-snapshot-keys
+  #{"ip" "lan-ip" "lan_ip" "host" "hostname" "remote-addr" "remote_addr"
+    "socket-addr" "socket_addr" "endpoint" "endpoints" "candidates"})
+
+(defn normalize-op
+  "Normalizes an RPC op preserving keyword namespaces (`:mealy/launch` stays `:mealy/launch`)."
+  [op]
+  (cond
+    (keyword? op) op
+    (and (string? op) (not (str/blank? op)))
+    (let [s (str/trim op)
+          s (if (str/starts-with? s ":") (subs s 1) s)
+          idx (str/index-of s "/")]
+      (if (and idx (pos? idx) (< idx (dec (count s))))
+        (keyword (subs s 0 idx) (subs s (inc idx)))
+        (keyword s)))
+    :else nil))
+
+(defn clamp-long
+  "Clamps integer `v` into `[lo hi]`, falling back to `default-val`."
+  [v lo hi default-val]
+  (let [n (if (integer? v) (long v) (long default-val))]
+    (max (long lo) (min (long hi) n))))
+
+(defn clamp-eval-bounds
+  "Clamps caller/policy SCI REPL evaluation bounds fail-closed."
+  [{:keys [max-eval-ms max-steps max-output-bytes timeout-ms]}]
+  {:max-eval-ms (clamp-long max-eval-ms min-eval-ms max-eval-ms-cap default-eval-ms)
+   :max-steps (clamp-long max-steps min-steps max-steps-cap default-steps)
+   :max-output-bytes (clamp-long max-output-bytes 256 max-sci-output-bytes max-sci-output-bytes)
+   :timeout-ms (clamp-long timeout-ms min-timeout-ms max-timeout-ms-cap default-timeout-ms)})
+
+(def ^:private plugin-bound-specs
+  [[:max-eval-ms min-eval-ms max-eval-ms-cap default-eval-ms]
+   [:max-steps min-steps max-steps-cap default-steps]
+   [:max-call-depth 1 max-plugin-call-depth-cap default-plugin-call-depth]
+   [:max-alloc-bytes 1024 max-plugin-alloc-bytes-cap default-plugin-alloc-bytes]
+   [:max-output-bytes 256 max-sci-output-bytes max-sci-output-bytes]
+   [:max-state-bytes 256 max-plugin-state-bytes-cap default-plugin-state-bytes]])
+
+(defn clamp-plugin-bounds
+  "Clamps plugin execution bounds strictly within BIP-056 hard ceilings."
+  [bounds]
+  (let [b (if (map? bounds) bounds {})]
+    (into {} (map (fn [[k lo hi d]] [k (clamp-long (get b k) lo hi d)])) plugin-bound-specs)))
+
+(defn sanitize-error-detail
+  "Truncates error detail strings safely (`<= max-error-detail-chars`)."
+  [s]
+  (when (some? s)
+    (let [txt (str s)]
+      (if (> (count txt) max-error-detail-chars) (subs txt 0 max-error-detail-chars) txt))))
+
+(defn sensitive-key?
+  "Returns true if map key `k` matches any secret/key-material pattern."
+  [k]
+  (let [kn (str/lower-case (if (keyword? k)
+                             (if-let [ns-part (namespace k)] (str ns-part "/" (name k)) (name k))
+                             (str k)))]
+    (boolean (some #(str/includes? kn %) sensitive-key-patterns))))
+
+(defn redact-string-secrets
+  "Scrubs hex private/token-like literals and passphrase assignments from free text."
+  [s]
+  (if-not (string? s)
+    ""
+    (-> s
+        (str/replace #"(?i)(passphrase|password|secret|token|bearer|privkey|seed)[\s:=]+[^\s,}\]\"]+" "$1=[REDACTED]")
+        (str/replace #"\b[0-9a-fA-F]{96,}\b" "[REDACTED-HEX]"))))
+
+(defn- walk-sanitize
+  [x depth redact-str?]
+  (cond
+    (> depth 12) "[TRUNCATED-DEPTH]"
+    (map? x) (reduce-kv (fn [acc k v] (if (sensitive-key? k) acc (assoc acc k (walk-sanitize v (inc depth) redact-str?)))) {} x)
+    (or (vector? x) (seq? x)) (mapv #(walk-sanitize % (inc depth) redact-str?) (take 256 x))
+    (set? x) (into #{} (map #(walk-sanitize % (inc depth) redact-str?)) (take 256 x))
+    (string? x) (let [s (if redact-str? (redact-string-secrets x) x)]
+                  (if (> (count s) 4096) (str (subs s 0 4096) "...[TRUNCATED]") s))
+    (or (number? x) (boolean? x) (keyword? x) (nil? x) (symbol? x)) x
+    :else (str "<" (type x) ">")))
+
+(defn sanitize-repl-snapshot
+  "Recursively strips sensitive keys and binary secrets from a node snapshot (`reduce-kv` sorted-map safe)."
+  ([x] (walk-sanitize x 0 false))
+  ([x depth] (walk-sanitize x depth false)))
+
+(defn redact-devops-response
+  "Recursively sanitizes sensitive map keys and scrubs secret literals from all strings."
+  [x]
+  (walk-sanitize x 0 true))
+
+(defn sanitize-plugin-snapshot
+  "Sanitizes a `:cap/snapshot-ro` snapshot and strips peer IPs/hostnames/endpoints (PII rule)."
+  [snapshot]
+  (letfn [(strip-pii [v depth]
+            (cond
+              (> depth 12) "[TRUNCATED-DEPTH]"
+              (map? v)
+              (reduce-kv (fn [acc k val]
+                           (let [ks (str/lower-case (if (keyword? k) (name k) (str k)))]
+                             (if (contains? pii-snapshot-keys ks) acc (assoc acc k (strip-pii val (inc depth))))))
+                         {} v)
+              (or (vector? v) (seq? v)) (mapv #(strip-pii % (inc depth)) v)
+              (set? v) (into #{} (map #(strip-pii % (inc depth))) v)
+              :else v))]
+    (strip-pii (sanitize-repl-snapshot snapshot) 0)))
+
+(defn validate-devops-admin-op
+  "Validates a structured `:devops-admin` host-maintenance op map against closed allowlists."
+  [op-map]
+  (let [verb (when (map? op-map) (normalize-op (:verb op-map)))
+        idem (when (map? op-map) (:idempotency-key op-map))
+        has-idem? (and (string? idem) (not (str/blank? idem)) (<= (count idem) 128))
+        req-idem {:ok? false :error :devops-admin-idempotency-key-required :verb verb}]
+    (cond
+      (not (map? op-map)) {:ok? false :error :invalid-devops-admin-op}
+      (not (contains? allowed-devops-admin-verbs verb)) {:ok? false :error :devops-admin-verb-not-allowed :verb verb}
+      :else
+      (case verb
+        :service-restart
+        (let [svc (:service op-map)]
+          (cond
+            (not (contains? allowed-devops-services svc)) {:ok? false :error :devops-admin-service-not-allowed :service svc}
+            (not has-idem?) req-idem
+            :else {:ok? true :verb verb :service svc :idempotency-key (str/trim idem) :argv ["/sbin/rc-service" svc "restart"]}))
+
+        :gentoo-emerge-check
+        {:ok? true :verb verb :dry-run? true :argv ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" "@world"]}
+
+        :gentoo-emerge-sync
+        (if-not has-idem? req-idem {:ok? true :verb verb :idempotency-key (str/trim idem) :argv ["/usr/bin/emaint" "sync" "--auto"]})
+
+        :gentoo-emerge-update
+        (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)
+              atom-target (or (:target op-map) "@world")]
+          (cond
+            (not (contains? allowed-emerge-atoms atom-target)) {:ok? false :error :devops-admin-package-not-allowed :target atom-target}
+            (and (not dry-run?) (not has-idem?)) req-idem
+            :else {:ok? true :verb verb :target atom-target :dry-run? dry-run?
+                   :idempotency-key (when has-idem? (str/trim idem))
+                   :argv (into ["/usr/bin/emerge"] (concat (when dry-run? ["--pretend"]) ["--update" "--deep" "--newuse" atom-target]))}))
+
+        :blob-gc
+        (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)]
+          (if (and (not dry-run?) (not has-idem?))
+            req-idem
+            {:ok? true :verb verb :max-age-days (clamp-long (:max-age-days op-map) 1 365 30)
+             :dry-run? dry-run? :idempotency-key (when has-idem? (str/trim idem))}))
+
+        {:ok? false :error :devops-admin-verb-not-allowed :verb verb}))))
+
+(defn scope-artifact-ro-request
+  "Validates a `:cap/artifact-ro` fetch request (CID XOR path, subnet intersection, safe prefix)."
+  [operator-artifact-policy caller-authorized-subnets {:keys [cid path subnet max-bytes timeout-ms]}]
+  (let [eff-subs (set/intersection (set (or (:allowed-subnets operator-artifact-policy) #{}))
+                                   (set (or caller-authorized-subnets #{})))
+        prefixes (vec (or (:allowed-prefixes operator-artifact-policy) []))
+        has-cid? (some? (normalize-cid64 cid))
+        has-path? (non-blank-str? path)
+        safe-path? (and (string? path) (not (str/blank? path)) (not (str/starts-with? path "/"))
+                        (nil? (re-find #"[\u0000-\u001f\\]" path))
+                        (not-any? #(= ".." %) (str/split path #"/")))
+        matches-prefix? (fn [pfx]
+                          (when (and (string? path) (string? pfx) (not (str/blank? pfx)))
+                            (if (str/ends-with? pfx "/")
+                              (str/starts-with? path pfx)
+                              (or (= path pfx) (str/starts-with? path (str pfx "/"))))))]
+    (cond
+      (or (and has-cid? has-path?) (and (not has-cid?) (not has-path?)))
+      (let [d {:has-cid? has-cid? :has-path? has-path?}]
+        {:ok? false :error :plugin-artifact-ro-ambiguous-ref :detail d
+         :diagnose (merge {:fx/type :fx/diagnose :reason :plugin-artifact-ro-ambiguous-ref} d)})
+
+      (not (contains? eff-subs subnet))
+      {:ok? false :error :plugin-artifact-ro-subnet-denied :detail {:subnet subnet}
+       :diagnose {:fx/type :fx/diagnose :reason :plugin-artifact-ro-subnet-denied :subnet subnet}}
+
+      (and has-path? (not safe-path?))
+      {:ok? false :error :plugin-artifact-ro-invalid-path :detail {:path path}
+       :diagnose {:fx/type :fx/diagnose :reason :plugin-artifact-ro-invalid-path :path path}}
+
+      (and has-path? (or (empty? prefixes) (not (some matches-prefix? prefixes))))
+      {:ok? false :error :plugin-artifact-ro-prefix-denied :detail {:path path}
+       :diagnose {:fx/type :fx/diagnose :reason :plugin-artifact-ro-prefix-denied :path path}}
+
+      :else
+      {:ok? true
+       :subnet subnet
+       :cid (when has-cid? (normalize-cid64 cid))
+       :path (when has-path? path)
+       :max-bytes (clamp-long max-bytes 256 max-artifact-ro-bytes max-artifact-ro-bytes)
+       :timeout-ms (clamp-long timeout-ms 100 max-artifact-ro-timeout-ms max-artifact-ro-timeout-ms)})))
+

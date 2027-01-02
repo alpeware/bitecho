@@ -12,11 +12,11 @@
      `206 Partial Content`, gzip compression, and zero-heap `FileChannel` streaming via `bitecho.shell.blob-fs` (Gap G6).
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.acme :as acme-proto]
+            [bitecho.codec.dns :as dns-proto]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.acme :as acme-proto]
-            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]

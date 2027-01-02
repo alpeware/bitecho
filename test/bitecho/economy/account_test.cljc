@@ -11,8 +11,6 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle]
-            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -26,6 +24,8 @@
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.server-ctx :as server-ctx]
+            [bitecho.schema :as puzzle]
+            [bitecho.sci.sandbox]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -414,16 +414,16 @@
         eid-b "ffeeddccbbaa9988776655443322110009f8e7d6c5b4a39281706f5e4d3c2b1a"
         dhash-1 (sample-dhash "artifact-1")
         dhash-2 (sample-dhash "artifact-2")
-        sig-a (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash-1 "PASS")
-        sig-a-no-dhash (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a "PASS")
-        sig-a-fail (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash-1 "FAIL")
+        sig-a (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash-1 "PASS")
+        sig-a-no-dhash (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid-a "PASS")
+        sig-a-fail (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash-1 "FAIL")
         bare-pass-sig (let [sig (crypto/sign (:privkey-bytes verifier) (fressian/utf8->bytes "PASS"))]
                         (if (string? sig) (str/lower-case sig) (basalt/bytes->hex sig)))]
     (testing "Valid escrow-bound PASS verdict verifies cleanly ONLY for exact escrow, deliverable, verdict, and signer"
       (is (and (string? sig-a)
-               (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" sig-a))
-               (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "PASS" sig-a-no-dhash))))
-      (is (every? (fn [[v eid dh sig]] (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex v) eid dh "PASS" sig)))
+               (true? (spend-dac/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a dhash-1 "PASS" sig-a))
+               (true? (spend-dac/verify-escrow-verdict-sig (:pubkey-hex verifier) eid-a "PASS" sig-a-no-dhash))))
+      (is (every? (fn [[v eid dh sig]] (false? (spend-dac/verify-escrow-verdict-sig (:pubkey-hex v) eid dh "PASS" sig)))
                   [[verifier eid-b dhash-1 sig-a] [verifier eid-b "" sig-a-no-dhash]
                    [verifier eid-a dhash-1 bare-pass-sig] [verifier eid-a "" bare-pass-sig]
                    [verifier eid-a dhash-2 sig-a] [verifier eid-a "" sig-a]
@@ -434,8 +434,8 @@
                                          [eid-a dhash-1 ""] [(str eid-a "|extra") dhash-1 "PASS"]
                                          [eid-a (str dhash-1 "|extra") "PASS"] [eid-a dhash-1 "PASS|extra"]
                                          [(str eid-a "\nfoo") dhash-1 "PASS"]]]
-                         (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid dh v))))
-      (is (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex verifier) "" dhash-1 "PASS" bare-pass-sig))))))
+                         (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid dh v))))
+      (is (false? (spend-dac/verify-escrow-verdict-sig (:pubkey-hex verifier) "" dhash-1 "PASS" bare-pass-sig))))))
 
 (deftest sci-puzzle-verdict-sandbox-and-assert-verdict-replay-protection-test
   (let [payer (gen-test-party "payer")
@@ -444,8 +444,8 @@
         eid-a "escrow-verdict-a-001"
         eid-b "escrow-verdict-b-002"
         dhash (sample-dhash "sci-deliverable")
-        sig-a-pass (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "PASS")
-        sig-a-fail (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "FAIL")
+        sig-a-pass (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "PASS")
+        sig-a-fail (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "FAIL")
         bare-pass-sig (let [sig (crypto/sign (:privkey-bytes verifier) (fressian/utf8->bytes "PASS"))]
                         (if (string? sig) (str/lower-case sig) (basalt/bytes->hex sig)))
         sandbox-puzzle-src (str "(if (verify-escrow-verdict " (pr-str (:pubkey-hex verifier)) " (:sig solution))\n"
@@ -542,7 +542,7 @@
                         "   :signature (:sig solution)}\n"
                         " {:type :release :receiver (:receiver escrow) :amount (:amount escrow)}]")
         puzzle-cid (puzzle/puzzle-cid puzzle-src)
-        sig-a (escrow/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "PASS")
+        sig-a (spend-dac/sign-escrow-verdict (:privkey-bytes verifier) eid-a dhash "PASS")
         mk-state (fn [eid]
                    (-> (hub-pers/init-light-state {:pubkey (:pubkey-hex receiver)} {:epoch 20})
                        (assoc :finalized-epoch 20
@@ -587,7 +587,7 @@
                       eid-b (str "eb-" (str/lower-case raw-eid-b))
                       party-v (gen-test-party (str "prop-v-" seed-int))
                       party-recv (gen-test-party (str "prop-r-" seed-int))
-                      sig-a (escrow/sign-escrow-verdict (:privkey-bytes party-v) eid-a raw-dhash "PASS")
+                      sig-a (spend-dac/sign-escrow-verdict (:privkey-bytes party-v) eid-a raw-dhash "PASS")
                       puzzle-src (str "[{:type :assert-verdict :pubkey " (pr-str (:pubkey-hex party-v)) " :signature (:sig solution)}"
                                       " {:type :release :receiver (:receiver escrow) :amount (:amount escrow)}]")
                       ok-eval (puzzle/eval-puzzle puzzle-src {:sig sig-a} {:escrow-id eid-a
@@ -601,8 +601,8 @@
                                                                                :amount 100
                                                                                :epoch 1})]
                   (and (not= eid-a eid-b)
-                       (true? (escrow/verify-escrow-verdict-sig (:pubkey-hex party-v) eid-a raw-dhash "PASS" sig-a))
-                       (false? (escrow/verify-escrow-verdict-sig (:pubkey-hex party-v) eid-b raw-dhash "PASS" sig-a))
+                       (true? (spend-dac/verify-escrow-verdict-sig (:pubkey-hex party-v) eid-a raw-dhash "PASS" sig-a))
+                       (false? (spend-dac/verify-escrow-verdict-sig (:pubkey-hex party-v) eid-b raw-dhash "PASS" sig-a))
                        (true? (:valid? ok-eval))
                        (false? (:valid? replay-eval))
                        (= :invalid-verdict-condition (:error replay-eval))))))
@@ -833,13 +833,13 @@
      (testing "#20: dac-attach parses inline JSON anchor DACs and rejects spend-dac schema with explicit error"
        (let [anchor (env2-h/gen-kp-hex)
              agent (env2-h/gen-kp-hex)
-             anchor-dac (hub-econ/create-dac (:privkey-bytes anchor)
-                                             {:anchor-pubkey (:pubkey-hex anchor)
-                                              :agent-pubkey (:pubkey-hex agent)
-                                              :issued-epoch 5
-                                              :expires-epoch 100
-                                              :max-spend-per-epoch 1000
-                                              :scopes ["transfer"]})
+             anchor-dac (spend-dac/create-dac (:privkey-bytes anchor)
+                                              {:anchor-pubkey (:pubkey-hex anchor)
+                                               :agent-pubkey (:pubkey-hex agent)
+                                               :issued-epoch 5
+                                               :expires-epoch 100
+                                               :max-spend-per-epoch 1000
+                                               :scopes ["transfer"]})
              json-dac (json/write-str
                        {"dac_id" (:dac-id anchor-dac)
                         "anchor_pubkey" (:anchor-pubkey anchor-dac)

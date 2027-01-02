@@ -1,10 +1,10 @@
 (ns bitecho.shell.jvm-runtime-regressions-test
   "Canonical domain test suite: JVM runtime regressions, shaped simulation, anchor cold-blob hydration, ctl drain, faucet/revoke, and UDP ICE-lite parity."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.stun :as stun]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.protocol.stun :as stun]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -17,6 +17,7 @@
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -99,40 +100,40 @@
                       signer-pub (if (= role :parent-authority) auth-pub agent-pub)
                       dac (case role
                             :valid-anchor-dac
-                            (hub-econ/create-dac (:private auth-kp)
-                                                 {:anchor-pubkey auth-pub
-                                                  :agent-pubkey agent-pub
-                                                  :issued-epoch 1
-                                                  :expires-epoch 500
-                                                  :max-spend-per-epoch 1000
-                                                  :scopes ["anchor"]})
+                            (grant/create-dac (:private auth-kp)
+                                              {:anchor-pubkey auth-pub
+                                               :agent-pubkey agent-pub
+                                               :issued-epoch 1
+                                               :expires-epoch 500
+                                               :max-spend-per-epoch 1000
+                                               :scopes ["anchor"]})
 
                             :wrong-scope-dac
-                            (hub-econ/create-dac (:private auth-kp)
-                                                 {:anchor-pubkey auth-pub
-                                                  :agent-pubkey agent-pub
-                                                  :issued-epoch 1
-                                                  :expires-epoch 500
-                                                  :max-spend-per-epoch 1000
-                                                  :scopes ["broadcast"]})
+                            (grant/create-dac (:private auth-kp)
+                                              {:anchor-pubkey auth-pub
+                                               :agent-pubkey agent-pub
+                                               :issued-epoch 1
+                                               :expires-epoch 500
+                                               :max-spend-per-epoch 1000
+                                               :scopes ["broadcast"]})
 
                             :wrong-issuer-dac
-                            (hub-econ/create-dac (:private other-kp)
-                                                 {:anchor-pubkey other-pub
-                                                  :agent-pubkey agent-pub
-                                                  :issued-epoch 1
-                                                  :expires-epoch 500
-                                                  :max-spend-per-epoch 1000
-                                                  :scopes ["anchor"]})
+                            (grant/create-dac (:private other-kp)
+                                              {:anchor-pubkey other-pub
+                                               :agent-pubkey agent-pub
+                                               :issued-epoch 1
+                                               :expires-epoch 500
+                                               :max-spend-per-epoch 1000
+                                               :scopes ["anchor"]})
 
                             :expired-dac
-                            (hub-econ/create-dac (:private auth-kp)
-                                                 {:anchor-pubkey auth-pub
-                                                  :agent-pubkey agent-pub
-                                                  :issued-epoch 1
-                                                  :expires-epoch 5
-                                                  :max-spend-per-epoch 1000
-                                                  :scopes ["anchor"]})
+                            (grant/create-dac (:private auth-kp)
+                                              {:anchor-pubkey auth-pub
+                                               :agent-pubkey agent-pub
+                                               :issued-epoch 1
+                                               :expires-epoch 5
+                                               :max-spend-per-epoch 1000
+                                               :scopes ["anchor"]})
 
                             nil)
                       {:keys [blob pointer]} (make-anchor-pointer-and-blob signer-kp parent-sub child-sub dac)
@@ -157,20 +158,20 @@
           auth-kp (crypto/generate-keypair "mux-auth")
           auth-pub (fressian/bytes->hex (:public auth-kp))
           holder (make-node "mux-holder" {:subnet-id child-sub :epoch 10})
-          valid-dac (hub-econ/create-dac (:private auth-kp)
-                                         {:anchor-pubkey auth-pub
-                                          :agent-pubkey (:pubkey holder)
-                                          :issued-epoch 1
-                                          :expires-epoch 500
-                                          :max-spend-per-epoch 1000
-                                          :scopes ["anchor"]})
-          expired-dac (hub-econ/create-dac (:private auth-kp)
-                                           {:anchor-pubkey auth-pub
-                                            :agent-pubkey (:pubkey holder)
-                                            :issued-epoch 1
-                                            :expires-epoch 5
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["anchor"]})
+          valid-dac (grant/create-dac (:private auth-kp)
+                                      {:anchor-pubkey auth-pub
+                                       :agent-pubkey (:pubkey holder)
+                                       :issued-epoch 1
+                                       :expires-epoch 500
+                                       :max-spend-per-epoch 1000
+                                       :scopes ["anchor"]})
+          expired-dac (grant/create-dac (:private auth-kp)
+                                        {:anchor-pubkey auth-pub
+                                         :agent-pubkey (:pubkey holder)
+                                         :issued-epoch 1
+                                         :expires-epoch 5
+                                         :max-spend-per-epoch 1000
+                                         :scopes ["anchor"]})
           parent-policy (core-infra/default-infra-policy {:subnet-id parent-sub :trust-anchors #{auth-pub}})
           parent-inst (:instance (subnet/init-subnet-instance parent-policy {:node-id auth-pub :all-nodes #{auth-pub}}))
           st-with-parent (assoc-in (:state holder) [:subnets parent-sub] parent-inst)
@@ -345,9 +346,9 @@
                 :trust-anchors [relay-pk]
                 :cold-pubkey deploy-pk})
           inst0 (:instance (subnet/init-subnet-instance pol {:node-id relay-pk :all-nodes #{relay-pk}}))
-          dac (hub-econ/create-dac (:private deploy-kp)
-                                   {:anchor-pubkey deploy-pk :agent-pubkey holder-pk
-                                    :issued-epoch 5 :expires-epoch 100 :max-spend-per-epoch 0 :scopes ["anchor"]})
+          dac (grant/create-dac (:private deploy-kp)
+                                {:anchor-pubkey deploy-pk :agent-pubkey holder-pk
+                                 :issued-epoch 5 :expires-epoch 100 :max-spend-per-epoch 0 :scopes ["anchor"]})
           {:keys [blob pointer]} (make-anchor-pointer-and-blob holder-kp "bitecho.org/infra" "bitecho.org/lab-01" dac)
           r-blob (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender holder-pk :dac dac :epoch 10 :now-ms 1000})
           inst1 (:state r-blob)
@@ -366,9 +367,9 @@
           holder (make-node "n1-put-holder" {:epoch 10})
           holder-st (assoc-in (:state holder) [:account :trusted-dac-anchors] #{deploy-pk})
           holder-pk (:pubkey holder)
-          dac (hub-econ/create-dac (:private deploy-kp)
-                                   {:anchor-pubkey deploy-pk :agent-pubkey holder-pk
-                                    :issued-epoch 5 :expires-epoch 100 :max-spend-per-epoch 0 :scopes ["anchor"]})
+          dac (grant/create-dac (:private deploy-kp)
+                                {:anchor-pubkey deploy-pk :agent-pubkey holder-pk
+                                 :issued-epoch 5 :expires-epoch 100 :max-spend-per-epoch 0 :scopes ["anchor"]})
           dac-id (:dac-id dac)
           dac-map {"dac_id" dac-id
                    "anchor_pubkey" deploy-pk
@@ -440,13 +441,13 @@
                       agent-kp (crypto/generate-keypair (str "m1-agent-" seed-int))
                       anchor-pk (fressian/bytes->hex (:public anchor-kp))
                       agent-pk (fressian/bytes->hex (:public agent-kp))
-                      valid-dac (hub-econ/create-dac (:private anchor-kp)
-                                                     {:anchor-pubkey anchor-pk
-                                                      :agent-pubkey agent-pk
-                                                      :issued-epoch 1
-                                                      :expires-epoch 500
-                                                      :max-spend-per-epoch 0
-                                                      :scopes ["anchor"]})
+                      valid-dac (grant/create-dac (:private anchor-kp)
+                                                  {:anchor-pubkey anchor-pk
+                                                   :agent-pubkey agent-pk
+                                                   :issued-epoch 1
+                                                   :expires-epoch 500
+                                                   :max-spend-per-epoch 0
+                                                   :scopes ["anchor"]})
                       expected-id (record/canonical-dac-id valid-dac)
                       bad-id-dac (assoc valid-dac :dac-id "custom-non-canonical-dac-id")
                       bad-sig-dac (assoc valid-dac :signature "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")

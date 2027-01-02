@@ -12,9 +12,9 @@
       and non-secret fields (no over-strip, no under-strip, CLJS `sorted-map`-safe)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.codec.bootstrap :as boot-codec]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
-            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.wave-c :as wave-c]
@@ -1452,7 +1452,7 @@
                       prev-net (if (pos? prev-g) (- prev-g (escrow/calculate-escrow-settlement-take prev-g)) 0)
                       anchor (env2-h/make-spki-identity (str "s6-5b-anc-" slug))
                       agent (env2-h/make-spki-identity (str "s6-5b-agt-" slug))
-                      dac-hub (hub-econ/create-dac
+                      dac-hub (grant/create-dac
                                (:privkey anchor)
                                {:anchor-pubkey (:pubkey-hex anchor)
                                 :agent-pubkey (:pubkey-hex agent)

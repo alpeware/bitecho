@@ -11,11 +11,11 @@
       effects (`F1`) + real `clj-datachannel` mutual-DTLS full-mesh (`start-datachannel-peer-mesh!`).
    5. Idempotent pre-cutover `clj-web` state migration (`migrate-clj-web-state!`) and mail CLI helpers."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.acme :as acme-proto]
+            [bitecho.codec.dns :as dns-proto]
+            [bitecho.codec.stun :as stun-proto]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.acme :as acme-proto]
-            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]

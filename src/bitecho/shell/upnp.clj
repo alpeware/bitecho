@@ -5,7 +5,7 @@
    - Thin bounded-timeout UDP (`239.255.255.250:1900` default) & HTTP SOAP boundary shell
      (`discover-gateway!`, `get-external-ip!`, `add-port-mapping!`, `delete-port-mapping!`)
      emitting counted `:diagnose` effects on timeout, CGNAT, or SOAP faults (Rule 5)."
-  (:require [bitecho.core.protocol.dns :as dns-proto]
+  (:require [bitecho.codec.dns :as dns-proto]
             [bitecho.schema :as schema]
             [bitecho.shell.driver :as driver]
             [clojure.string :as str]

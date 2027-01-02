@@ -6,8 +6,8 @@
    - Hydrates any cold-evicted `dns/*` or `acme/challenge/*` Blobs from `bitecho.shell.blob-fs` prior to resolution.
    - Emits counted `:drop` / `:diagnose` events on every RRL rate-limit drop, `FORMERR` malformed packet,
      or socket failure (Rule 5)."
-  (:require [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.dns :as dns-proto]
+  (:require [bitecho.codec.dns :as dns-proto]
+            [bitecho.core.infra :as core-infra]
             [bitecho.primitive.pointer :as record]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.infra :as infra]

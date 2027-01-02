@@ -7,16 +7,15 @@
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
+            [bitecho.codec.bootstrap :as boot-codec]
+            [bitecho.codec.stun :as stun-proto]
             [bitecho.config :as config]
-            [bitecho.core.bootstrap-codec :as boot-codec]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.storage :as core-storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -40,6 +39,7 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-reg]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox :as sci-plugin]
             [bitecho.shell.driver :as kernel-exec]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
@@ -51,8 +51,6 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [bitecho.transport.rpc :as transport-rpc]
-            [bitecho.transport.sci-plugin :as sci-plugin]
-            [bitecho.transport.sci-repl]
             [bitecho.util.platform :as platform]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.string :as str]
@@ -3272,7 +3270,7 @@
           (emit-stderr-diagnose!
            {:reason :plugin-pins-reload-failed
             :path pfile
-            :error (peer-rpc/sanitize-error-detail (or (when e (.-message e)) (str e)))})
+            :error (schema/sanitize-error-detail (or (when e (.-message e)) (str e)))})
           {:registry (-> (plugin-rpc/init-plugin-registry init-opts)
                          (schema/record-diag :plugin-pins-reload-failed)
                          (assoc-in [:diagnostics :last-error] :plugin-pins-reload-failed))
@@ -3438,7 +3436,7 @@
                     (let [mb (js/Uint8Array. (.readFileSync ^js nm-fs mfile)) sb (js/Uint8Array. (.readFileSync ^js nm-fs sfile))]
                       (do-install! mb sb (crypto/sha256-hex sb) (fressian/bytes->utf8 sb) auth
                                    (cond-> {:granted-capabilities caps} req-sub (assoc :caller-policy {:required-subnet req-sub :allow-dac-scope? true}))))
-                    (catch :default e (err-done "plugin-file-read-failed" {"detail" (peer-rpc/sanitize-error-detail (schema/err-msg e))})))
+                    (catch :default e (err-done "plugin-file-read-failed" {"detail" (schema/sanitize-error-detail (schema/err-msg e))})))
                   :else (err-done "missing-install-args" {"required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
               "enable" (apply-ev! (cond-> {:type :enable-plugin :service-id svc :now-ms now-ms} (contains? cmd-map "advertise") (assoc :advertise? (boolean (get cmd-map "advertise")))) nil)
               "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
@@ -3496,7 +3494,7 @@
   [runtime-atom opts send-reply-fn! req-evt]
   (when (true? (:enable-plugin-rpc? opts))
     (let [{raw-op "op" sid-wire "session_id" sender "from" req-id "req_id" raw-p "payload"} req-evt
-          op-str (str raw-op) op-kw (peer-rpc/normalize-op op-str)
+          op-str (str raw-op) op-kw (schema/normalize-op op-str)
           raw-payload (if (map? raw-p) raw-p {}) now-ms (.now js/Date)
           core-st (:core @runtime-atom)
           member-subs (set (hub-ops/verified-member-subnets-for-peer core-st sender))
@@ -3928,7 +3926,7 @@
                                          (and (true? (:enable-plugin-rpc? opts)) (or (= op-s "plugin/describe") (str/starts-with? op-s "plugin.")))
                                          (handle-plugin-rpc-exec-request! runtime-atom opts mealy-reply-fn! ev)
                                          (and (true? (:enable-peer-devops-admin? opts)) (str/starts-with? op-s "devops/"))
-                                         (let [op-kw (peer-rpc/normalize-op op-s)
+                                         (let [op-kw (schema/normalize-op op-s)
                                                plan (peer-rpc/build-structured-devops-plan
                                                      op-kw (let [p (get ev "payload")] (if (map? p) p {}))
                                                      {:enable-peer-devops-admin? true :req-id (get ev "req_id") :idempotency-key (get ev "idempotency_key")})

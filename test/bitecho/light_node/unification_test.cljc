@@ -6,16 +6,14 @@
      and `light-node-shared` orchestrators (stale-gen close, auto-sync, P2P/mesh routing, auto-restore)
    - Caretaker monotonic attenuation & self-stop (`bitecho.core.caretaker`)
    - Directory authority resolution, countersignature, multi-authority trust & cold lookup
-   - Fuel-bounded SCI executor (`bitecho.core.executor`), code-as-CID, no-store-write proof & tx trace replay
+   - Fuel-bounded SCI executor (`bitecho.sci.sandbox`), code-as-CID, no-store-write proof & tx trace replay
    - CLJS `node-main` seam contracts (`ctl --cmd-file`, `replicate-published-pointer-async!`,
      `hydrate-artifact-get-async!` CID guard, `run-bounded-workers!`)."
   (:require [bitecho.config :as config]
-            [bitecho.core.executor :as exec]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -31,6 +29,7 @@
             [bitecho.primitive.grant :as ct]
             [bitecho.primitive.pointer :as pointer]
             [bitecho.schema :as schema]
+            [bitecho.sci.sandbox :as exec]
             [bitecho.shell.driver :as driver]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:cljs [bitecho.shell.node :as node-shell])
@@ -215,10 +214,10 @@
                 (let [src-a (str "(fn [env sol] [[:release " n " (:receiver env)]])")
                       src-b (str ";; comment " n "\n" (apply str (repeat pad " ")) "(fn [env   sol]\n  [[:release " n " (:receiver env)]])")
                       src-c (str "(fn [env sol] [[:release " (inc n) " (:receiver env)]])")
-                      cid-a (exec/compute-behavior-cid src-a)
+                      cid-a (schema/compute-behavior-cid src-a)
                       ok-res (exec/verify-behavior-cid cid-a src-b)
                       bad-res (exec/verify-behavior-cid cid-a src-c)]
-                  (and (= 64 (count cid-a)) (= cid-a (exec/compute-behavior-cid src-b)) (not= cid-a (exec/compute-behavior-cid src-c))
+                  (and (= 64 (count cid-a)) (= cid-a (schema/compute-behavior-cid src-b)) (not= cid-a (schema/compute-behavior-cid src-c))
                        (true? (:ok? ok-res)) (= cid-a (:behavior-cid ok-res))
                        (false? (:ok? bad-res)) (= :behavior-cid-mismatch (:error bad-res) (:failure-type bad-res))))))
 
@@ -227,12 +226,12 @@
   (prop/for-all [budget (gen/choose 1 15)
                  seed (gen/choose 1 200)]
                 (let [{:keys [state]} (make-node (str "w5-fuel-" seed) {:epoch 100})
-                      req (exec/make-exec-request {:behavior-source "(fn [env sol] (let [xs (range 200)] (reduce (fn [a b] (+ a b)) 0 xs)))"
-                                                   :state-ref {:epoch 100} :message {}
-                                                   :env {:amount 100 :receiver (:pubkey state) :payer (:pubkey state) :epoch 100}
-                                                   :fuel-budget budget})
-                      outcome (exec/execute-sci-puzzle req)
-                      committed (exec/commit-executor-outcome state outcome)
+                      req (schema/make-exec-request {:behavior-source "(fn [env sol] (let [xs (range 200)] (reduce (fn [a b] (+ a b)) 0 xs)))"
+                                                     :state-ref {:epoch 100} :message {}
+                                                     :env {:amount 100 :receiver (:pubkey state) :payer (:pubkey state) :epoch 100}
+                                                     :fuel-budget budget})
+                      outcome (schema/execute-sci-puzzle req)
+                      committed (schema/commit-executor-outcome state outcome)
                       st' (:state committed)]
                   (and (false? (:ok? outcome)) (= :fuel-exhausted (:error outcome) (:failure-type outcome))
                        (nil? (:proposal outcome)) (false? (:committed? committed))
@@ -253,14 +252,14 @@
     (prop/for-all [idx (gen/choose 0 (dec (count forbidden-sources)))
                    seed (gen/choose 1 200)]
                   (let [{:keys [state]} (make-node (str "w5-nowrite-" seed) {:epoch 100})
-                        req (exec/make-exec-request {:behavior-source (nth forbidden-sources idx) :state-ref {:epoch 100} :message {}
-                                                     :env {:amount 100 :receiver (:pubkey state) :payer (:pubkey state) :epoch 100} :fuel-budget 500})
-                        outcome (exec/execute-sci-puzzle req)
-                        committed (exec/commit-executor-outcome state outcome)
-                        bad-req (exec/execute-sci-puzzle (assoc req :store-write-authority :read-write))
-                        rogue (exec/commit-executor-outcome state {:ok? true :status :ok :behavior-cid (:behavior-cid req)
-                                                                   :fuel-budget 500 :fuel-used 1
-                                                                   :proposal {:effects [{:effect :store-write :path "evil"}]} :diagnostics []})]
+                        req (schema/make-exec-request {:behavior-source (nth forbidden-sources idx) :state-ref {:epoch 100} :message {}
+                                                       :env {:amount 100 :receiver (:pubkey state) :payer (:pubkey state) :epoch 100} :fuel-budget 500})
+                        outcome (schema/execute-sci-puzzle req)
+                        committed (schema/commit-executor-outcome state outcome)
+                        bad-req (schema/execute-sci-puzzle (assoc req :store-write-authority :read-write))
+                        rogue (schema/commit-executor-outcome state {:ok? true :status :ok :behavior-cid (:behavior-cid req)
+                                                                     :fuel-budget 500 :fuel-used 1
+                                                                     :proposal {:effects [{:effect :store-write :path "evil"}]} :diagnostics []})]
                     (and (false? (:ok? outcome)) (= :store-write-denied (:error outcome) (:failure-type outcome))
                          (false? (:committed? committed)) (= 1 (get-in (:state committed) [:diagnostics :store-write-denied]))
                          (some #(= :store-write-denied (:reason %)) (:effects committed))
@@ -360,36 +359,36 @@
 (deftest executor-cli-trace-replay-and-shell-orchestrators-test
   (testing "Executor behavior_cid introspection, puzzle-eval CLI, tx trace replay, real fuel_used, and release-intent boundary"
     (let [{:keys [state privkey pubkey]} (make-node "w5-exec" {:epoch 100})
-          b-cid-1 (exec/compute-behavior-cid "(fn [s m] {:next-state s :effects []})")
-          b-cid-2 (exec/compute-behavior-cid "(fn [s m] {:next-state (assoc s :k 1) :effects []})")
+          b-cid-1 (schema/compute-behavior-cid "(fn [s m] {:next-state s :effects []})")
+          b-cid-2 (schema/compute-behavior-cid "(fn [s m] {:next-state (assoc s :k 1) :effects []})")
           r-def (hub-dispatch/handle-command state {"cmd" "protocols"} privkey)
           r-b1 (hub-dispatch/handle-command (assoc state :behavior-cid b-cid-1) {"cmd" "protocols"} privkey)
           r-b2 (hub-dispatch/handle-command (assoc state :behavior-cid b-cid-2) {"cmd" "protocols"} privkey)
-          r-ok (hub-dispatch/handle-command state {"cmd" "puzzle-eval" "puzzle_source" puzzle/standard-htlc-puzzle-source
+          r-ok (hub-dispatch/handle-command state {"cmd" "puzzle-eval" "puzzle_source" schema/standard-htlc-puzzle-source
                                                    "solution" {:mode :payer-authorized} "amount" 500 "receiver" pubkey "payer" pubkey} privkey)
           r-fuel (hub-dispatch/handle-command (:state r-ok) {"cmd" "puzzle-eval" "puzzle_source" "(fn [env sol] (reduce + 0 (range 200)))"
                                                              "fuel_budget" 5 "amount" 500 "receiver" pubkey} privkey)
           r-write (hub-dispatch/handle-command (:state r-fuel) {"cmd" "puzzle-eval" "puzzle_source" "(fn [env sol] (spit \"/tmp/evil\" \"1\"))"
                                                                 "amount" 500 "receiver" pubkey} privkey)
           env {:amount 250 :receiver pubkey :payer pubkey :epoch 100}
-          reqs [(exec/make-exec-request {:behavior-source puzzle/standard-htlc-puzzle-source :message {:mode :payer-authorized} :env env :fuel-budget 500})
-                (exec/make-exec-request {:behavior-source "(fn [env sol] (reduce + 0 (range 200)))" :message {} :env env :fuel-budget 5})
-                (exec/make-exec-request {:behavior-source "(fn [env sol] (spit \"/tmp/x\" \"1\"))" :message {} :env env :fuel-budget 500})]
-          live-run (exec/record-tx-trace state reqs exec/execute-sci-puzzle)
-          replayed (exec/replay-tx-trace (:trace live-run) exec/execute-sci-puzzle)
-          tampered (exec/replay-tx-trace (assoc-in (:trace live-run) [:txs 0 :outcome :ok?] false) exec/execute-sci-puzzle)
-          multi-out (exec/execute-sci-puzzle (exec/make-exec-request {:behavior-source "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] [[:release n (:receiver env)]]))" :message {} :env env :fuel-budget 500}))
-          err-out (exec/execute-sci-puzzle (exec/make-exec-request {:behavior-source "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] (first n)))" :message {} :env env :fuel-budget 500}))
-          bad-cid-out (exec/execute-sci-puzzle (exec/make-exec-request {:behavior-cid "not-a-valid-cid" :behavior-source puzzle/standard-htlc-puzzle-source :message {:mode :payer-authorized} :env env :fuel-budget 500}))
-          bad-bgt-out (exec/execute-sci-puzzle (exec/make-exec-request {:behavior-source puzzle/standard-htlc-puzzle-source :message {:mode :payer-authorized} :env env :fuel-budget "nan"}))
-          b-ok (exec/eval-puzzle-via-boundary puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env)
-          b-deny (exec/eval-puzzle-via-boundary "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))" {} env)
+          reqs [(schema/make-exec-request {:behavior-source schema/standard-htlc-puzzle-source :message {:mode :payer-authorized} :env env :fuel-budget 500})
+                (schema/make-exec-request {:behavior-source "(fn [env sol] (reduce + 0 (range 200)))" :message {} :env env :fuel-budget 5})
+                (schema/make-exec-request {:behavior-source "(fn [env sol] (spit \"/tmp/x\" \"1\"))" :message {} :env env :fuel-budget 500})]
+          live-run (exec/record-tx-trace state reqs schema/execute-sci-puzzle)
+          replayed (exec/replay-tx-trace (:trace live-run) schema/execute-sci-puzzle)
+          tampered (exec/replay-tx-trace (assoc-in (:trace live-run) [:txs 0 :outcome :ok?] false) schema/execute-sci-puzzle)
+          multi-out (schema/execute-sci-puzzle (schema/make-exec-request {:behavior-source "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] [[:release n (:receiver env)]]))" :message {} :env env :fuel-budget 500}))
+          err-out (schema/execute-sci-puzzle (schema/make-exec-request {:behavior-source "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] (first n)))" :message {} :env env :fuel-budget 500}))
+          bad-cid-out (schema/execute-sci-puzzle (schema/make-exec-request {:behavior-cid "not-a-valid-cid" :behavior-source schema/standard-htlc-puzzle-source :message {:mode :payer-authorized} :env env :fuel-budget 500}))
+          bad-bgt-out (schema/execute-sci-puzzle (schema/make-exec-request {:behavior-source schema/standard-htlc-puzzle-source :message {:mode :payer-authorized} :env env :fuel-budget "nan"}))
+          b-ok (schema/eval-puzzle-via-boundary schema/standard-htlc-puzzle-source {:mode :payer-authorized} env)
+          b-deny (schema/eval-puzzle-via-boundary "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))" {} env)
           rel-deny (hub-dispatch/handle-command state {"cmd" "release-intent" "escrow_id" "esc-1" "puzzle_source" "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))" "amount" 100 "receiver" pubkey} privkey)]
       (is (and (and (= 64 (count (hub-common/fx-reply r-def "behavior_cid")))
-                    (= exec/executor-contract-version (hub-common/fx-reply r-def "executor_contract"))
+                    (= schema/executor-contract-version (hub-common/fx-reply r-def "executor_contract"))
                     (= b-cid-1 (hub-common/fx-reply r-b1 "behavior_cid")) (= b-cid-2 (hub-common/fx-reply r-b2 "behavior_cid"))
                     (not= b-cid-1 b-cid-2))
-               (and (and (true? (hub-common/fx-reply r-ok "valid")) (= (puzzle/standard-htlc-cid) (hub-common/fx-reply r-ok "behavior_cid")) (= 1 (get-in (:state r-ok) [:diagnostics :executor-ok])))
+               (and (and (true? (hub-common/fx-reply r-ok "valid")) (= (schema/standard-htlc-cid) (hub-common/fx-reply r-ok "behavior_cid")) (= 1 (get-in (:state r-ok) [:diagnostics :executor-ok])))
                     (and (false? (hub-common/fx-reply r-fuel "valid")) (= "fuel-exhausted" (hub-common/fx-reply r-fuel "error") (hub-common/fx-reply r-fuel "failure_type")))
                     (and (false? (hub-common/fx-reply r-write "valid")) (= "store-write-denied" (hub-common/fx-reply r-write "error") (hub-common/fx-reply r-write "failure_type"))))
                (and (= 3 (count (get-in live-run [:trace :txs]))) (= (:final-state live-run) (:final-state replayed))

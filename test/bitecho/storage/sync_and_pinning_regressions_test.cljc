@@ -2,6 +2,7 @@
   "Canonical domain test suite: replication pinning, stale-seq artifact put sync, relay send failure, DAC ID collision, live key divergence guard, and gate scenarios."
   (:require [bitecho.basalt.core :as basalt]
             #?(:cljs [bitecho.browser-main :as browser-main])
+            #?(:cljs [bitecho.codec.webauthn :as webauthn])
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
@@ -34,7 +35,6 @@
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
-            #?(:cljs [bitecho.webauthn :as webauthn])
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]

@@ -5,7 +5,6 @@
    - 0 circular requires (never requires `bitecho.light-node.core` or `bitecho.kernel`).
    - 0 inline diagnostic map mutations."
   (:require [bitecho.config :as config]
-            [bitecho.core.executor :as executor]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
@@ -477,9 +476,9 @@
                                                  (canon-pid boot-dir-pk) (conj (canon-pid boot-dir-pk))))
             :trusted-dac-anchors (set (keep canon-pid (:trusted-dac-anchors opts)))
             :behavior-cid (or (schema/normalize-cid64 (:behavior-cid opts))
-                              (executor/compute-behavior-cid {:runtime-role :light-node
-                                                              :version config/version
-                                                              :verbs schema/supported-cli-verbs}))
+                              (schema/compute-behavior-cid {:runtime-role :light-node
+                                                            :version config/version
+                                                            :verbs schema/supported-cli-verbs}))
             :home-set []
             :petnames {}
             :dac nil

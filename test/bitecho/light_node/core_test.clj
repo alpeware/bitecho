@@ -9,7 +9,6 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.hub.airgap :as hub-airgap]
@@ -21,9 +20,12 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as core-record]
             [bitecho.primitive.principal :as principal]
             [bitecho.rendezvous.core :as rdv]
+            [bitecho.schema :as puzzle]
+            [bitecho.sci.sandbox]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -784,9 +786,9 @@
         init-st (hub-pers/init-light-state (:identity agent-id) {:epoch 10 :bootstrap {:custody-pubkey dir-pub}})]
 
     (testing "1. DAC creation, verification, and revocation"
-      (let [dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub :agent-pubkey agent-pub
-                                                  :issued-epoch 10 :expires-epoch 20 :max-spend-per-epoch 100000
-                                                  :scopes ["gossip" "offer" "settle-intent" "transfer"]})
+      (let [dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub :agent-pubkey agent-pub
+                                               :issued-epoch 10 :expires-epoch 20 :max-spend-per-epoch 100000
+                                               :scopes ["gossip" "offer" "settle-intent" "transfer"]})
             zero-sig (apply str (repeat 128 "0"))
             rev (hub-econ/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub :agent-pubkey agent-pub
                                                              :dac-id (:dac-id dac) :revoked-epoch 12})]
@@ -810,8 +812,8 @@
         (is (false? (hub-econ/verify-dac-revocation (assoc rev :signature zero-sig))))))
 
     (testing "2. Light-node commands: dac-attach, dac-revoke, directory-verify"
-      (let [dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub :agent-pubkey agent-pub
-                                                  :issued-epoch 10 :expires-epoch 30 :max-spend-per-epoch 50000})
+      (let [dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub :agent-pubkey agent-pub
+                                               :issued-epoch 10 :expires-epoch 30 :max-spend-per-epoch 50000})
             attach-res (hub-dispatch/handle-command init-st {"cmd" "dac-attach" "dac" dac} agent-priv)
             st-attached (:state attach-res)
             stat-resp (hub-common/fx-reply (hub-dispatch/handle-command st-attached {"cmd" "status"} agent-priv))
@@ -887,11 +889,11 @@
             (is (= "broken-key-continuity" (hub-common/fx-reply res-hijack "error")))))))
 
     (testing "4. Wire Offer & Mesh Envelope DAC Attachment and Verification"
-      (let [dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                  :agent-pubkey agent-pub
-                                                  :issued-epoch 10
-                                                  :expires-epoch 30
-                                                  :max-spend-per-epoch 50000})
+      (let [dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                               :agent-pubkey agent-pub
+                                               :issued-epoch 10
+                                               :expires-epoch 30
+                                               :max-spend-per-epoch 50000})
             st-with-dac (assoc init-st :dac dac)
             ;; Caller sends offer
             offer-res (hub-dispatch/handle-command st-with-dac {"cmd" "offer" "callee" callee-pub "price" 10 "burn" 500} agent-priv)
@@ -960,12 +962,12 @@
                                                                          :epoch issued-ep})
                       desc (hub-identity/sign-directory-descriptor dir-priv dir-pub pop {:issued-epoch issued-ep
                                                                                          :expires-epoch expires-ep})
-                      dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                            :agent-pubkey agent-pub
-                                                            :issued-epoch issued-ep
-                                                            :expires-epoch expires-ep
-                                                            :max-spend-per-epoch max-spend
-                                                            :scopes ["gossip" "offer" "settle-intent" "transfer"]})]
+                      dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                                         :agent-pubkey agent-pub
+                                                         :issued-epoch issued-ep
+                                                         :expires-epoch expires-ep
+                                                         :max-spend-per-epoch max-spend
+                                                         :scopes ["gossip" "offer" "settle-intent" "transfer"]})]
                   (and
         ;; Invariant 1: Valid directory descriptor verifies cleanly under trusted authority
                    (= true (:ok? (hub-identity/verify-directory-descriptor desc dir-pub issued-ep)))
@@ -1133,12 +1135,12 @@
                                                                    :epoch 10})
           valid-desc (hub-identity/sign-directory-descriptor dir-priv dir-pub valid-pop {:issued-epoch 10
                                                                                          :expires-epoch 20})
-          valid-dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                      :agent-pubkey agent-pub
-                                                      :issued-epoch 10
-                                                      :expires-epoch 20
-                                                      :max-spend-per-epoch 50000
-                                                      :scopes ["gossip" "offer" "transfer"]})
+          valid-dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                                   :agent-pubkey agent-pub
+                                                   :issued-epoch 10
+                                                   :expires-epoch 20
+                                                   :max-spend-per-epoch 50000
+                                                   :scopes ["gossip" "offer" "transfer"]})
           valid-rev (hub-econ/create-dac-revocation anchor-priv {:anchor-pubkey anchor-pub
                                                                  :agent-pubkey agent-pub
                                                                  :dac-id (:dac-id valid-dac)
@@ -1239,12 +1241,12 @@
           anchor-priv (:privkey-bytes anchor-id)
           recipient-id (test-identity)
           recipient-pub (:pubkey-hex recipient-id)
-          dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                :agent-pubkey agent-pub
-                                                :issued-epoch 10
-                                                :expires-epoch 20
-                                                :max-spend-per-epoch 50000
-                                                :scopes ["transfer" "settle-intent"]})
+          dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                             :agent-pubkey agent-pub
+                                             :issued-epoch 10
+                                             :expires-epoch 20
+                                             :max-spend-per-epoch 50000
+                                             :scopes ["transfer" "settle-intent"]})
           init-st (-> (hub-pers/init-light-state (:identity agent-id) {:epoch 10})
                       (assoc :dac dac
                              :account {:balance 200000 :spendable 200000 :seq 0 :deps []}))
@@ -1323,12 +1325,12 @@
         (is (= "dac-expired" (hub-common/fx-reply res-exp "error"))))
 
         ;; 9. Scope denial: DAC with only "gossip" scope cannot transfer or settle
-      (let [dac-gossip-only (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                              :agent-pubkey agent-pub
-                                                              :issued-epoch 10
-                                                              :expires-epoch 20
-                                                              :max-spend-per-epoch 50000
-                                                              :scopes ["gossip" "offer"]})
+      (let [dac-gossip-only (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                                           :agent-pubkey agent-pub
+                                                           :issued-epoch 10
+                                                           :expires-epoch 20
+                                                           :max-spend-per-epoch 50000
+                                                           :scopes ["gossip" "offer"]})
             st-gossip (assoc init-st :dac dac-gossip-only)
             res-tx (hub-dispatch/handle-command st-gossip {"cmd" "transfer"
                                                            "recipient" recipient-pub
@@ -1352,12 +1354,12 @@
           anchor-id (test-identity)
           anchor-pub (:pubkey-hex anchor-id)
           anchor-priv (:privkey-bytes anchor-id)
-          dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                :agent-pubkey caller-pub
-                                                :issued-epoch 10
-                                                :expires-epoch 20
-                                                :max-spend-per-epoch 50000
-                                                :scopes ["offer"]})
+          dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                             :agent-pubkey caller-pub
+                                             :issued-epoch 10
+                                             :expires-epoch 20
+                                             :max-spend-per-epoch 50000
+                                             :scopes ["offer"]})
           kp-eph (sealed/generate-x25519-keypair)
           eph-pub (basalt/bytes->hex (:public kp-eph))
           session-id (hub-msg/compute-session-id caller-pub callee-pub eph-pub)
@@ -1412,12 +1414,12 @@
           anchor-id (test-identity)
           anchor-pub (:pubkey-hex anchor-id)
           anchor-priv (:privkey-bytes anchor-id)
-          dac (hub-econ/create-dac anchor-priv {:anchor-pubkey anchor-pub
-                                                :agent-pubkey agent-pub
-                                                :issued-epoch 10
-                                                :expires-epoch 20
-                                                :max-spend-per-epoch 50000
-                                                :scopes ["settle-intent" "gossip"]})
+          dac (grant/create-dac anchor-priv {:anchor-pubkey anchor-pub
+                                             :agent-pubkey agent-pub
+                                             :issued-epoch 10
+                                             :expires-epoch 20
+                                             :max-spend-per-epoch 50000
+                                             :scopes ["settle-intent" "gossip"]})
           raw-event {:type :settle-intent
                      :payer agent-pub
                      :receiver "302a000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -1876,9 +1878,9 @@
 
       ;; 6. DAC spend authorization enforcement on lock-intent
       (let [anchor-id (test-identity)
-            dac (hub-econ/create-dac (:privkey-bytes anchor-id)
-                                     {:anchor-pubkey (:pubkey-hex anchor-id) :agent-pubkey agent-pub
-                                      :issued-epoch 5 :expires-epoch 50 :max-spend-per-epoch 500 :scopes ["lock-intent"]})
+            dac (grant/create-dac (:privkey-bytes anchor-id)
+                                  {:anchor-pubkey (:pubkey-hex anchor-id) :agent-pubkey agent-pub
+                                   :issued-epoch 5 :expires-epoch 50 :max-spend-per-epoch 500 :scopes ["lock-intent"]})
             res-dac-ok (hub-dispatch/handle-command (assoc s0 :dac dac) {"cmd" "lock-intent" "receiver" peer-pub "amount" "400" "deliverable_hash" d-hash "expires_epoch" "20"} agent-priv)
             res-dac-exceeded (hub-dispatch/handle-command (:state res-dac-ok) {"cmd" "lock-intent" "receiver" peer-pub "amount" "200" "deliverable_hash" d-hash "expires_epoch" "20"} agent-priv)]
         (is (and (= true (rep res-dac-ok "ok"))

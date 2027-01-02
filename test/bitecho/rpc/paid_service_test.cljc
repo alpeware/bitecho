@@ -19,17 +19,17 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.sci.sandbox :as sci-plugin]
+            #?(:clj [bitecho.shell.http :as http])
             [bitecho.test-envelope-helpers :as env2-h]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.plugin-rpc :as plugin-rpc]
             [bitecho.transport.rpc :as transport-rpc]
-            [bitecho.transport.sci-plugin :as sci-plugin]
             [clojure.test :refer [deftest is testing]]
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            #?(:clj [bitecho.shell.http :as http])))
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private echo-calc-source
   "(defn handle [ctx payload]

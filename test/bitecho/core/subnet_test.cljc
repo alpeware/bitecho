@@ -7,10 +7,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.primitive.blob :as data]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
             #?(:clj [bitecho.shell.light-node :as jvm-light])
             #?(:clj [clojure.java.io :as io])
@@ -173,12 +173,12 @@
                                          :pointer/proof q-proof})
           res-good (subnet/reduce-subnet s3 {:type :publish-pointer :sender ns1-pub :pointer good-ptr :now-ms 1350})
           ;; Instance #4: chat/simon-nexus-axiom with DAC admission & zero-burn eager-push
-          dac (hub-econ/create-dac (:private simon-anchor-kp)
-                                   {:anchor-pubkey simon-pub
-                                    :agent-pubkey nexus-pub
-                                    :scopes ["chat"]
-                                    :issued-epoch 1
-                                    :expires-epoch 100})
+          dac (grant/create-dac (:private simon-anchor-kp)
+                                {:anchor-pubkey simon-pub
+                                 :agent-pubkey nexus-pub
+                                 :scopes ["chat"]
+                                 :issued-epoch 1
+                                 :expires-epoch 100})
           chat-policy {:subnet/id "chat/simon-nexus-axiom"
                        :subnet/parent-id "global"
                        :subnet/gate {:gate/mode :permissioned
@@ -380,12 +380,12 @@
           bad-adm-res (subnet/validate-subnet-policy (assoc-in base-policy [:subnet/gate :gate/admission] :magic-pass))
           perm-open-res (subnet/validate-subnet-policy (assoc-in base-policy [:subnet/gate :gate/admission] :open))
           ;; F3: DAC valid for epochs [5..10]
-          dac (hub-econ/create-dac (:private anchor-kp)
-                                   {:anchor-pubkey anchor-pub
-                                    :agent-pubkey agent-pub
-                                    :scopes ["chat"]
-                                    :issued-epoch 5
-                                    :expires-epoch 10})
+          dac (grant/create-dac (:private anchor-kp)
+                                {:anchor-pubkey anchor-pub
+                                 :agent-pubkey agent-pub
+                                 :scopes ["chat"]
+                                 :issued-epoch 5
+                                 :expires-epoch 10})
           inst0 (:instance (subnet/init-subnet-instance base-policy {:now-ms 1000}))
           b1 (data/make-blob (fressian/utf8->bytes "msg-at-epoch-7") "application/octet-stream")
           b2 (data/make-blob (fressian/utf8->bytes "msg-at-epoch-11") "application/octet-stream")
@@ -437,12 +437,12 @@
           agent-pub (basalt/bytes->hex (:public agent-kp))
           leader-pub (basalt/bytes->hex (:public leader-kp))
           ;; 1. F-B1: valid DAC without :epoch (nil) MUST fail closed!
-          dac (hub-econ/create-dac (:private anchor-kp)
-                                   {:anchor-pubkey anchor-pub
-                                    :agent-pubkey agent-pub
-                                    :scopes ["chat"]
-                                    :issued-epoch 1
-                                    :expires-epoch 100})
+          dac (grant/create-dac (:private anchor-kp)
+                                {:anchor-pubkey anchor-pub
+                                 :agent-pubkey agent-pub
+                                 :scopes ["chat"]
+                                 :issued-epoch 1
+                                 :expires-epoch 100})
           dac-policy {:subnet/id "chat/fb1-nil-epoch"
                       :subnet/parent-id "global"
                       :subnet/gate {:gate/mode :permissioned

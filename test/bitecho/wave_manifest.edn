@@ -2,8 +2,8 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-082-W2a.1"
- :base-ref "36f5e364f6917cf16224a2dfd53f36142b45fc08"
+{:wave "BIP-082-W2b"
+ :base-ref "d7c258a11fb031e2668d9cf0f8b91b090af999fe"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -38,7 +38,21 @@
                 bitecho.storage.chunk-fetch
                 bitecho.rpc.envelope-v2
                 bitecho.rpc.correlate
-                bitecho.core.admit]
+                bitecho.core.admit
+                ;; BIP-082-W2b Layer 3 Stateless Codecs (6) + Unified Metered sci/sandbox.cljc (13 deleted src/ namespaces)
+                bitecho.core.bootstrap-codec
+                bitecho.webauthn
+                bitecho.fido
+                bitecho.cbor
+                bitecho.core.protocol.dns
+                bitecho.core.protocol.smtp
+                bitecho.core.protocol.acme
+                bitecho.core.protocol.stun
+                bitecho.core.executor
+                bitecho.economy.puzzle
+                bitecho.economy.puzzle-ops
+                bitecho.transport.sci-plugin
+                bitecho.transport.sci-repl]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -115,6 +129,8 @@
                  "effective-record-retention-policy"
                  "migrate-a2-allowance-to-a1"
                  "verify-a2-co-signed-receipt"
-                 "canonical-a2-receipt-signing-payload"]
- :min-delta-total-sexprs 0
- :note "BIP-082-W2a.1: Update inline clojure -M -e requires in scripts/build-browser-bundle.sh, scripts/cluster.sh, and scripts/ops/verify-bip040-wave-c-cutover.sh to consolidated primitive/* & crypto namespaces, and add audit-script-deleted-nses CI guard."}
+                 "canonical-a2-receipt-signing-payload"
+                 ;; BIP-082-W2b retired wall-clock fallback in SCI sandbox
+                 "now-ms-default"]
+ :min-delta-total-sexprs -382
+ :note "BIP-082-W2b: Consolidate 6 Layer-3 stateless codecs (codec/{bootstrap,webauthn,dns,smtp,acme,stun}.cljc) and unified metered sci/sandbox.cljc, deleting 13 legacy src/ namespaces while preserving FEAT-BROWSER-BUNDLE-SCI-SPLIT."}

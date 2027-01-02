@@ -28,19 +28,7 @@
 ;; 1. Bounds, Tiers & Closed Allowlists
 ;; =============================================================================
 
-(def ^:const ^{:doc "Max UTF-8 bytes of a single SCI REPL expression."} max-sci-source-bytes 16384)
-(def ^:const ^{:doc "Max UTF-8 bytes of serialized SCI REPL output."} max-sci-output-bytes 65536)
-(def ^:const ^{:doc "Min wall-clock eval bound in ms."} min-eval-ms 50)
-(def ^:const ^{:doc "Max wall-clock eval bound in ms."} max-eval-ms-cap 5000)
-(def ^:const ^{:doc "Default wall-clock eval bound in ms."} default-eval-ms 1500)
-(def ^:const ^{:doc "Min host-fn step budget."} min-steps 10)
-(def ^:const ^{:doc "Max host-fn step budget."} max-steps-cap 100000)
-(def ^:const ^{:doc "Default host-fn step budget."} default-steps 20000)
-(def ^:const ^{:doc "Min RPC timeout in ms."} min-timeout-ms 100)
-(def ^:const ^{:doc "Max RPC timeout in ms."} max-timeout-ms-cap 30000)
-(def ^:const ^{:doc "Default RPC timeout in ms."} default-timeout-ms 10000)
 (def ^:const ^{:doc "Max chars in redacted audit expression preview."} max-audit-preview-chars 120)
-(def ^:const ^{:doc "Max chars in sanitized error detail."} max-error-detail-chars 256)
 (def ^:const ^{:doc "Default server-side anti-replay dedup window in ms (legacy wall-clock fallback)."} default-replay-window-ms 300000)
 (def default-max-epoch-skew
   "Default max consensus-epoch skew for epoch-anchored peer-RPC freshness (~30 epochs)."
@@ -50,21 +38,6 @@
 (def ^:const ^{:doc "Default max peer-RPC requests per minute per peer."} default-rate-limit-per-min 30)
 (def ^:const ^{:doc "Default browser-diag ephemeral grant TTL in ms (30 min)."} default-browser-diag-ttl-ms 1800000)
 (def ^:const ^{:doc "Max browser-diag ephemeral grant TTL in ms (2 hours)."} max-browser-diag-ttl-ms 7200000)
-
-(defn normalize-op
-  "Normalizes an RPC op preserving keyword namespaces (`:mealy/launch` stays `:mealy/launch`).
-   Rejects blank strings or non-keyword/non-string values."
-  [op]
-  (cond
-    (keyword? op) op
-    (and (string? op) (not (str/blank? op)))
-    (let [s (str/trim op)
-          s (if (str/starts-with? s ":") (subs s 1) s)
-          idx (str/index-of s "/")]
-      (if (and idx (pos? idx) (< idx (dec (count s))))
-        (keyword (subs s 0 idx) (subs s (inc idx)))
-        (keyword s)))
-    :else nil))
 
 (defn make-peer-rpc-req
   "Constructs a canonical E2EE `:peer-rpc-req` frame (op-extensible, reserving optional
@@ -76,7 +49,7 @@
   ([req-id op payload {:keys [req-ts-ms epoch app-id app-origin capability-scope grant grant-v1]}]
    (cond-> {:type :peer-rpc-req
             :req-id (str req-id)
-            :op (normalize-op op)
+            :op (schema/normalize-op op)
             :payload (if (map? payload) payload {})}
      (integer? req-ts-ms) (assoc :req-ts-ms (long req-ts-ms))
      (and (integer? epoch) (pos? (long epoch))) (assoc :epoch (long epoch))
@@ -106,7 +79,7 @@
   [req]
   (let [fail (fn [err extra] {:ok? false :error err :diagnose (schema/typed-diag-fx err extra)})
         ftype (when (map? req) (or (:bitecho/type req) (:type req)))
-        norm-op (when (map? req) (normalize-op (:op req)))]
+        norm-op (when (map? req) (schema/normalize-op (:op req)))]
     (cond
       (not (map? req))
       (fail :invalid-peer-rpc-frame {:detail "not-a-map"})
@@ -129,29 +102,14 @@
           (or (not (string? expr)) (str/blank? expr))
           (fail :missing-sci-expr {:op :sci-eval})
 
-          (> (fressian/utf8-byte-len expr) max-sci-source-bytes)
-          (fail :sci-expr-too-large {:op :sci-eval :max-bytes max-sci-source-bytes})
+          (> (fressian/utf8-byte-len expr) schema/max-sci-source-bytes)
+          (fail :sci-expr-too-large {:op :sci-eval :max-bytes schema/max-sci-source-bytes})
 
           :else
           {:ok? true :req (assoc req :op norm-op)}))
 
       :else
       {:ok? true :req (assoc req :op norm-op)})))
-
-(def valid-sci-tiers
-  "Strict hierarchy of sandboxed SCI REPL capability tiers."
-  #{:readonly :browser-diag :devops-ro :devops-admin})
-
-(def tier-rank
-  "Numeric ordering for tier comparisons."
-  {:readonly 1
-   :browser-diag 2
-   :devops-ro 3
-   :devops-admin 4})
-
-(def allowed-devops-services
-  "Closed allowlist of OpenRC services manageable via `:devops-admin` / `:devops/*` (zero raw shell)."
-  #{"bitecho-infra" "bitecho-validator" "bitecho-faucet" "bitecho-indexer"})
 
 (def allowed-structured-devops-ops
   "Closed allowlist of structured BIP-053 M1 `:devops/*` host ops (zero raw shell)."
@@ -168,39 +126,19 @@
 (defn devops-op?
   "Returns true iff `op` normalizes to a `:devops/*` namespaced keyword."
   [op]
-  (let [n (normalize-op op)]
+  (let [n (schema/normalize-op op)]
     (and (keyword? n) (= "devops" (namespace n)))))
 
 (defn plugin-op?
   "Returns true iff `op` normalizes to `:plugin/describe` or a `:plugin.<service-id>/<op>` keyword."
   [op]
-  (let [n (normalize-op op)
+  (let [n (schema/normalize-op op)
         ns-p (when (keyword? n) (namespace n))]
     (boolean (or (= n :plugin/describe)
                  (and ns-p (str/starts-with? ns-p "plugin."))))))
 
-(def allowed-devops-admin-verbs
-  "Closed allowlist of structured host-maintenance verbs for `:devops-admin`."
-  #{:service-restart
-    :gentoo-emerge-check
-    :gentoo-emerge-sync
-    :gentoo-emerge-update
-    :blob-gc})
-
-(def allowed-emerge-atoms
-  "Closed allowlist of Gentoo package atoms allowed in `:gentoo-emerge-update`."
-  #{"@world" "net-libs/nodejs" "dev-lang/clojure" "app-misc/ca-certificates" "sys-apps/openrc"})
-
-(def ^:private sensitive-key-patterns
-  "Case-insensitive key substrings that MUST NEVER leak into SCI snapshots, outputs, or audits."
-  ["priv" "secret" "seed" "passphrase" "password" "mnemonic" "token"
-   "ratchet" "kem-member" "mlkem768-dk" "mldsa65-sk" "x25519-priv"
-   "handshake-state" "ephemeral-priv" "offer-nonce" "bearer-token"
-   "control-token" "auth-token" "api-key" "keystore" "hmac-salt"
-   "session-key" "chain-key" "root-key" "message-key" "archival-keybox"])
-
 ;; =============================================================================
-;; 2. Normalization, Clamping & Secret Redaction
+;; 2. Normalization & Audit Record Construction
 ;; =============================================================================
 
 (defn normalize-pubkey
@@ -208,69 +146,6 @@
   [pk]
   (when (and (string? pk) (not (str/blank? pk)))
     (str/lower-case (str/trim pk))))
-
-(defn clamp-long
-  "Clamps integer `v` into `[lo hi]`, falling back to `default-val`."
-  [v lo hi default-val]
-  (let [n (if (integer? v) (long v) (long default-val))]
-    (max (long lo) (min (long hi) n))))
-
-(defn clamp-eval-bounds
-  "Clamps caller/policy SCI evaluation bounds fail-closed (`Lumen L3`)."
-  [{:keys [max-eval-ms max-steps max-output-bytes timeout-ms]}]
-  {:max-eval-ms (clamp-long max-eval-ms min-eval-ms max-eval-ms-cap default-eval-ms)
-   :max-steps (clamp-long max-steps min-steps max-steps-cap default-steps)
-   :max-output-bytes (clamp-long max-output-bytes 256 max-sci-output-bytes max-sci-output-bytes)
-   :timeout-ms (clamp-long timeout-ms min-timeout-ms max-timeout-ms-cap default-timeout-ms)})
-
-(defn sanitize-error-detail
-  "Truncates error detail strings safely (`<= max-error-detail-chars`)."
-  [s]
-  (when (some? s)
-    (let [txt (str s)]
-      (if (> (count txt) max-error-detail-chars)
-        (subs txt 0 max-error-detail-chars)
-        txt))))
-
-(defn sensitive-key?
-  "Returns true if map key `k` matches any secret/key-material pattern."
-  [k]
-  (let [kn (str/lower-case (if (keyword? k)
-                             (if-let [ns-part (namespace k)]
-                               (str ns-part "/" (name k))
-                               (name k))
-                             (str k)))]
-    (boolean (some #(str/includes? kn %) sensitive-key-patterns))))
-
-(defn redact-string-secrets
-  "Scrubs hex private/token-like literals and passphrase assignments from free text."
-  [s]
-  (if-not (string? s)
-    ""
-    (-> s
-        (str/replace #"(?i)(passphrase|password|secret|token|bearer|privkey|seed)[\s:=]+[^\s,}\]\"]+" "$1=[REDACTED]")
-        (str/replace #"\b[0-9a-fA-F]{96,}\b" "[REDACTED-HEX]"))))
-
-(defn- walk-sanitize
-  [x depth redact-str?]
-  (cond
-    (> depth 12) "[TRUNCATED-DEPTH]"
-    (map? x)
-    (reduce-kv (fn [acc k v] (if (sensitive-key? k) acc (assoc acc k (walk-sanitize v (inc depth) redact-str?)))) {} x)
-    (vector? x) (mapv #(walk-sanitize % (inc depth) redact-str?) (take 256 x))
-    (set? x) (into #{} (map #(walk-sanitize % (inc depth) redact-str?)) (take 256 x))
-    (seq? x) (mapv #(walk-sanitize % (inc depth) redact-str?) (take 256 x))
-    (string? x) (let [s (if redact-str? (redact-string-secrets x) x)]
-                  (if (> (count s) 4096) (str (subs s 0 4096) "...[TRUNCATED]") s))
-    (or (number? x) (boolean? x) (keyword? x) (nil? x) (symbol? x)) x
-    :else (str "<" (type x) ">")))
-
-(defn sanitize-repl-snapshot
-  "Recursively strips all sensitive keys and non-printable/opaque binary secrets from a
-   node state snapshot before binding it read-only into SCI (`Lumen M2`).
-   Safe for CLJS string-keyed `sorted-map`s (uses `reduce-kv`, never probes mixed keys)."
-  ([x] (walk-sanitize x 0 false))
-  ([x depth] (walk-sanitize x depth false)))
 
 (defn make-audit-record
   "Constructs a redacted audit record (`Axiom M2`): logs `:expr-sha256` and a bounded
@@ -280,13 +155,13 @@
         expr-hash (when expr-str
                     (str/lower-case (crypto/sha256-hex (fressian/utf8->bytes expr-str))))
         preview (when expr-str
-                  (let [red (redact-string-secrets expr-str)]
+                  (let [red (schema/redact-string-secrets expr-str)]
                     (if (> (count red) max-audit-preview-chars)
                       (str (subs red 0 max-audit-preview-chars) "...")
                       red)))]
     (cond-> {:event :peer-rpc-audit
              :sender (normalize-pubkey sender)
-             :op (normalize-op op)
+             :op (schema/normalize-op op)
              :tier tier
              :req-id (when (some? req-id) (str req-id))
              :ok? (boolean ok?)
@@ -298,67 +173,12 @@
       (and (string? app-origin) (not (str/blank? app-origin))) (assoc :app-origin app-origin)
       (some? capability-scope) (assoc :capability-scope capability-scope))))
 
-;; =============================================================================
-;; 3. Closed `:devops-admin` Parameter Validation (`Axiom L1`, `Lumen M2`)
-;; =============================================================================
-
-(defn validate-devops-admin-op
-  "Validates a structured `:devops-admin` host-maintenance op map against closed allowlists.
-   Zero free shell strings can ever pass. Mutating ops require a non-blank `:idempotency-key`."
-  [op-map]
-  (let [verb (when (map? op-map) (normalize-op (:verb op-map)))
-        idem (when (map? op-map) (:idempotency-key op-map))
-        has-idem? (and (string? idem) (not (str/blank? idem)) (<= (count idem) 128))
-        req-idem {:ok? false :error :devops-admin-idempotency-key-required :verb verb}]
-    (cond
-      (not (map? op-map)) {:ok? false :error :invalid-devops-admin-op}
-      (not (contains? allowed-devops-admin-verbs verb)) {:ok? false :error :devops-admin-verb-not-allowed :verb verb}
-      :else
-      (case verb
-        :service-restart
-        (let [svc (:service op-map)]
-          (cond
-            (not (contains? allowed-devops-services svc)) {:ok? false :error :devops-admin-service-not-allowed :service svc}
-            (not has-idem?) req-idem
-            :else {:ok? true :verb verb :service svc :idempotency-key (str/trim idem) :argv ["/sbin/rc-service" svc "restart"]}))
-
-        :gentoo-emerge-check
-        {:ok? true :verb verb :dry-run? true :argv ["/usr/bin/emerge" "--pretend" "--update" "--deep" "--newuse" "@world"]}
-
-        :gentoo-emerge-sync
-        (if-not has-idem? req-idem {:ok? true :verb verb :idempotency-key (str/trim idem) :argv ["/usr/bin/emaint" "sync" "--auto"]})
-
-        :gentoo-emerge-update
-        (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)
-              atom-target (or (:target op-map) "@world")]
-          (cond
-            (not (contains? allowed-emerge-atoms atom-target)) {:ok? false :error :devops-admin-package-not-allowed :target atom-target}
-            (and (not dry-run?) (not has-idem?)) req-idem
-            :else {:ok? true :verb verb :target atom-target :dry-run? dry-run?
-                   :idempotency-key (when has-idem? (str/trim idem))
-                   :argv (into ["/usr/bin/emerge"] (concat (when dry-run? ["--pretend"]) ["--update" "--deep" "--newuse" atom-target]))}))
-
-        :blob-gc
-        (let [dry-run? (if (contains? op-map :dry-run?) (boolean (:dry-run? op-map)) true)]
-          (if (and (not dry-run?) (not has-idem?))
-            req-idem
-            {:ok? true :verb verb :max-age-days (clamp-long (:max-age-days op-map) 1 365 30)
-             :dry-run? dry-run? :idempotency-key (when has-idem? (str/trim idem))}))
-
-        {:ok? false :error :devops-admin-verb-not-allowed :verb verb}))))
-
 (defn- valid-idempotency-key?
   [k]
   (and (string? k)
        (not (str/blank? k))
        (<= (count (str/trim k)) 128)
        (nil? (re-find #"[\x00-\x1f\x7f]" k))))
-
-(defn redact-devops-response
-  "Recursively sanitizes sensitive map keys and scrubs secret literals from all strings
-   in a devops host-op response before caching or replying."
-  [x]
-  (walk-sanitize x 0 true))
 
 (def ^:private service-devops-payload-keys
   #{:service "service"
@@ -390,7 +210,7 @@
   ([op payload]
    (validate-devops-op op payload nil))
   ([op payload opts]
-   (let [norm-op (normalize-op op)
+   (let [norm-op (schema/normalize-op op)
          fail (fn [err extra]
                 (merge {:ok? false :error err :op norm-op
                         :diagnose (schema/typed-diag-fx err (assoc extra :op norm-op))}
@@ -419,7 +239,7 @@
            service-op?
            (let [svc (or (:service p) (get p "service"))]
              (cond
-               (not (and (string? svc) (contains? allowed-devops-services svc)))
+               (not (and (string? svc) (contains? schema/allowed-devops-services svc)))
                (fail :devops-arg-invalid {:service svc})
 
                (and mutating? (nil? idem-key))
@@ -448,7 +268,7 @@
   ([op payload]
    (build-structured-devops-plan op payload nil))
   ([op payload opts]
-   (let [norm-op (normalize-op op)]
+   (let [norm-op (schema/normalize-op op)]
      (if-not (true? (:enable-peer-devops-admin? opts))
        {:ok? false :error :devops-admin-disabled :op norm-op
         :diagnose (schema/typed-diag-fx :devops-admin-disabled {:op norm-op})}
@@ -493,7 +313,7 @@
 
 (defn- normalize-allow-set
   [allow-coll]
-  (into #{} (keep normalize-op) (or allow-coll #{})))
+  (into #{} (keep schema/normalize-op) (or allow-coll #{})))
 
 (defn- grant-expired?
   [grant current-epoch now-ms]
@@ -591,7 +411,7 @@
                   network-uri genesis-cid] :as ctx}]
   (let [auth-pk (normalize-pubkey authenticated-sender)
         inner-pk (normalize-pubkey inner-sender)
-        norm-op (normalize-op op)
+        norm-op (schema/normalize-op op)
         pol (if (map? policy) policy (init-peer-rpc-policy))
         rot-reg (or rotation-registry (:rotation-registry pol))
         rev-set (into (set (keep normalize-pubkey (or (:revocation-ids pol) #{})))
@@ -606,9 +426,9 @@
         raw-dac (or dac (when (map? payload) (or (:dac payload) (get payload "dac"))))
         ok-res (fn [src grant-map tier extra]
                  (merge {:ok? true :grant-source src :sender auth-pk :op norm-op :sci-tier tier
-                         :bounds (clamp-eval-bounds grant-map)
-                         :rate-limit {:max-per-min (clamp-long (get-in grant-map [:rate-limit :max-per-min])
-                                                               1 600 default-rate-limit-per-min)}}
+                         :bounds (schema/clamp-eval-bounds grant-map)
+                         :rate-limit {:max-per-min (schema/clamp-long (get-in grant-map [:rate-limit :max-per-min])
+                                                                      1 600 default-rate-limit-per-min)}}
                         extra))
         fail (fn [err extra]
                {:ok? false :error err
@@ -682,7 +502,7 @@
                                 (true? (:require-grant? peer-grant))
                                 (and admin-req? (or req-pqc? (some? raw-grant))))]
             (cond
-              (and (= norm-op :sci-eval) (not (contains? valid-sci-tiers tier)))
+              (and (= norm-op :sci-eval) (not (contains? schema/valid-sci-tiers tier)))
               (fail :peer-rpc-missing-sci-tier {:grant-source :peer :tier tier})
 
               (and (= tier :devops-admin) (not devops-on?))
@@ -715,7 +535,7 @@
               (fail :peer-rpc-subnet-admin-forbidden {:grant-source :subnet
                                                       :subnet-id (:subnet-id matching-subnet)})
 
-              (and (= norm-op :sci-eval) (not (contains? valid-sci-tiers tier)))
+              (and (= norm-op :sci-eval) (not (contains? schema/valid-sci-tiers tier)))
               (fail :peer-rpc-missing-sci-tier {:grant-source :subnet
                                                 :subnet-id (:subnet-id matching-subnet)
                                                 :tier tier})
@@ -742,9 +562,9 @@
    buffer, generation counter, and diagnostics)."
   ([] (init-peer-rpc-server-state nil))
   ([opts]
-   (let [win-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
-         max-seen (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
-         max-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)]
+   (let [win-ms (schema/clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
+         max-seen (schema/clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
+         max-peers (schema/clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)]
      {:generation 1
       :policy (init-peer-rpc-policy (:policy opts))
       :seen-window (window/init-window {:max-seen max-seen :ttl-ms win-ms})
@@ -755,10 +575,10 @@
       :devops-admin-idempotency-order []
       :devops-inflight {}
       :replay-window-ms win-ms
-      :max-epoch-skew (clamp-long (:max-epoch-skew opts) 1 10000 default-max-epoch-skew)
+      :max-epoch-skew (schema/clamp-long (:max-epoch-skew opts) 1 10000 default-max-epoch-skew)
       :max-seen-req-ids max-seen
       :max-rate-peers max-peers
-      :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 1 8192 4096)
+      :max-devops-idempotency (schema/clamp-long (:max-devops-idempotency opts) 1 8192 4096)
       :diagnostics {:allowed 0
                     :denied 0
                     :replayed 0
@@ -792,7 +612,7 @@
   "Returns canonical scoped cache key `[peer-or-global norm-op trimmed-key]`."
   [peer op idempotency-key]
   [(or (normalize-pubkey peer) :global)
-   (normalize-op op)
+   (schema/normalize-op op)
    (str/trim (str idempotency-key))])
 
 (defn- evict-devops-idempotency-ring
@@ -833,7 +653,7 @@
                :duplicate? false
                :error :devops-idempotency-key-required
                :state st'}])
-       (let [norm-op (normalize-op op)
+       (let [norm-op (schema/normalize-op op)
              peer (normalize-pubkey (:peer opts))
              cache-key (devops-idempotency-cache-key peer norm-op k)
              idem (or (:devops-admin-idempotency st) {})
@@ -860,7 +680,7 @@
            (let [entry (cond-> {:ts-ms (long (or now-ms 0)) :op norm-op :peer peer :idempotency-key k}
                          incoming-sha (assoc :payload-sha256 incoming-sha)
                          (contains? opts :cached-response)
-                         (assoc :response (redact-devops-response (:cached-response opts))))
+                         (assoc :response (schema/redact-devops-response (:cached-response opts))))
                  [idem' order'] (evict-devops-idempotency-ring (assoc idem cache-key entry) (conj order cache-key) max-cap)
                  st' (assoc st :devops-admin-idempotency idem' :devops-admin-idempotency-order order')]
              [st' {:ok? true :duplicate? false :idempotency-key k :cache-key cache-key :state st'}])))))))
@@ -877,7 +697,7 @@
              (str/trim idempotency-key))]
      (if (nil? k)
        [st {:ok? false :error :devops-idempotency-key-required}]
-       (let [norm-op (normalize-op op)
+       (let [norm-op (schema/normalize-op op)
              peer (normalize-pubkey (:peer opts))
              cache-key (devops-idempotency-cache-key peer norm-op k)
              idem (or (:devops-admin-idempotency st) {})
@@ -885,7 +705,7 @@
              inf-entry (get inflight cache-key)
              order (vec (or (:devops-admin-idempotency-order st) (keys idem)))
              max-cap (long (or (:max-devops-idempotency st) 4096))
-             redacted (redact-devops-response response)
+             redacted (schema/redact-devops-response response)
              existing (get idem cache-key)
              psha (or (:payload-sha256 opts) (:payload-sha256 inf-entry) (:payload-sha256 existing))
              entry (cond-> (assoc (or existing inf-entry {:ts-ms (long (or now-ms 0))
@@ -957,7 +777,7 @@
         (let [pk (normalize-pubkey (:peer event))
               now-ms (long (or (:now-ms event) 0))
               ttl-ms (when (integer? (:ttl-ms event))
-                       (clamp-long (:ttl-ms event) 1000 max-browser-diag-ttl-ms default-browser-diag-ttl-ms))
+                       (schema/clamp-long (:ttl-ms event) 1000 max-browser-diag-ttl-ms default-browser-diag-ttl-ms))
               grant (cond-> {:allow (normalize-allow-set (:allow event))
                              :sci-tier (:sci-tier event)}
                       ttl-ms (assoc :expires-at-ms (+ now-ms ttl-ms))
@@ -982,7 +802,7 @@
         :record-devops-response
         (let [now-ms (long (or (:now-ms event) 0))
               sender (normalize-pubkey (or (:sender event) (:authenticated-sender event)))
-              norm-op (normalize-op (:op event))
+              norm-op (schema/normalize-op (:op event))
               idem-key (or (:idempotency-key event) (:req-id event))
               [st' res] (record-devops-idempotency-response
                          st idem-key norm-op (:response event) now-ms {:peer sender})]
@@ -995,7 +815,7 @@
               now-ms (long (or (:now-ms event) 0))
               req-id (when (and (string? (:req-id event)) (not (str/blank? (:req-id event)))) (str/trim (:req-id event)))
               sender (normalize-pubkey (:authenticated-sender event))
-              norm-op (normalize-op op)
+              norm-op (schema/normalize-op op)
               is-devops? (devops-op? norm-op)
               win-ms (:replay-window-ms st default-replay-window-ms)
               seen0 (ensure-seen-window st)
@@ -1212,7 +1032,7 @@
    with ZERO shell invocation (`sh -c` is impossible) and strictly allowlisted service/atom arguments.
    Returns fail-closed `{:ok? false :error ...}` on any invalid or disallowed parameter."
   [op-map]
-  (let [v (validate-devops-admin-op op-map)
+  (let [v (schema/validate-devops-admin-op op-map)
         mk (fn [bin argv timeout-ms]
              {:ok? true :verb (:verb v) :idempotency-key (:idempotency-key v)
               :bin bin :argv argv :timeout-ms timeout-ms :max-bytes 65536})]

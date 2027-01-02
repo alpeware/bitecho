@@ -1,11 +1,12 @@
 (ns bitecho.shell.mesh-test
   "Unit and generative tests for Bitecho mesh, node identity, and transport boundary."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.codec.dns :as dns]
+            [bitecho.codec.webauthn :as webauthn]
             [bitecho.config :as config]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
-            [bitecho.core.protocol.dns :as dns]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -46,7 +47,6 @@
             [bitecho.storage.app-release :as app-release]
             [bitecho.streamlet.core :as streamlet]
             [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.webauthn :as webauthn]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
             [clojure.edn :as edn]

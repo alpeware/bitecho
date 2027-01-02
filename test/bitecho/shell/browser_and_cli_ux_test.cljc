@@ -3,6 +3,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.codec.webauthn :as webauthn]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -24,7 +25,6 @@
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.storage.app-release :as app-rel]
             [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.webauthn :as webauthn]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]

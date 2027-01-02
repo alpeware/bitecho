@@ -59,15 +59,15 @@
    BIP-068 Wave 2B: legacy-return-keys 215->31, effect-executors-broad 72->10,
    diag-writes 734->512)."
   {:max-zero-caller-primitives 0
-   :max-mutable-cells 77
+   :max-mutable-cells 75
    :max-effect-executors-broad 6
    :max-legacy-effect-shapes 15
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 139
+   :max-dup-names-ge2 134
    :max-re-export-aliases 19
-   :max-diag-writes 449
+   :max-diag-writes 447
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -101,8 +101,8 @@
    :max-unverified-order-calls 0
    :max-distinct-domain-tags 180
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W2a Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 190457
+   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W2b Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 182526
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
@@ -210,7 +210,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-082-W2a")
+  "BIP-082-W2b")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -2009,6 +2009,19 @@
     "src/bitecho/primitive/blob.cljc"
     "src/bitecho/primitive/envelope.cljc"})
 
+(def frozen-codec-paths
+  "BIP-082-W2b: Exact frozen 6-file membership of Layer-3 `src/bitecho/codec/` (Blueprint §5 & §5.1)."
+  #{"src/bitecho/codec/bootstrap.cljc"
+    "src/bitecho/codec/webauthn.cljc"
+    "src/bitecho/codec/dns.cljc"
+    "src/bitecho/codec/smtp.cljc"
+    "src/bitecho/codec/acme.cljc"
+    "src/bitecho/codec/stun.cljc"})
+
+(def frozen-sci-paths
+  "BIP-082-W2b: Exact frozen 1-file membership of Layer-3b `src/bitecho/sci/` (Blueprint §5 & §5.1)."
+  #{"src/bitecho/sci/sandbox.cljc"})
+
 (defn- allowed-strata-bitecho-require?
   [stratum sym]
   (let [nm (name sym)]
@@ -2023,12 +2036,45 @@
                      (str/starts-with? nm "bitecho.codec.")
                      (str/starts-with? nm "bitecho.crypto.")
                      (str/starts-with? nm "bitecho.util."))
-          :sci (or (= nm "bitecho.schema")
+          :sci (or (= nm "bitecho.schema") (= nm "bitecho.crypto") (= nm "bitecho.fressian")
                    (str/starts-with? nm "bitecho.primitive.")
                    (str/starts-with? nm "bitecho.codec.")
                    (str/starts-with? nm "bitecho.sci.")
+                   (str/starts-with? nm "bitecho.crypto.")
                    (str/starts-with? nm "bitecho.util."))
           true))))
+
+(defn- has-non-local-volatile?
+  "Returns true iff `forms` contains any `(volatile! ...)` outside a `let` binding inside `defn`/`defn-`
+   (e.g., top-level `def`/`defonce` or un-let-bound volatile)."
+  [forms]
+  (let [bad? (volatile! false)]
+    (letfn [(walk-top [f in-defn? in-let?]
+              (when-not (and (seq? f) (= 'quote (first f)))
+                (cond
+                  (reader-conditional? f)
+                  (doseq [b (take-nth 2 (rest (:form f)))] (walk-top b in-defn? in-let?))
+
+                  (seq? f)
+                  (let [hd (first f)]
+                    (cond
+                      (= 'volatile! hd)
+                      (when-not (and in-defn? in-let?) (vreset! bad? true))
+
+                      (#{'defn 'defn-} hd)
+                      (doseq [sub (rest f)] (walk-top sub true in-let?))
+
+                      (and (= 'let hd) (vector? (second f)))
+                      (do (doseq [sub (second f)] (walk-top sub in-defn? true))
+                          (doseq [sub (nnext f)] (walk-top sub in-defn? in-let?)))
+
+                      :else
+                      (doseq [sub f] (walk-top sub in-defn? in-let?))))
+
+                  (coll? f)
+                  (doseq [sub f] (walk-top sub in-defn? in-let?)))))]
+      (doseq [f forms] (walk-top f false false)))
+    @bad?))
 
 (defn audit-primitive-dag-acyclic
   "BIP-082-W2a: Verifies `bitecho.primitive.*` namespaces form a strict acyclic internal DAG."
@@ -2058,8 +2104,9 @@
      :cycle-nodes cycles}))
 
 (defn audit-end-arch-strata-file
-  "BIP-082-W1/W2a R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` strictly obeys
-   Blueprint §5.1 downward requires and `0` atoms/volatiles/wall-clock/RNG/IO."
+  "BIP-082-W1/W2a/W2b R4(3): Verifies any file under `src/bitecho/{primitive,codec,sci}/` strictly obeys
+   Blueprint §5.1 downward requires, `0` wall-clock/RNG/IO, `0` mutable cells in `primitive`/`codec`,
+   and `0` atoms + `<= 1` invocation-local `let`-bound `(volatile! ...)` fuel meter in `sci`."
   [path forms]
   (let [stratum (cond
                   (str/starts-with? path "src/bitecho/primitive/") :primitive
@@ -2070,13 +2117,21 @@
       {:ok? true :stratum nil}
       (let [[_ reqs] (ratchet/extract-ns-requires forms)
             bad-reqs (->> reqs (remove #(allowed-strata-bitecho-require? stratum %)) sort vec)
-            mut (:total (scan-mutable-cells forms) 0)
+            mut-map (scan-mutable-cells forms)
+            mut (:total mut-map 0)
+            vols (:volatile mut-map 0)
+            non-local-vol? (when (= :sci stratum) (has-non-local-volatile? forms))
+            mut-ok? (if (= :sci stratum)
+                      (and (<= vols 1) (= mut vols) (not non-local-vol?))
+                      (zero? mut))
             clk (count (scan-kernel-clock-rng path forms))
             io-hits (count (scan-core-io-calls path forms))]
-        {:ok? (and (empty? bad-reqs) (zero? mut) (zero? clk) (zero? io-hits))
+        {:ok? (and (empty? bad-reqs) mut-ok? (zero? clk) (zero? io-hits))
          :stratum stratum
          :bad-requires bad-reqs
          :mutable-cells mut
+         :volatiles vols
+         :non-local-volatile? (boolean non-local-vol?)
          :clock-rng clk
          :io-calls io-hits}))))
 
@@ -2089,12 +2144,15 @@
        sort vec))
 
 (defn audit-repo-end-architecture-w1
-  "Runs all BIP-082-W1/W2a End-Architecture DAG, Frozen-5 Primitives, Zero-Skew, and Ops-Script invariants."
+  "Runs all BIP-082-W1/W2a/W2b End-Architecture DAG, Frozen-5 Primitives, 6 Stateless Codecs,
+   Unified Metered SCI Sandbox, Zero-Skew, and Ops-Script invariants."
   []
   (let [ms-keys (audit-zero-wallclock-skew-policy crypto/protocol-skew-policy)
         shell-res (audit-shell-cljc-contract (ratchet/read-parsed-forms "src/bitecho/shell.cljc"))
         src-paths (ratchet/list-source-paths ["src"])
         prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
+        codec-paths (filterv #(str/starts-with? % "src/bitecho/codec/") src-paths)
+        sci-paths (filterv #(str/starts-with? % "src/bitecho/sci/") src-paths)
         prim-ns->deps (into {} (keep #(let [[s r] (ratchet/extract-ns-requires (ratchet/read-parsed-forms %))]
                                         (when s [s (set r)]))) prim-paths)
         prim-dag (audit-primitive-dag-acyclic prim-ns->deps)
@@ -2107,9 +2165,13 @@
         script-hits (vec (for [^java.io.File f (file-seq (io/file "scripts")) :when (.isFile f)
                                hit (audit-script-deleted-nses del-nses (rd f))]
                            [(.getPath f) hit]))]
-    {:ok? (and (empty? ms-keys) (:ok? shell-res) (= frozen-primitive-paths (set prim-paths))
+    {:ok? (and (empty? ms-keys) (:ok? shell-res)
+               (= frozen-primitive-paths (set prim-paths))
+               (= frozen-codec-paths (set codec-paths))
+               (= frozen-sci-paths (set sci-paths))
                (:ok? prim-dag) (empty? strata-violations) (empty? script-hits))
      :skew-ms-keys ms-keys :shell-contract shell-res :primitive-dag prim-dag
+     :codec-paths codec-paths :sci-paths sci-paths
      :strata-violations strata-violations :script-deleted-ns-hits script-hits}))
 
 (defn- parse-src [s] (e/parse-string-all s ratchet/parse-opts))
@@ -2533,13 +2595,14 @@
         (is (:ok? r4) (pr-str r4))))))
 
 (defspec ^{:fast true
-           :doc "BIP-082-W1/W2a R4: End-Architecture Layer-DAG, Frozen-5 Primitives, & Zero Wall-Clock Skew Gate verifies live repo invariants (including exact 5 frozen primitive/* files and acyclic internal DAG) and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, retired bech32m/basalt.core or upward/impure primitive/codec/sci code, and cyclic primitive DAGs."}
+           :doc "BIP-082-W1/W2a/W2b R4: End-Architecture Layer-DAG, Frozen-5 Primitives, 6 Stateless Codecs, Unified Metered SCI Sandbox, & Zero Wall-Clock Skew Gate verifies live repo invariants and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, upward/impure primitive/codec/sci code, top-level/extra volatiles in sci/*, random-bytes in codec/*, and cyclic primitive DAGs."}
   prop-bip082-w1-end-architecture-dag-and-zero-wallclock-skew 40
   (prop/for-all [bad-ms-k (gen/elements [:pointer/default-skew-ms :relay/max-skew-ms :http-read-auth/max-skew-ms])
                  bad-shell-req (gen/elements ["bitecho.hub.common" "bitecho.shell.jvm" "bitecho.rpc.pipeline"])
                  stratum-dir (gen/elements ["primitive" "codec" "sci"])
                  upward-req (gen/elements ["bitecho.kernel" "bitecho.shell" "bitecho.hub.storage" "bitecho.rpc.pipeline"
-                                           "bitecho.bech32m" "bitecho.basalt.core"])]
+                                           "bitecho.economy.escrow" "bitecho.transport.peer-rpc" "bitecho.transport.plugin-rpc"
+                                           "bitecho.cap.witness" "bitecho.bech32m" "bitecho.basalt.core"])]
                 (let [live (audit-repo-end-architecture-w1)
                       bad-pol (audit-zero-wallclock-skew-policy (assoc crypto/protocol-skew-policy bad-ms-k 60000))
                       bad-sh-req (audit-shell-cljc-contract
@@ -2551,13 +2614,28 @@
                       strata-path (str "src/bitecho/" stratum-dir "/demo.cljc")
                       clean-strata (audit-end-arch-strata-file
                                     strata-path
-                                    (parse-src "(ns bitecho.demo (:require [bitecho.schema :as schema])) (defn pure-f [x] (inc x))"))
+                                    (parse-src "(ns bitecho.demo (:require [bitecho.schema :as schema] [bitecho.crypto :as crypto] [bitecho.fressian :as fressian])) (defn pure-f [x] (inc x))"))
                       bad-strata-req (audit-end-arch-strata-file
                                       strata-path
                                       (parse-src (str "(ns bitecho.demo (:require [" upward-req " :as u])) (defn f [x] x)")))
                       bad-strata-impure (audit-end-arch-strata-file
                                          strata-path
                                          (parse-src "(ns bitecho.demo) (defn f [] [(atom 0) (System/currentTimeMillis)])"))
+                      sci-local-vol (audit-end-arch-strata-file
+                                     "src/bitecho/sci/sandbox.cljc"
+                                     (parse-src "(ns bitecho.sci.sandbox (:require [bitecho.crypto :as crypto])) (defn- make-fuel-meter [m] (let [v (volatile! 0)] v))"))
+                      sci-top-vol (audit-end-arch-strata-file
+                                   "src/bitecho/sci/sandbox.cljc"
+                                   (parse-src "(ns bitecho.sci.sandbox) (def v (volatile! 0))"))
+                      sci-two-vols (audit-end-arch-strata-file
+                                    "src/bitecho/sci/sandbox.cljc"
+                                    (parse-src "(ns bitecho.sci.sandbox) (defn- f [] (let [a (volatile! 0) b (volatile! 0)] [a b]))"))
+                      codec-local-vol (audit-end-arch-strata-file
+                                       "src/bitecho/codec/webauthn.cljc"
+                                       (parse-src "(ns bitecho.codec.webauthn) (defn- f [] (let [v (volatile! 0)] v))"))
+                      codec-rng (audit-end-arch-strata-file
+                                 "src/bitecho/codec/webauthn.cljc"
+                                 (parse-src "(ns bitecho.codec.webauthn (:require [bitecho.crypto :as crypto])) (defn f [] (crypto/random-bytes 32))"))
                       good-dag (audit-primitive-dag-acyclic
                                 {'bitecho.primitive.principal #{}
                                  'bitecho.primitive.grant #{'bitecho.primitive.principal}
@@ -2569,6 +2647,8 @@
                   (and (:ok? live) (= [bad-ms-k] bad-pol)
                        (not (:ok? bad-sh-req)) (not (:ok? bad-sh-vol)) (not (:ok? bad-sh-atoms))
                        (:ok? clean-strata) (not (:ok? bad-strata-req)) (not (:ok? bad-strata-impure))
+                       (:ok? sci-local-vol) (not (:ok? sci-top-vol)) (not (:ok? sci-two-vols))
+                       (not (:ok? codec-local-vol)) (not (:ok? codec-rng))
                        (:ok? good-dag) (not (:ok? cyclic-dag)) (= ["bitecho.rpc.envelope-v2"] bad-scr)))))
 
 (defspec ^{:fast true

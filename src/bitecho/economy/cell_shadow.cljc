@@ -13,7 +13,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
@@ -262,7 +261,7 @@
   [{:keys [puzzle-cid puzzle-source]}]
   (cond
     (valid-hex-64? puzzle-cid) {:ok? true :cid (normalize-hex-64 puzzle-cid)}
-    (string? puzzle-source) (puzzle-ops/try-puzzle-cid puzzle-source {:strict? true})
+    (string? puzzle-source) (schema/try-puzzle-cid puzzle-source {:strict? true})
     :else {:ok? false :error :cell-missing-puzzle-cid}))
 
 (defn- evict-oldest
@@ -857,7 +856,7 @@
   (let [sh0 (st->sh st)
         oid (str origin-id)
         eff-p (or (normalize-hex-64 puzzle-cid)
-                  (if (= :htlc origin-kind) puzzle-ops/standard-htlc-cid-hex (default-origin-puzzle-cids origin-kind)))
+                  (if (= :htlc origin-kind) schema/standard-htlc-cid-hex (default-origin-puzzle-cids origin-kind)))
         [sh' fx] (apply-lock-op sh0 (assoc op :origin-id oid :puzzle-cid eff-p
                                            :meta (sanitize-meta-map (or meta {}))
                                            :owner-multisig (when (map? owner-multisig) (normalize-owner-multisig owner-multisig))))]

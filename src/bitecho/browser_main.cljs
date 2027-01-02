@@ -7,6 +7,7 @@
             [bitecho.browser-cli :as browser-cli]
             [bitecho.browser-ui :as browser-ui]
             [bitecho.cap.witness :as witness]
+            [bitecho.codec.webauthn :as webauthn]
             [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
@@ -17,7 +18,6 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -55,7 +55,6 @@
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.util.platform :as platform]
             [bitecho.util.registry :as ureg]
-            [bitecho.webauthn :as webauthn]
             [clojure.string :as str]
             [goog.object :as gobj]))
 
@@ -629,12 +628,18 @@
                                           :unlocked? (not hw-locked?)}))]
     (clj->js (redact-for-js view))))
 
+(defn- with-webauthn-entropy
+  [opts need-seed?]
+  (let [m (or opts {})]
+    (cond-> (if (:challenge m) m (assoc m :challenge (crypto/random-bytes 32)))
+      (and need-seed? (nil? (:seed-bytes m))) (assoc :seed-bytes (crypto/random-bytes 32)))))
+
 (defn register-yubikey
   "Configures YubiKey discoverable credential options and updates anchor key-mode."
   ([] (register-yubikey nil))
   ([opts]
    (let [opts-map (if (map? opts) opts (when opts (js->clj opts :keywordize-keys true)))
-         reg-opts (webauthn/build-registration-options opts-map)]
+         reg-opts (webauthn/build-registration-options (with-webauthn-entropy opts-map true))]
      (when @anchor-state-atom
        (swap! anchor-state-atom assoc :key-mode :yubikey-discoverable))
      (clj->js (redact-for-js reg-opts)))))
@@ -643,55 +648,20 @@
   "Recovers identity from WebAuthn assertion/userHandle without generating silent random identity.
    Fails closed with {:ok false :error 'recovery-failed'} if recovery input is missing or invalid."
   [seed-or-opts]
-  (let [raw-bytes? (or (instance? js/Uint8Array seed-or-opts)
-                       (and (exists? js/ArrayBuffer) (or (instance? js/ArrayBuffer seed-or-opts) (.isView js/ArrayBuffer seed-or-opts))))
-        js-obj? (and (some? seed-or-opts) (= "object" (js* "typeof ~{}" seed-or-opts)) (not (map? seed-or-opts)))
-        gget-any (fn [o & ks] (when o (some #(gobj/get o %) ks)))
-        prf-first #(when % (or (gobj/get % "first") (bm-gget (gobj/get % "results") "first")))
-        opts-map (cond raw-bytes? {:user-handle seed-or-opts} (map? seed-or-opts) seed-or-opts (some? seed-or-opts) (js->clj seed-or-opts :keywordize-keys true))
-        existing-ident (when (map? opts-map) (or (when (map? (:identity opts-map)) (:identity opts-map)) (when (:public-hex opts-map) opts-map)))
-        prf-out (or (when js-obj?
-                      (or (gget-any seed-or-opts "prfOutput" "prf_output" "prf-output")
-                          (when-let [cer (or (gget-any seed-or-opts "clientExtensionResults" "client_extension_results" "extensions")
-                                             (when-let [f (bm-gget seed-or-opts "getClientExtensionResults")] (when (fn? f) (.call f seed-or-opts))))]
-                            (prf-first (or (gobj/get cer "prf") cer)))
-                          (prf-first (gobj/get seed-or-opts "prf"))
-                          (bm-gget (gobj/get seed-or-opts "results") "first")))
-                    (when (map? opts-map)
-                      (or (schema/kget opts-map :prf-output :prfOutput :prf_output)
-                          (some #(get-in opts-map %) [[:results :first] [:prf :results :first] [:extensions :prf :results :first]
-                                                      [:clientExtensionResults :prf :results :first] [:client-extension-results :prf :results :first]]))))
-        user-handle (or (when raw-bytes? seed-or-opts)
-                        (when js-obj? (or (gget-any seed-or-opts "userHandle" "user_handle") (gget-any (gobj/get seed-or-opts "response") "userHandle" "user_handle")))
-                        (when existing-ident (schema/kget existing-ident :user-handle :seed))
-                        (when (map? opts-map)
-                          (or (schema/kget opts-map :user-handle :userHandle :user_handle :seed-bytes :seedBytes :seed_bytes)
-                              (schema/kget (:response opts-map) :userHandle :user-handle :user_handle)))
-                        (when (or (string? seed-or-opts) (sequential? seed-or-opts)) seed-or-opts))
-        stage1-failed? (and (map? opts-map) (false? (:ok opts-map)))
-        input-shape (cond (nil? seed-or-opts) "nil" stage1-failed? "stage1-failed-result" raw-bytes? "raw-bytes"
-                          (some? user-handle) "assertion-or-user-handle" (some? prf-out) "prf-output"
-                          (and existing-ident (:public-hex existing-ident)) "redacted-identity-double-recovery"
-                          (map? opts-map) (str "map-keys:" (str/join "," (sort (map name (keys opts-map))))) :else "other")
-        raw-recovered (cond stage1-failed? nil
-                            (some? user-handle) (webauthn/recover-seed-from-assertion (if (map? opts-map) (assoc opts-map :user-handle user-handle) {:user-handle user-handle}))
-                            (some? prf-out) (webauthn/derive-identity-from-prf prf-out)
-                            (and existing-ident (:public-hex existing-ident)) existing-ident)
-        recovered (when raw-recovered (webauthn/normalize-recovered-identity raw-recovered))
-        rec-len (if (string? (:public-hex recovered)) (count (:public-hex recovered)) 0)
-        merged-diag (merge (or (when (map? opts-map) (:diagnostics opts-map)) (webauthn/inspect-assertion-diagnostics seed-or-opts))
-                           {:second-call-ran true :second-call-input-shape input-shape :recovered-key-length rec-len
-                            :recovered-key-format (case rec-len 88 "88-char-spki-hex" 64 "64-char-raw-hex" "none")})]
-    (if-not recovered
-      (let [stage (or (when stage1-failed? (:failure-stage opts-map)) (if raw-recovered "normalize-recovered-identity" "recover-from-yubikey"))
-            reason (or (when stage1-failed? (:failure-reason opts-map))
-                       (cond (nil? seed-or-opts) "nil-input-to-recover-from-yubikey"
-                             (and (nil? user-handle) (nil? prf-out) (nil? existing-ident)) (str "no-user-handle-prf-or-public-hex-in-input (" input-shape ")")
-                             (nil? raw-recovered) (str "seed-derivation-returned-nil (" input-shape ")")
-                             :else (str "normalize-recovered-identity-returned-nil (raw-public-hex-len=" (count (str (:public-hex raw-recovered))) ")")))]
-        (clj->js {:ok false :error "recovery-failed" :failure-stage stage :failure-reason reason
-                  :diagnostics (assoc merged-diag :failure-stage stage :failure-reason reason)}))
-      (clj->js (assoc (redact-for-js (or (apply-hardware-identity! recovered) recovered)) :ok true :diagnostics merged-diag)))))
+  (let [raw-bytes? (or (platform/bytes-buf? seed-or-opts)
+                       (platform/array-buffer? seed-or-opts)
+                       (platform/array-buffer-view? seed-or-opts))
+        opts-map (cond
+                   raw-bytes? {:user-handle seed-or-opts}
+                   (map? seed-or-opts) seed-or-opts
+                   (some? seed-or-opts) (js->clj seed-or-opts :keywordize-keys true))
+        res (webauthn/evaluate-yubikey-recovery-input seed-or-opts opts-map)]
+    (if-not (:ok? res)
+      (clj->js (:error-payload res))
+      (let [rec (:recovered res)]
+        (clj->js (assoc (redact-for-js (or (apply-hardware-identity! rec) rec))
+                        :ok true
+                        :diagnostics (:diagnostics res)))))))
 
 (defn generate-non-extractable-key
   "Generates and returns non-extractable WebCrypto key spec and metadata."
@@ -3192,6 +3162,36 @@
                (:failure-reason res) (assoc :failure-reason (:failure-reason res))
                (:diagnostics res) (assoc :diagnostics (:diagnostics res))))))
 
+(defn create-discoverable-credential!
+  "Executes `navigator.credentials.create({publicKey: ...})` at the browser shell boundary."
+  [opts cb]
+  (let [reg-opts (webauthn/build-registration-options (with-webauthn-entropy opts true))]
+    (if-let [creds (platform/webauthn-credentials)]
+      (-> (.create creds (clj->js {:publicKey (dissoc reg-opts :metadata)}))
+          (.then #(cb nil (webauthn/evaluate-created-credential % reg-opts)))
+          (.catch #(cb {:error (str %)} nil)))
+      (cb {:error "webauthn-navigator-credentials-unavailable" :registration-options reg-opts} nil))))
+
+(defn get-discoverable-credential!
+  "Executes `navigator.credentials.get({publicKey: ...})` at the browser shell boundary."
+  [opts cb]
+  (let [req-opts (webauthn/build-assertion-options (with-webauthn-entropy opts false))]
+    (if-let [creds (platform/webauthn-credentials)]
+      (-> (.get creds (clj->js {:publicKey (dissoc req-opts :metadata)}))
+          (.then #(cb nil (webauthn/evaluate-assertion-credential %)))
+          (.catch #(cb {:error (str %)} nil)))
+      (cb {:error "webauthn-navigator-credentials-unavailable" :assertion-options req-opts} nil))))
+
+(defn get-prf-mldsa65-assertion!
+  "Executes `navigator.credentials.get({publicKey: ...})` with Window 3 ML-DSA-65 PRF salt."
+  [opts cb]
+  (let [req-opts (webauthn/build-prf-mldsa65-assertion-options (with-webauthn-entropy opts false))]
+    (if-let [creds (platform/webauthn-credentials)]
+      (-> (.get creds (clj->js {:publicKey (dissoc req-opts :metadata)}))
+          (.then #(cb nil %))
+          (.catch #(cb {:error (schema/err-msg %)} nil)))
+      (cb {:error "webauthn-navigator-credentials-unavailable"} nil))))
+
 (defn create-discoverable-credential
   "Invokes WebAuthn navigator.credentials.create with discoverable resident key
    and PRF extension for hardware seed generation. Returns a Promise."
@@ -3202,7 +3202,7 @@
          user-name (or (when opts (aget opts "userName")) "human-anchor@bitecho.org")]
      (js/Promise.
       (fn [resolve reject]
-        (webauthn/create-discoverable-credential!
+        (create-discoverable-credential!
          {:rp-id rp-id :user-name user-name}
          (fn [err res]
            (if err
@@ -3217,7 +3217,7 @@
                    (current-hostname))]
      (js/Promise.
       (fn [resolve reject]
-        (webauthn/get-discoverable-credential!
+        (get-discoverable-credential!
          {:rp-id rp-id}
          (fn [err res]
            (if err
@@ -3238,7 +3238,7 @@
    keypair, invokes `(on-derived derived assertion resolve)`, and always zeroizes
    the derived private key in `finally`."
   [rp-id resolve on-derived]
-  (webauthn/get-prf-mldsa65-assertion!
+  (get-prf-mldsa65-assertion!
    {:rp-id rp-id}
    (fn [err assertion]
      (if err
@@ -3437,7 +3437,7 @@
                (process-assertion! prf-assertion-opt)
                (js/Promise.
                 (fn [resolve _]
-                  (webauthn/get-prf-mldsa65-assertion!
+                  (get-prf-mldsa65-assertion!
                    {:rp-id rp-id}
                    (fn [err assertion]
                      (if err
@@ -3724,7 +3724,7 @@
   ([] (ensure-sci-loaded! nil))
   ([_]
    (cond
-     (puzzle-ops/sci-loaded?)
+     (schema/sci-loaded?)
      (js/Promise.resolve #js {"ok" true "loaded" true})
 
      (or (not (exists? js/document)) (nil? (.-head js/document)))
@@ -3751,7 +3751,7 @@
                             (set! (.-integrity script) raw-sri)
                             (set! (.-onload script)
                                   (fn []
-                                    (if (puzzle-ops/sci-loaded?)
+                                    (if (schema/sci-loaded?)
                                       (resolve #js {"ok" true "loaded" true})
                                       (do
                                         (swap! browser-runtime-atom assoc :sci-load-promise nil)
@@ -3939,8 +3939,8 @@
                                                 base-snap)]
                             (finish-exec! snap-for-read (true? (:ok? hyd))))))
                        (finish-exec! @node-atom false)))]
-               (if (and (puzzle-ops/command-requires-sci? eff-verb cmd-map)
-                        (not (puzzle-ops/sci-loaded?)))
+               (if (and (schema/command-requires-sci? eff-verb cmd-map)
+                        (not (schema/sci-loaded?)))
                  (-> (ensure-sci-loaded!)
                      (.then (fn [lr]
                               (if (true? (gobj/get lr "ok"))
@@ -4270,10 +4270,10 @@
                        ls (or (:light-state node) node {})
                        snap (hub-ops/build-peer-rpc-snapshot ls)
                        eval-res (if loaded?
-                                  (puzzle-ops/eval-repl {:expr expr
-                                                         :tier tier
-                                                         :snapshot snap
-                                                         :bounds bounds})
+                                  (schema/eval-repl {:expr expr
+                                                     :tier tier
+                                                     :snapshot snap
+                                                     :bounds bounds})
                                   {:ok? false :error :sci-runtime-not-loaded})]
                    (exec-command (clj->js (cond-> {"cmd" "rpc-respond"
                                                    "session_id" sid
@@ -4442,8 +4442,8 @@
                     (handle-cli-http-result!
                      node-atom exec-res resp params-clj norm-verb resolve
                      {:local-only? (schema/kget params-clj "local_only" "local-only" "localOnly")})))]
-            (if (and (puzzle-ops/command-requires-sci? norm-verb params-clj)
-                     (not (puzzle-ops/sci-loaded?)))
+            (if (and (schema/command-requires-sci? norm-verb params-clj)
+                     (not (schema/sci-loaded?)))
               (-> (ensure-sci-loaded!)
                   (.then (fn [lr]
                            (if (true? (gobj/get lr "ok"))
@@ -6441,7 +6441,7 @@
         (swap! browser-runtime-atom assoc :broadcast-channel-bridge ctrl)
         ctrl))))
 
-(let [sci-loaded (fn [] (puzzle-ops/sci-loaded?))]
+(let [sci-loaded (fn [] (schema/sci-loaded?))]
   (doseq [[k v] {"mcp" light-node-mcp-api
                  "mcpBridge" browser-mcp-bridge-api
                  "isSciLoaded" sci-loaded
