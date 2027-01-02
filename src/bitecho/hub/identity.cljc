@@ -39,7 +39,7 @@
 
 (defn valid-directory-path?
   "Validates either a flat nickname (e.g. `alice`) or a BIP-024 hierarchical directory path
-   (e.g. `root/protocol/dev/nexus`) where every slash-separated segment satisfies `common/valid-petname?`,
+   (e.g. `root/protocol/dev/nexus`) where every slash-separated segment satisfies `schema/valid-petname?`,
    rejecting leading/trailing slashes, empty segments, and `.` / `..` traversal segments."
   [s]
   (boolean
@@ -54,7 +54,7 @@
                       (every? (fn [seg]
                                 (and (not (str/blank? seg))
                                      (not (contains? #{"." ".."} seg))
-                                     (common/valid-petname? seg)))
+                                     (schema/valid-petname? seg)))
                               segs))))))))
 
 (defn normalize-directory-path
@@ -62,7 +62,7 @@
   [s]
   (when (string? s)
     (let [trimmed (str/replace (str/trim s) #"^/+|/+$" "")]
-      (str/join "/" (map common/normalize-petname (str/split trimmed #"/"))))))
+      (str/join "/" (map schema/normalize-petname (str/split trimmed #"/"))))))
 
 (defn- directory-pop-payload
   [domain nick pub hs ep prev suites-str kem-str]
@@ -81,11 +81,11 @@
                           pop-opts)
         kem-res (when (some? kem-keys) (sb/normalize-kem-keys-input kem-keys))]
     (when (and (valid-directory-path? nickname)
-               (common/valid-pubkey-hex? pubkey)
+               (schema/valid-pubkey-hex? pubkey)
                (or (nil? epoch) (integer? epoch))
                (or (nil? kem-keys) (:ok? kem-res))
                (or (nil? prev-pubkey)
-                   (and (common/valid-pubkey-hex? prev-pubkey)
+                   (and (schema/valid-pubkey-hex? prev-pubkey)
                         (not= (common/normalize-pubkey-hex prev-pubkey) (common/normalize-pubkey-hex pubkey)))))
       (let [norm-nick (normalize-directory-path nickname)
             norm-pub (common/normalize-pubkey-hex pubkey)
@@ -158,7 +158,7 @@
                                           (string? (:nickname pop-m))
                                           (valid-directory-path? (:nickname pop-m))
                                           (string? (:pubkey pop-m))
-                                          (common/valid-pubkey-hex? (:pubkey pop-m))
+                                          (schema/valid-pubkey-hex? (:pubkey pop-m))
                                           (string? (:domain pop-m))
                                           (not (str/blank? (:domain pop-m)))
                                           (string? (:pop-signature pop-m))
@@ -179,7 +179,7 @@
                                        prev-pk (:prev-pubkey pop-m)
                                        rot-sig (:rotation-signature pop-m)
                                        has-rot? (or (some? prev-pk) (some? rot-sig))
-                                       norm-prev (when (and (string? prev-pk) (common/valid-pubkey-hex? prev-pk))
+                                       norm-prev (when (and (string? prev-pk) (schema/valid-pubkey-hex? prev-pk))
                                                    (common/normalize-pubkey-hex prev-pk))
                                        suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
                                        suites-str (when (seq suites)
@@ -198,7 +198,7 @@
                                      false
                                      (if has-rot?
                                        (let [rot-keys-valid? (and (string? prev-pk)
-                                                                  (common/valid-pubkey-hex? prev-pk)
+                                                                  (schema/valid-pubkey-hex? prev-pk)
                                                                   (string? rot-sig)
                                                                   (not (str/blank? rot-sig))
                                                                   norm-prev
@@ -407,7 +407,7 @@
    `:fx/crypto` `:sign-and-emit` intent (domain `bitecho-directory-v1`)."
   [signer directory-pubkey-hex pop-map opts]
   (when (and (string? directory-pubkey-hex)
-             (common/valid-pubkey-hex? directory-pubkey-hex))
+             (schema/valid-pubkey-hex? directory-pubkey-hex))
     (when-let [base-desc (build-directory-descriptor-base pop-map opts)]
       (let [norm-dir-pk (common/normalize-pubkey-hex directory-pubkey-hex)]
         (common/sign-or-defer-envelope
@@ -609,7 +609,7 @@
   [state cmd-map]
   (let [raw-pname (some cmd-map ["petname" "name" "nickname" :petname :name :nickname])
         raw-pub (some cmd-map ["pubkey" :pubkey])
-        pname (common/normalize-petname raw-pname)
+        pname (schema/normalize-petname raw-pname)
         pub (common/normalize-pubkey-hex raw-pub)
         ov (if (contains? cmd-map "overwrite") (get cmd-map "overwrite") (:overwrite cmd-map))
         overwrite? (boolean (or (true? ov) (and (string? ov) (= "true" (str/lower-case (str/trim ov))))))]
@@ -654,7 +654,7 @@
   [state cmd-map]
   (let [raw-pname (some cmd-map ["petname" "name" "nickname" :petname :name :nickname])
         raw-pub (some cmd-map ["pubkey" :pubkey])
-        pname (or (when raw-pname (common/normalize-petname raw-pname))
+        pname (or (when raw-pname (schema/normalize-petname raw-pname))
                   (when raw-pub (common/pubkey->petname state raw-pub)))
         pub (when pname (get-in state [:petnames pname]))]
     (if (and pname pub)
@@ -682,7 +682,7 @@
         raw-tgt (some cmd-map ["target" :target])
         resolved (cond
                    raw-pname
-                   (when-let [pname (common/normalize-petname raw-pname)]
+                   (when-let [pname (schema/normalize-petname raw-pname)]
                      (when-let [pub (get-in state [:petnames pname])]
                        {:petname pname :pubkey pub}))
 
@@ -742,7 +742,7 @@
 
       (contains? state :trusted-directory-pubkeys)
       (let [ks (:trusted-directory-pubkeys state)]
-        (if (and (set? ks) (>= (count ks) 3) (every? common/valid-pubkey-hex? ks))
+        (if (and (set? ks) (>= (count ks) 3) (every? schema/valid-pubkey-hex? ks))
           (into ks config/default-trusted-directory-pubkeys)
           ks))
 

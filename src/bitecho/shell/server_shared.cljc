@@ -6,7 +6,6 @@
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.stun :as stun-proto]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
@@ -1887,8 +1886,8 @@
         principal-id (flag-val "--principal-id")
         sig-alg (flag-val "--sig-alg")
         has-flag? #(boolean (some #{%} v))
-        env2-flags (flags/parse-envelope-v2-flags v)
-        ck-flags (flags/parse-pre-auth-cookie-flags v)
+        env2-flags (schema/parse-envelope-v2-flags v)
+        ck-flags (schema/parse-pre-auth-cookie-flags v)
         cs-flags (cell-shadow/parse-cell-shadow-flags v)
         explicit-cli-keys (set (keep (fn [[flag k]]
                                        (when (some #(or (= % flag) (str/starts-with? % (str flag "="))) v) k))
@@ -1935,7 +1934,7 @@
    (`CLI > :domains :defense / :defense > default-OFF`) against `cookie-secret`."
   [config cookie-secret]
   (let [cfg (if (map? config) config {})]
-    (flags/resolve-effective-pre-auth-cookie-policy
+    (schema/resolve-effective-pre-auth-cookie-policy
      (select-keys cfg [:pre-auth-cookie-enforce? :pre-auth-cookie-force?])
      {:explicit-cli-keys (:explicit-cli-keys cfg)
       :config-pointer-override (merge (when-let [d (:defense cfg)] (when (map? d) d))
@@ -2354,8 +2353,8 @@
                             :tcp_socket_wraps tcp-socket-wraps
                             :open_fds open-fds}
               :security_flags
-              (flags/security-flags->wire
-               (flags/build-security-flags-echo
+              (schema/security-flags->wire
+               (schema/build-security-flags-echo
                 (into {:subnet-id sid
                        :subnet-id-overridden? (boolean (and (some? (:subnet-id cfg))
                                                             (not= (:subnet-id cfg) "devnet.bitecho.org")))

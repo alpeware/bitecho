@@ -26,10 +26,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.light-node.mcp :as mcp]
             [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as admit]
@@ -85,7 +82,7 @@
                   :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
                   :attr-gap-hysteresis-high? false
                   :runtime (status-core/init-light-runtime-telemetry
-                            (cache/init-cache-index) cache/default-max-cache-bytes cli/default-max-events-log-bytes)
+                            (cache/init-cache-index) cache/default-max-cache-bytes schema/default-max-events-log-bytes)
                   :scratch-guard (status-core/init-scratch-buffer-guard)
                   :events-out-errors 0
                   :last-load-diagnostics []}
@@ -204,7 +201,7 @@
             host (.-hostname u)
             port (int (or (not-empty (.-port u)) (if https? 443 80)))
             p-str (when (and use-proxy? https? (not (#{"127.0.0.1" "localhost"} host)))
-                    (or proxy-url (light-args/resolve-proxy-url nil)))
+                    (or proxy-url (schema/resolve-proxy-url nil platform/env-get)))
             to (long (or timeout-ms 10000))
             run! (fn [ts]
                    (try
@@ -350,7 +347,7 @@
   "Cold-boot safety: fetches synced consensus epoch from `<relay-base>/statusz?format=json`
    when local state has `synced-epoch == 0`."
   [relay-url state-atom on-ep]
-  (let [base (relay/normalize-relay-base-url relay-url)]
+  (let [base (schema/normalize-relay-base-url relay-url)]
     (if-not base
       (on-ep nil)
       (http-get-json!
@@ -523,9 +520,9 @@
     (try (js->clj (js/JSON.parse s)) (catch :default _ nil))))
 
 (def build-one-shot-cmd-map
-  "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.light-node.args`."
+  "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.schema`."
   (fn [verb args]
-    (light-args/build-one-shot-cmd-map
+    (schema/build-one-shot-cmd-map
      verb args
      {:parse-json parse-json-safe
       :file-exists? #(.existsSync nm-fs %)
@@ -533,12 +530,12 @@
       :read-hex! #(platform/safe-try (fn [] (.toString (.readFileSync nm-fs %) "hex")))})))
 
 (def parse-light-node-args
-  "Parses light-node command line arguments via shared `bitecho.light-node.args`."
+  "Parses light-node command line arguments via shared `bitecho.schema`."
   (fn
     ([args]
      (parse-light-node-args args #(aget (.-env js/process) %)))
     ([args getenv-fn]
-     (light-args/parse-light-node-args
+     (schema/parse-light-node-args
       args
       {:getenv getenv-fn
        :default-state-dir (.join nm-path (.homedir node-os) ".bitecho" "light-node")
@@ -1577,7 +1574,7 @@
                       (cb (light-rt/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
           callbacks (make-client-callbacks client-node channel-id settle! send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
-          remote-sdp (light-rt/build-validator-remote-sdp node opts crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
+          remote-sdp (light-rt/build-validator-remote-sdp node opts crypto/normalize-fingerprint #(schema/resolve-proxy-url nil platform/env-get))]
       (set-rt-slot! d-path :timer (js/setTimeout #(settle! :timeout) (schema/long0 (:timeout-ms opts) 8000)))
       (try
         (if (or (= transport :tcp) (= transport :connect))
@@ -1630,7 +1627,7 @@
   [make-callbacks-fn]
   {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (crypto/generate-random-ice-creds)))
    :create-node api/create-node
-   :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
+   :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o crypto/normalize-fingerprint #(schema/resolve-proxy-url nil platform/env-get)))
    :make-callbacks make-callbacks-fn
    :start-tcp! api/start-tcp!
    :start-udp! api/start!
@@ -1908,7 +1905,7 @@
              line-bytes (.-length (js/Buffer.from line "utf8"))
              max-bytes (max 1 (long (or (:max-events-log-bytes opts)
                                         (:events-log-max-bytes @light-runtime-telemetry-atom)
-                                        cli/default-max-events-log-bytes)))
+                                        schema/default-max-events-log-bytes)))
              cur-size (if (.existsSync nm-fs p)
                         (try (.-size (.statSync nm-fs p)) (catch :default _ 0))
                         0)]
@@ -1966,7 +1963,7 @@
 (defn read-new-cmd-file-lines-with-ino!
   "BIP-025 §5.2 (V1): Inode-aware reader across atomic `<path> -> <path>.1` rotations."
   [cmd-file-path cursor]
-  (cli/read-lines-with-ino-adapter!
+  (schema/read-lines-with-ino-adapter!
    cmd-file-path cursor
    {:stat-meta (fn [p]
                  (when (.existsSync nm-fs p)
@@ -2012,7 +2009,7 @@
   (fn [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info & [state-file]]
     (ln-shared/dial-p2p-peer!
      state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info state-file
-     {:resolve-proxy-url #(light-args/resolve-proxy-url nil)
+     {:resolve-proxy-url #(schema/resolve-proxy-url nil platform/env-get)
       :plan-dial-targets (fn [pk cands]
                            (let [ca (:conn-atom dial-info)
                                  relays (or (:relay-urls dial-info) (:relay-urls @state-atom))]
@@ -2285,7 +2282,7 @@
 
 (def ^:private nm-enrich-artifact-cmd-map
   (fn [verb cmd-map]
-    (cli/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io)))
+    (schema/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io)))
 
 (def maybe-write-artifact-out-file!
   "Delegates verified `--out` atomic file writing to `ln-shared/maybe-write-artifact-out-file!`."
@@ -2619,7 +2616,7 @@
                              (= "blob-cid-mismatch" (:error res))
                              (cb {:ok? false :error-kw :vcs-blob-hash-mismatch :detail {:cid norm-cid :actual (:actual-cid res)}})
                              :else (try-url (rest rem)))))))]
-              (try-url (vec (distinct (keep relay/normalize-relay-base-url urls)))))))]
+              (try-url (vec (distinct (keep schema/normalize-relay-base-url urls)))))))]
     {:read-cache-blob! #(if-let [r (when state-file (hydrate-cache-blob! state-file @state-atom % {:sync? true}))]
                           (if (:hit? r) {:ok? true :bytes (:bytes r)} {:ok? false})
                           {:ok? false})
@@ -3000,7 +2997,7 @@
            init-cfg (app-rel/build-updater-init-config-from-opts
                      opts (cond-> {:node-id (or (:peer-id identity) "light-node") :artifact-role :light-node
                                    :current-version config/version :current-cid current-cid :pointer-url pointer-url
-                                   :trusted-deploy-authorities trusted-auths :proxy-url (light-args/resolve-proxy-url (:proxy opts))
+                                   :trusted-deploy-authorities trusted-auths :proxy-url (schema/resolve-proxy-url (:proxy opts) platform/env-get)
                                    :poll-interval-ms poll-ms :persisted-policy persisted-pol}
                             (not (contains? opts :prefer-manifest-first?)) (assoc :prefer-manifest-first? true)))
            _ (swap! process-runtime-atom assoc :updater
@@ -4102,13 +4099,13 @@
                       (when-not (:no-stdio? opts)
                         (let [rl (.createInterface node-readline #js {:input (.-stdin js/process) :terminal false})]
                           (.on rl "line" enqueue-line!)
-                          (.on rl "close" #(when-not (light-args/keep-alive-on-stdin-eof? opts) (js/setTimeout (fn [] (.exit js/process 0)) 100)))))))))))))))))
+                          (.on rl "close" #(when-not (schema/keep-alive-on-stdin-eof? opts) (js/setTimeout (fn [] (.exit js/process 0)) 100)))))))))))))))))
 
 (defn- fetch-keybox-bundle-node!
   "Bounded runtime executor for `:http/fetch-keybox-bundle` on Node.js when unlocked `:kem-member-keys` exist."
   [eff identity state-atom state-file event-out relay-url]
   (let [mkeys (ln-shared/extract-unlocked-kem-member-keys identity)
-        base (when (and (map? mkeys) (schema/non-blank-str? relay-url)) (relay/normalize-relay-base-url relay-url))
+        base (when (and (map? mkeys) (schema/non-blank-str? relay-url)) (schema/normalize-relay-base-url relay-url))
         {:keys [subnet-id path]} eff
         sign {:pk (schema/kget identity :pubkey-hex :pubkey)
               :sk (schema/kget identity :privkey-bytes :key-provider)
@@ -4191,7 +4188,7 @@
       :make-state-atom #(do (swap! process-runtime-atom assoc :one-shot-core %)
                             (let [a (cursor process-runtime-atom [:one-shot-core])]
                               (set-rt-slot! [:one-shot-active] :state a) a))
-      :resolve-relay-url #(light-rt/resolve-effective-relay-url %1 %2 (light-args/resolve-relay-url nil))
+      :resolve-relay-url #(light-rt/resolve-effective-relay-url %1 %2 (schema/resolve-relay-url nil platform/env-get))
       :enrich-artifact-cmd-map (fn ([v m] (nm-enrich-artifact-cmd-map v m)) ([v m _] (nm-enrich-artifact-cmd-map v m)))
       :fetch-remote-pointer-seq! #(let [{:keys [id state]} (:one-shot-active @process-runtime-atom)]
                                     (fetch-remote-pointer-seq-async! state id %1 %2 %3 %4))
@@ -4273,18 +4270,18 @@
              loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))]
          (swap! process-runtime-atom assoc :mcp-core (apply-startup-identity-and-load-diagnostics! (light-rt/hydrate-mcp-base-state loaded-state identity bootstrap opts) identity))
          (on-ready {:state-dir state-dir :identity identity :state-atom (cursor process-runtime-atom [:mcp-core])
-                    :bootstrap bootstrap :effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap (light-args/resolve-relay-url nil))
+                    :bootstrap bootstrap :effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap (schema/resolve-relay-url nil platform/env-get))
                     :io (build-light-node-io opts)}))))))
 
 (defn- make-mcp-exec-fn
   [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]} opts]
   (let [mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)]
-    #(mcp/execute-mcp-command-async! state-dir state-atom identity bootstrap effective-relay-url %1 opts mcp-io %2)))
+    #(schema/execute-mcp-command-async! state-dir state-atom identity bootstrap effective-relay-url %1 opts mcp-io %2)))
 
 (defn nm-run-mcp-http!
-  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `mcp/handle-mcp-http-request!`."
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `schema/handle-mcp-http-request!`."
   [opts]
-  (let [{:keys [ok? host port error effects]} (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
+  (let [{:keys [ok? host port error effects]} (schema/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
     (if-not ok?
       (do (kernel-exec/node-err-json! {"event" "diagnose" "reason" (name error) "effects" effects}) (.exit js/process 1))
       (init-mcp-context!
@@ -4296,18 +4293,18 @@
                 nm-http
                 (fn [^js req ^js res]
                   (let [hdrs (.-headers req)]
-                    (mcp/handle-mcp-http-request!
+                    (schema/handle-mcp-http-request!
                      {:method (str (.-method req)) :path (str (.-url req))
                       :origin (when hdrs (aget hdrs "origin"))
-                      :content-length (mcp/parse-mcp-content-length (when hdrs (aget hdrs "content-length")))}
+                      :content-length (schema/parse-mcp-content-length (when hdrs (aget hdrs "content-length")))}
                      {:host host :pubkey (:pubkey-hex identity) :subnet-id-fn #(:subnet-id @state-atom)
                       :port-fn #(when-let [^js srv (:mcp-http-server @process-runtime-atom)] (.-port (.address srv)))
                       :emit-diag! kernel-exec/node-err-json! :parse-json parse-json-safe :write-json write-json-str
-                      :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async :exec-cmd-async! exec-cmd!
+                      :handle-jsonrpc-body-async schema/handle-mcp-http-jsonrpc-body-async :exec-cmd-async! exec-cmd!
                       :send-json! (fn [status payload origin]
-                                    (.writeHead res status (clj->js (mcp/mcp-http-response-headers origin)))
+                                    (.writeHead res status (clj->js (schema/mcp-http-response-headers origin)))
                                     (.end res (if (some? payload) (write-json-str payload) "")))
-                      :send-cors-preflight! #(do (.writeHead res 204 (clj->js (mcp/mcp-http-cors-preflight-headers %))) (.end res))
+                      :send-cors-preflight! #(do (.writeHead res 204 (clj->js (schema/mcp-http-cors-preflight-headers %))) (.end res))
                       :send-empty! #(do (.writeHead res % #js {"Content-Length" "0"}) (.end res))
                       :read-body-async!
                       (fn [max-bytes on-body]
@@ -4328,8 +4325,8 @@
            (swap! process-runtime-atom assoc :mcp-http-server server)
            (.on server "error" #(do (kernel-exec/node-err-json! {"event" "diagnose" "reason" "mcp-http-listen-failed" "error" (.-message %)}) (.exit js/process 1)))
            (.listen server port host
-                    #(let [ap (.-port (.address server)) snip (mcp/build-claude-mcp-config-snippet {:host host :port ap :state-dir state-dir})]
-                       (kernel-exec/node-err-json! (mcp/mcp-http-ready-event {:host host :port ap :pubkey (:pubkey-hex identity) :url (:url snip) :http-config (:http-config snip)}))))))))))
+                    #(let [ap (.-port (.address server)) snip (schema/build-claude-mcp-config-snippet {:host host :port ap :state-dir state-dir})]
+                       (kernel-exec/node-err-json! (schema/mcp-http-ready-event {:host host :port ap :pubkey (:pubkey-hex identity) :url (:url snip) :http-config (:http-config snip)}))))))))))
 
 (def nm-run-mcp!
   "Runs the Node.js Bitecho MCP JSON-RPC 2.0 server over stdio or delegates to `nm-run-mcp-http!`."
@@ -4347,7 +4344,7 @@
                 (when (and ctx (not processing?))
                   (if-let [next-line (first pending-lines)]
                     (do (swap! process-runtime-atom update :mcp-stdio #(assoc % :pending-lines (subvec (vec (:pending-lines %)) 1) :processing? true))
-                        (mcp/handle-mcp-jsonrpc-line-async!
+                        (schema/handle-mcp-jsonrpc-line-async!
                          next-line parse-json-safe write-json-str (make-mcp-exec-fn ctx opts)
                          #(try (when % (emit-json-line! %))
                                (finally (set-rt-slot! [:mcp-stdio] :processing? false) (step!) (maybe-exit!)))))

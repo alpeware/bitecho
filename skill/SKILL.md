@@ -109,9 +109,9 @@ All commands work identically in one-shot mode, `ctl` daemon mode, JSONL `serve`
 
 ---
 
-## 3. Live CLI Flag Inventory (Regenerated from `bitecho.light-node.cli/known-command-flags`)
+## 3. Live CLI Flag Inventory (Regenerated from `bitecho.schema/known-command-flags`)
 
-Every flag in `bitecho.light-node.cli/known-command-flags` is automatically verified against this document by `bitecho.d41-bip015-governance-and-docs-test/test-s-d41-2-skill-md-live-cli-and-browser-inventory-parity` (`S-D41-2` / Rule 6):
+Every flag in `bitecho.schema/known-command-flags` is automatically verified against this document by `bitecho.governance.integrity/check-skill-inventory-parity` (`S-D41-2` / Rule 6):
 
 | Category | Live Flags |
 | :--- | :--- |
@@ -137,7 +137,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 
 ## 4. Browser Console CLI Parity & `BitechoLightNode` v1.1.0 (`D40.3` / `D40.4` / `BIP-017a`)
 
-In the browser web app (`dist/bitecho-browser.js`), `bitecho.browser-cli` derives its verb inventory directly from `bitecho.light-node.cli/all-recognized-cli-verbs-set` and exposes every supported verb on `window.BitechoLightNode` as camelCase async methods (plus `apiVersion: "1.1.0"`, `.getStatus()` including `pendingOffers`, `.onEvent(fn)`, `.openChannel`, `.openSession`, `.acceptOffer`, `.approveOffer`, `.denyOffer`, `.listPendingOffers`, `.registerYubiKey`, `.recoverYubiKey`, `.saveIdentity`, `.getChunkedArtifact(manifestCid, opts)`, `.cli("...")`, `.exec(verb, params)`, `.help([verb])`, `.peers()`, and `.verbs()`):
+In the browser web app (`dist/bitecho-browser.js`), `bitecho.schema` and `bitecho.shell.browser` derive the browser verb inventory directly from `bitecho.schema/all-recognized-cli-verbs-set` and expose every supported verb on `window.BitechoLightNode` as camelCase async methods (plus `apiVersion: "1.1.0"`, `.getStatus()` including `pendingOffers`, `.onEvent(fn)`, `.openChannel`, `.openSession`, `.acceptOffer`, `.approveOffer`, `.denyOffer`, `.listPendingOffers`, `.registerYubiKey`, `.recoverYubiKey`, `.saveIdentity`, `.getChunkedArtifact(manifestCid, opts)`, `.cli("...")`, `.exec(verb, params)`, `.help([verb])`, `.peers()`, and `.verbs()`):
 
 ```javascript
 // Inspect status & multi-peer WebRTC mesh diagnostics
@@ -150,7 +150,7 @@ await BitechoLightNode.cli("send --subnet-id bitecho.org/welcome-01 --text 'Hell
 await BitechoLightNode.help();
 ```
 
-### Browser-Unsupported OS Verbs (`bitecho.browser-cli/browser-unsupported-verbs`)
+### Browser-Unsupported OS Verbs (`bitecho.schema/browser-unsupported-verbs`)
 Two OS-level verbs are explicitly unsupported in-browser and fail closed with `:unsupported-in-browser` + a counted `:diagnose` event:
 - `serve` — Browser light node runs live in-page without a local TCP control socket or filesystem `--state-dir`.
 - `mcp` — MCP stdio JSON-RPC requires OS stdin/stdout pipes unavailable in a browser tab.

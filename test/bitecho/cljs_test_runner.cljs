@@ -26,7 +26,6 @@
             [bitecho.crypto.hybrid-pqc-test]
             [bitecho.crypto.principal-test]
             [bitecho.crypto.trust-grant-test]
-            [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
             [bitecho.economy.burn-and-accountability-test]
@@ -56,6 +55,7 @@
             [bitecho.rpc.envelope-pipeline-test]
             [bitecho.rpc.epoch-auth-test]
             [bitecho.rpc.paid-service-test]
+            [bitecho.schema-cli-mcp-test]
             [bitecho.sci-sandbox-test]
             [bitecho.sci.sandbox]
             [bitecho.shell-test]
@@ -164,7 +164,7 @@
                'bitecho.transport.rpc-unification-test
                'bitecho.shell.mcp-orchestrator-parity-test
                'bitecho.shell.browser-and-cli-ux-test
-               'bitecho.dave-pilot-mcp-ux-and-redaction-test
+               'bitecho.schema-cli-mcp-test
                'bitecho.sci-sandbox-test
                'bitecho.http-compression-test
                'bitecho.plugin.tracker-test

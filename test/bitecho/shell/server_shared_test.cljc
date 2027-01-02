@@ -3,14 +3,12 @@
    cross-platform pure helpers lifted into `bitecho.shell.server-shared` and
    `bitecho.light-node.runtime` during mechanical shell collapse."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
             #?(:cljs [bitecho.codec.bootstrap :as boot-codec])
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.smtp :as smtp]
             [bitecho.codec.stun :as stun-proto]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.p2p-ring :as p2p-ring]
@@ -36,10 +34,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.light-node.mcp :as mcp]
             [bitecho.net.relay-pool :as relay-pool]
             #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.observability.core :as obs]
@@ -2731,8 +2726,8 @@
   (prop/for-all [explicit (gen/one-of [(gen/return nil) (gen/return "") gen/string-alphanumeric])
                  env-val (gen/one-of [(gen/return nil) (gen/return "") gen/string-alphanumeric])]
                 (let [getenv-fn (fn [_k] env-val)
-                      p (light-args/resolve-proxy-url explicit getenv-fn)
-                      r (light-args/resolve-relay-url explicit getenv-fn)]
+                      p (schema/resolve-proxy-url explicit getenv-fn)
+                      r (schema/resolve-relay-url explicit getenv-fn)]
                   (and (if (seq explicit) (= explicit p) (or (nil? p) (= env-val p)))
                        (or (nil? r) (string? r))))))
 
@@ -3848,13 +3843,13 @@
                       rpc-toks ["--session-id" sid "--op" "sci-eval" "--expr" expr "--req-id" req-id]
                       pol-toks ["--peer" peer "--allow" "sci-eval,status" "--tier" tier "--ttl-ms" (str ttl-ms)]
                       bad-toks ["--session-id" sid "--exprr" expr]
-                      v-repl (cli/validate-ctl-flags "repl" repl-toks)
-                      v-rpc (cli/validate-ctl-flags "rpc" rpc-toks)
-                      v-pol (cli/validate-ctl-flags "rpc-policy" pol-toks)
-                      v-bad (cli/validate-ctl-flags "repl" bad-toks)
-                      m-repl (cli/build-cmd-map "repl" repl-toks)
-                      m-rpc (cli/build-cmd-map "rpc" rpc-toks)
-                      m-pol (cli/build-cmd-map "rpc-policy" pol-toks)]
+                      v-repl (schema/validate-ctl-flags "repl" repl-toks)
+                      v-rpc (schema/validate-ctl-flags "rpc" rpc-toks)
+                      v-pol (schema/validate-ctl-flags "rpc-policy" pol-toks)
+                      v-bad (schema/validate-ctl-flags "repl" bad-toks)
+                      m-repl (schema/build-cmd-map "repl" repl-toks)
+                      m-rpc (schema/build-cmd-map "rpc" rpc-toks)
+                      m-pol (schema/build-cmd-map "rpc-policy" pol-toks)]
                   (and (:ok? v-repl)
                        (:ok? v-rpc)
                        (:ok? v-pol)
@@ -3873,11 +3868,11 @@
 
 (deftest public-help-repl-rpc-catalog-test
   (testing "Rule 6: public-help-payload exposes --allow, --expr, --tier, --ttl-ms and per-verb help for repl, rpc, rpc-policy"
-    (let [root-help (cli/public-help-payload)
+    (let [root-help (schema/public-help-payload)
           flag-set (set (get root-help "flags"))
-          h-repl (cli/public-help-payload "repl")
-          h-rpc (cli/public-help-payload "rpc")
-          h-pol (cli/public-help-payload "rpc-policy")]
+          h-repl (schema/public-help-payload "repl")
+          h-rpc (schema/public-help-payload "rpc")
+          h-pol (schema/public-help-payload "rpc-policy")]
       (doseq [f ["--allow" "--expr" "--tier" "--ttl-ms"]]
         (is (contains? flag-set f) (str "Missing flag in public-help-payload: " f))
         (is (contains? schema/ctl-allowed-flags-set f) (str "Missing flag in ctl-allowed-flags-set: " f)))
@@ -4517,9 +4512,9 @@
                 :total-sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 :state-owner "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
                 :grace-epochs 4 :chunks [{"index" 0 "cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "size" 500}]})
-          parsed (:cmd-map (cli/parse-cli-command ["artifact-put-chunked" "--subnet-id" "bitecho.org/dev"
-                                                   "--path" "storage/abc/ep.mp3" "--file" "/tmp/ep.mp3"
-                                                   "--chunk-size" "1048576" "--concurrency" "3" "--seq" "7"]))
+          parsed (:cmd-map (schema/parse-cli-command ["artifact-put-chunked" "--subnet-id" "bitecho.org/dev"
+                                                      "--path" "storage/abc/ep.mp3" "--file" "/tmp/ep.mp3"
+                                                      "--chunk-size" "1048576" "--concurrency" "3" "--seq" "7"]))
           put-cls (light-rt/classify-command-execution "artifact-put-chunked" {"cmd" "artifact-put-chunked"} {} "https://ns1.bitecho.org")
           get-cls (light-rt/classify-command-execution "artifact-get-chunked" {"cmd" "artifact-get-chunked"} {} "https://ns1.bitecho.org")]
       (is (and (false? (:ok? bad))
@@ -4817,8 +4812,8 @@
 
 (deftest prop-wave46-flags-policy-pin-enforce-wiring
   (testing "Rule 6 flag registry advertises --envelope-v2-pin-enforce as wired"
-    (is (empty? flags/unwired-envelope-v2-pin-flags))
-    (is (some #{"--envelope-v2-pin-enforce"} (flags/active-cli-flag-names))))
+    (is (empty? schema/unwired-envelope-v2-pin-flags))
+    (is (some #{"--envelope-v2-pin-enforce"} (schema/active-cli-flag-names))))
   (testing "Generative policy resolution & wire formatting for Gate 3 pin enforcement"
     (let [res (tc/quick-check
                20
@@ -4835,7 +4830,7 @@
                                                                      :envelope-v2-pin-enforce? pin-enforce?}}
                                           {:explicit-cli-keys #{:envelope-v2-emit?
                                                                 :envelope-v2-pin-enforce?}})
-                                   pol (flags/resolve-effective-envelope-v2-policy cli opts)]
+                                   pol (schema/resolve-effective-envelope-v2-policy cli opts)]
                                (cond
                                  (and pin-enforce? (not emit?))
                                  (and (false? (:ok? pol))
@@ -4844,8 +4839,8 @@
                                       (= :disabled (:pin-status pol)))
 
                                  pin-enforce?
-                                 (let [echo (flags/build-security-flags-echo pol)
-                                       wire (flags/security-flags->wire echo)]
+                                 (let [echo (schema/build-security-flags-echo pol)
+                                       wire (schema/security-flags->wire echo)]
                                    (and (true? (:ok? pol))
                                         (true? (:envelope-v2-pin-enforce? pol))
                                         (= :enforcing (:pin-status pol))
@@ -4855,8 +4850,8 @@
                                         (= "enforcing" (get wire "env2_pin_status"))))
 
                                  :else
-                                 (let [echo (flags/build-security-flags-echo pol)
-                                       wire (flags/security-flags->wire echo)]
+                                 (let [echo (schema/build-security-flags-echo pol)
+                                       wire (schema/security-flags->wire echo)]
                                    (and (true? (:ok? pol))
                                         (false? (:envelope-v2-pin-enforce? pol))
                                         (= :disabled (:pin-status pol))
@@ -5033,27 +5028,27 @@
 
 (deftest pre-auth-cookie-flags-precedence-and-wire-echo-test
   (testing "Wave 47 flags parse, resolve CLI > :domains :defense > default-OFF, fail closed without secret, and echo on wire"
-    (let [reg-flags (set (map :flag flags/flag-registry))
-          p-def (flags/parse-pre-auth-cookie-flags ["infra-node" "cfg.edn"])
-          p-enf (flags/parse-pre-auth-cookie-flags ["infra-node" "--pre-auth-cookie-enforce=true"])
-          p-frc (flags/parse-pre-auth-cookie-flags ["infra-node" "--pre-auth-cookie-force"])
-          p-bad (flags/parse-pre-auth-cookie-flags ["infra-node" "--pre-auth-cookie-enforce=maybe"])
-          res-def (flags/resolve-effective-pre-auth-cookie-policy {} {:cookie-secret "sec123"})
-          res-ovr (flags/resolve-effective-pre-auth-cookie-policy
+    (let [reg-flags (set (map :flag schema/flag-registry))
+          p-def (schema/parse-pre-auth-cookie-flags ["infra-node" "cfg.edn"])
+          p-enf (schema/parse-pre-auth-cookie-flags ["infra-node" "--pre-auth-cookie-enforce=true"])
+          p-frc (schema/parse-pre-auth-cookie-flags ["infra-node" "--pre-auth-cookie-force"])
+          p-bad (schema/parse-pre-auth-cookie-flags ["infra-node" "--pre-auth-cookie-enforce=maybe"])
+          res-def (schema/resolve-effective-pre-auth-cookie-policy {} {:cookie-secret "sec123"})
+          res-ovr (schema/resolve-effective-pre-auth-cookie-policy
                    {} {:config-pointer-override {:pre-auth-cookie-enforce? true}
                        :cookie-secret "sec123"})
-          res-cli-wins (flags/resolve-effective-pre-auth-cookie-policy
+          res-cli-wins (schema/resolve-effective-pre-auth-cookie-policy
                         {:pre-auth-cookie-enforce? false}
                         {:explicit-cli-keys #{:pre-auth-cookie-enforce?}
                          :config-pointer-override {:pre-auth-cookie-enforce? true}
                          :cookie-secret "sec123"})
-          res-no-secret (flags/resolve-effective-pre-auth-cookie-policy
+          res-no-secret (schema/resolve-effective-pre-auth-cookie-policy
                          {:pre-auth-cookie-enforce? true}
                          {:explicit-cli-keys #{:pre-auth-cookie-enforce?}
                           :cookie-secret nil})
-          wire-sh (flags/security-flags->wire {:pre-auth-cookie-enforce? false :pre-auth-cookie-force? false})
-          wire-en (flags/security-flags->wire {:pre-auth-cookie-enforce? true :pre-auth-cookie-force? false})
-          wire-fc (flags/security-flags->wire {:pre-auth-cookie-enforce? false :pre-auth-cookie-force? true})]
+          wire-sh (schema/security-flags->wire {:pre-auth-cookie-enforce? false :pre-auth-cookie-force? false})
+          wire-en (schema/security-flags->wire {:pre-auth-cookie-enforce? true :pre-auth-cookie-force? false})
+          wire-fc (schema/security-flags->wire {:pre-auth-cookie-enforce? false :pre-auth-cookie-force? true})]
       (is (and (contains? reg-flags "--pre-auth-cookie-enforce")
                (contains? reg-flags "--pre-auth-cookie-force")
                (true? (:ok? p-def))
@@ -5982,13 +5977,13 @@
                  ptr-emit (gen/elements [nil false true])
                  ptr-pin-enf (gen/elements [nil false true])
                  ptr-pin-per (gen/elements [nil false true])]
-                (let [cli-parsed (cond-> (flags/parse-envelope-v2-flags [])
+                (let [cli-parsed (cond-> (schema/parse-envelope-v2-flags [])
                                    (some? cli-emit) (assoc :envelope-v2-emit? cli-emit))
                       ptr-domains (cond-> {}
                                     (some? ptr-emit) (assoc :envelope-v2-emit? ptr-emit)
                                     (some? ptr-pin-enf) (assoc :envelope-v2-pin-enforce? ptr-pin-enf)
                                     (some? ptr-pin-per) (assoc :envelope-v2-pin-persist? ptr-pin-per))
-                      eff (flags/resolve-effective-envelope-v2-policy
+                      eff (schema/resolve-effective-envelope-v2-policy
                            cli-parsed
                            {:explicit-cli-keys (if (some? cli-emit) #{:envelope-v2-emit?} #{})
                             :config-pointer-override ptr-domains})
@@ -6010,12 +6005,12 @@
 
 (deftest envelope-v2-policy-rejects-malformed-config-overrides-test
   (testing "Gate G-A: Malformed non-boolean config-pointer overrides fail closed and default holds are unconditionally :v 2 ON"
-    (let [default-res (flags/resolve-effective-envelope-v2-policy (flags/parse-envelope-v2-flags []) nil)
-          bad-emit (flags/resolve-effective-envelope-v2-policy
-                    (flags/parse-envelope-v2-flags [])
+    (let [default-res (schema/resolve-effective-envelope-v2-policy (schema/parse-envelope-v2-flags []) nil)
+          bad-emit (schema/resolve-effective-envelope-v2-policy
+                    (schema/parse-envelope-v2-flags [])
                     {:config-pointer-override {:envelope-v2-emit? "yes"}})
-          bad-enf (flags/resolve-effective-envelope-v2-policy
-                   (flags/parse-envelope-v2-flags [])
+          bad-enf (schema/resolve-effective-envelope-v2-policy
+                   (schema/parse-envelope-v2-flags [])
                    {:config-pointer-override {:envelope-v2-pin-enforce? "yes"}})]
       (is (and (true? (:ok? default-res))
                (true? (:envelope-v2-read? default-res))
@@ -6221,10 +6216,10 @@
                                      (gen/return "http://localhost:8080")])
                  host (gen/elements ["127.0.0.1" "::1"])
                  port (gen/choose 1024 65535)]
-                (let [hdrs (mcp/mcp-http-response-headers origin)
-                      pre (mcp/mcp-http-cors-preflight-headers origin)
-                      hz (mcp/mcp-http-healthz-payload host port "pk-hex" "devnet.bitecho.org")
-                      rdy (mcp/mcp-http-ready-event
+                (let [hdrs (schema/mcp-http-response-headers origin)
+                      pre (schema/mcp-http-cors-preflight-headers origin)
+                      hz (schema/mcp-http-healthz-payload host port "pk-hex" "devnet.bitecho.org")
+                      rdy (schema/mcp-http-ready-event
                            {:host host :port port :pubkey "pk-hex"
                             :url (str "http://" host ":" port "/mcp")
                             :http-config {"mcpServers" {}}})]
@@ -6346,7 +6341,7 @@
                  :send-empty! (fn [status] (vreset! sent {:status status :empty? true}))}]
     (testing "GET /healthz returns canonical 200 payload"
       (vreset! sent nil)
-      (mcp/handle-mcp-http-request!
+      (schema/handle-mcp-http-request!
        {:method "GET" :path "/healthz" :origin "http://localhost:3000" :content-length nil}
        base-io)
       (is (and (= 200 (:status @sent))
@@ -6355,7 +6350,7 @@
 
     (testing "OPTIONS preflight dispatches 204 CORS headers"
       (vreset! sent nil)
-      (mcp/handle-mcp-http-request!
+      (schema/handle-mcp-http-request!
        {:method "OPTIONS" :path "/mcp" :origin "http://localhost:3000" :content-length nil}
        base-io)
       (is (= 204 (:status @sent))))
@@ -6363,7 +6358,7 @@
     (testing "Evil Origin is rejected 403 with counted diagnose"
       (vreset! sent nil)
       (vreset! diags [])
-      (mcp/handle-mcp-http-request!
+      (schema/handle-mcp-http-request!
        {:method "POST" :path "/mcp" :origin "https://evil.example.com" :content-length "10"}
        base-io)
       (is (= 403 (:status @sent)))
@@ -7358,8 +7353,8 @@
                 (let [ev-path (str "/tmp/" fname ".jsonl")
                       types-csv (str/join "," ev-types)
                       argv ["wait" "--events-out" ev-path "--timeout-ms" (str timeout-ms) "--types" types-csv]
-                      parsed (light-args/parse-light-node-args argv {:getenv (constantly nil)
-                                                                     :default-state-dir "/tmp/ln-test"})
+                      parsed (schema/parse-light-node-args argv {:getenv (constantly nil)
+                                                                 :default-state-dir "/tmp/ln-test"})
                       matched-ev {"event" (first ev-types) "text" "hello"}
                       unmatched-ev {"event" extra-type "text" "skip"}]
                   (and (= :wait-event (:mode parsed))
@@ -7375,8 +7370,8 @@
            :doc "G-B2a (b1): Every canonical top-level verb is accepted by args/parse-light-node-args."}
   prop-canonical-top-level-verbs-accepted 40
   (prop/for-all [verb (gen/elements (vec (sort expected-canonical-top-level-verbs)))]
-                (let [parsed (light-args/parse-light-node-args [verb] {:getenv (constantly nil)
-                                                                       :default-state-dir "/tmp/ln-test"})]
+                (let [parsed (schema/parse-light-node-args [verb] {:getenv (constantly nil)
+                                                                   :default-state-dir "/tmp/ln-test"})]
                   (and (not= :invalid-cli-flags (:mode parsed))
                        (nil? (:cli-flag-error parsed))
                        (= verb (:verb parsed))))))
@@ -7385,9 +7380,9 @@
            :doc "G-B2a (b2): Every deprecated top-level CLI verb fails closed with a structured error naming its canonical replacement (Rule 5)."}
   prop-deprecated-top-level-verbs-fail-closed-with-replacement 60
   (prop/for-all [verb (gen/elements deprecated-sample-verbs)]
-                (let [parsed (light-args/parse-light-node-args [verb "--state-dir" "/tmp/ln-test"]
-                                                               {:getenv (constantly nil)
-                                                                :default-state-dir "/tmp/ln-test"})
+                (let [parsed (schema/parse-light-node-args [verb "--state-dir" "/tmp/ln-test"]
+                                                           {:getenv (constantly nil)
+                                                            :default-state-dir "/tmp/ln-test"})
                       err (:cli-flag-error parsed)
                       repl (get err "canonical_replacement")
                       hint (str (get err "hint"))]
@@ -7405,8 +7400,8 @@
   prop-unknown-top-level-verbs-fail-closed 30
   (prop/for-all [suffix (gen/not-empty (gen/fmap #(apply str %) (gen/vector gen/char-alpha 4 10)))]
                 (let [verb (str "nonexistent-verb-" suffix)
-                      parsed (light-args/parse-light-node-args [verb] {:getenv (constantly nil)
-                                                                       :default-state-dir "/tmp/ln-test"})
+                      parsed (schema/parse-light-node-args [verb] {:getenv (constantly nil)
+                                                                   :default-state-dir "/tmp/ln-test"})
                       err (:cli-flag-error parsed)]
                   (and (= :invalid-cli-flags (:mode parsed))
                        (false? (get err "ok"))
@@ -7420,28 +7415,28 @@
                                         "artifact-get" "wait" "inbox" "offer" "accept"
                                         "petname-set" "storage-put" "backup-put"
                                         "identity-migrate" "statusz"])]
-                (let [parsed (light-args/parse-light-node-args ["ctl" "--state-dir" "/tmp/ln-test" subverb]
-                                                               {:getenv (constantly nil)
-                                                                :default-state-dir "/tmp/ln-test"})
-                      cmd-map (cli/build-cmd-map subverb [])
-                      desugared (cli/desugar-cli-cmd-map {"cmd" subverb})]
+                (let [parsed (schema/parse-light-node-args ["ctl" "--state-dir" "/tmp/ln-test" subverb]
+                                                           {:getenv (constantly nil)
+                                                            :default-state-dir "/tmp/ln-test"})
+                      cmd-map (schema/build-cmd-map subverb [])
+                      desugared (schema/desugar-cli-cmd-map {"cmd" subverb})]
                   (and (= :ctl (:mode parsed))
                        (= subverb (:ctl-subverb parsed))
                        (nil? (:cli-flag-error parsed))
                        (map? cmd-map)
                        (string? (get cmd-map "cmd"))
                        (map? desugared)
-                       (contains? cli/canonical-cli-verbs-set (get desugared "canonical_cmd"))))))
+                       (contains? schema/canonical-cli-verbs-set (get desugared "canonical_cmd"))))))
 
 (defspec ^{:fast true
            :doc "G-B2a (d): Empty argv and flag-only argv default to canonical `\"get\"` (not deprecated `\"status\"`)."}
   prop-empty-argv-defaults-to-get 30
   (prop/for-all [dir-suffix (gen/not-empty gen/string-alphanumeric)]
                 (let [sd (str "/tmp/ln-" dir-suffix)
-                      p-empty (light-args/parse-light-node-args [] {:getenv (constantly nil) :default-state-dir sd})
-                      p-flags (light-args/parse-light-node-args ["--state-dir" sd] {:getenv (constantly nil) :default-state-dir sd})
-                      cli-empty-vec (cli/parse-cli-command [])
-                      cli-empty-str (cli/parse-cli-command "")]
+                      p-empty (schema/parse-light-node-args [] {:getenv (constantly nil) :default-state-dir sd})
+                      p-flags (schema/parse-light-node-args ["--state-dir" sd] {:getenv (constantly nil) :default-state-dir sd})
+                      cli-empty-vec (schema/parse-cli-command [])
+                      cli-empty-str (schema/parse-cli-command "")]
                   (and (= :one-shot (:mode p-empty))
                        (= "get" (:verb p-empty))
                        (= "get" (get-in p-empty [:cmd-map "canonical_cmd"]))
@@ -7512,14 +7507,14 @@
   prop-ephemeral-keystore-flag-strict-parsing 30
   (prop/for-all [verb (gen/elements ["get" "put" "send" "serve" "query"])
                  bad-val (gen/elements ["" "0" "1" "yes" "no" "maybe"])]
-                (let [p-on (light-args/parse-light-node-args [verb "--ephemeral-keystore"]
-                                                             {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
-                      p-eq-true (light-args/parse-light-node-args [verb "--ephemeral-keystore=true"]
-                                                                  {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
-                      p-eq-false (light-args/parse-light-node-args [verb "--ephemeral-keystore=false"]
-                                                                   {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
-                      p-bad (light-args/parse-light-node-args [verb (str "--ephemeral-keystore=" bad-val)]
+                (let [p-on (schema/parse-light-node-args [verb "--ephemeral-keystore"]
+                                                         {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
+                      p-eq-true (schema/parse-light-node-args [verb "--ephemeral-keystore=true"]
                                                               {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
+                      p-eq-false (schema/parse-light-node-args [verb "--ephemeral-keystore=false"]
+                                                               {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
+                      p-bad (schema/parse-light-node-args [verb (str "--ephemeral-keystore=" bad-val)]
+                                                          {:getenv (constantly nil) :default-state-dir "/tmp/ln"})
                       norm-on (ln-shared/normalize-keystore-opts p-on)]
                   (and (true? (:ephemeral-keystore? p-on))
                        (true? (:ephemeral-keystore? p-eq-true))
@@ -7531,21 +7526,21 @@
 
 (deftest ^:fast test-flag-registry-and-defaults-retire-legacy-file-0600
   (testing "--ephemeral-keystore is registered in config/flags flag-registry and public CLI help"
-    (let [entry (first (filter #(= "--ephemeral-keystore" (:flag %)) flags/flag-registry))]
+    (let [entry (first (filter #(= "--ephemeral-keystore" (:flag %)) schema/flag-registry))]
       (is (and (some? entry)
                (= :ephemeral-keystore? (:config-key entry))
                (= :boolean (:type entry))
                (false? (:default entry))
                (true? (:security-relevant? entry))
                (true? (:wired? entry))
-               (contains? (set cli/known-command-flags) "--ephemeral-keystore")
-               (contains? (set cli/public-help-command-flags) "--ephemeral-keystore")))
-      (is (contains? light-args/bool-cli-flags "--ephemeral-keystore"))))
+               (contains? (set schema/known-command-flags) "--ephemeral-keystore")
+               (contains? (set schema/public-help-command-flags) "--ephemeral-keystore")))
+      (is (contains? schema/bool-cli-flags "--ephemeral-keystore"))))
 
   (testing "Pure defaults and make-memory-key-provider never fall back to :legacy-file-0600"
     (is (and (not (contains? kp/security-tiers :legacy-file-0600))
-             (not= :legacy-file-0600 (:keystore-security-tier (flags/build-security-flags-echo {})))
-             (not= "legacy-file-0600" (get (flags/security-flags->wire {}) "keystore_security_tier"))
+             (not= :legacy-file-0600 (:keystore-security-tier (schema/build-security-flags-echo {})))
+             (not= "legacy-file-0600" (get (schema/security-flags->wire {}) "keystore_security_tier"))
              (not= :legacy-file-0600 (:keystore-security-tier (hub-pers/init-light-state {:pubkey-hex "aa"} {})))
              (not= "legacy-file-0600" (get (:payload (first (second (hub-identity/exec-backup-status {})))) "keystore_security_tier"))))
     (let [thrown (try
@@ -7695,9 +7690,9 @@
                                          ["ctl" "status"]
                                          ["--mcp"]
                                          ["put" "hello.txt" "hi"]])]
-                (let [parsed-flags (flags/parse-envelope-v2-flags cli-argv)
-                      pol-flags (flags/resolve-effective-envelope-v2-policy {} {})
-                      ln-parsed (light-args/parse-light-node-args cli-argv {})
+                (let [parsed-flags (schema/parse-envelope-v2-flags cli-argv)
+                      pol-flags (schema/resolve-effective-envelope-v2-policy {} {})
+                      ln-parsed (schema/parse-light-node-args cli-argv {})
                       ln-pol (ln-shared/resolve-light-node-effective-env2-policy {} {})
                       fn-cli (server-shared/parse-window1-pqc-cli-flags cli-argv)
                       fn-pol (core-infra/resolve-full-node-effective-env2-policy {} {} {})
@@ -7705,7 +7700,7 @@
                       br-pol (browser/resolve-browser-env2-policy {:light-state {}})
                       br-wrap (browser/build-browser-env2-opts {:light-state {}})
                       ln-wrap (ln-shared/build-outbound-env2-opts {} nil nil)
-                      sec-wire (flags/security-flags->wire (flags/build-security-flags-echo {}))
+                      sec-wire (schema/security-flags->wire (schema/build-security-flags-echo {}))
                       boot-res (light-rt/hydrate-startup-state
                                 nil
                                 {:pubkey-hex "302a300506032b65700321000000000000000000000000000000000000000001"}
@@ -7763,10 +7758,10 @@
                                      :envelope-v2-emit? true
                                      :envelope-v2-pin-persist? pp?
                                      :envelope-v2-pin-enforce? true}
-                      f-cli (flags/parse-envelope-v2-flags cli-form)
-                      pol (flags/resolve-effective-envelope-v2-policy
+                      f-cli (schema/parse-envelope-v2-flags cli-form)
+                      pol (schema/resolve-effective-envelope-v2-policy
                            f-cli {:config-pointer-override legacy-domain})
-                      ln-a (light-args/parse-light-node-args (into ["serve"] cli-form) {})
+                      ln-a (schema/parse-light-node-args (into ["serve"] cli-form) {})
                       fn-a (server-shared/parse-window1-pqc-cli-flags cli-form)
                       fn-pol (core-infra/resolve-full-node-effective-env2-policy
                               fn-a {:config {:domains {:envelope-v2 legacy-domain}}} {})
@@ -8356,13 +8351,13 @@
                        (true? (:allowed? req-after-window))))))
 
 (deftest test-bip018-cli-flag-inventory-and-cmd-map
-  (testing "--relay-urls and --quorum are registered in cli/known-command-flags and parsed by build-cmd-map"
-    (is (some #{"--relay-urls"} cli/known-command-flags))
-    (is (some #{"--quorum"} cli/known-command-flags))
-    (let [get-cmd (cli/build-cmd-map "artifact-get-chunked"
-                                     ["--cid" "abc123"
-                                      "--relay-urls" "https://ns2.bitecho.org,https://ns3.bitecho.org,https://ns1.bitecho.org"
-                                      "--quorum" "2"])]
+  (testing "--relay-urls and --quorum are registered in schema/known-command-flags and parsed by build-cmd-map"
+    (is (some #{"--relay-urls"} schema/known-command-flags))
+    (is (some #{"--quorum"} schema/known-command-flags))
+    (let [get-cmd (schema/build-cmd-map "artifact-get-chunked"
+                                        ["--cid" "abc123"
+                                         "--relay-urls" "https://ns2.bitecho.org,https://ns3.bitecho.org,https://ns1.bitecho.org"
+                                         "--quorum" "2"])]
       (is (= ["https://ns2.bitecho.org" "https://ns3.bitecho.org" "https://ns1.bitecho.org"]
              (get get-cmd "relay_urls")))
       (is (= 2 (get get-cmd "quorum"))))))
@@ -9235,7 +9230,7 @@
                          remaining ops]
                     (if (empty? remaining)
                       ;; Final drain poll
-                      (let [final-poll (cli/step-events-tail-model fs cursor)
+                      (let [final-poll (schema/step-events-tail-model fs cursor)
                             all-read (into read-all (:lines final-poll))]
                         (and (= written all-read)
                              (<= (+ (count (:active-bytes fs)) (count (or (:rotated-bytes fs) "")))
@@ -9243,17 +9238,17 @@
                              (every? #(= :events-log-rotated (:reason %)) rot-diags)))
                       (let [step (first remaining)]
                         (if (= :append (:op step))
-                          (let [{:keys [fs' effects]} (cli/step-events-log-append-model fs (:line step) cap)
+                          (let [{:keys [fs' effects]} (schema/step-events-log-append-model fs (:line step) cap)
                                 rotated? (boolean (some #(= :events-log-rotated (:reason %)) effects))
                                 ;; Under rotate-1 (single `.1` generation), wait-event polls at least once per rotation window
                                 {:keys [cursor' lines]} (if rotated?
-                                                          (cli/step-events-tail-model fs' cursor)
+                                                          (schema/step-events-tail-model fs' cursor)
                                                           {:cursor' cursor :lines []})]
                             (recur fs' cursor' (conj written (str/trim (:line step)))
                                    (into read-all lines)
                                    (into rot-diags (filter #(= :events-log-rotated (:reason %)) effects))
                                    (rest remaining)))
-                          (let [{:keys [cursor' lines]} (cli/step-events-tail-model fs cursor)]
+                          (let [{:keys [cursor' lines]} (schema/step-events-tail-model fs cursor)]
                             (recur fs cursor' written (into read-all lines) rot-diags (rest remaining))))))))))
 
 #?(:clj
@@ -10038,15 +10033,15 @@
 
   (testing "provision-kem-keys and rotate-kem-keys register in CLI/runtime/browser-cli and parse Stage C flags"
     (doseq [v ["provision-kem-keys" "rotate-kem-keys"]]
-      (is (contains? cli/all-recognized-cli-verbs-set v))
+      (is (contains? schema/all-recognized-cli-verbs-set v))
       (is (contains? light-rt/stage-c-verbs v))
-      (let [desugared (cli/desugar-cli-cmd-map {"cmd" v})]
+      (let [desugared (schema/desugar-cli-cmd-map {"cmd" v})]
         (is (= "ctl" (get desugared "canonical_cmd")))
         (is (= v (get desugared "cmd"))))
-      (is (contains? browser-cli/browser-cli-verb-inventory v))
-      (is (= "ctl" (get-in browser-cli/browser-cli-verb-inventory [v :canonical]))))
-    (let [m-prov (cli/build-cmd-map "provision-kem-keys" ["--keystore-passphrase-file" "/tmp/pass" "--rotate" "--kem-seq" "3" "--subnet-id" "bitecho.org/dev"])
-          m-rot (cli/build-cmd-map "rotate-kem-keys" ["--passphrase-file" "/tmp/pass2" "--seq" "4"])]
+      (is (contains? schema/browser-cli-verb-inventory v))
+      (is (= "ctl" (get-in schema/browser-cli-verb-inventory [v :canonical]))))
+    (let [m-prov (schema/build-cmd-map "provision-kem-keys" ["--keystore-passphrase-file" "/tmp/pass" "--rotate" "--kem-seq" "3" "--subnet-id" "bitecho.org/dev"])
+          m-rot (schema/build-cmd-map "rotate-kem-keys" ["--passphrase-file" "/tmp/pass2" "--seq" "4"])]
       (is (and (= "provision-kem-keys" (get m-prov "cmd"))
                (= "/tmp/pass" (get m-prov "keystore_passphrase_file"))
                (true? (get m-prov "rotate"))

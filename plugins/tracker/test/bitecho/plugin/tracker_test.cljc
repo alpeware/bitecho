@@ -5,7 +5,7 @@
    - Tracker Dashboard velocity analytics, soak-safety fixed-point classification, and
      ISO-8601 soak deadline / past-soak disposition summary.
    - Statusz Dashboard fleet & light-node telemetry normalization and strict Rule-6 CSP validators."
-  (:require [bitecho.light-node.mcp-bridge :as mcp-bridge]
+  (:require [bitecho.plugin.artifact-browser :as mcp-bridge]
             [bitecho.plugin.tracker :as tracker]
             #?(:clj [clojure.java.io :as io])
             [clojure.set :as set]

@@ -11,9 +11,7 @@
    - Deterministic multi-peer browser subnet simulation."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -26,8 +24,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.plugin.artifact-browser :as artifact-browser]
             [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.plugin.tracker :as tracker-dashboard]
             [bitecho.primitive.blob :as cache]
@@ -2130,60 +2127,126 @@
 ;; 11. Pure Browser CLI Execution Interface (Priority 4 / Rules 1, 2, 5, 6)
 ;; =============================================================================
 
+(defn- wrap-browser-cli-res
+  [st resp extra]
+  (merge (hub-common/fx-res st {:reply resp :envelopes (:envelopes extra)
+                                :stdout (:stdout extra) :extra (:effects extra)})
+         (dissoc extra :envelopes :stdout :effects)))
+
+(defn- finish-browser-hub-res
+  [state base-target has-light? status-cmd? verb cmd-map res resp sync-sessions? extra]
+  (let [lcnt (get-in res [:state :diagnostics :legacy-verb-used])
+        next-light (if status-cmd?
+                     (cond-> base-target (some? lcnt) (assoc-in [:diagnostics :legacy-verb-used] lcnt))
+                     (:state res))
+        st' (if has-light?
+              (cond-> (assoc state :light-state next-light)
+                sync-sessions? (assoc :sessions (:sessions next-light))
+                (map? (:kernel res)) (assoc :kernel (:kernel res)))
+              next-light)]
+    (wrap-browser-cli-res
+     st' resp
+     (merge {:ok? (boolean (get resp "ok" true)) :verb verb :cmd (get cmd-map "cmd")
+             :p2p-dial (:p2p-dial res) :envelopes (hub-common/fx-envelopes res)
+             :stdout (hub-common/fx-stdout-events res) :effects (hub-common/fx-extras res)}
+            extra))))
+
 (defn exec-browser-cli
-  "Pure CLI execution engine for browser node state conforming to Rules 1, 2, 5, 6.
-   Executes a parsed CLI command against browser node state and returns:
-   {:ok? bool :state updated-state :response map :net-envelopes vector :verb str}."
+  "Pure CLI execution engine for browser node state conforming to Rules 1, 2, 5, 6."
   [state cmd-or-args privkey-bytes]
-  (let [{:keys [ok? error verb opts cmd-map]} (cli/parse-cli-command cmd-or-args)
-        wrap (fn [st resp extra]
-               (merge (hub-common/fx-res st {:reply resp
-                                             :envelopes (:envelopes extra)
-                                             :stdout (:stdout extra)
-                                             :extra (:effects extra)})
-                      (dissoc extra :envelopes :stdout :effects)))]
-    (if-not ok?
-      (wrap state {"ok" false "error" (name (or error :invalid-verb))}
-            {:ok? false :error error :verb verb})
-      (if (or (cli/help-requested? opts) (cli/help-requested? cmd-map))
-        (wrap state (assoc (cli/public-help-payload) "verb" verb)
-              {:ok? true :verb verb :cache-effects []})
-        (let [has-light-state? (map? (:light-state state))
-              base-target (if has-light-state? (:light-state state) state)
-              liveness-target (if (and has-light-state? (= "status" verb))
-                                (let [mc (:mesh-conns state)
-                                      open-mc (count (filter #(= :open (:phase (val %))) (or (:peers mc) mc)))]
-                                  (project-light-state-liveness
-                                   base-target
-                                   {:mesh-open-peers (long (or (:mesh-open-peers state) (when (pos? open-mc) open-mc)
-                                                               (if (= :open (get-in state [:conn :phase])) 1 0)))
+  (let [{:keys [ok? error verb opts cmd-map]} (schema/parse-cli-command cmd-or-args)]
+    (cond
+      (not ok?)
+      (wrap-browser-cli-res state {"ok" false "error" (name (or error :invalid-verb))}
+                            {:ok? false :error error :verb verb})
+
+      (or (schema/help-requested? opts) (schema/help-requested? cmd-map))
+      (wrap-browser-cli-res state (assoc (schema/public-help-payload) "verb" verb)
+                            {:ok? true :verb verb :cache-effects []})
+
+      :else
+      (let [has-light? (map? (:light-state state))
+            base-target (if has-light? (:light-state state) state)
+            status? (= "status" verb)
+            target (if (and has-light? status?)
+                     (let [mc (:mesh-conns state)
+                           open-mc (count (filter #(= :open (:phase (val %))) (or (:peers mc) mc)))]
+                       (project-light-state-liveness
+                        base-target
+                        {:mesh-open-peers (long (or (:mesh-open-peers state) (when (pos? open-mc) open-mc)
+                                                    (if (= :open (get-in state [:conn :phase])) 1 0)))
+                         :relay-fallback-active? (boolean (schema/kget state :relay-fallback-healthy? :relay-fallback-active?))
+                         :connection-error (or (get-in state [:conn :last-error]) (:connection-error state))}))
+                     base-target)
+            cmd-in (cond-> cmd-map
+                     (and (= "storage-put" (get cmd-map "cmd")) (not-any? cmd-map ["nonce" :nonce]))
+                     (assoc :nonce (crypto/random-bytes 24)))
+            res (hub-dispatch/handle-command
+                 target cmd-in privkey-bytes
+                 (cond-> {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)) :ingress :cli
+                          :generation (or (:shell-generation target) (:shell-generation state)
+                                          (kernel/current-generation (or (:kernel state) target)))
+                          :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
+                   (map? (:kernel state)) (assoc :kernel (:kernel state))))]
+        (finish-browser-hub-res state base-target has-light? status? verb cmd-map res
+                                (hub-common/fx-reply res) false {:cache-effects (or (:cache-effects res) [])})))))
+
+(defn dispatch-browser-cli
+  "Pure Sans-IO dispatcher for `window.BitechoLightNode` camelCase/kebab-case CLI invocations."
+  ([state verb-or-cmd params privkey-bytes] (dispatch-browser-cli state verb-or-cmd params privkey-bytes nil))
+  ([state verb-or-cmd params privkey-bytes opts]
+   (let [norm (schema/normalize-cli-invocation verb-or-cmd params)]
+     (if-not (:ok? norm)
+       (wrap-browser-cli-res state (:response norm)
+                             {:ok? false :error (:error norm) :verb (:verb norm)
+                              :effects (if (:diagnose norm) [(:diagnose norm)] [])})
+       (let [verb (:verb norm)
+             cmd-map (:cmd-map norm)]
+         (cond
+           (or (schema/help-requested? cmd-map) (schema/help-requested? params))
+           (wrap-browser-cli-res state (schema/build-browser-help verb) {:ok? true :verb verb})
+
+           (= verb "help")
+           (wrap-browser-cli-res state (schema/build-browser-help (schema/kget cmd-map "verb" "topic"))
+                                 {:ok? true :verb "help"})
+
+           :else
+           (let [has-light? (map? (:light-state state))
+                 base-target (if has-light? (:light-state state) state)
+                 mesh-diag (or (:mesh-diag opts)
+                               (when-let [f (:summarize-mesh-diagnostics opts)]
+                                 (when (map? (:mesh-conns state)) (f (:mesh-conns state)))))
+                 status? (= (get cmd-map "cmd") "status")
+                 proj-fn (:project-light-state-liveness opts)
+                 target (if (and has-light? status? (fn? proj-fn))
+                          (proj-fn base-target
+                                   {:mesh-open-peers (long (or (count (:open-peers mesh-diag)) (:mesh-open-peers state) 0))
                                     :relay-fallback-active? (boolean (schema/kget state :relay-fallback-healthy? :relay-fallback-active?))
-                                    :connection-error (or (get-in state [:conn :last-error]) (:connection-error state))}))
-                                base-target)
-              cmd-in (cond-> cmd-map
-                       (and (= "storage-put" (get cmd-map "cmd")) (not-any? cmd-map ["nonce" :nonce]))
-                       (assoc :nonce (crypto/random-bytes 24)))
-              {:keys [p2p-dial cache-effects] :as res}
-              (hub-dispatch/handle-command
-               liveness-target cmd-in privkey-bytes
-               (cond-> {:now-ms #?(:cljs (.now js/Date) :clj (System/currentTimeMillis)) :ingress :cli
-                        :generation (or (:shell-generation liveness-target) (:shell-generation state)
-                                        (kernel/current-generation (or (:kernel state) liveness-target)))
-                        :offer-nonce (fressian/bytes->hex (crypto/random-bytes 32))}
-                 (map? (:kernel state)) (assoc :kernel (:kernel state))))
-              response (hub-common/fx-reply res)
-              legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
-              next-light (if (= "status" verb)
-                           (cond-> base-target legacy-cnt (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
-                           (:state res))]
-          (wrap (if has-light-state?
-                  (cond-> (assoc state :light-state next-light)
-                    (:kernel res) (assoc :kernel (:kernel res)))
-                  next-light)
-                response
-                {:ok? (boolean (get response "ok" true)) :verb verb :cmd (get cmd-map "cmd")
-                 :p2p-dial p2p-dial :envelopes (hub-common/fx-envelopes res) :stdout (hub-common/fx-stdout-events res)
-                 :cache-effects (or cache-effects []) :effects (hub-common/fx-extras res)}))))))
+                                    :connection-error (or (:last-error mesh-diag) (get-in state [:conn :last-error]) (:connection-error state))})
+                          base-target)
+                 res (hub-dispatch/handle-command target cmd-map privkey-bytes
+                                                  (when (map? (:kernel state)) {:kernel (:kernel state)}))
+                 raw-resp (hub-common/fx-reply res)
+                 resp (if (and status? mesh-diag)
+                        (assoc raw-resp "mesh_diagnostics" mesh-diag "connected_nodes" (:open-peers mesh-diag)
+                               "closed_nodes" (:closed-peers mesh-diag) "degraded" (:degraded? mesh-diag))
+                        raw-resp)]
+             (finish-browser-hub-res state base-target has-light? status? verb cmd-map res resp true nil))))))))
+
+(defn verify-artifact-bytes
+  "Verifies SHA-256 of fetched artifact bytes against `expected-cid`, failing closed with `:diagnose` on mismatch."
+  [expected-cid data-bytes]
+  (if (nil? data-bytes)
+    {:ok? false :error "empty-artifact-bytes"
+     :diagnose {:fx/type :fx/diagnose :kind :empty-artifact-bytes :reason "empty-artifact-bytes"}}
+    (let [actual (str/lower-case (fressian/bytes->hex (crypto/sha256 data-bytes)))
+          exp (when (and (some? expected-cid) (not (str/blank? (str expected-cid))))
+                (schema/lower-trim (str expected-cid)))]
+      (if (and exp (not= actual exp))
+        {:ok? false :error "cid-mismatch" :expected-cid exp :actual-cid actual
+         :diagnose {:fx/type :fx/diagnose :kind :cid-mismatch :expected-cid exp :actual-cid actual
+                    :reason (str "cid-mismatch:expected=" exp ",actual=" actual)}}
+        {:ok? true :cid actual :bytes data-bytes}))))
 
 (defn- browser-semver-tuple
   [v]
@@ -2780,7 +2843,7 @@
 
 (defn- normalize-valid-http-base-url
   [base-url]
-  (when-let [norm (relay/normalize-relay-base-url base-url)]
+  (when-let [norm (schema/normalize-relay-base-url base-url)]
     (when (re-matches #"(?i)^https?://[^\s/]+(?:/[^\s]*)?$" norm)
       norm)))
 
@@ -3121,7 +3184,7 @@
                           {} browser-env2-opt-specs)
         ptr-ovr (or (when (map? node) (:config-pointer-env2-override node))
                     (when (map? light-st) (:config-pointer-env2-override light-st)))
-        resolved (flags/resolve-effective-envelope-v2-policy
+        resolved (schema/resolve-effective-envelope-v2-policy
                   cli-flags
                   {:explicit-cli-keys explicit-keys
                    :config-pointer-override ptr-ovr})]
@@ -3265,7 +3328,7 @@
   (let [diag (or (:diagnostics light-st) {})
         lv #(schema/long0 (get %1 %2))
         explicit (set (or (schema/kget light-st :envelope-v2-explicit-cli-keys :explicit-env2-keys) #{}))
-        pol (flags/resolve-effective-envelope-v2-policy
+        pol (schema/resolve-effective-envelope-v2-policy
              (select-keys light-st [:envelope-v2-read? :envelope-v2-emit? :envelope-v2-pin-enforce?])
              {:explicit-cli-keys explicit :config-pointer-override (:config-pointer-env2-override light-st)})
         ok-pol? (true? (:ok? pol))]
@@ -3700,7 +3763,7 @@
         env2-policy (resolve-browser-env2-policy node)
         env2-counters (build-browser-env2-counters light-st)
         principal-summary (resolve-browser-principal-summary node pubkey-hex)
-        sec-flags-echo (flags/build-security-flags-echo
+        sec-flags-echo (schema/build-security-flags-echo
                         (merge (select-keys light-st [:trusted-dac-anchors :trusted-dac-anchors-provenance
                                                       :trusted-deploy-authorities :pin-version :auto-update-pointer])
                                (select-keys principal-summary [:principal-id :sig-alg])
@@ -3996,7 +4059,7 @@
   [relay-url-or-peer target-peer]
   (cond
     (and (string? relay-url-or-peer) (str/starts-with? relay-url-or-peer "http"))
-    (relay/normalize-relay-base-url relay-url-or-peer)
+    (schema/normalize-relay-base-url relay-url-or-peer)
 
     (some? target-peer)
     (str "https://" target-peer ".bitecho.org")
@@ -4192,7 +4255,7 @@
         raw-base (or explicit-base (schema/kget cmd-map "relay_url") (:relay-url node-snap))
         primary-base (when (and raw-base (not (str/blank? (str raw-base))))
                        (-> (str raw-base) (str/replace #"/relay/v1/?$" "") (str/replace #"/+$" "")))
-        origin-ok? #(mcp-bridge/allowed-artifact-base-url? % {:self-origin self-origin :allowed-origins trusted-artifact-origins})
+        origin-ok? #(artifact-browser/allowed-artifact-base-url? % {:self-origin self-origin :allowed-origins trusted-artifact-origins})
         bases (vec (distinct (remove nil? [(when (and primary-base (origin-ok? primary-base)) primary-base)
                                            self-origin
                                            "https://bitecho.org" "https://ns1.bitecho.org"

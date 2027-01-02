@@ -19,8 +19,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            #?(:clj [bitecho.light-node.cli :as cli])
-            #?(:clj [bitecho.light-node.mcp :as mcp])
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
             [bitecho.state-machine :as sm]
@@ -380,17 +378,17 @@
 #?(:clj
    (deftest generalized-bounty-cli-and-mcp-parity-test
      (testing "CLI and MCP map generalized bounty creation & settlement flags cleanly"
-       (let [bcr-cli (cli/build-cmd-map
+       (let [bcr-cli (schema/build-cmd-map
                       "bounty-create"
                       ["--bounty-id" "b-cli-1" "--claimant" "deadbeef" "--required-keys" "summary,cid"
                        "--min-traces" "2" "--expires-epoch" "90" "--take-bps" "75" "--amount" "2000"
                        "--subnet-id" "bitecho.org/dev" "--generalized"])
-             bst-cli (cli/build-cmd-map
+             bst-cli (schema/build-cmd-map
                       "bounty-settle"
                       ["--bounty-id" "b-cli-1" "--deliverable" "{:summary \"done\" :cid \"c1\"}"
                        "--traces" "[{:trace/id \"t1\"}]" "--subnet-id" "bitecho.org/dev"])
              mcp-create (:cmd-map
-                         (mcp/tool-call->cmd-map
+                         (schema/tool-call->cmd-map
                           "bitecho_escrow"
                           {"op" "bounty_create"
                            "bounty_id" "b-mcp-1"
@@ -403,7 +401,7 @@
                            "subnet_id" "bitecho.org/dev"
                            "generalized" true}))
              mcp-settle (:cmd-map
-                         (mcp/tool-call->cmd-map
+                         (schema/tool-call->cmd-map
                           "bitecho_escrow"
                           {"op" "bounty_settle"
                            "bounty_id" "b-mcp-1"

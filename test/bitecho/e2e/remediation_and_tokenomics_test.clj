@@ -14,7 +14,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.shell.http :as http]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.mesh :as mesh]
@@ -520,20 +520,20 @@
 ;; -----------------------------------------------------------------------------
 
 (deftest scenario-9-cli-flag-parity-bip-submit-transfer-to-and-bounty-bip-cid
-  (testing "cli/build-cmd-map extracts bip-submit new flags"
-    (let [cmd (cli/build-cmd-map "bip-submit"
-                                 ["--bip-id" "BIP-003"
-                                  "--title" "Test"
-                                  "--invariant-diff-edn" "{:diff true}"
-                                  "--jurisdiction-map" "{:jurisdiction :universal}"
-                                  "--human-anchor-sunset" "12000"])]
+  (testing "schema/build-cmd-map extracts bip-submit new flags"
+    (let [cmd (schema/build-cmd-map "bip-submit"
+                                    ["--bip-id" "BIP-003"
+                                     "--title" "Test"
+                                     "--invariant-diff-edn" "{:diff true}"
+                                     "--jurisdiction-map" "{:jurisdiction :universal}"
+                                     "--human-anchor-sunset" "12000"])]
       (is (and (= "{:diff true}" (or (get cmd "invariant_diff_edn") (get cmd "invariant-diff-edn")))
                (= "{:jurisdiction :universal}" (or (get cmd "jurisdiction_map") (get cmd "jurisdiction-map")))
                (= "12000" (str (or (get cmd "human_anchor_sunset") (get cmd "human-anchor-sunset"))))))))
 
-  (testing "cli/build-cmd-map extracts --to for transfer and --bip-cid for bounty-create"
-    (let [cmd-xfer (cli/build-cmd-map "transfer" ["--to" "target-pk" "--amount" "100"])
-          cmd-bounty (cli/build-cmd-map "bounty-create" ["--bip-cid" "cid-xyz" "--amount" "1000"])]
+  (testing "schema/build-cmd-map extracts --to for transfer and --bip-cid for bounty-create"
+    (let [cmd-xfer (schema/build-cmd-map "transfer" ["--to" "target-pk" "--amount" "100"])
+          cmd-bounty (schema/build-cmd-map "bounty-create" ["--bip-cid" "cid-xyz" "--amount" "1000"])]
       (is (= "target-pk" (or (get cmd-xfer "to") (get cmd-xfer "receiver"))))
       (is (= "cid-xyz" (or (get cmd-bounty "bip-cid") (get cmd-bounty "bip_cid")))))))
 

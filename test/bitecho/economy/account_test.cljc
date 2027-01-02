@@ -18,7 +18,6 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.grant :as spend-dac]
             [bitecho.primitive.principal :as principal]
@@ -808,11 +807,11 @@
 
 (deftest bip038-gate1-canonical-cli-routing-test
   (testing "#9: canonical put/list/spend routes desugar Spend-DAC & anchor-DAC flags cleanly"
-    (let [r-issue (cli/build-cmd-map "put" ["--spend-dac" "--dac-id" "sd-1" "--holder" "bob" "--cap" "500" "--vault-id" "v-1"])
-          r-revoke (cli/build-cmd-map "put" ["--spend-dac" "--revoke" "--dac-id" "sd-1" "--vault-id" "v-1"])
-          r-attach (cli/build-cmd-map "put" ["--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
-          r-list (cli/build-cmd-map "list" ["--dacs"])
-          r-spend (cli/build-cmd-map "spend" ["--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
+    (let [r-issue (puzzle/build-cmd-map "put" ["--spend-dac" "--dac-id" "sd-1" "--holder" "bob" "--cap" "500" "--vault-id" "v-1"])
+          r-revoke (puzzle/build-cmd-map "put" ["--spend-dac" "--revoke" "--dac-id" "sd-1" "--vault-id" "v-1"])
+          r-attach (puzzle/build-cmd-map "put" ["--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
+          r-list (puzzle/build-cmd-map "list" ["--dacs"])
+          r-spend (puzzle/build-cmd-map "spend" ["--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
       (is (and (and (= "spend-dac-issue" (get r-issue "cmd"))
                     (= "put" (get r-issue "canonical_cmd"))
                     (= "v-1" (get r-issue "vault_id"))
@@ -1093,7 +1092,7 @@
   (testing "Gate 3: :vault-create is wired through CLI, light-node, core-mesh allowlists, and sm/handle-event"
     (is (contains? core-mesh/allowed-agent-events :vault-create))
     (is (contains? core-mesh/allowed-network-events :vault-create))
-    (let [cli-res (cli/build-cmd-map "lock" ["--vault" "--vault-id" "v-gate3" "--amount" "10000"])]
+    (let [cli-res (puzzle/build-cmd-map "lock" ["--vault" "--vault-id" "v-gate3" "--amount" "10000"])]
       (is (and (= "vault-create" (get cli-res "cmd"))
                (= "v-gate3" (get cli-res "vault_id"))
                (= 10000 (get cli-res "amount")))))

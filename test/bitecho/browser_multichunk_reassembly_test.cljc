@@ -1,7 +1,7 @@
 (ns bitecho.browser-multichunk-reassembly-test
   "Strict-TDD generative & CLJS runtime tests for FIX-BROWSER-MULTICHUNK-REASSEMBLY:
    - Pure Sans-IO manifest media-type resolution and fail-closed reassembly result formatting
-     in `bitecho.browser-cli` (JVM + CLJS, `test.check`).
+     in `bitecho.schema` (JVM + CLJS, `test.check`).
    - CLJS runtime tests on `bitecho.browser-main/get-artifact-v1` and `bitecho.browser-main/ctl`
      (`artifact-get`) proving:
      1. Single-chunk blobs (<= 192 KiB) are unaffected.
@@ -9,7 +9,7 @@
         (`SHA-256 == total_sha256`) via both CID and path fetches and `artifact-get`.
      3. Missing or corrupt chunks fail closed with counted `:diagnose` and NEVER return the
         raw 548 B JSON manifest."
-  (:require [bitecho.browser-cli :as browser-cli]
+  (:require [bitecho.schema :as schema]
             #?(:cljs [bitecho.browser-main :as browser-main])
             #?(:cljs [bitecho.crypto :as crypto])
             #?(:cljs [bitecho.fressian :as fressian])
@@ -44,7 +44,7 @@
                              (let [manifest (cond-> {}
                                               explicit-mt (assoc "content_type" explicit-mt)
                                               art-name (assoc "artifact_name" art-name))
-                                   mt (browser-cli/resolve-manifest-media-type manifest fallback-ct)]
+                                   mt (schema/resolve-manifest-media-type manifest fallback-ct)]
                                (and (string? mt)
                                     (not (str/blank? mt))
                                     (if (and explicit-mt
@@ -58,11 +58,11 @@
                                       true)))))]
       (is (:pass? res) (pr-str res)))
     (is (= "application/edn"
-           (browser-cli/resolve-manifest-media-type
+           (schema/resolve-manifest-media-type
             {"media_type" "application/edn" "artifact_name" "axiom.edn"}
             "application/octet-stream")))
     (is (= "application/octet-stream"
-           (browser-cli/resolve-manifest-media-type {} nil)))))
+           (schema/resolve-manifest-media-type {} nil)))))
 
 (defspec ^{:doc "Pure format-reassembled-artifact-result formats success with total_sha256/size-bytes/chunked? and fails closed on errors"}
   format-reassembled-artifact-result-generative-test
@@ -89,7 +89,7 @@
                              {:ok? false
                               :error err-kw
                               :diagnose {:type :diagnose :reason err-kw}})
-                      out (browser-cli/format-reassembled-artifact-result mval rres "application/octet-stream")]
+                      out (schema/format-reassembled-artifact-result mval rres "application/octet-stream")]
                   (if ok?
                     (and (true? (:ok? out))
                          (= total-sha (:cid out))

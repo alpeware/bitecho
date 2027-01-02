@@ -40,7 +40,7 @@
    'bitecho.shell.soak-and-contagion-test :slow-soak
    'bitecho.bip041-dns-delegation-test :socket-or-network
    'bitecho.storage.rpc-jvm-test :socket-or-network
-   'bitecho.ctl-statusz-cli-test :socket-or-network
+   'bitecho.light-node.cli-test :socket-or-network
    'bitecho.shell.remediation-scenarios-test :socket-or-network
    'bitecho.shell.network-and-mcp-integration-test :socket-or-network
    'bitecho.d36-bip010-yubikey-faucet-and-node-infra-test :socket-or-network
@@ -57,7 +57,6 @@
    'bitecho.bip044-replication-backpressure-test :full-tree-static-audit
    'bitecho.shell.agent-sim-test :e2e-integration
    'bitecho.window2-transport-delivery-and-ceremony-test :timing-or-relay-flaky
-   'bitecho.faucet-claim-cli-test :socket-or-network
    'bitecho.ledger5-maint-hygiene-test :subprocess-or-docs
    'bitecho.light-node.core-test :socket-or-network
    'bitecho.state-machine-test :socket-or-network

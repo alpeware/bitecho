@@ -473,29 +473,6 @@
     (cond-> {:proof/type :self}
       anchor-dac (assoc :dac anchor-dac))))
 
-(def ^:private ext->mime
-  {".html" "text/html; charset=utf-8" ".htm" "text/html; charset=utf-8"
-   ".md" "text/markdown" ".json" "application/json" ".edn" "application/edn"
-   ".txt" "text/plain" ".diff" "text/plain" ".patch" "text/plain"
-   ".png" "image/png" ".jpg" "image/jpeg" ".jpeg" "image/jpeg"
-   ".webp" "image/webp" ".gif" "image/gif"})
-
-(defn infer-artifact-media-type
-  "Resolves artifact media type from signed `path` extension or `explicit-mt` (Lumen M1/seq 277, Axiom H1).
-   When `path` has a known extension, the signed path's base MIME type always takes precedence
-   over unsigned blob `explicit-mt` (preventing `.md` -> `text/html` escalation)."
-  [path explicit-mt]
-  (let [mt (when (schema/non-blank-str? explicit-mt) (str/trim explicit-mt))
-        lc-mt (when mt (str/lower-case (first (str/split mt #";"))))
-        lc-path (str/lower-case (str path))
-        inferred (some (fn [[ext mime]] (when (str/ends-with? lc-path ext) mime)) ext->mime)
-        inferred-base (when inferred (str/lower-case (first (str/split inferred #";"))))]
-    (cond
-      (and inferred mt (= inferred-base lc-mt)) mt
-      inferred inferred
-      mt mt
-      :else "application/octet-stream")))
-
 (defn prepare-artifact-put
   "BIP-026 S4.2 (B10): Phase 1 of 2-phase fail-closed `artifact-put`.
    Validates path, payload, sequence monotonicity, and burn sufficiency WITHOUT mutating
@@ -521,7 +498,7 @@
 
           :else
           (let [explicit-mt (schema/kget effective-map "media_type" "media-type" :media-type)
-                media-type (infer-artifact-media-type path explicit-mt)
+                media-type (schema/infer-artifact-media-type path explicit-mt)
                 blob (delta/make-blob bs media-type)
                 cid (:blob/cid blob)
                 p0 #(schema/long0 (common/parse-long-safe % 0))
@@ -726,7 +703,7 @@
                          {"ok" false "error" "missing-artifact-payload" "path" path})
 
           :else
-          (let [blob (when-not revoke? (delta/make-blob bs (infer-artifact-media-type path (schema/kget effective-map "media_type" "media-type" :media-type))))
+          (let [blob (when-not revoke? (delta/make-blob bs (schema/infer-artifact-media-type path (schema/kget effective-map "media_type" "media-type" :media-type))))
                 cid (:blob/cid blob)
                 prev-seq (max (record/state-min-seq st-after-burn subnet path)
                               (schema/long0 (common/parse-long-safe (schema/kget effective-map "min_remote_seq" :min-remote-seq) 0)))
@@ -813,7 +790,7 @@
     (if (and mval assembled-blob (delta/verify-blob assembled-blob))
       (let [bs (:blob/bytes assembled-blob)
             mt (or (get-in mval [:manifest "content_type"])
-                   (infer-artifact-media-type path (:blob/media-type assembled-blob)))]
+                   (schema/infer-artifact-media-type path (:blob/media-type assembled-blob)))]
         {:bs bs
          :cid total-sha
          :media-type mt
@@ -823,7 +800,7 @@
          :manifest-cid (:manifest-cid mval)})
       {:bs (:blob/bytes blob)
        :cid cid
-       :media-type (infer-artifact-media-type path (:blob/media-type blob))
+       :media-type (schema/infer-artifact-media-type path (:blob/media-type blob))
        :chunked? false})))
 
 (defn exec-artifact-get
@@ -1818,7 +1795,7 @@
                                                  :anchor "application/fressian"
                                                  :bip "text/markdown"
                                                  :capability "application/x-bitecho-capability"
-                                                 (infer-artifact-media-type p-path (:blob/media-type ptr)))}
+                                                 (schema/infer-artifact-media-type p-path (:blob/media-type ptr)))}
                     next-st
                     (if (#{:anchor :bip :artifact-path :capability :storage-path} kind)
                       (let [bucket (case kind :capability :capability-blobs :storage-path :storage-blobs :artifact-blobs)

@@ -425,7 +425,7 @@
 
 (defn parse-vcs-ctl-command
   "Purely parses `ctl vcs` subcommands (`checkout`, `export-git`, `fetch`, `import`, `apply`),
-   validating flags against `bitecho.light-node.cli/validate-ctl-flags`, 64-hex CIDs, paths,
+   validating flags against `bitecho.schema/validate-ctl-flags`, 64-hex CIDs, paths,
    byte caps, burn, and seq fail-closed."
   [tokens]
   (let [toks (vec (map str tokens))]

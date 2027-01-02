@@ -1373,7 +1373,7 @@
    (try
      (let [opts-map (or opts {})
            def-st (or (:defense state) (defense/init-defense-state))
-           norm-sender-hint (when (and (map? msg) (string? (:sender msg)) (common/valid-pubkey-hex? (:sender msg)))
+           norm-sender-hint (when (and (map? msg) (string? (:sender msg)) (schema/valid-pubkey-hex? (:sender msg)))
                               (common/normalize-pubkey-hex (:sender msg)))
            auth? (if (contains? opts-map :authenticated?)
                    (boolean (:authenticated? opts-map))
@@ -1398,8 +1398,8 @@
                                  0))
            decode-fn (fn []
                        (when (and (map? msg)
-                                  (string? (:sender msg)) (common/valid-pubkey-hex? (:sender msg))
-                                  (string? (:target-pubkey msg)) (common/valid-pubkey-hex? (:target-pubkey msg))
+                                  (string? (:sender msg)) (schema/valid-pubkey-hex? (:sender msg))
+                                  (string? (:target-pubkey msg)) (schema/valid-pubkey-hex? (:target-pubkey msg))
                                   (some? (:sealed-envelope msg))
                                   (string? (:signature msg)) (not (str/blank? (:signature msg))))
                          msg))
@@ -1513,7 +1513,7 @@
   (when (and (map? msg)
              (= :p2p-link-bind (schema/kget msg :type :bitecho/type))
              (string? (:sender msg))
-             (common/valid-pubkey-hex? (:sender msg))
+             (schema/valid-pubkey-hex? (:sender msg))
              (string? (:session-id msg))
              (not (str/blank? (:session-id msg)))
              (string? (:signature msg))
@@ -1539,7 +1539,7 @@
    (let [opts-map (or opts {})
          sid (some msg [:session-id "session_id"])
          raw-sender (some msg [:sender "sender"])
-         norm-sender (when (and (string? raw-sender) (common/valid-pubkey-hex? raw-sender)) (common/normalize-pubkey-hex raw-sender))
+         norm-sender (when (and (string? raw-sender) (schema/valid-pubkey-hex? raw-sender)) (common/normalize-pubkey-hex raw-sender))
          sess (when (string? sid) (get-in state [:sessions sid]))
          known-session-peer? (boolean (and sess (= "open" (:state sess)) norm-sender
                                            (= norm-sender (common/normalize-pubkey-hex (:peer sess)))))
@@ -1581,7 +1581,7 @@
            raw-sig (or (:signature msg) (:sig msg) (get msg "signature") (get msg "sig"))
            raw-sub (or (:subnet-id msg) (:subnet_id msg) (get msg "subnet-id") (get msg "subnet_id"))
            raw-epoch (schema/kget msg :epoch "epoch")]
-       (if-not (and (string? raw-sender) (common/valid-pubkey-hex? raw-sender)
+       (if-not (and (string? raw-sender) (schema/valid-pubkey-hex? raw-sender)
                     (integer? parsed-seq) (pos? (long parsed-seq))
                     (string? raw-msg-id) (not (str/blank? raw-msg-id))
                     (string? raw-text) (not (str/blank? raw-text))

@@ -4,12 +4,9 @@
    strict `/app/*` CSP + COOP/COEP headers, LKG retention pin, and monotonic
    rollback dry-run (Rules 1, 2, 4, 5, 6). Runs on both JVM and CLJS Node.js."
   (:require [bitecho.cap.witness :as witness]
-            [bitecho.config.flags :as flags]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as cc]
             [bitecho.schema :as schema]
             [bitecho.storage.app-release :as ar]
@@ -855,8 +852,8 @@
         (is (not (contains? cleaned forbidden))))))
 
   (testing "--lkg-recovery flag registered consistently across flags, cli, args, and schema inventories"
-    (let [flag-spec (first (filter #(= "--lkg-recovery" (:flag %)) flags/flag-registry))
-          parsed (args/parse-light-node-args
+    (let [flag-spec (first (filter #(= "--lkg-recovery" (:flag %)) schema/flag-registry))
+          parsed (schema/parse-light-node-args
                   ["light-node" "serve" "--lkg-recovery"]
                   {:getenv (constantly nil)
                    :default-state-dir "/tmp/bitecho-test"
@@ -864,7 +861,7 @@
       (is (and (some? flag-spec)
                (= :boolean (:type flag-spec))
                (true? (:security-relevant? flag-spec))
-               (contains? (set cli/known-command-flags) "--lkg-recovery")
+               (contains? (set schema/known-command-flags) "--lkg-recovery")
                (true? (:ok? (schema/validate-cli-flags "serve" ["--lkg-recovery"] schema/ctl-allowed-flags-set)))))
       (is (true? (:lkg-recovery? parsed))))))
 

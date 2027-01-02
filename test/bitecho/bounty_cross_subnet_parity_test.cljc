@@ -16,8 +16,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            #?(:clj [bitecho.light-node.cli :as cli])
-            #?(:clj [bitecho.light-node.mcp :as mcp])
+            #?(:clj [bitecho.schema :as schema])
             [bitecho.primitive.pointer :as record]
             #?(:clj [clojure.test :refer [deftest is testing use-fixtures]]
                :cljs [cljs.test :refer-macros [deftest is testing use-fixtures]])
@@ -323,17 +322,17 @@
 #?(:clj
    (deftest bounty-publish-and-list-cli-mcp-parity-test
      (testing "CLI parses bounty-publish and bounty-list with --scope, --capability-type, --cross-subnet"
-       (let [pub-cli (cli/build-cmd-map
+       (let [pub-cli (schema/build-cmd-map
                       "bounty-publish"
                       ["--bounty-id" "b-p1" "--claimant" "deadbeef" "--required-keys" "report"
                        "--amount" "1500" "--scope" "global" "--capability-type" "compute/inference"
                        "--subnet-id" "bitecho.org/dev"])
-             list-cli (cli/build-cmd-map
+             list-cli (schema/build-cmd-map
                        "bounty-list"
                        ["--subnet-id" "bitecho.org/dev" "--scope" "global"
                         "--capability-type" "compute/inference" "--status" "locked" "--cross-subnet"])
              mcp-pub (:cmd-map
-                      (mcp/tool-call->cmd-map
+                      (schema/tool-call->cmd-map
                        "bitecho_escrow"
                        {"op" "bounty_publish"
                         "bounty_id" "b-mcp-p1"
@@ -342,7 +341,7 @@
                         "scope" "global"
                         "capability_type" "compute/inference"}))
              mcp-list (:cmd-map
-                       (mcp/tool-call->cmd-map
+                       (schema/tool-call->cmd-map
                         "bitecho_escrow"
                         {"op" "bounty_list"
                          "scope" "global"

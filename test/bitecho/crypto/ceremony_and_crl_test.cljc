@@ -5,7 +5,6 @@
             [bitecho.circles.vault :as vault]
             [bitecho.codec.bootstrap :as bootstrap-codec]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
@@ -24,12 +23,11 @@
             [bitecho.hub.federation :as hub-fed]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.primitive.blob :as cc]
             [bitecho.primitive.pointer :as pointer]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.discovery :as discovery])
             #?(:cljs [bitecho.shell.server-shared :as server-shared])
@@ -114,15 +112,15 @@
                        (= msg-str (fressian/bytes->utf8 pqc-opened))))))
 
 (deftest test-window1-pqc-cli-flags-registered-and-parsed
-  (testing "Window 1 flags are registered in config/flags and cli/known-command-flags"
-    (let [reg-set (set flags/registry-flag-names)
-          cli-set (set cli/known-command-flags)]
+  (testing "Window 1 flags are registered in config/flags and schema/known-command-flags"
+    (let [reg-set (set schema/registry-flag-names)
+          cli-set (set schema/known-command-flags)]
       (doseq [f ["--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc"]]
-        (is (contains? reg-set f) (str f " must be in bitecho.config.flags/flag-registry"))
-        (is (contains? cli-set f) (str f " must be in bitecho.light-node.cli/known-command-flags")))))
+        (is (contains? reg-set f) (str f " must be in bitecho.schema/flag-registry"))
+        (is (contains? cli-set f) (str f " must be in bitecho.schema/known-command-flags")))))
 
-  (testing "light-args/parse-light-node-args parses Window 1 flags cleanly"
-    (let [parsed (light-args/parse-light-node-args
+  (testing "schema/parse-light-node-args parses Window 1 flags cleanly"
+    (let [parsed (schema/parse-light-node-args
                   ["serve"
                    "--principal-id" "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
                    "--sig-alg" "mldsa65"
@@ -237,7 +235,7 @@
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public kp))
           ident {:pubkey-hex pub-hex}
-          parsed (light-args/parse-light-node-args
+          parsed (schema/parse-light-node-args
                   ["serve"
                    "--principal-id" "echp1test"
                    "--sig-alg" "mldsa65"
@@ -274,7 +272,7 @@
   (testing "Vector M1: non-default --envelope-v2-* flags propagate end-to-end (fresh & loaded) into startup-security-flags and ctl status (deprecated --envelope-v2-pin-persist ignored cleanly)"
     (let [kp (crypto/generate-keypair)
           ident {:pubkey-hex (fressian/bytes->hex (:public kp))}
-          parsed (light-args/parse-light-node-args
+          parsed (schema/parse-light-node-args
                   ["serve"
                    "--envelope-v2-read=false"
                    "--envelope-v2-pin-enforce=true"
@@ -450,9 +448,9 @@
       (is (= {pid kdesc} (:validator-keys ov))))))
 
 (deftest test-rotate-principal-cli-verb-registered
-  (testing "rotate-principal is recognized in cli/all-recognized-cli-verbs-set and desugars to ctl"
-    (is (contains? cli/all-recognized-cli-verbs-set "rotate-principal"))
-    (let [desugared (cli/desugar-cli-cmd-map {"cmd" "rotate-principal"})]
+  (testing "rotate-principal is recognized in schema/all-recognized-cli-verbs-set and desugars to ctl"
+    (is (contains? schema/all-recognized-cli-verbs-set "rotate-principal"))
+    (let [desugared (schema/desugar-cli-cmd-map {"cmd" "rotate-principal"})]
       (is (= "ctl" (get desugared "canonical_cmd")))
       (is (= "rotate-principal" (get desugared "cmd"))))))
 
@@ -939,11 +937,11 @@
 
 (deftest test-step2b-flag-inventory-and-statusz-security-flags
   (testing "--require-pqc-validator-qc is registered in flag-registry and known-command-flags"
-    (is (some #(= "--require-pqc-validator-qc" (:flag %)) flags/flag-registry))
-    (is (contains? (set cli/known-command-flags) "--require-pqc-validator-qc")))
+    (is (some #(= "--require-pqc-validator-qc" (:flag %)) schema/flag-registry))
+    (is (contains? (set schema/known-command-flags) "--require-pqc-validator-qc")))
 
   (testing "build-security-flags-echo & security-flags->wire surface validator PQC-QC fields"
-    (let [echo (flags/build-security-flags-echo
+    (let [echo (schema/build-security-flags-echo
                 {:subnet-id "devnet.bitecho.org"
                  :keystore-security-tier :encrypted-keystore-0600
                  :principal-id "echp1test"
@@ -952,7 +950,7 @@
                  :require-pqc? true
                  :require-pqc-validator-qc? true
                  :validator-pqc-qc-ready? true})
-          wire (flags/security-flags->wire echo)]
+          wire (schema/security-flags->wire echo)]
       (is (and (true? (:require-pqc-validator-qc? echo))
                (true? (:validator-pqc-qc-ready? echo))
                (true? (get wire "require_pqc_validator_qc"))
@@ -2109,7 +2107,7 @@
           (is (= 1 (get-in st-salvaged [:diagnostics :causes :persisted-updater-policy-corrupt]))))))
 
     (testing "Item (1) & Rule 6: CLI flag parsing & known-command-flags inventory for deploy CRL/quorum flags"
-      (let [parsed (light-args/parse-light-node-args
+      (let [parsed (schema/parse-light-node-args
                     ["serve"
                      "--auto-update-pointer" "https://bitecho.org/config/devnet/active.edn"
                      "--deploy-crl-url" "https://bitecho.org/config/devnet/deploy-crl.edn"
@@ -2120,7 +2118,7 @@
                      "--deploy-grace-until-epoch" "260000"
                      "--max-config-seq-floor-jump" "50000"]
                     (constantly nil))
-            known (set cli/known-command-flags)]
+            known (set schema/known-command-flags)]
         (is (and (= "https://bitecho.org/config/devnet/deploy-crl.edn" (:deploy-crl-url parsed))
                  (= #{(:principal-id s3)} (:deploy-authority-revocations parsed))
                  (= 200 (:min-config-seq-floor parsed))

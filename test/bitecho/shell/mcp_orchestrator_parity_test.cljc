@@ -7,7 +7,7 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.mcp :as mcp]
+            [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [bitecho.shell.light-node :as light-node]
                :cljs [bitecho.browser-main :as browser-main])
@@ -33,7 +33,7 @@
 (defn- call-mcp-sync
   [state-atom id cmd-map io & [opts]]
   (let [out (atom ::pending)]
-    (mcp/execute-mcp-command-async!
+    (schema/execute-mcp-command-async!
      nil state-atom id nil "https://relay.example/relay/v1"
      cmd-map (or opts {})
      (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
@@ -127,42 +127,42 @@
                      (if (= (get cmd-map "cmd") "boom")
                        (throw (ex-info "boom-err" {}))
                        (cb {"ok" true "echo" (get cmd-map "cmd")})))]
-    (testing "mcp/handle-jsonrpc-request-async handles initialize, tools/list, tools/call, notification, errors"
+    (testing "schema/handle-jsonrpc-request-async handles initialize, tools/list, tools/call, notification, errors"
       (let [res-init (atom nil)
             res-notif (atom ::unset)
             res-call (atom nil)
             res-boom (atom nil)]
-        (mcp/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 1 "method" "initialize"} async-exec write-json #(reset! res-init %))
-        (mcp/handle-jsonrpc-request-async {"jsonrpc" "2.0" "method" "notifications/initialized"} async-exec write-json #(reset! res-notif %))
-        (mcp/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 2 "method" "tools/call" "params" {"name" "bitecho_identity" "arguments" {"action" "status"}}}
-                                          async-exec write-json #(reset! res-call %))
-        (mcp/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 3 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "boom"}}}
-                                          async-exec write-json #(reset! res-boom %))
-        (is (and (= mcp/mcp-protocol-version (get-in @res-init ["result" "protocolVersion"]))
+        (schema/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 1 "method" "initialize"} async-exec write-json #(reset! res-init %))
+        (schema/handle-jsonrpc-request-async {"jsonrpc" "2.0" "method" "notifications/initialized"} async-exec write-json #(reset! res-notif %))
+        (schema/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 2 "method" "tools/call" "params" {"name" "bitecho_identity" "arguments" {"action" "status"}}}
+                                             async-exec write-json #(reset! res-call %))
+        (schema/handle-jsonrpc-request-async {"jsonrpc" "2.0" "id" 3 "method" "tools/call" "params" {"name" "bitecho_ctl" "arguments" {"cmd" "boom"}}}
+                                             async-exec write-json #(reset! res-boom %))
+        (is (and (= schema/mcp-protocol-version (get-in @res-init ["result" "protocolVersion"]))
                  (nil? @res-notif)
                  (= false (get-in @res-call ["result" "isError"]))))
         (is (= true (get-in @res-boom ["result" "isError"])))))
 
-    (testing "mcp/handle-mcp-http-jsonrpc-body-async maps parse errors -> 400, notifications -> 202 nil, valid -> 200"
+    (testing "schema/handle-mcp-http-jsonrpc-body-async maps parse errors -> 400, notifications -> 202 nil, valid -> 200"
       (let [r400 (atom nil) r202 (atom nil) r200 (atom nil)]
-        (mcp/handle-mcp-http-jsonrpc-body-async "{not-json" parse-json async-exec write-json #(reset! r400 %))
-        (mcp/handle-mcp-http-jsonrpc-body-async "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
-                                                parse-json async-exec write-json #(reset! r202 %))
-        (mcp/handle-mcp-http-jsonrpc-body-async "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}"
-                                                parse-json async-exec write-json #(reset! r200 %))
+        (schema/handle-mcp-http-jsonrpc-body-async "{not-json" parse-json async-exec write-json #(reset! r400 %))
+        (schema/handle-mcp-http-jsonrpc-body-async "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+                                                   parse-json async-exec write-json #(reset! r202 %))
+        (schema/handle-mcp-http-jsonrpc-body-async "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}"
+                                                   parse-json async-exec write-json #(reset! r200 %))
         (is (and (= 400 (:status @r400))
                  (= -32700 (get-in @r400 [:body "error" "code"]))
                  (= {:status 202 :body nil} @r202)
                  (= 200 (:status @r200))))
-        (is (= (count mcp/curated-mcp-tools)
+        (is (= (count schema/curated-mcp-tools)
                (count (get-in @r200 [:body "result" "tools"]))))))
 
-    (testing "mcp/handle-mcp-jsonrpc-line-async! ignores blank lines, reports -32700, and dispatches async"
+    (testing "schema/handle-mcp-jsonrpc-line-async! ignores blank lines, reports -32700, and dispatches async"
       (let [rb (atom ::unset) rm (atom nil) rc (atom nil)]
-        (mcp/handle-mcp-jsonrpc-line-async! "   \n" parse-json write-json async-exec #(reset! rb %))
-        (mcp/handle-mcp-jsonrpc-line-async! "bad" parse-json write-json async-exec #(reset! rm %))
-        (mcp/handle-mcp-jsonrpc-line-async! "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bitecho_identity\",\"arguments\":{\"action\":\"status\"}}}"
-                                            parse-json write-json async-exec #(reset! rc %))
+        (schema/handle-mcp-jsonrpc-line-async! "   \n" parse-json write-json async-exec #(reset! rb %))
+        (schema/handle-mcp-jsonrpc-line-async! "bad" parse-json write-json async-exec #(reset! rm %))
+        (schema/handle-mcp-jsonrpc-line-async! "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bitecho_identity\",\"arguments\":{\"action\":\"status\"}}}"
+                                               parse-json write-json async-exec #(reset! rc %))
         (is (and (nil? @rb)
                  (= -32700 (get-in @rm ["error" "code"]))
                  (= 9 (get @rc "id"))))
@@ -253,7 +253,7 @@
                                 {"Content-Type" "application/json"})
                    tl-map (json/read-str (.body tl))]
                (is (= 200 (.statusCode tl)))
-               (is (= (count mcp/curated-mcp-tools) (count (get-in tl-map ["result" "tools"])))))
+               (is (= (count schema/curated-mcp-tools) (count (get-in tl-map ["result" "tools"])))))
              (let [tc (http-req client "POST" (str base "/mcp")
                                 (json/write-str {"jsonrpc" "2.0" "id" 2 "method" "tools/call"
                                                  "params" {"name" "bitecho_identity" "arguments" {"action" "status"}}})
@@ -284,8 +284,8 @@
              (testing "Axiom seq 2345 L1: single-thread executor serializes concurrent HTTP tools/call requests"
                (let [in-flight (atom 0)
                      max-in-flight (atom 0)
-                     orig-exec mcp/execute-mcp-command-async!]
-                 (with-redefs [mcp/execute-mcp-command-async!
+                     orig-exec schema/execute-mcp-command-async!]
+                 (with-redefs [schema/execute-mcp-command-async!
                                (fn [sd sa id bs rel cmd o io-map cb]
                                  (let [cur (swap! in-flight inc)]
                                    (swap! max-in-flight max cur)
@@ -339,19 +339,19 @@
 
 (deftest test-parse-mcp-content-length
   (testing "parse-mcp-content-length handles missing/invalid/valid and clamps >Long/unsafe integers cleanly to 413"
-    (is (and (and (= 0 (mcp/parse-mcp-content-length nil))
-                  (= 0 (mcp/parse-mcp-content-length ""))
-                  (= 0 (mcp/parse-mcp-content-length "abc"))
-                  (= 0 (mcp/parse-mcp-content-length "-10"))
-                  (= 256 (mcp/parse-mcp-content-length " 256 ")))
-             (= mcp/max-mcp-http-body-bytes
-                (mcp/parse-mcp-content-length (str mcp/max-mcp-http-body-bytes)))
-             (> (mcp/parse-mcp-content-length "999999999999999999999999999")
-                mcp/max-mcp-http-body-bytes)))
-    (let [pre (mcp/validate-mcp-http-request
+    (is (and (and (= 0 (schema/parse-mcp-content-length nil))
+                  (= 0 (schema/parse-mcp-content-length ""))
+                  (= 0 (schema/parse-mcp-content-length "abc"))
+                  (= 0 (schema/parse-mcp-content-length "-10"))
+                  (= 256 (schema/parse-mcp-content-length " 256 ")))
+             (= schema/max-mcp-http-body-bytes
+                (schema/parse-mcp-content-length (str schema/max-mcp-http-body-bytes)))
+             (> (schema/parse-mcp-content-length "999999999999999999999999999")
+                schema/max-mcp-http-body-bytes)))
+    (let [pre (schema/validate-mcp-http-request
                {:method "POST"
                 :path "/mcp"
-                :body-bytes (mcp/parse-mcp-content-length "999999999999999999999999999")})]
+                :body-bytes (schema/parse-mcp-content-length "999999999999999999999999999")})]
       (is (and (false? (:ok? pre))
                (= 413 (:status pre))
                (= :mcp-http-body-too-large (:error pre)))))))
@@ -377,7 +377,7 @@
          (async done
                 (-> (.tools adapter)
                     (.then (fn [tools-js]
-                             (is (= (count mcp/curated-mcp-tools) (alength tools-js)))
+                             (is (= (count schema/curated-mcp-tools) (alength tools-js)))
                              (.request adapter #js {"jsonrpc" "2.0"
                                                     "id" 42
                                                     "method" "tools/call"

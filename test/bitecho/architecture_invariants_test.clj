@@ -65,11 +65,11 @@
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 132
-   :max-re-export-aliases 19
-   :max-diag-writes 438
+   :max-dup-names-ge2 130
+   :max-re-export-aliases 16
+   :max-diag-writes 434
    :max-dropped-effect-calls 0
-   :max-underscore-state-keys 7
+   :max-underscore-state-keys 6
    :max-pointer-table-writers 0
    :max-cell-legacy-branches 0
    :max-v2-projection-sites 0
@@ -99,10 +99,10 @@
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 1
    :max-unverified-order-calls 0
-   :max-distinct-domain-tags 176
+   :max-distinct-domain-tags 175
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W3a Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 180277
+   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W3b Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 175886
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
@@ -210,7 +210,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-082-W3a")
+  "BIP-082-W3b")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -2003,6 +2003,25 @@
        (filter #(and (keyword? %) (str/ends-with? (name %) "-ms")))
        sort vec))
 
+(defn audit-schema-layer0-contract
+  "BIP-082-W3b: Verifies Layer-0 `src/bitecho/schema.cljc` obeys Blueprint §3.2 & §5.1:
+   `bitecho.*` requires strictly within `#{bitecho.fressian}`, `0` mutable cells,
+   `0` wall-clock/RNG, `0` core I/O calls, and `0` host interop or handles."
+  [forms]
+  (let [[_ reqs] (ratchet/extract-ns-requires forms)
+        bitecho-reqs (->> reqs (filter #(str/starts-with? (name %) "bitecho.")) set)
+        bad-reqs (vec (sort (set/difference bitecho-reqs #{'bitecho.fressian})))
+        mut (:total (scan-mutable-cells forms) 0)
+        clk (count (scan-kernel-clock-rng "src/bitecho/schema.cljc" forms))
+        io-hits (count (scan-core-io-calls "src/bitecho/schema.cljc" forms))
+        host-interop? (file-has-host-interop-or-handles? forms)]
+    {:ok? (and (empty? bad-reqs) (zero? mut) (zero? clk) (zero? io-hits) (not host-interop?))
+     :bad-requires bad-reqs
+     :mutable-cells mut
+     :clock-rng clk
+     :io-calls io-hits
+     :host-interop? host-interop?}))
+
 (defn audit-shell-cljc-contract
   "BIP-082-W1 R4(2): Verifies `src/bitecho/shell.cljc` obeys Blueprint §5.1:
    `bitecho.*` requires strictly within `#{bitecho.kernel bitecho.schema}`, `<= 1` `atom`, `0` `volatile!`."
@@ -2265,18 +2284,30 @@
        sort vec))
 
 (defn audit-repo-end-architecture-w1
-  "Runs all BIP-082-W1/W2a/W2b/W3a End-Architecture DAG, Frozen-5 Primitives, 6 Stateless Codecs,
-   Unified Metered SCI Sandbox, Retired index/backup Strata, Pure Plugins, Zero-Skew, and Ops-Script invariants."
+  "Runs all BIP-082-W1/W2a/W2b/W3a/W3b End-Architecture DAG, Layer-0 `schema.cljc` Gate, Frozen-5 Primitives,
+   6 Stateless Codecs, Unified Metered SCI Sandbox, Retired memento/physics/index/backup/config Strata,
+   Pure Plugins, Zero-Skew, and Ops-Script invariants."
   []
   (let [ms-keys (audit-zero-wallclock-skew-policy crypto/protocol-skew-policy)
+        schema-res (audit-schema-layer0-contract (ratchet/read-parsed-forms "src/bitecho/schema.cljc"))
         shell-res (audit-shell-cljc-contract (ratchet/read-parsed-forms "src/bitecho/shell.cljc"))
         src-paths (ratchet/list-source-paths ["src"])
         prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
         codec-paths (filterv #(str/starts-with? % "src/bitecho/codec/") src-paths)
         sci-paths (filterv #(str/starts-with? % "src/bitecho/sci/") src-paths)
-        retired-src-paths (filterv #(or (str/starts-with? % "src/bitecho/index/")
+        retired-w3b-files #{"src/bitecho/config/flags.cljc"
+                            "src/bitecho/light_node/args.cljc"
+                            "src/bitecho/light_node/cli.cljc"
+                            "src/bitecho/light_node/mcp.cljc"
+                            "src/bitecho/light_node/mcp_bridge.cljc"
+                            "src/bitecho/browser_cli.cljc"
+                            "src/bitecho/shell/tracker_fold.clj"}
+        retired-src-paths (filterv #(or (str/starts-with? % "src/bitecho/memento/")
+                                        (str/starts-with? % "src/bitecho/physics/")
+                                        (str/starts-with? % "src/bitecho/index/")
                                         (str/starts-with? % "src/bitecho/backup/")
-                                        (= % "src/bitecho/shell/tracker_fold.clj"))
+                                        (str/starts-with? % "src/bitecho/config/")
+                                        (contains? retired-w3b-files %))
                                    src-paths)
         all-plugin-files (ratchet/list-source-paths ["plugins"])
         plugin-src-paths (filterv #(re-find #"^plugins/[^/]+/src/" %) all-plugin-files)
@@ -2301,7 +2332,7 @@
         script-hits (vec (for [^java.io.File f (file-seq (io/file "scripts")) :when (.isFile f)
                                hit (audit-script-deleted-nses del-nses (rd f))]
                            [(.getPath f) hit]))]
-    {:ok? (and (empty? ms-keys) (:ok? shell-res)
+    {:ok? (and (empty? ms-keys) (:ok? schema-res) (:ok? shell-res)
                (= frozen-primitive-paths (set prim-paths))
                (= frozen-codec-paths (set codec-paths))
                (= frozen-sci-paths (set sci-paths))
@@ -2311,7 +2342,7 @@
                (empty? core-plugin-leaks)
                tracker-script-ok?
                (:ok? prim-dag) (empty? strata-violations) (empty? script-hits))
-     :skew-ms-keys ms-keys :shell-contract shell-res :primitive-dag prim-dag
+     :skew-ms-keys ms-keys :schema-contract schema-res :shell-contract shell-res :primitive-dag prim-dag
      :codec-paths codec-paths :sci-paths sci-paths
      :retired-src-paths retired-src-paths :plugin-src-paths plugin-src-paths
      :plugin-violations plugin-violations :core-plugin-leaks core-plugin-leaks
@@ -2508,7 +2539,7 @@
   prop-core-shell-requires-scanner-catches-reader-conditional-shell-imports 50
   (prop/for-all [sh-ns (gen/elements ["bitecho.shell.foo" "bitecho.shell.node" "bitecho.shell.kernel-exec" "bitecho.shell.jvm"])
                  core-path (gen/elements ["src/bitecho/state_machine.cljc" "src/bitecho/core/mesh.cljc"
-                                          "src/bitecho/net/relay_pool.cljc" "src/bitecho/light_node/args.cljc"])
+                                          "src/bitecho/net/relay_pool.cljc" "src/bitecho/light_node/conn.cljc"])
                  shell-path (gen/elements ["src/bitecho/shell/browser.cljc" "src/bitecho/shell/server_shared.cljc"
                                            "src/bitecho/node_main.cljs" "src/bitecho/browser_main.cljs"
                                            "src/bitecho/full_node_main.cljs" "src/bitecho/main.clj"])]
@@ -2811,8 +2842,15 @@
                       cyclic-dag (audit-primitive-dag-acyclic
                                   {'bitecho.primitive.grant #{'bitecho.primitive.pointer}
                                    'bitecho.primitive.pointer #{'bitecho.primitive.grant}})
-                      bad-scr (audit-script-deleted-nses ['bitecho.rpc.envelope-v2] "(require '[bitecho.rpc.envelope-v2 :as e])")]
+                      bad-scr (audit-script-deleted-nses ['bitecho.rpc.envelope-v2] "(require '[bitecho.rpc.envelope-v2 :as e])")
+                      clean-schema (audit-schema-layer0-contract
+                                    (parse-src "(ns bitecho.schema (:require [bitecho.fressian :as fressian] [clojure.string :as str])) (defn f [x] (str/trim (str x)))"))
+                      bad-schema-req (audit-schema-layer0-contract
+                                      (parse-src (str "(ns bitecho.schema (:require [bitecho.fressian :as f] [" upward-req " :as u]))")))
+                      bad-schema-interop (audit-schema-layer0-contract
+                                          (parse-src "(ns bitecho.schema (:require [bitecho.fressian :as f])) (defn g [] (js/Date.now))"))]
                   (and (:ok? live) (= [bad-ms-k] bad-pol)
+                       (:ok? clean-schema) (not (:ok? bad-schema-req)) (not (:ok? bad-schema-interop))
                        (not (:ok? bad-sh-req)) (not (:ok? bad-sh-vol)) (not (:ok? bad-sh-atoms))
                        (:ok? clean-strata) (not (:ok? bad-strata-req)) (not (:ok? bad-strata-impure))
                        (:ok? sci-local-vol) (not (:ok? sci-top-vol)) (not (:ok? sci-two-vols))

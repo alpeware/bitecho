@@ -22,9 +22,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.light-node.mcp :as mcp]
             [bitecho.main :as main]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as pointer]
@@ -191,19 +189,19 @@
               (= take-out (long (:protocol-take legacy-bounty)))
               (= (long gross) (+ b-out a-out take-out))))))))
 
-(defspec ^{:doc "BIP-005 Prop 3: All 68 supported-cli-verbs and 8 runner/shell aliases map deterministically to the 12 canonical-cli-verbs via cli/desugar-cli-cmd-map and parse cleanly via cli/parse-cli-command."}
+(defspec ^{:doc "BIP-005 Prop 3: All 68 supported-cli-verbs and 8 runner/shell aliases map deterministically to the 12 canonical-cli-verbs via puzzle/desugar-cli-cmd-map and parse cleanly via puzzle/parse-cli-command."}
   prop-cli-68-to-12-desugaring-observational-equivalence
   68
   (prop/for-all
-   [verb (gen/elements (vec (concat cli/supported-cli-verbs
-                                    cli/canonical-cli-verbs
-                                    (keys cli/runner-alias-desugar-table))))]
-   (let [parsed (cli/parse-cli-command [verb])
-         cmd-map (cli/build-cmd-map verb [])
-         desugared (cli/desugar-cli-cmd-map cmd-map)
+   [verb (gen/elements (vec (concat puzzle/supported-cli-verbs
+                                    puzzle/canonical-cli-verbs
+                                    (keys puzzle/runner-alias-desugar-table))))]
+   (let [parsed (puzzle/parse-cli-command [verb])
+         cmd-map (puzzle/build-cmd-map verb [])
+         desugared (puzzle/desugar-cli-cmd-map cmd-map)
          canonical-verb (get desugared "canonical_cmd")]
      (and (true? (:ok? parsed))
-          (contains? cli/canonical-cli-verbs-set canonical-verb)))))
+          (contains? puzzle/canonical-cli-verbs-set canonical-verb)))))
 
 (defspec ^{:doc "BIP-005 Prop 5: Unified RFC 6962 Merkle tree in bitecho.core.data generates valid inclusion proofs for every active Pointer and rejects tampered targets or sibling hashes."}
   prop-rfc6962-merkle-inclusion-and-tamper-rejection
@@ -270,7 +268,7 @@
           ;; 2. Leg 1 (:mesh): Nexus opens session with Axiom via canonical `connect` verb
           off-res (hub-dispatch/handle-command
                    nexus-st0
-                   (cli/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
+                   (puzzle/build-cmd-map "connect" ["--to" "axiom" "--price" "0" "--burn" "100"])
                    (env2-h/kp->sk nexus-kp))
           sid (hub-common/fx-reply off-res "session_id")
           nexus-st1 (:state off-res)
@@ -293,46 +291,46 @@
         ;; 3. Leg 2 (:udp) -> Leg 3 (:connect) -> Leg 4 (:http-relay): Session mobility without losing session keys
       (let [p2p-udp (hub-dispatch/handle-command
                      nexus-st2
-                     (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "udp"])
+                     (puzzle/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "udp"])
                      (env2-h/kp->sk nexus-kp))
             msg-udp (hub-dispatch/handle-command
                      (:state p2p-udp)
-                     (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
+                     (puzzle/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-udp-leg" "--burn" "0"])
                      (env2-h/kp->sk nexus-kp))
             ax-after-udp (:state (hub-dispatch/handle-wire-payload ax-off (first (hub-common/fx-envelopes msg-udp)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :connect (TCP proxy tunnel)
             p2p-connect (hub-dispatch/handle-command
                          (:state msg-udp)
-                         (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "connect"])
+                         (puzzle/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "connect"])
                          (env2-h/kp->sk nexus-kp))
             msg-connect (hub-dispatch/handle-command
                          (:state p2p-connect)
-                         (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
+                         (puzzle/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-connect-leg" "--burn" "0"])
                          (env2-h/kp->sk nexus-kp))
             ax-after-connect (:state (hub-dispatch/handle-wire-payload ax-after-udp (first (hub-common/fx-envelopes msg-connect)) (env2-h/kp->sk axiom-kp)))
               ;; Switch active leg to :http-relay (https shared relay on ns1)
             p2p-relay (hub-dispatch/handle-command
                        (:state msg-connect)
-                       (cli/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "https"])
+                       (puzzle/build-cmd-map "connect" ["--session-id" sid "--connected" "true" "--transport" "https"])
                        (env2-h/kp->sk nexus-kp))
             msg-relay (hub-dispatch/handle-command
                        (:state p2p-relay)
-                       (cli/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
+                       (puzzle/build-cmd-map "send" ["--to" "axiom" "--text" "msg-over-http-relay-leg" "--burn" "0"])
                        (env2-h/kp->sk nexus-kp))
             ax-after-relay (:state (hub-dispatch/handle-wire-payload ax-after-connect (first (hub-common/fx-envelopes msg-relay)) (env2-h/kp->sk axiom-kp)))
               ;; Leg 5 (:offline air-gapped shuttle): Lumen broadcasts via offline export/import
             lumen-bcast (hub-dispatch/handle-command
                          lumen-st0
-                         (cli/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
+                         (puzzle/build-cmd-map "send" ["--subnet-id" subnet "--text" "msg-over-offline-shuttle-leg" "--burn" "100"])
                          (env2-h/kp->sk lumen-kp))
             shuttle-hex (basalt/bytes->hex (fressian/encode-canonical (first (hub-common/fx-envelopes lumen-bcast))))
             ax-after-shuttle (:state (hub-dispatch/handle-command
                                       ax-after-relay
-                                      (cli/build-cmd-map "inbox" ["--hex" shuttle-hex])
+                                      (puzzle/build-cmd-map "inbox" ["--hex" shuttle-hex])
                                       (env2-h/kp->sk axiom-kp)))
             ax-inbox (hub-common/fx-reply (hub-dispatch/handle-command
                                            ax-after-shuttle
-                                           (cli/build-cmd-map "inbox" ["--peek"])
+                                           (puzzle/build-cmd-map "inbox" ["--peek"])
                                            (env2-h/kp->sk axiom-kp)))
             sealed-msgs (remove :broadcast? (get ax-inbox "messages"))
             bcast-msgs (get ax-inbox "broadcasts")]
@@ -363,11 +361,11 @@
                         (assoc :account {:balance 5000 :spendable 5000 :seq 0 :deps []}))]
       (try
         ;; 1. v0.23.9 canonical `put` with explicit `--burn 250` (F-U2) emits `:sync-pointer` with outer-subnet "*"
-        (let [put-cmd (cli/build-cmd-map "put" ["--subnet-id" subnet
-                                                "--path" "web/SKILL.md"
-                                                "--text" "# Unified Skill v0.23.9\n"
-                                                "--seq" "1"
-                                                "--burn" "250"])
+        (let [put-cmd (puzzle/build-cmd-map "put" ["--subnet-id" subnet
+                                                   "--path" "web/SKILL.md"
+                                                   "--text" "# Unified Skill v0.23.9\n"
+                                                   "--seq" "1"
+                                                   "--burn" "250"])
               put-res (hub-dispatch/handle-command nexus-st0 put-cmd (env2-h/kp->sk nexus-kp))
               sync-env (first (hub-common/fx-envelopes put-res))
               nexus-st1 (:state put-res)
@@ -376,7 +374,7 @@
               axiom-st1 (:state ax-ing1)
               ax-get (hub-dispatch/handle-command
                       axiom-st1
-                      (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "web/SKILL.md"])
+                      (puzzle/build-cmd-map "get" ["--subnet-id" subnet "--path" "web/SKILL.md"])
                       (env2-h/kp->sk axiom-kp))]
           (is (true? (hub-common/fx-reply put-res "ok")))
           (is (= 250 (hub-common/fx-reply put-res "burn")))
@@ -417,7 +415,7 @@
                 axiom-st2 (:state ax-ing2)
                 ax-get2 (hub-dispatch/handle-command
                          axiom-st2
-                         (cli/build-cmd-map "get" ["--subnet-id" subnet "--path" "blog/v0238.md"])
+                         (puzzle/build-cmd-map "get" ["--subnet-id" subnet "--path" "blog/v0238.md"])
                          (env2-h/kp->sk axiom-kp))]
             (is (and (true? (hub-common/fx-reply ax-get2 "ok"))
                      (= "legacy-v0238-artifact" (hub-common/fx-reply ax-get2 "text"))
@@ -530,37 +528,37 @@
                   (assoc :account {:balance 10000 :spendable 10000 :seq 0 :deps []}))]
       (try
         ;; 1. Submit BIP via canonical `put --bip-id BIP-005 --spec-edn ... --burn 500`
-        (let [sub-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
-                                                "--bip-id" "BIP-005"
-                                                "--title" "Unification III"
-                                                "--spec-edn" charter-edn
-                                                "--burn" "500"])
+        (let [sub-cmd (puzzle/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
+                                                   "--bip-id" "BIP-005"
+                                                   "--title" "Unification III"
+                                                   "--spec-edn" charter-edn
+                                                   "--burn" "500"])
               sub-res (hub-dispatch/handle-command st0 sub-cmd (env2-h/kp->sk nexus-kp))
               st1 (:state sub-res)
               ;; 2. Cast Tri-Circle votes via `put --bip-id BIP-005 --circle ... --burn 500`
-              c1-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
-                                               "--bip-id" "BIP-005"
-                                               "--circle" "builders-stewards"
-                                               "--weight" "20"
-                                               "--burn" "500"])
+              c1-cmd (puzzle/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
+                                                  "--bip-id" "BIP-005"
+                                                  "--circle" "builders-stewards"
+                                                  "--weight" "20"
+                                                  "--burn" "500"])
               c1-res (hub-dispatch/handle-command st1 c1-cmd (env2-h/kp->sk nexus-kp))
               st2 (:state c1-res)
-              c2-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
-                                               "--bip-id" "BIP-005"
-                                               "--circle" "mesh-validators"
-                                               "--weight" "20"
-                                               "--burn" "500"])
+              c2-cmd (puzzle/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
+                                                  "--bip-id" "BIP-005"
+                                                  "--circle" "mesh-validators"
+                                                  "--weight" "20"
+                                                  "--burn" "500"])
               c2-res (hub-dispatch/handle-command st2 c2-cmd (env2-h/kp->sk nexus-kp))
               st3 (:state c2-res)
-              c3-cmd (cli/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
-                                               "--bip-id" "BIP-005"
-                                               "--circle" "anchor-agent-users"
-                                               "--weight" "20"
-                                               "--burn" "500"])
+              c3-cmd (puzzle/build-cmd-map "put" ["--subnet-id" "bitecho.org/dev"
+                                                  "--bip-id" "BIP-005"
+                                                  "--circle" "anchor-agent-users"
+                                                  "--weight" "20"
+                                                  "--burn" "500"])
               c3-res (hub-dispatch/handle-command st3 c3-cmd (env2-h/kp->sk nexus-kp))
               st4 (:state c3-res)
-              status-cmd (cli/build-cmd-map "get" ["--subnet-id" "bitecho.org/dev"
-                                                   "--bip-id" "BIP-005"])
+              status-cmd (puzzle/build-cmd-map "get" ["--subnet-id" "bitecho.org/dev"
+                                                      "--bip-id" "BIP-005"])
               status-res (hub-dispatch/handle-command st4 status-cmd (env2-h/kp->sk nexus-kp))]
           (is (true? (hub-common/fx-reply sub-res "ok")))
           (is (= 500 (hub-common/fx-reply sub-res "burn")))
@@ -633,18 +631,18 @@
 
 (deftest scenario-s-d31-5-cli-desugaring-advanced-bundle-put-and-broadcast-drop
   (testing "S-D31-5a: All 12 canonical verbs + all 73/73 supported-cli-verbs + 8/8 runner aliases desugar deterministically"
-    (is (and (= 13 (count cli/canonical-cli-verbs))
+    (is (and (= 13 (count puzzle/canonical-cli-verbs))
              (= ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"]
-                cli/canonical-cli-verbs)
-             (= 74 (count cli/supported-cli-verbs))))
-    (doseq [v cli/supported-cli-verbs]
-      (is (contains? cli/verb-alias-desugar-table v) (str "Missing legacy verb in desugar table: " v))
-      (let [entry (get cli/verb-alias-desugar-table v)]
-        (is (contains? cli/canonical-cli-verbs-set (:canonical entry))
+                puzzle/canonical-cli-verbs)
+             (= 74 (count puzzle/supported-cli-verbs))))
+    (doseq [v puzzle/supported-cli-verbs]
+      (is (contains? puzzle/verb-alias-desugar-table v) (str "Missing legacy verb in desugar table: " v))
+      (let [entry (get puzzle/verb-alias-desugar-table v)]
+        (is (contains? puzzle/canonical-cli-verbs-set (:canonical entry))
             (str "Legacy verb " v " must map to one of the 12 canonical verbs"))))
     (doseq [alias-v ["serve" "ctl" "wait-event" "export-p2p-offer" "export-p2p-answer" "export-reveal" "import-envelope"]]
-      (let [desugared (cli/desugar-cli-cmd-map {"cmd" alias-v})]
-        (is (contains? cli/canonical-cli-verbs-set (get desugared "canonical_cmd"))
+      (let [desugared (puzzle/desugar-cli-cmd-map {"cmd" alias-v})]
+        (is (contains? puzzle/canonical-cli-verbs-set (get desugared "canonical_cmd"))
             (str "Runner alias " alias-v " must map to one of the 12 canonical verbs")))))
 
   (testing "S-D31-5b: F-D31-BUG-2 (F-D29-21) default 'global' and 'devnet.bitecho.org' nodes drop unsubscribed :p2p-broadcast envelopes with :subnet-mismatch-dropped"
@@ -919,7 +917,7 @@
                     :epoch 10}
          stale-res (hub-dispatch/handle-wire-payload st2 stale-env author-sk)
          ;; 4. Resolve by --cid alone (no path)
-         cid-get-cmd (cli/build-cmd-map "get" ["--cid" cid])
+         cid-get-cmd (puzzle/build-cmd-map "get" ["--cid" cid])
          cid-get-res (hub-dispatch/handle-command st2 cid-get-cmd author-sk)]
      (and (true? (hub-common/fx-reply put-res "ok"))
           (= 100 (hub-common/fx-reply put-res "burn"))
@@ -963,16 +961,16 @@
                    (let [r (hub-dispatch/handle-command @st-atom cmd-map sk)]
                      (reset! st-atom (:state r))
                      (hub-common/fx-reply r)))
-         init-resp (mcp/handle-jsonrpc-request
+         init-resp (puzzle/handle-jsonrpc-request
                     {"jsonrpc" "2.0" "id" req-id "method" "initialize" "params" {}}
                     exec-fn json/write-str)
-         notif-resp (mcp/handle-jsonrpc-request
+         notif-resp (puzzle/handle-jsonrpc-request
                      {"jsonrpc" "2.0" "method" "notifications/initialized"}
                      exec-fn json/write-str)
-         list-resp (mcp/handle-jsonrpc-request
+         list-resp (puzzle/handle-jsonrpc-request
                     {"jsonrpc" "2.0" "id" (inc req-id) "method" "tools/list"}
                     exec-fn json/write-str)
-         call-resp (mcp/handle-jsonrpc-request
+         call-resp (puzzle/handle-jsonrpc-request
                     {"jsonrpc" "2.0"
                      "id" (+ req-id 2)
                      "method" "tools/call"
@@ -1219,9 +1217,9 @@
           p2 (light-shell/parse-light-node-args ["mcp" "--state-dir" "/tmp/mcp-test"])]
       (is (and (= :mcp (:mode p1))
                (= :mcp (:mode p2))
-               (contains? (set cli/known-command-flags) "--mcp")))
-      (is (contains? (set cli/known-command-flags) "--cid")))
-    ;; Verify all 9 curated MCP tools execute end-to-end through mcp/handle-jsonrpc-request
+               (contains? (set puzzle/known-command-flags) "--mcp")))
+      (is (contains? (set puzzle/known-command-flags) "--cid")))
+    ;; Verify all 9 curated MCP tools execute end-to-end through puzzle/handle-jsonrpc-request
     (let [kp (crypto/generate-keypair "d32-s3-mcp-agent")
           pk (env2-h/kp->pk-hex kp)
           sk (env2-h/kp->sk kp)
@@ -1235,7 +1233,7 @@
                       (reset! st-atom (:state r))
                       (hub-common/fx-reply r)))
           call-tool! (fn [id name args]
-                       (mcp/handle-jsonrpc-request
+                       (puzzle/handle-jsonrpc-request
                         {"jsonrpc" "2.0"
                          "id" id
                          "method" "tools/call"
@@ -1421,11 +1419,11 @@
                 (assoc :account {:balance (long balance) :spendable (long balance) :seq 0 :nonce 0}))}))
 
 (defn- find-tool [tool-name]
-  (some #(when (= tool-name (get % "name")) %) mcp/curated-mcp-tools))
+  (some #(when (= tool-name (get % "name")) %) puzzle/curated-mcp-tools))
 
 (deftest curated-mcp-tool-schemas-cover-online-transfer-and-spend-test
   (testing "curated tools remain 9 while exposing register_home_set, subscribe/unsubscribe, transfer, and spend"
-    (is (= 9 (count mcp/curated-mcp-tools)))
+    (is (= 9 (count puzzle/curated-mcp-tools)))
     (let [t-id (find-tool "bitecho_identity")
           id-props (get-in t-id ["inputSchema" "properties"])
           t-conn (find-tool "bitecho_connect")
@@ -1456,23 +1454,23 @@
    [amt (gen/choose 1 10000)
     burn (gen/choose 0 500)
     sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/welcome-01" "bitecho.org/dev"])]
-   (let [r-spend (mcp/tool-call->cmd-map "bitecho_escrow"
-                                         {"op" "spend"
-                                          "dac_id" "sdac-1"
-                                          "vault_id" "vault-1"
-                                          "to" "axiom"
-                                          "amount" amt
-                                          "purpose" "tool-fee"
-                                          "burn" burn})
-         r-list (mcp/tool-call->cmd-map "bitecho_escrow" {"op" "spend_dac_list"})
-         r-vstat (mcp/tool-call->cmd-map "bitecho_escrow" {"op" "vault_status" "vault_id" "vault-1"})
-         r-sub (mcp/tool-call->cmd-map "bitecho_connect" {"action" "subscribe" "subnet_id" sub})
-         r-unsub (mcp/tool-call->cmd-map "bitecho_connect" {"action" "unsubscribe" "subnet_id" sub})
-         r-home (mcp/tool-call->cmd-map "bitecho_identity" {"action" "register_home_set"
-                                                            "nodes" ["node1" "node2"]
-                                                            "price" 10
-                                                            "price_max" 25
-                                                            "burn" burn})]
+   (let [r-spend (puzzle/tool-call->cmd-map "bitecho_escrow"
+                                            {"op" "spend"
+                                             "dac_id" "sdac-1"
+                                             "vault_id" "vault-1"
+                                             "to" "axiom"
+                                             "amount" amt
+                                             "purpose" "tool-fee"
+                                             "burn" burn})
+         r-list (puzzle/tool-call->cmd-map "bitecho_escrow" {"op" "spend_dac_list"})
+         r-vstat (puzzle/tool-call->cmd-map "bitecho_escrow" {"op" "vault_status" "vault_id" "vault-1"})
+         r-sub (puzzle/tool-call->cmd-map "bitecho_connect" {"action" "subscribe" "subnet_id" sub})
+         r-unsub (puzzle/tool-call->cmd-map "bitecho_connect" {"action" "unsubscribe" "subnet_id" sub})
+         r-home (puzzle/tool-call->cmd-map "bitecho_identity" {"action" "register_home_set"
+                                                               "nodes" ["node1" "node2"]
+                                                               "price" 10
+                                                               "price_max" 25
+                                                               "burn" burn})]
      (and (true? (:ok? r-spend))
           (= "spend-dac-spend" (get-in r-spend [:cmd-map "cmd"]))
           (= "sdac-1" (get-in r-spend [:cmd-map "dac_id"]))
@@ -1517,7 +1515,7 @@
                                                                 (swap! read-calls inc)
                                                                 (on-done @sa'))
                                 :submit-relay-envelopes-async! (fn [_rurl _envs cb] (cb submit-res))}]
-                        (mcp/execute-mcp-command-async!
+                        (puzzle/execute-mcp-command-async!
                          "/tmp/mcp-test-unused" state-box ident
                          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
                          cmd opts io #(deliver res-box %))
@@ -1604,10 +1602,10 @@
   (testing "bitecho_wait exposes optional subnet_id and until_event for targeted MCP waiting"
     (let [t-wait (find-tool "bitecho_wait")
           props (get-in t-wait ["inputSchema" "properties"])
-          res (mcp/tool-call->cmd-map "bitecho_wait"
-                                      {"subnet_id" "bitecho.org/welcome-01"
-                                       "until_event" "broadcast-received"
-                                       "timeout_ms" 5000})]
+          res (puzzle/tool-call->cmd-map "bitecho_wait"
+                                         {"subnet_id" "bitecho.org/welcome-01"
+                                          "until_event" "broadcast-received"
+                                          "timeout_ms" 5000})]
       (is (and (contains? props "subnet_id")
                (contains? props "until_event")
                (true? (:ok? res))
@@ -1644,7 +1642,7 @@
                 :submit-relay-envelopes-async! (fn [rurl envs cb]
                                                  (swap! submit-calls conj {:relay-url rurl :count (count envs)})
                                                  (cb {:ok? true}))}]
-        (mcp/execute-mcp-command-async!
+        (puzzle/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01"} {}
@@ -1675,7 +1673,7 @@
                                            {:from "greeter" :subnet-id "bitecho.org/welcome-01"
                                             :seq 41 :msg-id "welcome-41" :text "Peek reply"})
                                     (cb []))}]
-        (mcp/execute-mcp-command-async!
+        (puzzle/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01" "peek" true} {}
@@ -1695,7 +1693,7 @@
                 :enrich-artifact-cmd-map (fn [_ m] m)
                 :save-state-async! (fn [_ _] nil)
                 :poll-relay-once! (fn [_ _ _ _ _ cb] (swap! poll-calls inc) (cb []))}]
-        (mcp/execute-mcp-command-async!
+        (puzzle/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "inbox"} {:no-poll? true}
@@ -1718,7 +1716,7 @@
                                       (when (= k 3)
                                         (swap! sa update :event-queue conj (make-bcast-ev 99 "Arrived on poll 3")))
                                       (cb [])))}]
-        (mcp/execute-mcp-command-async!
+        (puzzle/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "wait" "timeout_ms" 5000 "subnet_id" "bitecho.org/welcome-01"}
@@ -1742,7 +1740,7 @@
                 :save-state-async! (fn [_ _] nil)
                 :delay! (fn [ms f] (swap! delays conj ms) (f))
                 :poll-relay-once! (fn [_ _ _ _ _ cb] (swap! poll-calls inc) (cb []))}]
-        (mcp/execute-mcp-command-async!
+        (puzzle/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "wait" "timeout_ms" 1200}
@@ -1765,7 +1763,7 @@
                 :save-state-async! (fn [_ _] nil)
                 :on-diagnose! (fn [d] (swap! diags conj d))
                 :poll-relay-once! (fn [_ _ _ _ _ _cb] (throw (ex-info "relay-timeout" {:code 504})))}]
-        (mcp/execute-mcp-command-async!
+        (puzzle/execute-mcp-command-async!
          "/tmp/mcp-poll-test" state-box ident
          (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
          {"cmd" "inbox"} {}
@@ -1947,10 +1945,10 @@
                                 "https://ns2.bitecho.org/relay/v1"
                                 "udp://192.168.1.10:5011"])
     peer-id (gen/elements ["nexus" "axiom" "302a300506032b6570032100e6fb9542cab052ca0a766ca3e62a9710a4878b0755d6692abcbe301041d10c0e"])]
-   (let [put-map (cli/build-cmd-map "put" ["put" "--subnet-id" "bitecho.org/infra" "--path" sub-path "--text" "hello"])
-         desugared-put (cli/desugar-cli-cmd-map {"cmd" "put" "subnet_id" "bitecho.org/infra" "path" sub-path "text" "hello"})
-         p2p-off-map (cli/build-cmd-map "p2p-offer" ["p2p-offer" "--to" peer-id "--endpoint" endpoint-url])
-         p2p-ans-map (cli/build-cmd-map "p2p-answer" ["p2p-answer" "--to" peer-id "--endpoint" endpoint-url])]
+   (let [put-map (puzzle/build-cmd-map "put" ["put" "--subnet-id" "bitecho.org/infra" "--path" sub-path "--text" "hello"])
+         desugared-put (puzzle/desugar-cli-cmd-map {"cmd" "put" "subnet_id" "bitecho.org/infra" "path" sub-path "text" "hello"})
+         p2p-off-map (puzzle/build-cmd-map "p2p-offer" ["p2p-offer" "--to" peer-id "--endpoint" endpoint-url])
+         p2p-ans-map (puzzle/build-cmd-map "p2p-answer" ["p2p-answer" "--to" peer-id "--endpoint" endpoint-url])]
      (and (= "artifact-put" (get put-map "cmd"))
           (= "put" (get put-map "canonical_cmd"))
           (= "artifact-put" (get desugared-put "cmd"))
@@ -2191,7 +2189,7 @@
                           nx1
                           (hub-common/fx-envelopes ax-rx-off))
               ;; Nexus sends p2p-offer using --to and --endpoint
-              p2p-cmd (cli/build-cmd-map "p2p-offer" ["p2p-offer" "--to" axiom-pk "--endpoint" relay-url "--transport" "https"])
+              p2p-cmd (puzzle/build-cmd-map "p2p-offer" ["p2p-offer" "--to" axiom-pk "--endpoint" relay-url "--transport" "https"])
               p2p-off (hub-dispatch/handle-command nx2 p2p-cmd nexus-sk)
               nx3 (:state p2p-off)
               ;; Submit p2p-offer to HTTP relay

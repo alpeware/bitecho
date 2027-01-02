@@ -17,6 +17,7 @@
             [bitecho.primitive.envelope :as admit]
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
@@ -456,7 +457,7 @@
         body (or (mf :body "body") {})
         sig-hex (str (mf :signature "signature"))
         valid-sig? (boolean
-                    (when (and (hub-common/valid-pubkey-hex? sender)
+                    (when (and (schema/valid-pubkey-hex? sender)
                                (not (str/blank? sig-hex))
                                (contains? #{:bip-submit :bip-response :bounty-create :bounty-settle} op))
                       (platform/safe-try #(let [sender-bytes (basalt/hex->bytes sender)

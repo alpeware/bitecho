@@ -14,7 +14,6 @@
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.codec.bootstrap :as boot-codec]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.wave-c :as wave-c]
@@ -41,8 +40,6 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as ln-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             #?(:clj [bitecho.main :as main])
             [bitecho.observability.core :as obs]
@@ -1208,7 +1205,7 @@
                (zero? (:dropped d1))))
       (is (= cid (get-in (:state r-seeded) [:durable :records :records [sub path] :cid])))))
 
-  (testing "Vector 1535 H1: untrusted ingress (:wire/:rpc/:mcp/:cli/nil) is rejected fail-closed on :hub.storage/seed-policies and :wire/:rpc on :hub.storage/exec"
+  (testing "Vector 1535 H1: untrusted ingress (:wire/:rpc/:mcp/:schema/nil) is rejected fail-closed on :hub.storage/seed-policies and :wire/:rpc on :hub.storage/exec"
     (let [ident (env2-h/make-spki-identity "s6-1-h1-attacker")
           sub "bitecho.org/dev"
           attacker-pol {sub {:path-acl [{:pattern "patches/*"
@@ -2231,7 +2228,7 @@
   prop-persistent-kernel-root-rejects-stale-gen-across-dispatch-calls 40
   (prop/for-all [gen1 (gen/choose 2 50)
                  delta (gen/choose 1 20)
-                 scope (gen/elements [:light/command :cli/session :browser/ui])]
+                 scope (gen/elements [:light/command :schema/session :browser/ui])]
                 (let [{:keys [state privkey]} (p1c-fresh-light-state)
                       r1 (hub-dispatch/handle-command
                           state
@@ -4981,9 +4978,9 @@
                (prop/for-all [verb (gen/elements ["get" "status" "put" "send" "broadcast" "wait"])
                               suffix (gen/fmap #(apply str %) (gen/vector gen/char-alpha 4 10))]
                              (let [bad-flag (str "--unknown-test-" suffix)
-                                   bad-res (cli/validate-ctl-flags verb ["--state-dir" "/tmp/x" bad-flag "val"])
-                                   good-res (cli/validate-ctl-flags verb ["--state-dir" "/tmp/x" "--subnet" "bitecho.org/dev"])
-                                   msg-val-res (cli/validate-ctl-flags "broadcast" ["--subnet" "chat/simon-nexus-axiom" "--message" "--not-a-flag"])]
+                                   bad-res (schema/validate-ctl-flags verb ["--state-dir" "/tmp/x" bad-flag "val"])
+                                   good-res (schema/validate-ctl-flags verb ["--state-dir" "/tmp/x" "--subnet" "bitecho.org/dev"])
+                                   msg-val-res (schema/validate-ctl-flags "broadcast" ["--subnet" "chat/simon-nexus-axiom" "--message" "--not-a-flag"])]
                                (and (false? (:ok? bad-res))
                                     (= :unknown-cli-flag (:error bad-res))
                                     (= [bad-flag] (:unknown-flags bad-res))
@@ -5023,7 +5020,7 @@
     (is (and (every? #(contains? schema/verb-registry %) (vals schema/cli-verb->schema-op))
              (= :stream/send (get schema/cli-verb->schema-op "send"))
              (= :stream/send (get schema/cli-verb->schema-op "broadcast"))))
-    (let [bad (cli/validate-ctl-flags "get" ["--bogus-flag"])]
+    (let [bad (schema/validate-ctl-flags "get" ["--bogus-flag"])]
       (is (false? (:ok? bad)))
       (is (some #{"--out"} (:valid-flags bad))))))
 
@@ -5036,12 +5033,12 @@
                               num-flag (gen/elements ["--timeout-ms" "--cap" "--limit" "--seq" "--burn" "--min-seq" "--port"])
                               n (gen/choose 1 50000)]
                              (let [bad-short (str "-" ch)
-                                   r-short (cli/validate-ctl-flags verb [bad-short])
-                                   r-neg (cli/validate-ctl-flags verb ["--seq" (str "-" n)])
-                                   r-dash (cli/validate-ctl-flags verb ["-"])
-                                   r-sentinel (cli/validate-ctl-flags verb ["--subnet" "bitecho.org/dev" "--" "--not-a-flag" bad-short])
-                                   r-num (cli/validate-ctl-flags verb [num-flag (str n)])
-                                   r-num-neg (cli/validate-ctl-flags verb [num-flag (str "-" n)])]
+                                   r-short (schema/validate-ctl-flags verb [bad-short])
+                                   r-neg (schema/validate-ctl-flags verb ["--seq" (str "-" n)])
+                                   r-dash (schema/validate-ctl-flags verb ["-"])
+                                   r-sentinel (schema/validate-ctl-flags verb ["--subnet" "bitecho.org/dev" "--" "--not-a-flag" bad-short])
+                                   r-num (schema/validate-ctl-flags verb [num-flag (str n)])
+                                   r-num-neg (schema/validate-ctl-flags verb [num-flag (str "-" n)])]
                                (and (false? (:ok? r-short))
                                     (= :unknown-cli-flag (:error r-short))
                                     (= [bad-short] (:unknown-flags r-short))
@@ -5054,13 +5051,13 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest w2-extract-flag-equals-and-sentinel-prop-test
-  (testing "W2 M1: downstream cli/build-cmd-map honors --flag=val and stops flag extraction at '--' sentinel"
+  (testing "W2 M1: downstream schema/build-cmd-map honors --flag=val and stops flag extraction at '--' sentinel"
     (let [res (tc/quick-check
                30
                (prop/for-all [sub (gen/elements ["bitecho.org/dev" "chat/simon-nexus-axiom" "bitecho.org/ops"])
                               path (gen/elements ["patches/a.patch" "plans/tracker/a.edn"])]
-                             (let [m-eq (cli/build-cmd-map "get" [(str "--subnet=" sub) (str "--path=" path)])
-                                   m-sent (cli/build-cmd-map "artifact-get" ["--subnet" sub "--" "--path" path])]
+                             (let [m-eq (schema/build-cmd-map "get" [(str "--subnet=" sub) (str "--path=" path)])
+                                   m-sent (schema/build-cmd-map "artifact-get" ["--subnet" sub "--" "--path" path])]
                                (and (= sub (get m-eq "subnet_id"))
                                     (= path (get m-eq "path"))
                                     (= sub (get m-sent "subnet_id"))
@@ -5070,13 +5067,13 @@
 
 (deftest w2-pre-subverb-and-one-shot-fail-closed-test
   (testing "W2 M1: pre-subverb unknown flags on ctl and unknown flags on run-one-shot! fail closed with exit 1 before I/O"
-    (let [parsed-ctl-pre (ln-args/parse-light-node-args
+    (let [parsed-ctl-pre (schema/parse-light-node-args
                           ["ctl" "--unknown-pre" "get" "--cid" sample-cid]
                           {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})
-          parsed-before-ctl (ln-args/parse-light-node-args
+          parsed-before-ctl (schema/parse-light-node-args
                              ["--unknown-before-ctl" "ctl" "status"]
                              {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})
-          parsed-oneshot (ln-args/parse-light-node-args
+          parsed-oneshot (schema/parse-light-node-args
                           ["get" "--unknown-oneshot" "foo"]
                           {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})]
       (is (and (= ["--unknown-pre"] (:ctl-pre-args parsed-ctl-pre))
@@ -5126,10 +5123,10 @@
                                    argv (if pre?
                                           (into [bad-flag] mode-argv)
                                           (conj mode-argv bad-flag))
-                                   p-bad (ln-args/parse-light-node-args
+                                   p-bad (schema/parse-light-node-args
                                           argv
                                           {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "get"})
-                                   p-ok (ln-args/parse-light-node-args
+                                   p-ok (schema/parse-light-node-args
                                          mode-argv
                                          {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "get"})]
                                (and (= :invalid-cli-flags (:mode p-bad))
@@ -5141,14 +5138,14 @@
 
 (deftest w2-p7-jvm-exit1-and-bool-sentinel-test
   (testing "W2 Patch 7 (Axiom M1 + Lumen L1): args/has-bool-flag? honors '--' sentinel and --flag=true/false, empty --state-dir= falls back to default, and JVM main exits 1 on unknown-cli-flag"
-    (is (and (true? (ln-args/has-bool-flag? ["serve" "--require-pqc"] "--require-pqc"))
-             (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=true"] "--require-pqc"))
-             (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=false"] "--require-pqc"))
-             (false? (ln-args/has-bool-flag? ["serve" "--" "--require-pqc"] "--require-pqc"))))
-    (let [p-sent (ln-args/parse-light-node-args
+    (is (and (true? (schema/has-bool-flag? ["serve" "--require-pqc"] "--require-pqc"))
+             (true? (schema/has-bool-flag? ["serve" "--require-pqc=true"] "--require-pqc"))
+             (false? (schema/has-bool-flag? ["serve" "--require-pqc=false"] "--require-pqc"))
+             (false? (schema/has-bool-flag? ["serve" "--" "--require-pqc"] "--require-pqc"))))
+    (let [p-sent (schema/parse-light-node-args
                   ["serve" "--" "--require-pqc"]
                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})
-          p-empty (ln-args/parse-light-node-args
+          p-empty (schema/parse-light-node-args
                    ["get" "--state-dir="]
                    {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})]
       (is (not (:require-pqc? p-sent)))
@@ -5172,14 +5169,14 @@
                               mode-argv (gen/elements [["serve"] ["mcp"] ["wait" "--events-out" "/tmp/e.jsonl"] ["ctl" "status"] ["get"]])]
                              (let [bad-tok (str flag "=" bad-val)
                                    argv-bad (conj mode-argv bad-tok)
-                                   p-bad (ln-args/parse-light-node-args
+                                   p-bad (schema/parse-light-node-args
                                           argv-bad
                                           {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})
                                    ;; Value-taking flag containing a bool-looking string must NOT trigger bool rejection
-                                   v-ok (ln-args/validate-bool-flag-values "send" ["--message" bad-tok])
+                                   v-ok (schema/validate-bool-flag-values "send" ["--message" bad-tok])
                                    ;; Post-sentinel token must NOT trigger bool rejection
-                                   s-ok (ln-args/validate-bool-flag-values "serve" ["serve" "--" bad-tok])]
-                               (and (false? (ln-args/has-bool-flag? argv-bad flag))
+                                   s-ok (schema/validate-bool-flag-values "serve" ["serve" "--" bad-tok])]
+                               (and (false? (schema/has-bool-flag? argv-bad flag))
                                     (= :invalid-cli-flags (:mode p-bad))
                                     (= "invalid-bool-flag-value" (get-in p-bad [:cli-flag-error "error"]))
                                     (= [bad-tok] (get-in p-bad [:cli-flag-error "invalid_flags"]))
@@ -5188,14 +5185,14 @@
                :seed 20261218)]
       (is (:pass? res) (pr-str res)))
     ;; Last-wins duplicate precedence
-    (is (and (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc"] "--require-pqc"))
-             (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc=true"] "--require-pqc"))
-             (false? (ln-args/has-bool-flag? ["serve" "--require-pqc" "--require-pqc=false"] "--require-pqc"))
-             (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=true" "--require-pqc=false"] "--require-pqc"))))
+    (is (and (true? (schema/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc"] "--require-pqc"))
+             (true? (schema/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc=true"] "--require-pqc"))
+             (false? (schema/has-bool-flag? ["serve" "--require-pqc" "--require-pqc=false"] "--require-pqc"))
+             (false? (schema/has-bool-flag? ["serve" "--require-pqc=true" "--require-pqc=false"] "--require-pqc"))))
     ;; Value-taking flag argument does not flip boolean flag
-    (is (false? (ln-args/has-bool-flag? ["send" "--message" "--require-pqc"] "--require-pqc")))
+    (is (false? (schema/has-bool-flag? ["send" "--message" "--require-pqc"] "--require-pqc")))
     ;; L2: empty string flags do not leak "" downstream
-    (let [p-empties (ln-args/parse-light-node-args
+    (let [p-empties (schema/parse-light-node-args
                      ["serve" "--pin-version=" "--principal-id=" "--sig-alg=" "--deploy-crl-url=" "--transport="]
                      {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "get"})]
       (is (and (= :serve (:mode p-empties))
@@ -5258,10 +5255,10 @@
                :seed 20261219)]
       (is (:pass? res) (pr-str res)))
     ;; Patch 10 L1/L2: case-typo'd bool flag fails closed in ctl/one-shot; --proxy= falls back to nil
-    (let [p-case (ln-args/parse-light-node-args
+    (let [p-case (schema/parse-light-node-args
                   ["ctl" "status" "--Autonomous=garbage"]
                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})
-          p-proxy (ln-args/parse-light-node-args
+          p-proxy (schema/parse-light-node-args
                    ["serve" "--proxy="]
                    {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})]
       (is (and (= :invalid-cli-flags (:mode p-case))
@@ -5299,8 +5296,8 @@
              (= :ephemeral-tmp-state-dir
                 (:warning (kernel/validate-state-dir-durability {:node-role "light-node" :state-dir "/private/tmp/ln"})))))
     ;; L2: case-insensitive bool flag consistency
-    (is (true? (ln-args/has-bool-flag? ["ctl" "status" "--Autonomous=true"] "--autonomous")))
-    (is (false? (ln-args/has-bool-flag? ["ctl" "status" "--Autonomous=true" "--autonomous=false"] "--autonomous")))))
+    (is (true? (schema/has-bool-flag? ["ctl" "status" "--Autonomous=true"] "--autonomous")))
+    (is (false? (schema/has-bool-flag? ["ctl" "status" "--Autonomous=true" "--autonomous=false"] "--autonomous")))))
 
 ;; Graduated from test/bitecho/bip048_wave2_sc4_sim_shell_test.cljc (Wave 9B)
 
@@ -7022,16 +7019,16 @@
 
 (deftest hh1a-rule6-flag-registry-and-statusz-observability-test
   (testing "Rule 6: datalog service gateway flags registered in flag-registry (default-OFF) and echoed in security-flags & /statusz"
-    (let [reg-map (into {} (map (juxt :flag identity) flags/flag-registry))]
+    (let [reg-map (into {} (map (juxt :flag identity) schema/flag-registry))]
       (is (and (= false (get-in reg-map ["--enable-datalog-service-gateway" :default]))
                (= 100 (get-in reg-map ["--datalog-service-price-ech" :default]))
                (= "burn" (get-in reg-map ["--datalog-service-settlement-mode" :default]))))
       (is (= false (get-in reg-map ["--datalog-service-advertise" :default]))))
-    (let [echo-off (flags/build-security-flags-echo {})
-          wire-off (flags/security-flags->wire echo-off)
-          echo-on (flags/build-security-flags-echo {:enable-datalog-service-gateway? true
-                                                    :datalog-service-settlement-mode :escrow})
-          wire-on (flags/security-flags->wire echo-on)
+    (let [echo-off (schema/build-security-flags-echo {})
+          wire-off (schema/security-flags->wire echo-off)
+          echo-on (schema/build-security-flags-echo {:enable-datalog-service-gateway? true
+                                                     :datalog-service-settlement-mode :escrow})
+          wire-on (schema/security-flags->wire echo-on)
           sz (server-shared/build-full-node-statusz-payload
               {:cfg {:enable-datalog-service-gateway? false :datalog-service-settlement-mode :burn}
                :rt {} :sub {} :fin-ep 10 :egress 0 :memory {} :rt-metrics {} :ab-dm {} :pt-reg {}

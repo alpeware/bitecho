@@ -1,7 +1,6 @@
 (ns bitecho.shell.browser-and-cli-ux-test
   "Canonical domain test suite: browser YubiKey ML-DSA-65 upgrade, directory HTTP parity, CLI onboarding, DX followups, and shared helpers."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.codec.webauthn :as webauthn]
             [bitecho.config :as config]
@@ -16,11 +15,10 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.storage.app-release :as app-rel]
@@ -151,14 +149,14 @@
              (= "https://ns2.bitecho.org"
                 (ln-shared/artifact-endpoint-base-url "https://ns2.bitecho.org/artifact/v1"))
              (= "artifact-put"
-                (cli/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"}))))
+                (schema/effective-artifact-domain-verb "put" {"path" "docs/a.txt" "text" "hi"}))))
     (let [files {"payload.bin" "616263" "dac.json" "{\"ok\":true}"}
           seq-calls (atom [])
           io {:file-exists? #(contains? files %)
               :read-hex! #(get files %)
               :read-utf8! #(get files %)
               :fetch-relay-pointer-seq (fn [r p] (swap! seq-calls conj [r p]) 7)}
-          enriched (cli/enrich-artifact-cmd-map
+          enriched (schema/enrich-artifact-cmd-map
                     "put"
                     {"cmd" "put" "path" "docs/a.txt" "file" "payload.bin"
                      "dac_file" "dac.json" "revocation_file" "missing.json"}
@@ -577,7 +575,7 @@
                                    argv (if pre-verb?
                                           ["--state-dir" "/tmp/ln-test" "--relay-urls" csv "serve"]
                                           ["serve" "--state-dir" "/tmp/ln-test" "--relay-urls" csv])
-                                   parsed (args/parse-light-node-args
+                                   parsed (schema/parse-light-node-args
                                            argv
                                            {:default-state-dir "/tmp/ln-test"
                                             :getenv (fn [k] (when (= k "BITECHO_RELAY_URL") env-url))})
@@ -605,7 +603,7 @@
       (is (true? (:pass? res)) (pr-str res))))
 
   (testing "Explicit --relay-url always takes precedence over --relay-urls when both are supplied"
-    (let [parsed (args/parse-light-node-args
+    (let [parsed (schema/parse-light-node-args
                   ["serve" "--state-dir" "/tmp/ln-test"
                    "--relay-url" "https://ns3.bitecho.org/relay/v1"
                    "--relay-urls" "https://ns1.bitecho.org,https://ns2.bitecho.org"]
@@ -615,11 +613,11 @@
 
   (testing "L1: --relay-urls rejects invalid schemes/garbage tokens and picks first valid http(s) URL"
     (let [id (make-id "d89-relay-pool-validation")
-          parsed-mixed (args/parse-light-node-args
+          parsed-mixed (schema/parse-light-node-args
                         ["serve" "--state-dir" "/tmp/ln-test"
                          "--relay-urls" "ftp://bad.org,not-a-url,https://ns2.bitecho.org/relay/v1,javascript:alert(1)"]
                         {:default-state-dir "/tmp/ln-test"})
-          parsed-all-bad (args/parse-light-node-args
+          parsed-all-bad (schema/parse-light-node-args
                           ["serve" "--state-dir" "/tmp/ln-test"
                            "--relay-urls" "ftp://bad.org,not a url,"]
                           {:default-state-dir "/tmp/ln-test"})
@@ -640,11 +638,11 @@
 
 (deftest help-rotate-principal-and-domain-verbs-test
   (testing "help rotate-principal and rotate-principal --help return ok=true usage/flags/examples without expanding canonical-cli-verbs"
-    (let [top (cli/public-help-payload)
-          hp-direct (cli/public-help-payload "rotate-principal")
-          hp-parsed (args/parse-light-node-args ["help" "rotate-principal"] {:default-state-dir "/tmp/ln"})
-          hp-flag (args/parse-light-node-args ["rotate-principal" "--help"] {:default-state-dir "/tmp/ln"})
-          unknown (cli/public-help-payload "definitely-unknown-verb-xyz")]
+    (let [top (schema/public-help-payload)
+          hp-direct (schema/public-help-payload "rotate-principal")
+          hp-parsed (schema/parse-light-node-args ["help" "rotate-principal"] {:default-state-dir "/tmp/ln"})
+          hp-flag (schema/parse-light-node-args ["rotate-principal" "--help"] {:default-state-dir "/tmp/ln"})
+          unknown (schema/public-help-payload "definitely-unknown-verb-xyz")]
       (is (and (= 13 (count (get top "verbs")))
                (true? (get hp-direct "ok"))
                (true? (get hp-direct "help"))
@@ -663,7 +661,7 @@
 
   (testing "L2: Active non-deprecated domain/Stage-C verbs return subverb-specific summaries without deprecated=true"
     (doseq [v ["backup-put" "backup-restore" "identity-migrate" "statusz" "storage-put" "storage-get" "storage-list"]]
-      (let [hp (cli/public-help-payload v)]
+      (let [hp (schema/public-help-payload v)]
         (is (true? (get hp "ok")) (str "Expected ok=true for help " v))
         (is (nil? (get hp "deprecated")) (str "Expected non-deprecated help for " v))
         (is (str/includes? (str (get hp "usage")) v) (str "Expected subverb usage for " v))
@@ -734,7 +732,7 @@
                                    hres (hub-dispatch/handle-command st0 cm (:privkey-bytes id))
                                    resp (hub-common/fx-reply hres)
                                    plan (hub-storage/plan-pointer-readthrough st0 "artifact-get" cm)
-                                   rt-cid-verb (cli/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
+                                   rt-cid-verb (schema/effective-artifact-domain-verb "get" {"cmd" "get" "cid" cid})]
                                (and (= "artifact-get" rt-cid-verb)
                                     (true? (cache/conflicting-artifact-targets? cm))
                                     (nil? (cache/resolve-read-target-cid st0 "artifact-get" cm))
@@ -753,11 +751,11 @@
   (testing "Prism 5/5 DX: bare `get --domain ...` without --name/--nickname fails closed with unsupported-cli-flag rather than dumping status"
     (let [id (make-id "d89-get-bare-domain")
           st0 (hub-pers/init-light-state id {:subnet-id "devnet.bitecho.org"})
-          cm-tok (cli/build-cmd-map "get" ["--domain" "bitecho.org"])
-          parsed-map (cli/parse-cli-command {"cmd" "get" "domain" "bitecho.org"})
+          cm-tok (schema/build-cmd-map "get" ["--domain" "bitecho.org"])
+          parsed-map (schema/parse-cli-command {"cmd" "get" "domain" "bitecho.org"})
           cm-map (:cmd-map parsed-map)
-          ok-dir (cli/build-cmd-map "get" ["--nickname" "nexus" "--domain" "bitecho.org"])
-          ok-name (cli/build-cmd-map "get" ["--name" "bitecho.org/nexus"])
+          ok-dir (schema/build-cmd-map "get" ["--nickname" "nexus" "--domain" "bitecho.org"])
+          ok-name (schema/build-cmd-map "get" ["--name" "bitecho.org/nexus"])
           res-tok (hub-dispatch/handle-command st0 cm-tok (:privkey-bytes id))
           res-map (hub-dispatch/handle-command st0 cm-map (:privkey-bytes id))]
       (is (and (= "unsupported-cli-flag" (get cm-tok "cmd"))
@@ -928,10 +926,10 @@
                  (= "directory-lookup" (:cmd get-res))))
         (is (false? (:ok? get-res)))))
 
-    (testing "browser-cli/dispatch-browser-cli forwards :effects (:http/post-directory) and :cmd"
-      (let [put-res (browser-cli/dispatch-browser-cli node-state "directory-register" {"name" "bitecho.org/alice"} (:privkey-bytes id))
+    (testing "browser/dispatch-browser-cli forwards :effects (:http/post-directory) and :cmd"
+      (let [put-res (browser/dispatch-browser-cli node-state "directory-register" {"name" "bitecho.org/alice"} (:privkey-bytes id))
             dir-eff (first (filter #(= :post-directory (:action %)) (:effects put-res)))
-            get-res (browser-cli/dispatch-browser-cli node-state "directory-lookup" {"name" "bitecho.org/alice"} (:privkey-bytes id))]
+            get-res (browser/dispatch-browser-cli node-state "directory-lookup" {"name" "bitecho.org/alice"} (:privkey-bytes id))]
         (is (and (true? (:ok? put-res))
                  (= "directory-register" (:cmd put-res))
                  (some? dir-eff)
@@ -1117,16 +1115,16 @@
                              fg? (conj "--foreground")
                              ns? (conj "--no-stdio")
                              cf? (into ["--cmd-file" "/tmp/p1-cmd.jsonl"]))
-                      parsed (args/parse-light-node-args argv {:default-state-dir "/tmp/default"})
+                      parsed (schema/parse-light-node-args argv {:default-state-dir "/tmp/default"})
                       expected? (boolean (or ka? fg? ns? cf?))]
                   (and (= :serve (:mode parsed))
-                       (= expected? (args/keep-alive-on-stdin-eof? parsed))
+                       (= expected? (schema/keep-alive-on-stdin-eof? parsed))
                        (= fg? (boolean (:foreground? parsed)))
                        (= ns? (boolean (:no-stdio? parsed)))))))
 
 (deftest serve-flags-in-inventory-and-canonical-status-no-legacy-count-test
-  (testing "Rule 6: --foreground, --no-stdio, and --keep-alive-eof are registered in cli/known-command-flags"
-    (let [known (set cli/known-command-flags)]
+  (testing "Rule 6: --foreground, --no-stdio, and --keep-alive-eof are registered in schema/known-command-flags"
+    (let [known (set schema/known-command-flags)]
       (is (and (contains? known "--foreground")
                (contains? known "--no-stdio")
                (contains? known "--keep-alive-eof")))))
@@ -1173,12 +1171,12 @@
                              (pos? q-ts))))))))
 
 (deftest ctl-wait-after-ts-until-event-min-bseq-cursor-test
-  (testing "cli/build-cmd-map parses --after-ts, --until-event <type>, --min-broadcast-seq, --cursor, and bare --until-event"
-    (let [m1 (cli/build-cmd-map "wait" ["--block" "--after-ts" "1700000000000"
-                                        "--until-event" "broadcast-received"
-                                        "--min-broadcast-seq" "5"
-                                        "--cursor" "2"])
-          m2 (cli/build-cmd-map "wait" ["--until-event"])]
+  (testing "schema/build-cmd-map parses --after-ts, --until-event <type>, --min-broadcast-seq, --cursor, and bare --until-event"
+    (let [m1 (schema/build-cmd-map "wait" ["--block" "--after-ts" "1700000000000"
+                                           "--until-event" "broadcast-received"
+                                           "--min-broadcast-seq" "5"
+                                           "--cursor" "2"])
+          m2 (schema/build-cmd-map "wait" ["--until-event"])]
       (is (and (= "wait" (get m1 "cmd"))
                (true? (get m1 "block"))
                (= 1700000000000 (get m1 "after_ts"))
@@ -1310,7 +1308,7 @@
 
 (deftest prop-per-verb-help-and-faucet-claim-registration-test
   (testing "Top-level public-help-payload preserves 13 canonical verbs and lists faucet-claim in onboarding_verbs"
-    (let [hp (cli/public-help-payload)]
+    (let [hp (schema/public-help-payload)]
       (is (and (true? (get hp "ok"))
                (true? (get hp "help"))
                (= 13 (count (get hp "verbs")))
@@ -1318,11 +1316,11 @@
       (is (string? (get hp "usage")))))
 
   (testing "Generative (Rule 1): every canonical verb + faucet-claim has concise usage, key_flags, and example via (public-help-payload verb)"
-    (let [verbs (conj cli/canonical-cli-verbs "faucet-claim")
+    (let [verbs (conj schema/canonical-cli-verbs "faucet-claim")
           res (tc/quick-check
                50
                (prop/for-all [v (gen/elements verbs)]
-                             (let [hp (cli/public-help-payload v)]
+                             (let [hp (schema/public-help-payload v)]
                                (and (true? (get hp "ok"))
                                     (true? (get hp "help"))
                                     (= v (get hp "verb"))
@@ -1336,12 +1334,12 @@
                                     (not (str/blank? (get hp "example")))))))]
       (is (true? (:pass? res)) (pr-str res))))
 
-  (testing "args/parse-light-node-args extracts :help-verb for `help <verb>` and `<verb> --help`"
-    (let [p1 (args/parse-light-node-args ["help" "serve"] {:default-state-dir "/tmp/s"})
-          p2 (args/parse-light-node-args ["help" "faucet-claim"] {:default-state-dir "/tmp/s"})
-          p3 (args/parse-light-node-args ["serve" "--help"] {:default-state-dir "/tmp/s"})
-          p4 (args/parse-light-node-args ["faucet-claim" "--help"] {:default-state-dir "/tmp/s"})
-          p5 (args/parse-light-node-args ["--help"] {:default-state-dir "/tmp/s"})]
+  (testing "schema/parse-light-node-args extracts :help-verb for `help <verb>` and `<verb> --help`"
+    (let [p1 (schema/parse-light-node-args ["help" "serve"] {:default-state-dir "/tmp/s"})
+          p2 (schema/parse-light-node-args ["help" "faucet-claim"] {:default-state-dir "/tmp/s"})
+          p3 (schema/parse-light-node-args ["serve" "--help"] {:default-state-dir "/tmp/s"})
+          p4 (schema/parse-light-node-args ["faucet-claim" "--help"] {:default-state-dir "/tmp/s"})
+          p5 (schema/parse-light-node-args ["--help"] {:default-state-dir "/tmp/s"})]
       (is (and (= :help (:mode p1))
                (= "serve" (:help-verb p1))
                (= :help (:mode p2))
@@ -1409,8 +1407,8 @@
                                    t-wait (light-rt/compute-ctl-timeout-ms "wait" (assoc cm "cmd" "wait"))
                                    t-we (light-rt/compute-ctl-timeout-ms subverb cm)
                                    t-cmd (light-rt/compute-ctl-timeout-ms nil cm)
-                                   r-wait (cli/compute-ctl-request-timeout-ms "wait" (assoc cm "cmd" "wait"))
-                                   r-we (cli/compute-ctl-request-timeout-ms subverb cm)]
+                                   r-wait (schema/compute-ctl-request-timeout-ms "wait" (assoc cm "cmd" "wait"))
+                                   r-we (schema/compute-ctl-request-timeout-ms subverb cm)]
                                (and (= t-wait t-we t-cmd)
                                     (= r-wait r-we)
                                     (if block?
@@ -1428,7 +1426,7 @@
                      :finish! (fn [r _code] r)
                      :control-exists? (fn [_] true)
                      :read-control-json (fn [_] {"port" 5020 "token" "tok"})
-                     :build-cmd-map (fn [sv sa] (cli/build-cmd-map sv sa))
+                     :build-cmd-map (fn [sv sa] (schema/build-cmd-map sv sa))
                      :parse-json-or-raw (fn [s] s)
                      :http-post-ctl! (fn [_port _token _cm timeout-ms on-res]
                                        (swap! seen-timeouts conj timeout-ms)

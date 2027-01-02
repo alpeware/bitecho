@@ -50,25 +50,6 @@
   (or (nil? s)
       (some? (normalize-chain-state-pubkey s))))
 
-(defn normalize-relay-base-url
-  "Normalizes a relay URL by trimming whitespace, stripping trailing slashes,
-   and stripping any trailing `/relay/v1` or `/relay/v1/*` suffix so callers can safely append `/relay/v1/<endpoint>`."
-  [relay-url]
-  (when (schema/non-blank-str? relay-url)
-    (-> relay-url
-        str/trim
-        (str/replace #"/+$" "")
-        (str/replace #"/relay/v1(/+.*)?$" "")
-        (str/replace #"/+$" ""))))
-
-(defn normalize-valid-relay-url
-  "Validates that `relay-url` is a non-blank `http://` or `https://` URL with a non-empty host/authority
-   (no whitespace) and returns `(normalize-relay-base-url relay-url)`, or nil when invalid."
-  [relay-url]
-  (when-let [norm (normalize-relay-base-url relay-url)]
-    (when (re-matches #"(?i)^https?://[^\s/]+(?:/[^\s]*)?$" norm)
-      norm)))
-
 ;; =============================================================================
 ;; 1. Relay State Initialization & Partitioned Capacity (BIP-A Wave 1b)
 ;; =============================================================================
@@ -2072,7 +2053,7 @@
                                          (not (str/blank? u))
                                          (or (str/starts-with? (schema/lower-trim u) "http://")
                                              (str/starts-with? (schema/lower-trim u) "https://")))
-                                (when-let [base (normalize-relay-base-url u)]
+                                (when-let [base (schema/normalize-relay-base-url u)]
                                   (str base "/relay/v1/send"))))))
                     distinct
                     vec)]
@@ -2329,7 +2310,7 @@
   "Pure HTTP request spec for `POST <relay>/relay/v1/send`."
   [relay-url envelope-hex]
   {:method "POST"
-   :url (str (normalize-relay-base-url relay-url) "/relay/v1/send")
+   :url (str (schema/normalize-relay-base-url relay-url) "/relay/v1/send")
    :headers {"Content-Type" "application/json"}
    :body-map {"envelope_hex" envelope-hex}})
 
@@ -2394,7 +2375,7 @@
                  (seq subnets) (conj ["subnets" (str/join "," (map str subnets))])
                  (some? limit) (conj ["limit" (str limit)])
                  (some? eff-timeout) (conj ["timeout_ms" (str eff-timeout)]))
-        base-url (str (normalize-relay-base-url relay-url) "/relay/v1/poll")
+        base-url (str (schema/normalize-relay-base-url relay-url) "/relay/v1/poll")
         auth (build-poll-auth-fields
               privkey-bytes
               (cond-> {:pubkey (str pubkey-hex)
@@ -2433,7 +2414,7 @@
         ep (if (some? (:poll-epoch opts)) (:poll-epoch opts) (:poll_epoch opts))
         now-ms (schema/long0 timestamp-ms)
         eff-nonce (str nonce)
-        url (str (normalize-relay-base-url relay-url) "/relay/v1/ack")
+        url (str (schema/normalize-relay-base-url relay-url) "/relay/v1/ack")
         auth (build-poll-auth-fields
               privkey-bytes
               (cond-> {:pubkey (str pubkey-hex)
@@ -2471,7 +2452,7 @@
 (defn build-relay-chain-state-request
   "Pure HTTP request spec for `GET <relay>/relay/v1/chain-state`."
   [relay-url {:keys [pubkey nonce]}]
-  (let [clean (normalize-relay-base-url (or relay-url "https://ns1.bitecho.org"))
+  (let [clean (schema/normalize-relay-base-url (or relay-url "https://ns1.bitecho.org"))
         base-url (str clean "/relay/v1/chain-state")
         params (cond-> []
                  pubkey (conj ["pubkey" (str pubkey)])

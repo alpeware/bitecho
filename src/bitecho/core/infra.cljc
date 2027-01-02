@@ -8,7 +8,6 @@
    - RFC 5321 `Received:` header builder for SMTP mail delivery."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
@@ -2982,7 +2981,7 @@
 (defn resolve-full-node-effective-env2-policy
   "Pure Gate G-A (Wave 49b) helper uniting full-node static CLI/boot config (`rt-or-cli`), live
    consensus state `(:config state)` (`:domains :envelope-v2` / flattened config-pointer overrides),
-   and explicit CLI precedence via `flags/resolve-effective-envelope-v2-policy`.
+   and explicit CLI precedence via `schema/resolve-effective-envelope-v2-policy`.
    Defaults unconditionally to `:v 2` (`read/emit/pin-enforce = true`) at `t=0` and fails closed
    to the `:v 2`-only baseline on any invalid config-pointer override (never downgrading to `:v 1`)."
   [rt-or-cli live-state boot-cfg]
@@ -3006,7 +3005,7 @@
                             (map? d) d
                             (some #(contains? live-cfg %) env2-keys) (select-keys live-cfg env2-keys)
                             :else nil))
-        resolved (flags/resolve-effective-envelope-v2-policy
+        resolved (schema/resolve-effective-envelope-v2-policy
                   cli-flags
                   {:explicit-cli-keys explicit-keys
                    :config-pointer-override live-domain-ovr})]

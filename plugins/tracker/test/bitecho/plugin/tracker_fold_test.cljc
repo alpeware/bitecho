@@ -1,7 +1,7 @@
 (ns bitecho.plugin.tracker-fold-test
   "Strict-TDD generative & unit tests for `bitecho.plugin.tracker` pinned live fold and
    `bitecho.plugin.tracker-fold` CLI runner (`BIP-082-W3a`)."
-  (:require [bitecho.light-node.mcp-bridge :as mcp-bridge]
+  (:require [bitecho.plugin.artifact-browser :as mcp-bridge]
             [bitecho.plugin.tracker :as tracker]
             #?(:clj [bitecho.plugin.tracker-fold :as tracker-fold])
             [bitecho.shell.browser :as browser]

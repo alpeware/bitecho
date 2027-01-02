@@ -1,7 +1,6 @@
 (ns bitecho.transport.peer-resilience-test
   "Canonical P2P transport routing, redial, STUN/UDP taxonomy, DataChannel keepalive, DTLS flood defense, browser disconnect backoff, and micro-CPU resilience test suite (graduated from D67–D69 & Waves 11a, 12a, 12c, 13a, 13b, 37)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.browser-cli :as browser-cli]
             [bitecho.codec.dns :as dns-proto]
             [bitecho.codec.stun :as stun]
             [bitecho.core.infra :as core-infra]
@@ -20,11 +19,11 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
-            #?(:clj [bitecho.shell.infra :as infra-shell])
             [bitecho.shell.driver :as kernel-exec]
+            #?(:clj [bitecho.shell.infra :as infra-shell])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.status.core :as status-core]
@@ -923,8 +922,8 @@
       (is (= ["missing-key" false true 1 "axiom" true] [(get kb "status") (get kb "has_key") (get kb "kem_keys_present") (count (get st-resp "p2p_legs")) (get leg "peer_petname") (get leg "in_ring")]))))
 
   (testing "Rule 6 CLI flag inventory includes --p2p-ring-peers"
-    (is (some #{"--p2p-ring-peers"} cli/known-command-flags))
-    (is (contains? cli/pre-verb-valued-flags "--p2p-ring-peers")))
+    (is (some #{"--p2p-ring-peers"} schema/known-command-flags))
+    (is (contains? schema/pre-verb-valued-flags "--p2p-ring-peers")))
 
   (testing "Wave 12C hotfix: wire-effect-handlers + kernel-exec/step-and-exec! invokes :fetch-keybox-bundle! and emits Rule 5 diagnostics when missing or failing"
     (let [eff {:fx/type :fx/send
@@ -1287,11 +1286,11 @@
       (is (= 60000 (get-in st-final [:peers "ns1" :backoff-ms]))))))
 
 (deftest test-normalize-wire-stdout-browser-event-bridge
-  (testing "End-to-end bridge: normalize-wire-stdout-browser-event -> browser-cli/normalize-browser-event -> event->js-map preserves type and all chat.js fields"
+  (testing "End-to-end bridge: normalize-wire-stdout-browser-event -> schema/normalize-browser-event -> event->js-map preserves type and all chat.js fields"
     (let [pipe-js (fn [raw-ev now-ms]
                     (when-let [bridged (browser/normalize-wire-stdout-browser-event raw-ev now-ms)]
-                      (-> (browser-cli/normalize-browser-event {} bridged)
-                          (browser-cli/event->js-map))))
+                      (-> (schema/normalize-browser-event {} bridged)
+                          (schema/event->js-map))))
           offer-js (pipe-js {"event" "p2p-offer-received"
                              "session_id" "b13d4367"
                              "from" "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

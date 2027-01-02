@@ -4,30 +4,28 @@
    escape & acyclicity guards, synchronous metering, registry lifecycle/idempotency/rollback,
    operator-tightened dual-key AuthZ & capabilities, live metered SCI evaluation, PQC pointer
    rotation/expiry, Rule 6 flags, and DAC grant enforcement."
-  (:require [bitecho.config.flags :as flags]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as light-cli]
-            [bitecho.primitive.grant :as grant]
-            [bitecho.primitive.pointer :as data]
-            [bitecho.primitive.principal :as principal]
-            [bitecho.rpc.pipeline :as pipeline]
-            [bitecho.schema :as schema]
-            [bitecho.sci.sandbox :as sci-plugin]
-            [bitecho.shell.server-shared :as server-shared]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.peer-rpc :as peer-rpc]
-            [bitecho.transport.plugin-rpc :as prpc]
-            [clojure.edn :as edn]
-            [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require
+   [bitecho.crypto :as crypto]
+   [bitecho.crypto.pqc :as pqc]
+   [bitecho.fressian :as fressian]
+   [bitecho.hub.ops :as hub-ops]
+   [bitecho.primitive.grant :as grant]
+   [bitecho.primitive.pointer :as data]
+   [bitecho.primitive.principal :as principal]
+   [bitecho.rpc.pipeline :as pipeline]
+   [bitecho.schema :as schema]
+   [bitecho.sci.sandbox :as sci-plugin]
+   [bitecho.shell.server-shared :as server-shared]
+   [bitecho.test-envelope-helpers :as env2-h]
+   [bitecho.transport.peer-rpc :as peer-rpc]
+   [bitecho.transport.plugin-rpc :as prpc]
+   [clojure.edn :as edn]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing]]
+   #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+      :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+   [clojure.test.check.generators :as gen]
+   [clojure.test.check.properties :as prop]))
 
 (def ^:private pk-auth-a
   "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -742,16 +740,16 @@
       (is (= :plugin-disabled (:reason (first (filter schema/diagnose? fx8)))))))
 
   (testing "Rule 6 flags, CLI parsing, /statusz wire keys, peer-rpc gating, plugin-op replay bypass & PQC grant authZ"
-    (let [reg-by-flag (into {} (map (juxt :flag identity)) flags/flag-registry)
-          parsed-off (light-args/parse-light-node-args ["serve" "--state-dir" "/tmp/x"] {})
-          parsed-on (light-args/parse-light-node-args ["serve" "--state-dir" "/tmp/x" "--enable-plugin-rpc" "--plugin-allow-describe"] {})
-          cmd-inst (light-cli/build-cmd-map "plugin" ["install" "--name" "echo-calc" "--file" "/tmp/m.edn"
-                                                      "--in" "/tmp/s.cljc" "--cid" "abc" "--authority" pk-auth-a
-                                                      "--subnet" "bitecho.org/dev" "--mode" "cap/kv-scoped"])
-          parsed-cmd (light-cli/parse-cli-command ["plugin" "list"])
-          help (light-cli/public-help-payload "plugin")
-          w-off (flags/security-flags->wire (flags/build-security-flags-echo {}))
-          w-on (flags/security-flags->wire (flags/build-security-flags-echo {:enable-plugin-rpc? true :plugin-allow-describe? true}))
+    (let [reg-by-flag (into {} (map (juxt :flag identity)) schema/flag-registry)
+          parsed-off (schema/parse-light-node-args ["serve" "--state-dir" "/tmp/x"] {})
+          parsed-on (schema/parse-light-node-args ["serve" "--state-dir" "/tmp/x" "--enable-plugin-rpc" "--plugin-allow-describe"] {})
+          cmd-inst (schema/build-cmd-map "plugin" ["install" "--name" "echo-calc" "--file" "/tmp/m.edn"
+                                                   "--in" "/tmp/s.cljc" "--cid" "abc" "--authority" pk-auth-a
+                                                   "--subnet" "bitecho.org/dev" "--mode" "cap/kv-scoped"])
+          parsed-cmd (schema/parse-cli-command ["plugin" "list"])
+          help (schema/public-help-payload "plugin")
+          w-off (schema/security-flags->wire (schema/build-security-flags-echo {}))
+          w-on (schema/security-flags->wire (schema/build-security-flags-echo {:enable-plugin-rpc? true :plugin-allow-describe? true}))
           cli-off (server-shared/parse-window1-pqc-cli-flags [])
           cli-on (server-shared/parse-window1-pqc-cli-flags ["--enable-plugin-rpc" "--plugin-allow-describe"])
           sz-off (server-shared/build-full-node-statusz-payload {:cfg {}})
@@ -791,7 +789,7 @@
       (doseq [[fl k] [["--enable-plugin-rpc" :enable-plugin-rpc?] ["--plugin-allow-describe" :plugin-allow-describe?]]]
         (let [entry (get reg-by-flag fl)]
           (is (and (some? entry) (= k (:config-key entry)) (false? (:default entry)) (true? (:security-relevant? entry))))
-          (is (some #{fl} light-cli/known-command-flags))))
+          (is (some #{fl} schema/known-command-flags))))
       (is (and (and (and (not (:enable-plugin-rpc? parsed-off)) (not (:plugin-allow-describe? parsed-off)))
                     (and (true? (:enable-plugin-rpc? parsed-on)) (true? (:plugin-allow-describe? parsed-on)))
                     (and (= "plugin" (get cmd-inst "cmd")) (= "install" (get cmd-inst "subcommand")) (= "echo-calc" (get cmd-inst "service_id")))

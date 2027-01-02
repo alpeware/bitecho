@@ -7,7 +7,6 @@
    - Deterministic multi-peer browser subnet demo verification."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
             [bitecho.codec.bootstrap :as bc]
@@ -1418,23 +1417,23 @@
 (defspec ^{:doc "Generative proof that map ICE candidates enforce key-len, string-value-len, key-count, and scalar-only bounds."}
   prop-map-candidate-bounds-enforced 80
   (prop/for-all [cands (gen/vector gen-map-candidate 0 45)]
-                (let [out (:candidates (browser-cli/normalize-browser-event {} {"type" "p2p-offer-received" "sessionId" "sess-w15c" "candidates" cands}))]
-                  (and (<= (count out) browser-cli/max-browser-event-candidates)
+                (let [out (:candidates (schema/normalize-browser-event {} {"type" "p2p-offer-received" "sessionId" "sess-w15c" "candidates" cands}))]
+                  (and (<= (count out) schema/max-browser-event-candidates)
                        (every? (fn [m]
-                                 (and (map? m) (<= (count m) browser-cli/max-browser-event-candidate-map-keys)
+                                 (and (map? m) (<= (count m) schema/max-browser-event-candidate-map-keys)
                                       (every? (fn [[k v]]
-                                                (and (cond (string? k) (<= 1 (count k) browser-cli/max-browser-event-candidate-key-len)
-                                                           (keyword? k) (<= (count (name k)) browser-cli/max-browser-event-candidate-key-len)
+                                                (and (cond (string? k) (<= 1 (count k) schema/max-browser-event-candidate-key-len)
+                                                           (keyword? k) (<= (count (name k)) schema/max-browser-event-candidate-key-len)
                                                            :else false)
                                                      (or (nil? v) (boolean? v) (number? v)
-                                                         (and (string? v) (<= (count v) browser-cli/max-browser-event-candidate-str-len))
-                                                         (and (keyword? v) (<= (count (name v)) browser-cli/max-browser-event-candidate-key-len)))))
+                                                         (and (string? v) (<= (count v) schema/max-browser-event-candidate-str-len))
+                                                         (and (keyword? v) (<= (count (name v)) schema/max-browser-event-candidate-key-len)))))
                                               m)))
                                out)))))
 
 (deftest test-map-candidate-oversized-values-and-nested-blobs-dropped
   (let [good {"candidate" "candidate:1 1 udp 1 192.0.2.1 5015 typ host" "sdpMid" "0" "sdpMLineIndex" 0}]
-    (is (= [good] (:candidates (browser-cli/normalize-browser-event
+    (is (= [good] (:candidates (schema/normalize-browser-event
                                 {} {"type" "p2p-offer-received" "sessionId" "sess-w15c-unit"
                                     "candidates" [good {"candidate" (apply str (repeat 600 "x"))}
                                                   {(apply str (repeat 80 "k")) "ok"} {"nested" {"inner" "x"}}]}))))))
@@ -2383,7 +2382,7 @@
                     step-ok?))))
 
 (deftest d2-bootstrap-codec-relay-url-normalization-parity-test
-  (testing "bootstrap-codec normalizes relay URLs identically to relay/normalize-relay-base-url without requiring relay"
+  (testing "bootstrap-codec normalizes relay URLs identically to schema/normalize-relay-base-url without requiring relay"
     (let [pk "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           fp "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"]
       (doseq [raw-url ["https://ns1.bitecho.org/relay/v1/"
@@ -2398,7 +2397,7 @@
                        :nodes {:node1 {:ip "127.0.0.1" :port 5000 :agent-port 5001
                                        :pubkey pk :fingerprint fp
                                        :ice-ufrag "u1" :ice-pwd "p1"}}})]
-          (is (= (relay/normalize-relay-base-url raw-url) (:relay-url parsed))))))))
+          (is (= (schema/normalize-relay-base-url raw-url) (:relay-url parsed))))))))
 
 ;; Graduated from test/bitecho/wave15a_browser_webrtc_redial_backoff_test.cljc (Wave 9B)
 
@@ -2832,7 +2831,7 @@
 
 (defspec ^{:doc "Generative property proving normalize-browser-event never throws and bounds all numeric, string, and candidate fields."}
   prop-normalize-browser-event-never-throws-and-bounds-fields 80
-  (prop/for-all [ev-type (gen/elements (vec browser-cli/valid-browser-event-types))
+  (prop/for-all [ev-type (gen/elements (vec schema/valid-browser-event-types))
                  bad-seq gen-hostile-int
                  bad-ts gen-hostile-int
                  bad-gen gen-hostile-int
@@ -2865,8 +2864,8 @@
                            "peerPetname" pn-s
                            "fromPetname" pn-s
                            "candidates" cands}
-                      norm (browser-cli/normalize-browser-event {} raw)
-                      js-ev (browser-cli/event->js-map norm)
+                      norm (schema/normalize-browser-event {} raw)
+                      js-ev (schema/event->js-map norm)
                       bounded-int? (fn [v] (or (nil? v) (and (integer? v) (<= 0 v max-safe-int))))
                       bounded-str? (fn [v lim] (or (nil? v) (and (string? v) (<= (count v) lim))))
                       out-cands (:candidates norm)]
@@ -2878,27 +2877,27 @@
                        (bounded-int? (:broadcast-seq norm))
                        (bounded-int? (:key-epoch norm))
                        (bounded-int? (:burn norm))
-                       (bounded-str? (:peer norm) browser-cli/max-browser-event-id-len)
-                       (bounded-str? (:from norm) browser-cli/max-browser-event-id-len)
-                       (bounded-str? (:topic norm) browser-cli/max-browser-event-id-len)
-                       (bounded-str? (:session-id norm) browser-cli/max-browser-event-id-len)
-                       (bounded-str? (:subnet-id norm) browser-cli/max-browser-event-id-len)
-                       (bounded-str? (:offer-hash norm) browser-cli/max-browser-event-id-len)
-                       (bounded-str? (:transport norm) browser-cli/max-browser-event-transport-len)
-                       (bounded-str? (:peer-petname norm) browser-cli/max-browser-event-petname-len)
-                       (bounded-str? (:from-petname norm) browser-cli/max-browser-event-petname-len)
-                       (<= (count out-cands) browser-cli/max-browser-event-candidates)
+                       (bounded-str? (:peer norm) schema/max-browser-event-id-len)
+                       (bounded-str? (:from norm) schema/max-browser-event-id-len)
+                       (bounded-str? (:topic norm) schema/max-browser-event-id-len)
+                       (bounded-str? (:session-id norm) schema/max-browser-event-id-len)
+                       (bounded-str? (:subnet-id norm) schema/max-browser-event-id-len)
+                       (bounded-str? (:offer-hash norm) schema/max-browser-event-id-len)
+                       (bounded-str? (:transport norm) schema/max-browser-event-transport-len)
+                       (bounded-str? (:peer-petname norm) schema/max-browser-event-petname-len)
+                       (bounded-str? (:from-petname norm) schema/max-browser-event-petname-len)
+                       (<= (count out-cands) schema/max-browser-event-candidates)
                        (every? (fn [c]
                                  (or (and (string? c)
                                           (pos? (count c))
-                                          (<= (count c) browser-cli/max-browser-event-candidate-str-len))
+                                          (<= (count c) schema/max-browser-event-candidate-str-len))
                                      (and (map? c)
-                                          (<= (count c) browser-cli/max-browser-event-candidate-map-keys))))
+                                          (<= (count c) schema/max-browser-event-candidate-map-keys))))
                                out-cands)))))
 
 (deftest test-normalize-browser-event-valid-edge-values
   (testing "Preserves 0 and max safe int; drops overflow, negative, and malformed values"
-    (let [ok-ev (browser-cli/normalize-browser-event
+    (let [ok-ev (schema/normalize-browser-event
                  {}
                  {"type" "rendezvous-header-received"
                   "seq" 0
@@ -2908,7 +2907,7 @@
                   "keyEpoch" 2
                   "burn" 0
                   "offerHash" "abc123"})
-          bad-ev (browser-cli/normalize-browser-event
+          bad-ev (schema/normalize-browser-event
                   {}
                   {"type" "p2p-offer-received"
                    "seq" "2abc"
@@ -3166,7 +3165,7 @@
                        (= [false true :backup-not-found] [(:ok? nf-ex) (:not-found? nf-ex) (:error nf-ex)])
                        (= [false false :timeout] [(:ok? err-ex) (:not-found? err-ex) (:error err-ex)])))))
 
-(defspec ^{:doc "BIP-080C1: browser-cli/dispatch-browser-cli works without shell.browser require and injects liveness/mesh-diag cleanly."}
+(defspec ^{:doc "BIP-080C1: browser/dispatch-browser-cli works without shell.browser require and injects liveness/mesh-diag cleanly."}
   prop-browser-cli-injected-hooks-no-shell-require 20
   (prop/for-all [relay-active? gen/boolean
                  has-err? gen/boolean]
@@ -3176,8 +3175,8 @@
                            :mesh-conns (browser/initial-mesh-conns-state)
                            :relay-fallback-active? relay-active?
                            :connection-error (when has-err? "ice-failed")}
-                      r4 (browser-cli/dispatch-browser-cli st0 "status" {} (:private-key kp))
-                      r5 (browser-cli/dispatch-browser-cli
+                      r4 (browser/dispatch-browser-cli st0 "status" {} (:private-key kp))
+                      r5 (browser/dispatch-browser-cli
                           st0 "status" {} (:private-key kp)
                           {:summarize-mesh-diagnostics browser/summarize-mesh-diagnostics
                            :project-light-state-liveness browser/project-light-state-liveness})]

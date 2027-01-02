@@ -1,34 +1,32 @@
 (ns bitecho.transport.peer-rpc-test
   "Canonical E2EE Peer-RPC, DevOps Admin Idempotency, PQC Grant-v1, and Sandboxed SCI REPL
    test suite (graduated from BIP-053 M1, PR 1 & PR 2)."
-  (:require [bitecho.config.flags :as flags]
-            [bitecho.crypto :as crypto]
-            [bitecho.crypto.pqc :as pqc]
-            [bitecho.fressian :as fressian]
-            [bitecho.hub.common :as hub-common]
-            [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.primitive.envelope :as env2]
-            [bitecho.primitive.grant :as grant]
-            [bitecho.primitive.principal :as principal]
-            [bitecho.rpc.registry :as rpc-reg]
-            [bitecho.schema :as schema]
-            [bitecho.sci.sandbox]
-            #?(:clj [bitecho.shell.light-node :as light-node])
-            [bitecho.shell.server-shared :as server-shared]
-            [bitecho.test-envelope-helpers :as env2-h]
-            [bitecho.transport.peer-rpc :as peer-rpc]
-            [bitecho.transport.rpc :as transport-rpc]
-            [clojure.string :as str]
-            #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
-            #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
-            [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+  (:require
+   [bitecho.crypto :as crypto]
+   [bitecho.crypto.pqc :as pqc]
+   [bitecho.fressian :as fressian]
+   [bitecho.hub.common :as hub-common]
+   [bitecho.hub.dispatch :as hub-dispatch]
+   [bitecho.hub.ops :as hub-ops]
+   [bitecho.hub.persistence :as hub-pers]
+   [bitecho.primitive.envelope :as env2]
+   [bitecho.primitive.grant :as grant]
+   [bitecho.primitive.principal :as principal]
+   [bitecho.rpc.registry :as rpc-reg]
+   [bitecho.schema :as schema]
+   [bitecho.sci.sandbox]
+   #?(:clj [bitecho.shell.light-node :as light-node])
+   [bitecho.shell.server-shared :as server-shared]
+   [bitecho.test-envelope-helpers :as env2-h]
+   [bitecho.transport.peer-rpc :as peer-rpc]
+   [bitecho.transport.rpc :as transport-rpc]
+   [clojure.string :as str]
+   #?(:clj [clojure.test :refer [deftest is testing]]
+      :cljs [cljs.test :refer-macros [deftest is testing]])
+   #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
+      :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
+   [clojure.test.check.generators :as gen]
+   [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
 ;; Shared Peer-RPC Helpers
@@ -359,16 +357,16 @@
           b2 (deliver-envelopes (:state b1-resp) (:sk bob) (hub-common/fx-envelopes r2))
           a2 (deliver-envelopes (:state r2) (:sk alice) (hub-common/fx-envelopes b2))
           res2 (some #(when (= "peer-rpc-response" (get % "event")) %) (hub-common/fx-stdout-events a2))
-          spec (get (into {} (map (juxt :flag identity)) flags/flag-registry) "--enable-peer-devops-admin")]
+          spec (get (into {} (map (juxt :flag identity)) schema/flag-registry) "--enable-peer-devops-admin")]
       (is (and (and (= 1 @exec-count)
                     (nil? (some #(when (= "peer-rpc-exec-request" (get % "event")) %) (hub-common/fx-stdout-events b2)))
                     (some? (some #(when (= "peer-rpc-devops-cached-replay" (get % "event")) %) (hub-common/fx-stdout-events b2)))
                     (= "restarted" (get-in res2 ["result" :status]))
                     (not (str/includes? (str (get-in res2 ["result" :output])) "TOPSECRET123"))
-                    (= ["rpc" "nexus" "status"] (mapv #(get (:cmd-map (cli/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status"])) %) ["cmd" "peer" "op"]))
-                    (= ["repl" "(repl/epoch)"] (mapv #(get (:cmd-map (cli/parse-cli-command ["repl" "--session-id" "s-1" "--expr" "(repl/epoch)"])) %) ["cmd" "expr"])))
-               (= [false true] [(boolean (:enable-peer-devops-admin? (args/parse-light-node-args ["serve"] {})))
-                                (boolean (:enable-peer-devops-admin? (args/parse-light-node-args ["serve" "--enable-peer-devops-admin"] {})))])
+                    (= ["rpc" "nexus" "status"] (mapv #(get (:cmd-map (schema/parse-cli-command ["rpc" "--peer" "nexus" "--op" "status"])) %) ["cmd" "peer" "op"]))
+                    (= ["repl" "(repl/epoch)"] (mapv #(get (:cmd-map (schema/parse-cli-command ["repl" "--session-id" "s-1" "--expr" "(repl/epoch)"])) %) ["cmd" "expr"])))
+               (= [false true] [(boolean (:enable-peer-devops-admin? (schema/parse-light-node-args ["serve"] {})))
+                                (boolean (:enable-peer-devops-admin? (schema/parse-light-node-args ["serve" "--enable-peer-devops-admin"] {})))])
                (= [:enable-peer-devops-admin? false true true :enforcing]
                   [(:config-key spec) (:default spec) (:security-relevant? spec) (:wired? spec) (:status spec)])
                (= [false true]

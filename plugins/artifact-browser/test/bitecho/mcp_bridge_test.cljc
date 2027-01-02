@@ -5,7 +5,7 @@
             #?(:cljs [bitecho.browser-main :as browser-main])
             #?(:cljs [bitecho.crypto :as crypto])
             #?(:cljs [bitecho.fressian :as fressian])
-            [bitecho.light-node.mcp-bridge :as bridge]
+            [bitecho.plugin.artifact-browser :as bridge]
             #?(:cljs [bitecho.primitive.pointer :as data])
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -262,11 +262,11 @@
 #?(:clj
    (deftest test-browser-mcp-app-bridge-structural-parity
      (testing "Rule 6 structural guards: pure .cljc bridge zero JS/secret leakage and browser_main exports mcpBridge"
-       (let [bridge-src (slurp (io/file "src/bitecho/light_node/mcp_bridge.cljc"))
+       (let [bridge-src (slurp (io/file "plugins/artifact-browser/src/bitecho/plugin/artifact_browser.cljc"))
              browser-src (slurp (io/file "src/bitecho/browser_main.cljs"))]
          (is (and (not (str/includes? bridge-src "js/window"))
                   (not (str/includes? bridge-src "js/BroadcastChannel"))
-                  (str/includes? browser-src "[bitecho.light-node.mcp-bridge :as mcp-bridge]")
+                  (str/includes? browser-src "[bitecho.plugin.artifact-browser :as artifact-browser]")
                   (str/includes? browser-src "defn build-browser-mcp-app-bridge")
                   (str/includes? browser-src "\"mcpBridge\" browser-mcp-bridge-api")
                   (str/includes? browser-src "(gobj/set light-node-api k v)")))

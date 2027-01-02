@@ -3,8 +3,7 @@
    documentation link/staleness linting, canonical channel migration readiness,
    and dist/* pointer-bump release-gate validators (BIP-015 / Milestone D41).
    Conforms to AGENTS.md Rules 1, 2, 5, and 6."
-  (:require [bitecho.browser-cli :as browser-cli]
-            [bitecho.light-node.cli :as cli]
+  (:require [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -143,20 +142,20 @@
     #{}))
 
 (defn check-skill-inventory-parity
-  "Compares live `bitecho.light-node.cli` and `bitecho.browser-cli` inventories against
+  "Compares live `bitecho.schema` CLI and Browser-CLI inventories against
    `skill-md` content with zero drift (S-D41-2 / P-DOCS-2 / Rule 6).
    Returns `{:ok? bool :missing-canonical-verbs [...] :missing-flags [...] :missing-browser-unsupported [...] :errors [...] :diagnostics [...]}`."
   [skill-md]
   (let [text (or skill-md "")
         found-flags (extract-markdown-flags text)
-        missing-flags (->> cli/known-command-flags
+        missing-flags (->> schema/known-command-flags
                            (remove #(contains? found-flags %))
                            vec)
-        missing-canonical (->> cli/canonical-cli-verbs
+        missing-canonical (->> schema/canonical-cli-verbs
                                (remove #(or (str/includes? text (str "`" % "`"))
                                             (re-find (re-pattern (str "\\b" % "\\b")) text)))
                                vec)
-        missing-browser-unsup (->> (sort browser-cli/browser-unsupported-verbs)
+        missing-browser-unsup (->> (sort schema/browser-unsupported-verbs)
                                    (remove #(str/includes? text %))
                                    vec)
         has-browser-global? (str/includes? text "BitechoLightNode")
@@ -174,9 +173,9 @@
                  (conj "SKILL.md contains stale hardcoded 19-verb / 25-flag count"))
         diags (mapv #(diag :skill-inventory-drift %) errors)]
     {:ok? (empty? errors)
-     :live-canonical-verb-count (count cli/canonical-cli-verbs)
-     :live-legacy-verb-count (count cli/supported-cli-verbs)
-     :live-flag-count (count cli/known-command-flags)
+     :live-canonical-verb-count (count schema/canonical-cli-verbs)
+     :live-legacy-verb-count (count schema/supported-cli-verbs)
+     :live-flag-count (count schema/known-command-flags)
      :missing-canonical-verbs missing-canonical
      :missing-flags missing-flags
      :missing-browser-unsupported missing-browser-unsup

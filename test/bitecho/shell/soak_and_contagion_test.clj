@@ -18,7 +18,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as puzzle]
@@ -1653,11 +1652,11 @@
           st0 (-> (hub-pers/init-light-state {:pubkey-hex vec-pk} {:subnet-id "global" :epoch 12})
                   (assoc :trusted-directory-pubkey dir-pk))
           ;; Verify via CLI build-cmd-map with both --nickname and --name qualified as bitecho.org/vector
-          cmd-v (cli/build-cmd-map "directory-verify" ["directory-verify" "--name" "bitecho.org/vector"])
+          cmd-v (puzzle/build-cmd-map "directory-verify" ["directory-verify" "--name" "bitecho.org/vector"])
           v-res (hub-dispatch/handle-command st0 (assoc cmd-v "descriptor" desc) vec-sk)
           st1 (:state v-res)
-          cmd-l1 (cli/build-cmd-map "directory-lookup" ["directory-lookup" "--name" "bitecho.org/vector"])
-          cmd-l2 (cli/build-cmd-map "directory-lookup" ["directory-lookup" "--nickname" "bitecho.org/vector"])
+          cmd-l1 (puzzle/build-cmd-map "directory-lookup" ["directory-lookup" "--name" "bitecho.org/vector"])
+          cmd-l2 (puzzle/build-cmd-map "directory-lookup" ["directory-lookup" "--nickname" "bitecho.org/vector"])
           l1-res (hub-dispatch/handle-command st1 cmd-l1 vec-sk)
           l2-res (hub-dispatch/handle-command st1 cmd-l2 vec-sk)]
       (is (and (= "vector" (get cmd-l1 "nickname"))

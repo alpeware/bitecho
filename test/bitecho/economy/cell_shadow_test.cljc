@@ -4,7 +4,6 @@
             [bitecho.bridge.htlc :as htlc]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -23,8 +22,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.plugin.tracker :as tracker]
             #?(:clj [bitecho.plugin.tracker-fold :as tracker-fold])
             [bitecho.primitive.blob :as data]
@@ -864,13 +861,13 @@
 (deftest envelope-v2-cli-flags-inventory-and-strict-parsing-test
   (let [s5-flags ["--envelope-v2-read"
                   "--envelope-v2-pin-enforce"]
-        reg-map (into {} (map (juxt :flag identity) flags/flag-registry))
-        known-set (set cli/known-command-flags)]
-    (testing "Active S5 flags registered in flags/flag-registry & cli/known-command-flags; --envelope-v2-emit & --envelope-v2-unpin-epoch hard-deleted; --envelope-v2-pin-persist deprecated no-op"
+        reg-map (into {} (map (juxt :flag identity) schema/flag-registry))
+        known-set (set schema/known-command-flags)]
+    (testing "Active S5 flags registered in schema/flag-registry & schema/known-command-flags; --envelope-v2-emit & --envelope-v2-unpin-epoch hard-deleted; --envelope-v2-pin-persist deprecated no-op"
       (doseq [f s5-flags]
-        (is (contains? reg-map f) (str "Missing from flags/flag-registry: " f))
+        (is (contains? reg-map f) (str "Missing from schema/flag-registry: " f))
         (is (true? (:security-relevant? (get reg-map f))) (str f " must be :security-relevant? true"))
-        (is (contains? known-set f) (str "Missing from cli/known-command-flags: " f)))
+        (is (contains? known-set f) (str "Missing from schema/known-command-flags: " f)))
       (is (and (not (contains? reg-map "--envelope-v2-emit"))
                (not (contains? known-set "--envelope-v2-emit"))
                (not (contains? reg-map "--envelope-v2-unpin-epoch"))
@@ -878,14 +875,14 @@
       (is (contains? known-set "--envelope-v2-pin-persist")))
 
     (testing "Gate G-A / N4: Defaults unconditionally enable :v 2 (read=true, emit=true, pin-enforce=true)"
-      (let [d (flags/parse-envelope-v2-flags [])]
+      (let [d (schema/parse-envelope-v2-flags [])]
         (is (and (true? (:ok? d))
                  (true? (:envelope-v2-read? d))
                  (true? (:envelope-v2-emit? d))))
         (is (true? (:envelope-v2-pin-enforce? d)))))
 
-    (testing "Explicit overrides and light-args/parse-light-node-args integration (including deprecated --envelope-v2-pin-persist=true no-op)"
-      (let [p (light-args/parse-light-node-args
+    (testing "Explicit overrides and schema/parse-light-node-args integration (including deprecated --envelope-v2-pin-persist=true no-op)"
+      (let [p (schema/parse-light-node-args
                ["serve" "--envelope-v2-read=false"
                 "--envelope-v2-pin-enforce=false" "--envelope-v2-pin-persist=true"]
                {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
@@ -894,12 +891,12 @@
                  (false? (:envelope-v2-pin-enforce? p))))))
 
     (testing "Retired --envelope-v2-emit and malformed flag values fail closed (N4 + Vector M2 + Lumen M2b)"
-      (is (and (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"])))
-               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-emit=yes"])))
-               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "fasle"])))
-               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-read" "0"])))
-               (false? (:ok? (flags/parse-envelope-v2-flags ["--envelope-v2-pin-enforce" "no"])))))
-      (let [bad2 (light-args/parse-light-node-args
+      (is (and (false? (:ok? (schema/parse-envelope-v2-flags ["--envelope-v2-emit=false"])))
+               (false? (:ok? (schema/parse-envelope-v2-flags ["--envelope-v2-emit=yes"])))
+               (false? (:ok? (schema/parse-envelope-v2-flags ["--envelope-v2-read" "fasle"])))
+               (false? (:ok? (schema/parse-envelope-v2-flags ["--envelope-v2-read" "0"])))
+               (false? (:ok? (schema/parse-envelope-v2-flags ["--envelope-v2-pin-enforce" "no"])))))
+      (let [bad2 (schema/parse-light-node-args
                   ["serve" "--envelope-v2-read" "fasle"]
                   {:getenv-fn (constantly nil) :default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"})]
         (is (= :invalid-cli-flags (:mode bad2)))
@@ -913,7 +910,7 @@
                 (let [argv [(str "--envelope-v2-read=" r?)
                             (str "--envelope-v2-pin-enforce=" pe?)
                             (str "--envelope-v2-pin-persist=" pp?)]
-                      res (flags/parse-envelope-v2-flags argv)]
+                      res (schema/parse-envelope-v2-flags argv)]
                   (and (:ok? res)
                        (= r? (:envelope-v2-read? res))
                        (true? (:envelope-v2-emit? res))
@@ -2117,7 +2114,7 @@
                 (let [st {:epoch ep :ledger {w2a-pk {:balance bal :seq 0 :deps []}}}
                       cli (cell/parse-cell-shadow-flags [])
                       pol (cell/resolve-config-cell-shadow-policy {})
-                      echo (flags/build-security-flags-echo {})]
+                      echo (schema/build-security-flags-echo {})]
                   (and (= :active-cutover (account/resolve-cell-mode st))
                        (true? (:ok? cli))
                        (= :active-cutover (:cell-shadow-mode cli))

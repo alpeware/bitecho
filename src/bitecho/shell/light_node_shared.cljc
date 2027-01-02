@@ -8,7 +8,6 @@
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -28,7 +27,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.plugin.rolodex-backup :as backup]
@@ -275,7 +273,7 @@
         explicit-keys (into (set (or (:envelope-v2-explicit-cli-keys st) #{}))
                             (or (:envelope-v2-explicit-cli-keys cli) #{}))
         ptr-ov (:config-pointer-env2-override st)]
-    (flags/resolve-effective-envelope-v2-policy
+    (schema/resolve-effective-envelope-v2-policy
      eff-cli
      (cond-> {:explicit-cli-keys explicit-keys}
        (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))))
@@ -866,7 +864,7 @@
                       (fn [dir-cmd-map]
                         (let [effective-map ((:enrich-artifact-cmd-map io) verb dir-cmd-map relay-url)
                               prev-state @state-atom
-                              eff-domain-verb (cli/effective-artifact-domain-verb verb effective-map)
+                              eff-domain-verb (schema/effective-artifact-domain-verb verb effective-map)
                               effective-map-with-now (if (and (contains? #{"send" "broadcast" "subscribe-subnets" "rpc" "repl" "rpc-policy" "rpc-respond"} verb)
                                                               (not (contains? effective-map "now_ms")))
                                                        (assoc effective-map "now_ms" (now-ms))
@@ -1447,7 +1445,7 @@
         cli-args (:cli-args opts)
         verb (or (:verb opts) (when (map? raw-cmd-map) (get raw-cmd-map "cmd")) "")
         flag-check (when (sequential? cli-args)
-                     (cli/validate-ctl-flags verb cli-args))]
+                     (schema/validate-ctl-flags verb cli-args))]
     (if (and (map? flag-check) (false? (:ok? flag-check)))
       (let [err {"ok" false
                  "error" "unknown-cli-flag"
@@ -1871,7 +1869,7 @@
         finish! (or (:finish! io) (fn [r _] r))
         emit-done! (fn [m code] (emit! m) (finish! m code))
         flag-check (when (and (string? ctl-subverb) (not (map? ctl-cmd-map)))
-                     (cli/validate-ctl-flags ctl-subverb ctl-pre-args ctl-args))]
+                     (schema/validate-ctl-flags ctl-subverb ctl-pre-args ctl-args))]
     (cond
       (and (map? flag-check) (false? (:ok? flag-check)))
       (emit-done! {"ok" false "error" "unknown-cli-flag" "verb" (:verb flag-check)
@@ -2126,19 +2124,19 @@
    to canonical `<base>/relay/v1/send`, returning nil if blank."
   [http-url]
   (when (schema/non-blank-str? http-url)
-    (when-let [base (relay/normalize-relay-base-url http-url)]
+    (when-let [base (schema/normalize-relay-base-url http-url)]
       (str base "/relay/v1/send"))))
 
 (defn resolve-light-node-env2-wrap-opts
   "Pure Wave 17B helper resolving opt-in outbound Envelope v2 wrap options for light-node
    RPC send sites (`:envelope-v2-emit?` strictly `false` by default via
-   `flags/resolve-effective-envelope-v2-policy`)."
+   `schema/resolve-effective-envelope-v2-policy`)."
   [opts]
   (let [m (if (map? opts) opts {})
         pol-src (or (when (map? (:env2-policy-inputs m)) (:env2-policy-inputs m))
                     (when (or (contains? m :cli-flags) (contains? m :config-pointer-override)) m))
         emit? (if pol-src
-                (let [r (flags/resolve-effective-envelope-v2-policy
+                (let [r (schema/resolve-effective-envelope-v2-policy
                          (:cli-flags pol-src)
                          (select-keys pol-src [:explicit-cli-keys :config-pointer-override]))]
                   (and (true? (:ok? r)) (true? (:envelope-v2-emit? r))))
@@ -2650,7 +2648,7 @@
   [identity bootstrap-descriptor opts io on-done]
   (let [explicit-relay (or (when (schema/non-blank-str? (:relay-url opts))
                              (:relay-url opts))
-                           (some relay/normalize-valid-relay-url
+                           (some schema/normalize-valid-relay-url
                                  (schema/kget opts :relay-urls :relay_urls)))]
     (if explicit-relay
       (on-done {:ok? true
@@ -3471,8 +3469,8 @@
             check! (fn []
                      (let [st (get-in @state-atom [:sessions sid :state])]
                        (cond
-                         (= st "open") (do (reply! (cli/evaluate-wait-open-outcome resp st false)) true)
-                         (>= (long (clock)) deadline) (do (reply! (cli/evaluate-wait-open-outcome resp st true)) true))))]
+                         (= st "open") (do (reply! (schema/evaluate-wait-open-outcome resp st false)) true)
+                         (>= (long (clock)) deadline) (do (reply! (schema/evaluate-wait-open-outcome resp st true)) true))))]
         (if sleep-ms!
           (loop [] (when-not (check!) (sleep-ms! 50) (poll!) (recur)))
           (letfn [(step! [] (when-not (check!) (poll!) (delay! 50 step!)))] (step!))))
@@ -3812,7 +3810,7 @@
      state-atom (assoc opts :wire-available? (boolean (and (not (:relay-only? opts)) (fn? wire-fn))))
      {:query-wire-statusz! #(if (fn? wire-fn) (wire-fn %1 %2) (%2 {:ok? false :error :wire-adapter-not-configured}))
       :fetch-http-statusz! (fn [base-url on-res]
-                             (if-let [clean (relay/normalize-relay-base-url base-url)]
+                             (if-let [clean (schema/normalize-relay-base-url base-url)]
                                ((:http-get-json! io) (str clean "/statusz") (schema/long0 (:timeout-ms opts) 5000) on-res)
                                (on-res {:ok? false :error :invalid-http-statusz-url})))}
      on-done)))
@@ -3961,7 +3959,7 @@
   (let [parsed ((:parse-args handlers) args)]
     (case (:mode parsed)
       :invalid-cli-flags ((:on-invalid-flags handlers) (:cli-flag-error parsed))
-      :help ((:on-help handlers) (cli/public-help-payload (:help-verb parsed)))
+      :help ((:on-help handlers) (schema/public-help-payload (:help-verb parsed)))
       :mcp ((:mcp handlers) parsed)
       :daemon ((:daemon handlers) parsed)
       :ctl ((:ctl handlers) parsed)
@@ -4273,7 +4271,7 @@
 (defn p2p-https-loopback-fallback-url
   "Returns the loopback relay fallback URL when probing a non-loopback P2P HTTPS host fails."
   [initial-url host]
-  (let [loopback-fb (relay/normalize-relay-base-url "http://127.0.0.1:18080/relay/v1")]
+  (let [loopback-fb (schema/normalize-relay-base-url "http://127.0.0.1:18080/relay/v1")]
     (when (and (not= initial-url loopback-fb)
                (not (contains? #{"127.0.0.1" "localhost" "::1"} (str/lower-case (str host)))))
       loopback-fb)))
@@ -4535,7 +4533,7 @@
   (let [id-map (if (map? identity) identity {})
         sub-str (str (or (get cmd-map "subnet_id") (state-subnet state-atom) "devnet.bitecho.org"))
         art-relay (conn-core/extract-cmd-relay-url cmd-map relay-url)
-        base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
+        base-url (when art-relay (str/replace (schema/normalize-relay-base-url art-relay) #"/+$" ""))
         owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (schema/kget id-map :pubkey-hex :pubkey) "")))
         rpc-sk (:privkey-bytes id-map)
         can-rpc? (and (schema/non-blank-str? owner-pk) ((or (:bytes-pred io) some?) rpc-sk) (fn? (:send-http-rpc! io)))
@@ -4784,7 +4782,7 @@
    on-done]
   (let [plan (hub-storage/plan-pointer-readthrough @state-atom eff-verb cmd-map)
         bases (->> relay-urls (filter schema/non-blank-str?)
-                   (keep #(or (relay/normalize-relay-base-url %) (not-empty (str/replace (str/trim (str %)) #"/+$" ""))))
+                   (keep #(or (schema/normalize-relay-base-url %) (not-empty (str/replace (str/trim (str %)) #"/+$" ""))))
                    vec)
         compact (or compact-bytes identity)
         bpred (or bytes-pred fressian/bytes?)]
@@ -4918,7 +4916,7 @@
            post-legacy-blob! post-legacy-pointer! storage-rpc-put!]}
    on-done]
   (let [pub-art (hub-storage/extract-publishable-pointer-artifact @state-atom eff-verb res)
-        base (relay/normalize-relay-base-url relay-url)]
+        base (schema/normalize-relay-base-url relay-url)]
     (if-not (and pub-art base)
       (on-done {:ok? true :skipped? true})
       (let [id-map (:blob-auth-identity res)
@@ -5147,7 +5145,7 @@
 
 (defn- normalize-relay-url-base [relay-url]
   (when (schema/non-blank-str? relay-url)
-    (or (relay/normalize-relay-base-url relay-url) (str/replace (str/trim relay-url) #"/+$" ""))))
+    (or (schema/normalize-relay-base-url relay-url) (str/replace (str/trim relay-url) #"/+$" ""))))
 
 (defn fetch-remote-pointer-seq!
   "CPS cross-platform verified remote pointer seq fetcher (Storage RPC `:pointer-get` primary, authenticated HTTP fallback)."
@@ -5672,7 +5670,7 @@
 (defn post-directory-register!
   "CPS cross-platform `:http/post-directory` executor (`POST /directory/v1/<domain>/<nickname>`)."
   [eff relay-url {:keys [post-json! parse-json]} on-done]
-  (let [base (relay/normalize-relay-base-url relay-url)
+  (let [base (schema/normalize-relay-base-url relay-url)
         path (or (:path eff) (str "/directory/v1/" (:domain eff) "/" (:nickname eff)))
         pop-map (:pop eff)]
     (if-not (and base pop-map)
@@ -5743,7 +5741,7 @@
    On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
    and counted Rule 5 `:diagnose` (zero silent catch)."
   [verb cmd-map resp state-atom io]
-  (let [eff-verb (cli/effective-artifact-domain-verb verb cmd-map)
+  (let [eff-verb (schema/effective-artifact-domain-verb verb cmd-map)
         out-file (schema/kget cmd-map "out_file" "out")
         fail-out! (fn [detail]
                     (let [err (errors/canonical-error :artifact-out-write-failed detail)]
@@ -5806,7 +5804,7 @@
               ((:write-bytes-atomic! io) out-file raw-bytes)
               {:applied? true
                :ok? true
-               :response (flags/format-artifact-get-out-receipt
+               :response (schema/format-artifact-get-out-receipt
                           resp out-file (fressian/count-bytes raw-bytes))})))
         (catch #?(:clj Throwable :cljs :default) e
           (fail-out! {:out-file out-file :message (ex-msg e)})))
@@ -5836,7 +5834,7 @@
                           (first (remove str/blank? (schema/kget-some cmd-map "relay_urls" :relay-urls)))
                           (first (conn-core/extract-cmd-relay-urls cmd-map default-relay-url)))
             eff-relay (when (schema/non-blank-str? raw-relay)
-                        (or (relay/normalize-relay-base-url raw-relay) (str/replace (str/trim raw-relay) #"/+$" "")))
+                        (or (schema/normalize-relay-base-url raw-relay) (str/replace (str/trim raw-relay) #"/+$" "")))
             explicit-relay? (boolean (schema/non-blank-str? explicit-cmd-relay))
             cmd-relay-only? (boolean (or (schema/kget-some cmd-map "relay_only" "relay-only" :relay-only?) (:relay-only? opts)))
             has-wire? (fn? (:send-wire-rpc! io))

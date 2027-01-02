@@ -21,10 +21,10 @@
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as pointer]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
@@ -548,12 +548,12 @@
 (deftest test-scenario-s6-single-responder-and-newline-discipline
   (testing "split-jsonl-commands splits concatenated JSON objects without newlines"
     (let [text "{\"cmd\":\"status\"}{\"cmd\":\"identity\"}"
-          chunks (cli/split-jsonl-commands text)]
+          chunks (schema/split-jsonl-commands text)]
       (is (and (= 2 (count chunks))
                (= "{\"cmd\":\"status\"}" (first chunks))
                (= "{\"cmd\":\"identity\"}" (second chunks)))))
     (let [text-with-nl "{\"cmd\":\"status\"}\n{\"cmd\":\"wait\",\"peek\":true}"
-          chunks (cli/split-jsonl-commands text-with-nl)]
+          chunks (schema/split-jsonl-commands text-with-nl)]
       (is (and (= 2 (count chunks))
                (= "{\"cmd\":\"status\"}" (first chunks))
                (= "{\"cmd\":\"wait\",\"peek\":true}" (second chunks))))))
@@ -1022,7 +1022,7 @@
 (deftest test-scenario-s14-flag-before-verb-parsing-and-help-isolation
   (testing "extract-subverb-and-args handles flags placed before verb while preserving subverb args"
     (let [args ["--relay-url" "http://127.0.0.1:8080" "--subnet-id" "chat/test" "broadcast" "--text" "hello world"]
-          parsed (cli/extract-subverb-and-args args)]
+          parsed (schema/extract-subverb-and-args args)]
       (is (= "broadcast" (:subverb parsed)))
       (is (= ["--text" "hello world"] (:subargs parsed)))))
 
@@ -1035,8 +1035,8 @@
                (true? (or (:help cli-res) (get cli-res "help")))
                (pos? (count (or (:verbs cli-res) (get cli-res "verbs"))))
                (contains? (set (or (:verbs cli-res) (get cli-res "verbs"))) "serve")
-               (contains? (set cli/supported-cli-verbs) "subscribe-subnets")
-               (= (count cli/public-help-command-flags) (count (or (:flags cli-res) (get cli-res "flags"))))))
+               (contains? (set schema/supported-cli-verbs) "subscribe-subnets")
+               (= (count schema/public-help-command-flags) (count (or (:flags cli-res) (get cli-res "flags"))))))
       (is (not (.exists non-existent-dir)) "Help mode MUST NOT create state directory on disk")))
 
   (testing "Executable Node bundle exists and has shebang"
@@ -1313,8 +1313,8 @@
 ;; =============================================================================
 
 (deftest test-scenario-s22-wait-event-broadcast-and-min-balance-guard
-  (testing "cli/known-command-flags includes --min-broadcast-seq and --min-balance"
-    (is (every? (set cli/known-command-flags) ["--min-broadcast-seq" "--min-balance"])))
+  (testing "schema/known-command-flags includes --min-broadcast-seq and --min-balance"
+    (is (every? (set schema/known-command-flags) ["--min-broadcast-seq" "--min-balance"])))
 
   (testing "handle-command enforces --min-balance pre-transition guard on burn commands"
     (let [{:keys [id st]} (fresh-d26-node 150)
@@ -1413,7 +1413,7 @@
 
   (testing "skill/SKILL.md documents v0.23.4 additions"
     (let [skill-md (slurp "skill/SKILL.md")
-          verbs (set cli/supported-cli-verbs)]
+          verbs (set schema/supported-cli-verbs)]
       (doseq [s ["--min-broadcast-seq" "--min-balance" "bip-status"]] (is (str/includes? skill-md s)))
       (doseq [v ["bip-submit" "bip-consent"]] (is (contains? verbs v))))))
 

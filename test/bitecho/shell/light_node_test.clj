@@ -13,10 +13,9 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.primitive.envelope :as env2]
+            [bitecho.schema :as schema]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.driver :as driver]
@@ -621,13 +620,13 @@
 
 (deftest test-resolve-proxy-url-and-transport-args
   (testing "resolve-proxy-url resolves explicit URL, or falls back to env vars in order"
-    (is (= "http://proxy.example.com:8080" (light-args/resolve-proxy-url "http://proxy.example.com:8080")))
+    (is (= "http://proxy.example.com:8080" (schema/resolve-proxy-url "http://proxy.example.com:8080")))
     (let [env {"HTTPS_PROXY" "http://corp-proxy:3128"
                "HTTP_PROXY" "http://other-proxy:8080"}]
-      (is (= "http://corp-proxy:3128" (light-args/resolve-proxy-url nil #(get env %))))
-      (is (= "http://override:9090" (light-args/resolve-proxy-url "http://override:9090" #(get env %)))))
+      (is (= "http://corp-proxy:3128" (schema/resolve-proxy-url nil #(get env %))))
+      (is (= "http://override:9090" (schema/resolve-proxy-url "http://override:9090" #(get env %)))))
     (let [env {"http_proxy" "http://fallback:8888"}]
-      (is (= "http://fallback:8888" (light-args/resolve-proxy-url nil #(get env %))))))
+      (is (= "http://fallback:8888" (schema/resolve-proxy-url nil #(get env %))))))
 
   (testing "parse-light-node-args parses --transport connect and --proxy"
     (let [parsed (light-shell/parse-light-node-args ["status" "--transport" "connect" "--proxy" "http://proxy.test:8080"])]
@@ -1317,13 +1316,13 @@
                   "--builder" "--auditor" "--patch-cid" "--sha256"}]
       ;; All legacy verbs documented in SKILL.md + COMMANDS.md, and all canonical verbs in SKILL.md
       (let [skill-and-cmds (str skill-md "\n" (slurp "skill/references/COMMANDS.md"))]
-        (doseq [v cli/canonical-cli-verbs]
+        (doseq [v schema/canonical-cli-verbs]
           (is (str/includes? skill-md v) (str "Canonical verb documented in SKILL.md: " v)))
         (doseq [v verbs]
           (is (str/includes? skill-and-cmds v) (str "Verb documented in SKILL.md/COMMANDS.md: " v))))
       ;; All live CLI flags in known-command-flags documented in SKILL.md
       (is (every? #(str/starts-with? % "--") flags))
-      (is (set/subset? (set cli/known-command-flags) documented-flags))
+      (is (set/subset? (set schema/known-command-flags) documented-flags))
       ;; Handled by parser:
       ;; Verbs (canonical top-level + ctl subverb wire command builder)
       (let [cmd #(light-shell/build-one-shot-cmd-map %1 %2)
@@ -1431,12 +1430,12 @@
   (testing "F-Rem-1: resolve-relay-url prefers explicit CLI flag over BITECHO_RELAY_URL and normalizes URL"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/poll"}]
       (is (and (= "https://cli-relay.bitecho.org"
-                  (light-args/resolve-relay-url "https://cli-relay.bitecho.org/relay/v1" fake-env))
+                  (schema/resolve-relay-url "https://cli-relay.bitecho.org/relay/v1" fake-env))
                (= "https://env-relay.bitecho.org"
-                  (light-args/resolve-relay-url nil fake-env))
+                  (schema/resolve-relay-url nil fake-env))
                (= "https://env-relay.bitecho.org"
-                  (light-args/resolve-relay-url "" fake-env))
-               (nil? (light-args/resolve-relay-url nil {}))))))
+                  (schema/resolve-relay-url "" fake-env))
+               (nil? (schema/resolve-relay-url nil {}))))))
 
   (testing "F-Rem-1: parse-light-node-args uses getenv-fn to resolve :relay-url"
     (let [fake-env {"BITECHO_RELAY_URL" "https://env-relay.bitecho.org/relay/v1/"}
@@ -2318,11 +2317,9 @@
   (testing "M2b: dist/bitecho-light-node.cjs CLI flag parity, node-identity.edn + state.fressian cross-runtime interoperability, and live Node.js <-> JVM DataChannel E2E over UDP and TCP"
     (let [bundle-file (io/file "dist/bitecho-light-node.cjs")
           sha-file (io/file "dist/bitecho-light-node.cjs.sha256")
-          node-main-src (str (slurp "src/bitecho/node_main.cljs") "\n"
-                             (slurp "src/bitecho/light_node/cli.cljc"))
           skill-md (slurp "skill/SKILL.md")
           documented-flags (set (re-seq #"--[a-z][a-z-]*" skill-md))
-          node-flags (set (re-seq #"--[a-z][a-z-]*" node-main-src))
+          node-flags (into (set schema/known-command-flags) (map :flag schema/flag-registry))
           node-bin (or (System/getenv "NODE_BIN")
                        (let [local-node (io/file (System/getProperty "user.home") ".local/bin/node")]
                          (if (.canExecute local-node)

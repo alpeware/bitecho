@@ -9,7 +9,10 @@
    - Enforces provenance & privilege separation (`evaluate-artifact-render-policy`), XSS-safe
      Markdown rendering (`render-markdown-safe-html`), sanitized download filenames, Rule-6 asset
      validation, and pure per-`(app_origin, cid, scope)` session grant policy & reducer."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.primitive.pointer :as core-record]
+            [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 (def max-text-render-bytes
   "Maximum byte size for rendered HTML, Markdown, or text/code artifacts (512 KiB, Axiom M3)."
@@ -595,3 +598,624 @@
          [{:fx/type :fx/diagnose :reason :app-grant-revoked-all :count cnt}]])
 
       [state [{:fx/type :fx/diagnose :reason :unknown-app-grant-event :type type}]])))
+
+;; =============================================================================
+;; BIP-082-W3b: Narrow Capability-Gated MCP App Bridge (`FEAT-BROWSER-MCP-APP-BRIDGE`)
+;; =============================================================================
+
+(def mcp-bridge-channel "Canonical channel identifier shared between parent host and hosted apps." "bitecho-mcp-v1")
+(def default-allowed-origins "Trusted network origins permitted on the Browser MCP app bridge." #{"https://bitecho.org"})
+
+(def read-only-ctl-cmds
+  "Explicit allowlist of `bitecho_ctl` commands permitted under read-only mode."
+  #{"status" "statusz" "identity" "account" "peers" "discover" "directory-lookup"
+    "capability-list" "capability-resolve" "inbox" "wait" "wait-event"
+    "storage-get" "storage-list" "artifact-get" "artifact-list"
+    "escrows" "bounties" "spend-dac-list" "vault-status"
+    "datalog-query" "tracker-live-fold" "bip-status" "petname-list" "rpc-responses"})
+
+(def forbidden-bridge-cmds
+  "Commands permanently blocked across untrusted app bridges."
+  #{"export-state" "import-state" "backup-put" "backup-restore"
+    "recover-yubikey" "register-yubikey" "save-identity" "rpc-policy" "rpc-respond"})
+
+(def ^:private sensitive-bridge-keys
+  #{"privkey" "privkey_hex" "privkey_bytes" "private_key" "privatekey"
+    "secret" "seed" "seed_hex" "mnemonic" "passphrase" "keystore"
+    "holder_privkey_hex" "mldsa65_privkey_bytes" "mldsa65_privkey_hex"
+    "lan_ip" "mdns_hostname" "default_p2p_candidates"
+    "events_out" "state_dir" "state_file" "ctl_socket" "lock_id" "holder_pid"})
+
+(def ^:private sensitive-bridge-fragments
+  ["privkey" "private_key" "privatekey" "passphrase" "mnemonic" "keystore"
+   "secret" "seed_hex" "lan_ip" "mdns_host" "default_p2p_candidate"
+   "events_out" "state_dir" "state_file" "ctl_socket"])
+
+(defn sensitive-bridge-key?
+  "True if key `k` names private key material, secrets, or host-local path/LAN/PID fields."
+  [k]
+  (let [norm (-> (if (keyword? k) (name k) (str k)) str/lower-case (str/replace "-" "_"))]
+    (or (contains? sensitive-bridge-keys norm)
+        (boolean (some #(str/includes? norm %) sensitive-bridge-fragments)))))
+
+(def ^:private ro-storage-ops
+  #{"get" "storage_get" "storage-get" "list" "storage_list" "storage-list"
+    "artifact_get" "artifact-get" "artifact_list" "artifact-list"})
+
+(def ^:private ro-escrow-ops
+  #{"list" "escrows" "bounties" "spend_dac_list" "spend-dac-list"
+    "vault_status" "vault-status" "puzzle_eval" "puzzle-eval"})
+
+(def ^:private ro-identity-actions #{"status" "identity" "account" "balance"})
+(def ^:private bridge-allowed-rpc-methods #{"initialize" "ping" "tools/list" "tools/call"})
+
+(defn- stringify-shallow [m]
+  (if (map? m) (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) m)) {}))
+
+(defn- normalize-bridge-origin [origin]
+  (when (some? origin)
+    (when-let [t (schema/norm-str (str origin))]
+      (if (= "null" (str/lower-case t)) "null" (str/lower-case (str/replace t #"/+$" ""))))))
+
+(defn loopback-http-origin?
+  "True strictly for `http(s)://localhost`, `127.0.0.1`, or `[::1]` with optional port."
+  [origin]
+  (when-let [norm (normalize-bridge-origin origin)]
+    (boolean (re-matches #"^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$" norm))))
+
+(defn allowed-bridge-origin?
+  "Fail-closed origin check for Browser MCP app bridge messages."
+  [origin {:keys [self-origin allowed-origins allow-loopback?
+                  sandboxed-source-matched? allow-sandboxed-null-origin?]
+           :or {allow-loopback? true}}]
+  (let [norm (normalize-bridge-origin origin)
+        norm-self (normalize-bridge-origin self-origin)
+        explicit (into default-allowed-origins (keep normalize-bridge-origin allowed-origins))]
+    (cond
+      (or (nil? norm) (= "*" norm)) false
+      (= "null" norm) (boolean (and sandboxed-source-matched? allow-sandboxed-null-origin?))
+      (not (re-matches #"^https?://[^\s/]+$" norm)) false
+      (and norm-self (re-matches #"^https?://[^\s/]+$" norm-self) (= norm norm-self)) true
+      (contains? explicit norm) true
+      (and allow-loopback? (loopback-http-origin? norm)) true
+      :else false)))
+
+(defn resolve-reply-target-origin
+  "Selects explicit `targetOrigin` for `Window.postMessage` replies."
+  [source-origin self-origin]
+  (let [src (normalize-bridge-origin source-origin)
+        slf (normalize-bridge-origin self-origin)]
+    (cond
+      (and src (re-matches #"^https?://[^\s/]+$" src)) src
+      (= "null" src) "*"
+      (and slf (re-matches #"^https?://[^\s/]+$" slf)) slf
+      :else "https://bitecho.org")))
+
+(defn allowed-artifact-base-url?
+  "Validates remote artifact `base_url` against `allowed-origins` and `self-origin`."
+  [base-url {:keys [self-origin allowed-origins allow-loopback?]}]
+  (boolean
+   (when-let [origin (when (string? base-url) (re-find #"^https?://[^/?#]+" (str/trim base-url)))]
+     (allowed-bridge-origin?
+      origin {:self-origin self-origin :allowed-origins allowed-origins
+              :allow-loopback? (if (some? allow-loopback?)
+                                 (boolean allow-loopback?)
+                                 (boolean (loopback-http-origin? self-origin)))}))))
+
+(defn valid-bc-reply-channel?
+  "True if `ch` is a valid ephemeral per-request BroadcastChannel reply channel name."
+  [ch]
+  (and (string? ch) (<= (count ch) 160)
+       (boolean (re-matches #"^bitecho-mcp-v1/reply/[A-Za-z0-9._-]{8,128}$" ch))))
+
+(defn normalize-bc-client-id
+  "Normalizes a BroadcastChannel client identifier (`1..128` safe chars), or returns `nil`."
+  [v]
+  (when (string? v)
+    (let [s (str/trim v)]
+      (when (re-matches #"^[A-Za-z0-9._:-]{1,128}$" s) s))))
+
+(defn jsonrpc-error-response
+  "Constructs a canonical JSON-RPC 2.0 error response."
+  [id code message & [data]]
+  {"jsonrpc" "2.0" "id" id
+   "error" (cond-> {"code" code "message" message} (some? data) (assoc "data" data))})
+
+(defn wrap-bridge-envelope
+  "Wraps a JSON-RPC payload in the canonical `bitecho-mcp-v1` bridge envelope."
+  ([payload] {"channel" mcp-bridge-channel "payload" payload})
+  ([payload {:keys [reply-channel client-id target-bridge-id]}]
+   (cond-> {"channel" mcp-bridge-channel "payload" payload}
+     (some? reply-channel) (assoc "reply_channel" reply-channel)
+     (some? client-id) (assoc "client_id" client-id)
+     (some? target-bridge-id) (assoc "target_bridge_id" target-bridge-id))))
+
+(defn unwrap-bridge-envelope
+  "Validates and unwraps `{:channel \"bitecho-mcp-v1\" :payload {...}}` envelopes fail-closed."
+  ([raw-envelope] (unwrap-bridge-envelope raw-envelope nil))
+  ([raw-envelope {:keys [allow-unwrapped-jsonrpc?]}]
+   (if-not (map? raw-envelope)
+     {:ok? false :error :invalid-bridge-envelope}
+     (let [m (stringify-shallow raw-envelope)
+           ch (get m "channel")
+           payload (get m "payload")
+           has-rc? (some? (get m "reply_channel"))
+           reply-ch (when has-rc? (get m "reply_channel"))
+           has-cid? (some? (get m "client_id"))
+           cid (when has-cid? (normalize-bc-client-id (get m "client_id")))
+           has-tid? (some? (get m "target_bridge_id"))
+           tid (when has-tid? (normalize-bc-client-id (get m "target_bridge_id")))
+           nonce (when (string? (get m "mount_nonce")) (str/trim (get m "mount_nonce")))]
+       (cond
+         (some? ch)
+         (cond
+           (or (not= mcp-bridge-channel ch) (not (map? payload))) {:ok? false :error :invalid-bridge-envelope}
+           (and has-rc? (not (valid-bc-reply-channel? reply-ch))) {:ok? false :error :invalid-bridge-reply-channel}
+           (or (and has-cid? (nil? cid)) (and has-tid? (nil? tid))) {:ok? false :error :invalid-bridge-envelope}
+           :else (cond-> {:ok? true :rpc-req (stringify-shallow payload)}
+                   reply-ch (assoc :reply-channel reply-ch) cid (assoc :client-id cid)
+                   tid (assoc :target-bridge-id tid) nonce (assoc :mount-nonce nonce)))
+         (and allow-unwrapped-jsonrpc? (= "2.0" (get m "jsonrpc")) (string? (get m "method")))
+         {:ok? true :rpc-req m}
+         :else {:ok? false :error :invalid-bridge-envelope})))))
+
+(defn- peek-safety-check [args cmd-map]
+  (let [nested (stringify-shallow (get args "args"))
+        hn? (contains? nested "peek") ht? (contains? args "peek") hc? (contains? cmd-map "peek")
+        eff (cond hn? (get nested "peek") ht? (get args "peek") hc? (get cmd-map "peek") :else nil)]
+    (if (and (or hn? ht? hc?) (not (true? eff)))
+      [:mutating cmd-map]
+      [:read-only (assoc cmd-map "peek" true)])))
+
+(defn classify-tool-call
+  "Pure classifier translating and classifying an MCP `tools/call` into `:safety` in `#{:read-only :mutating :forbidden :invalid}`."
+  [tool-name raw-args]
+  (let [tname (str/trim (str tool-name))
+        args (stringify-shallow raw-args)
+        translated (schema/tool-call->cmd-map tname args)]
+    (if-not (:ok? translated)
+      {:ok? false :safety :invalid :tool tname :error (:error translated)}
+      (let [cmd-map0 (:cmd-map translated)
+            cmd (str (get cmd-map0 "cmd"))
+            [safety cmd-map]
+            (cond
+              (contains? forbidden-bridge-cmds cmd) [:forbidden cmd-map0]
+              (= tname "bitecho_identity")
+              [(if (contains? ro-identity-actions (str/lower-case (str (or (get args "action") "status")))) :read-only :mutating) cmd-map0]
+              (= tname "bitecho_discover") [:read-only cmd-map0]
+              (contains? #{"bitecho_inbox" "bitecho_wait"} tname) (peek-safety-check args cmd-map0)
+              (= tname "bitecho_storage")
+              [(if (contains? ro-storage-ops (str/lower-case (str (or (get args "op") (if (schema/kget args "path" "cid") "artifact_get" "list")))))
+                 :read-only :mutating) cmd-map0]
+              (= tname "bitecho_escrow")
+              [(if (contains? ro-escrow-ops (str/lower-case (str (or (get args "op") "list")))) :read-only :mutating) cmd-map0]
+              (contains? #{"bitecho_connect" "bitecho_send"} tname) [:mutating cmd-map0]
+              (= tname "bitecho_ctl")
+              (let [nested (when (map? (get args "args")) (stringify-shallow (get args "args")))]
+                (cond
+                  (contains? forbidden-bridge-cmds cmd) [:forbidden cmd-map0]
+                  (= cmd "statusz")
+                  (let [has-url? (some (fn [m] (some #(when (map? m) (schema/non-blank-str? (str (or (get m %) ""))))
+                                                     ["url" "relay_url" "relay-url" "relay"]))
+                                       [cmd-map0 args nested])
+                        raw-peer (some #(when (map? %) (get % "peer")) [cmd-map0 args nested])
+                        peer-ok? (or (nil? raw-peer)
+                                     (contains? #{"ns1" "ns2" "ns3" "node1" "node2" "node3" "all" "fleet"}
+                                                (schema/lower-trim (str raw-peer))))]
+                    [(if (or has-url? (not peer-ok?)) :forbidden :read-only) cmd-map0])
+                  (contains? #{"inbox" "wait" "wait-event"} cmd) (peek-safety-check args cmd-map0)
+                  (contains? read-only-ctl-cmds cmd) [:read-only cmd-map0]
+                  :else [:mutating cmd-map0]))
+              :else [:mutating cmd-map0])]
+        {:ok? true :safety safety :tool tname :cmd cmd :cmd-map cmd-map}))))
+
+(defn sanitize-bridge-response
+  "Recursively redacts sensitive private-key, passphrase, keystore, and host-local path/LAN/PID keys."
+  [v]
+  (cond
+    (map? v) (reduce-kv (fn [acc k val] (assoc acc k (if (sensitive-bridge-key? k) "[REDACTED]" (sanitize-bridge-response val)))) {} v)
+    (or (vector? v) (sequential? v)) (mapv sanitize-bridge-response v)
+    :else v))
+
+(defn validate-sandbox-flags
+  "Validates HTML iframe sandbox attribute strings fail-closed."
+  [sandbox-attr {:keys [allow-same-origin-sandbox?]}]
+  (let [tokens (when (string? sandbox-attr) (->> (str/split (str/lower-case sandbox-attr) #"\s+") (remove str/blank?) set))]
+    (cond
+      (empty? tokens) {:ok? false :error :missing-sandbox-attribute}
+      (not (contains? tokens "allow-scripts")) {:ok? false :error :missing-allow-scripts-sandbox}
+      (and (contains? tokens "allow-same-origin") (not allow-same-origin-sandbox?)) {:ok? false :error :unsafe-same-origin-sandbox-escape}
+      :else {:ok? true :tokens tokens})))
+
+(def max-hosted-html-bytes "Maximum byte size permitted for a pubkey-hosted `text/html` artifact (512 KiB)." max-text-render-bytes)
+(def hosted-html-allowed-media-types "Allowed media types for pubkey-hosted HTML web apps." #{"text/html" "text/html; charset=utf-8"})
+(def hosted-html-strict-csp
+  "Fail-closed Content-Security-Policy injected into sandboxed `srcdoc` HTML artifacts."
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none';")
+
+(defn validate-hosted-html-artifact
+  "Validates a signed pubkey-hosted `text/html` artifact and derives `[app-origin cid]` `:grant-key`."
+  [{:keys [authority path cid media-type signature-verified? html]}]
+  (let [auth (when (string? authority) (str/trim authority))
+        p (when (string? path) (str/trim path))
+        c (when (string? cid) (schema/lower-trim cid))
+        mt (when (string? media-type) (-> media-type str/trim str/lower-case (str/replace #"\s*;\s*" "; ")))]
+    (cond
+      (not (true? signature-verified?)) {:ok? false :error :artifact-signature-unverified}
+      (or (nil? auth) (not (re-matches #"^[A-Za-z0-9._:-]{8,160}$" auth))) {:ok? false :error :invalid-hosted-html-authority}
+      (not (valid-relative-path? p)) {:ok? false :error :invalid-hosted-html-path}
+      (not (schema/valid-cid64-lc? c)) {:ok? false :error :invalid-hosted-html-cid}
+      (not (contains? hosted-html-allowed-media-types mt)) {:ok? false :error :invalid-hosted-html-media-type}
+      (not (schema/non-blank-str? html)) {:ok? false :error :empty-hosted-html}
+      (> (fressian/utf8-byte-len html) max-hosted-html-bytes) {:ok? false :error :hosted-html-too-large}
+      :else
+      (let [app-origin (str "bitecho-app://" auth "/" p)]
+        {:ok? true :authority auth :path p :cid c :media-type mt :app-origin app-origin :grant-key [app-origin c]}))))
+
+(defn wrap-sandboxed-html-srcdoc
+  "Hardens a hosted HTML document for `<iframe sandbox=\"allow-scripts\" srcdoc=\"...\">`."
+  [html]
+  (let [stripped (-> (str html)
+                     (str/replace #"(?is)<meta\b[^>]*http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>" "")
+                     (str/replace #"(?is)<base\b[^>]*>" ""))
+        csp-tag (str "<meta http-equiv=\"Content-Security-Policy\" content=\"" hosted-html-strict-csp "\">")
+        head-m (re-find #"(?is)^(.*?<head\b[^>]*>)(.*)$" stripped)
+        doc-m (re-find #"(?is)^(\s*<!doctype\b[^>]*>)(.*)$" stripped)]
+    (cond
+      (and head-m (not (re-find #"(?i)<(?:script|link)\b" (nth head-m 1)))) (str (nth head-m 1) csp-tag (nth head-m 2))
+      doc-m (str (nth doc-m 1) "<head>" csp-tag "</head>" (nth doc-m 2))
+      :else (str "<!doctype html><head>" csp-tag "</head>" stripped))))
+
+(defn validate-app-url
+  "Rejects dangerous/external app URLs unless explicitly allowed in `:allowed-origins`."
+  [url {:keys [self-origin allowed-origins]}]
+  (if (or (not (schema/non-blank-str? url)) (re-find #"[\r\n\u0000\\]" url))
+    {:ok? false :error :invalid-app-url}
+    (let [u (str/trim url)]
+      (cond
+        (or (str/starts-with? u "//") (str/starts-with? u "/\\")) {:ok? false :error :protocol-relative-url-rejected}
+        (or (str/starts-with? u "/") (str/starts-with? u "./")) {:ok? true :url u}
+        :else
+        (if-let [[_ origin] (re-matches #"^(https?://[^/?#]+).*$" u)]
+          (if (allowed-bridge-origin? origin {:self-origin self-origin :allowed-origins allowed-origins :allow-loopback? true})
+            {:ok? true :url u}
+            {:ok? false :error :untrusted-app-url-origin})
+          {:ok? false :error :invalid-app-url})))))
+
+(defn- restrict-tool-readonly [tool]
+  (case (get tool "name")
+    "bitecho_identity" (if (get-in tool ["inputSchema" "properties" "action"])
+                         (assoc-in tool ["inputSchema" "properties" "action" "enum"] ["status" "identity" "account" "balance"]) tool)
+    "bitecho_storage" (if (get-in tool ["inputSchema" "properties" "op" "enum"])
+                        (assoc-in tool ["inputSchema" "properties" "op" "enum"] ["get" "list" "artifact_get" "artifact_list"]) tool)
+    "bitecho_escrow" (if (get-in tool ["inputSchema" "properties" "op" "enum"])
+                       (assoc-in tool ["inputSchema" "properties" "op" "enum"] ["list" "bounties" "spend_dac_list" "vault_status" "puzzle_eval"]) tool)
+    tool))
+
+(defn filter-manifest-tools
+  "Returns MCP tool descriptors permitted by an app bridge `policy`."
+  [policy]
+  (let [pol (or policy {})
+        allowed-tools (when-let [at (:allowed-tools pol)] (set (map str at)))
+        allow-mut? (= :allow-with-confirm (:mutation-policy pol))]
+    (->> schema/curated-mcp-tools
+         (filter (fn [tool]
+                   (let [tname (get tool "name")]
+                     (and (or (nil? allowed-tools) (contains? allowed-tools tname))
+                          (or allow-mut?
+                              (and (not (contains? #{"bitecho_connect" "bitecho_send"} tname))
+                                   (or (not= "bitecho_ctl" tname) (contains? (or allowed-tools #{}) "bitecho_ctl"))))))))
+         (map #(if allow-mut? % (restrict-tool-readonly %)))
+         vec)))
+
+(defn- reject-decision [req-id rpc-code message reason & [detail]]
+  {:ok? false :action :reject :error reason
+   :rpc-response (jsonrpc-error-response req-id rpc-code message (merge {:reason (name reason)} detail))
+   :diagnostics [(cond-> {:fx/type :fx/diagnose :reason reason} detail (assoc :detail detail))]})
+
+(defn- attach-bc-scope [decision t-mode env-res]
+  (if (= t-mode :broadcast-channel)
+    (cond-> decision
+      (:reply-channel env-res) (assoc :reply-channel (:reply-channel env-res))
+      (:client-id env-res) (assoc :client-id (:client-id env-res)))
+    decision))
+
+(defn evaluate-bridge-request
+  "Pure Sans-IO authorization + policy reducer for Browser MCP App Bridge requests."
+  [{:keys [transport source-origin self-origin source-matched? sandboxed-null-origin? envelope policy]}]
+  (let [pol (or policy {})
+        t-mode (or transport :post-message)
+        mutation-policy (or (:mutation-policy pol) :deny)
+        allowed-tools (when-let [at (:allowed-tools pol)] (set (map str at)))
+        allowed-subnets (when-let [asub (:allowed-subnets pol)] (set (map str asub)))
+        env-res (unwrap-bridge-envelope envelope (select-keys pol [:allow-unwrapped-jsonrpc?]))
+        raw-req (:rpc-req env-res)
+        req-id (when (map? raw-req) (get raw-req "id"))
+        allow-lb? (if (contains? pol :allow-loopback?) (:allow-loopback? pol) true)
+        origin-ok? (allowed-bridge-origin?
+                    source-origin {:self-origin self-origin :allowed-origins (:allowed-origins pol) :allow-loopback? allow-lb?
+                                   :sandboxed-source-matched? (boolean (and (= t-mode :post-message) source-matched?))
+                                   :allow-sandboxed-null-origin? (boolean sandboxed-null-origin?)})]
+    (cond
+      (and (= t-mode :post-message) (not source-matched?))
+      (reject-decision req-id -32001 "Untrusted postMessage source window" :mcp-bridge-untrusted-source)
+
+      (and (= t-mode :broadcast-channel) (some? source-origin)
+           (not (allowed-bridge-origin? source-origin {:self-origin self-origin :allowed-origins (:allowed-origins pol) :allow-loopback? allow-lb?})))
+      (attach-bc-scope (reject-decision req-id -32001 "BroadcastChannel origin not permitted" :mcp-bridge-origin-rejected {:origin source-origin}) t-mode env-res)
+
+      (and (= t-mode :post-message) (not origin-ok?))
+      (reject-decision req-id -32001 "Bridge postMessage origin not permitted" :mcp-bridge-origin-rejected {:origin source-origin})
+
+      (and (not (:ok? env-res)) (= :invalid-bridge-reply-channel (:error env-res)))
+      (reject-decision req-id -32600 "Invalid BroadcastChannel reply_channel" :invalid-bridge-reply-channel)
+
+      (not (:ok? env-res))
+      (reject-decision nil -32600 "Invalid bitecho-mcp-v1 bridge envelope" :invalid-bridge-envelope)
+
+      (and (= t-mode :post-message) (some? (:mount-nonce pol)) (not= (str (:mount-nonce pol)) (str (:mount-nonce env-res))))
+      (reject-decision req-id -32001 "Hosted app mount_nonce mismatch" :mcp-bridge-nonce-mismatch)
+
+      (and (= t-mode :broadcast-channel) (:target-bridge-id env-res) (:bridge-id pol) (not= (:target-bridge-id env-res) (:bridge-id pol)))
+      {:ok? true :action :ignore-notification :diagnostics []}
+
+      (not= "2.0" (get raw-req "jsonrpc"))
+      (attach-bc-scope (reject-decision req-id -32600 "Invalid JSON-RPC version (expected 2.0)" :invalid-jsonrpc-version) t-mode env-res)
+
+      (and (nil? (get raw-req "method")) (or (contains? raw-req "result") (contains? raw-req "error")))
+      {:ok? true :action :ignore-response :diagnostics []}
+
+      (or (nil? req-id) (str/starts-with? (str (get raw-req "method")) "notifications/"))
+      {:ok? true :action :ignore-notification :diagnostics []}
+
+      (and (= t-mode :broadcast-channel) (true? (:require-scoped-bc-reply? pol)) (nil? (:reply-channel env-res)))
+      (reject-decision req-id -32600 "BroadcastChannel request requires a scoped reply_channel" :mcp-bridge-unscoped-reply-rejected)
+
+      :else
+      (let [method (str (get raw-req "method"))]
+        (attach-bc-scope
+         (if-not (contains? bridge-allowed-rpc-methods method)
+           (reject-decision req-id -32601 (str "Method not permitted across app bridge: " method) :mcp-bridge-method-not-allowed {:method method})
+           (cond
+             (= "tools/list" method)
+             {:ok? true :action :direct-response :safety :read-only
+              :rpc-response {"jsonrpc" "2.0" "id" req-id "result" {"tools" (filter-manifest-tools pol)}} :diagnostics []}
+
+             (not= "tools/call" method)
+             {:ok? true :action :execute-rpc :safety :read-only :rpc-req raw-req :diagnostics []}
+
+             :else
+             (let [params (stringify-shallow (get raw-req "params"))
+                   tool-name (str (get params "name"))
+                   raw-args (stringify-shallow (get params "arguments"))
+                   cls (classify-tool-call tool-name raw-args)
+                   cmd-map (:cmd-map cls)
+                   target-sub (or (get raw-args "subnet_id") (get cmd-map "subnet_id") (get raw-args "subnet"))
+                   force-peek? (or (contains? #{"bitecho_inbox" "bitecho_wait"} tool-name)
+                                   (and (= tool-name "bitecho_ctl") (contains? #{"inbox" "wait" "wait-event"} (:cmd cls))))
+                   bridged-rpc? (and (= tool-name "bitecho_ctl") (contains? #{"rpc" "repl"} (:cmd cls)))
+                   nested (stringify-shallow (get raw-args "args"))]
+               (cond
+                 (not (:ok? cls))
+                 (reject-decision req-id -32602 (or (:error cls) "Unknown MCP tool") :unknown-mcp-tool {:tool tool-name})
+
+                 (= :forbidden (:safety cls))
+                 (reject-decision req-id -32003 (str "Command forbidden in app bridge: " (:cmd cls))
+                                  :mcp-bridge-forbidden-command {:tool tool-name :cmd (:cmd cls)})
+
+                 (and allowed-tools (not (contains? allowed-tools tool-name)))
+                 (reject-decision req-id -32001 (str "Tool not in app manifest allowlist: " tool-name)
+                                  :mcp-bridge-tool-not-permitted {:tool tool-name})
+
+                 (and allowed-subnets (schema/non-blank-str? target-sub) (not (contains? allowed-subnets target-sub)))
+                 (reject-decision req-id -32001 (str "Subnet not permitted by app manifest: " target-sub)
+                                  :mcp-bridge-subnet-not-permitted {:subnet-id target-sub})
+
+                 (= :read-only (:safety cls))
+                 {:ok? true :action :execute-rpc :safety :read-only :tool tool-name :cmd (:cmd cls) :cmd-map cmd-map :diagnostics []
+                  :rpc-req (assoc-in raw-req ["params" "arguments"]
+                                     (cond-> raw-args
+                                       force-peek? (assoc "peek" true)
+                                       (and force-peek? (= tool-name "bitecho_ctl")) (assoc "args" (assoc nested "peek" true))))}
+
+                 (and bridged-rpc? (or (some? (:allowed-peers pol)) (some? (:app-origin pol)))
+                      (contains-smuggled-session-key? raw-args))
+                 (reject-decision req-id -32001 "Explicit session_id/to not permitted on peer-allowlisted bridged RPC"
+                                  :mcp-bridge-session-smuggle-rejected)
+
+                 (and bridged-rpc? (or (some? (:allowed-peers pol)) (some? (:app-origin pol)))
+                      (let [eff-peers (set (map #(schema/lower-trim (str %)) (or (:allowed-peers pol) #{})))
+                            np (get nested "peer") tp (get raw-args "peer")
+                            pr (or np tp)
+                            pn (when (string? pr) (schema/lower-trim pr))]
+                        (or (and (some? np) (some? tp) (not= (schema/lower-trim (str np)) (schema/lower-trim (str tp))))
+                            (nil? pn) (not (contains? eff-peers pn)))))
+                 (reject-decision req-id -32001 "Target peer not permitted by app manifest" :mcp-bridge-peer-not-permitted)
+
+                 (and bridged-rpc? (or (some? (:allowed-ops pol)) (some? (:app-origin pol)))
+                      (let [norm-op (fn [v] (when (some? v) (let [s (str/trim (str v))] (if (str/starts-with? s ":") (subs s 1) s))))
+                            eff-ops (set (keep norm-op (or (:allowed-ops pol) #{})))
+                            no (norm-op (get nested "op")) to (norm-op (get raw-args "op"))
+                            op-n (if (= "repl" (:cmd cls)) "sci-eval" (or no to))]
+                        (or (and (some? no) (some? to) (not= no to)) (nil? op-n) (not (contains? eff-ops op-n)))))
+                 (reject-decision req-id -32001 "RPC operation not permitted by app manifest" :mcp-bridge-op-not-permitted)
+
+                 (and (= :allow-with-confirm mutation-policy)
+                      (or (not= t-mode :broadcast-channel) (boolean (:allow-broadcast-channel-mutations? pol))))
+                 (let [patched (if (and bridged-rpc? (or (:app-origin pol) (:app-cid pol) (:capability-scope pol) (some? (:allowed-peers pol))))
+                                 (let [n-clean (dissoc nested "session_id" "session-id" "to")
+                                       t-clean (dissoc raw-args "app_origin" "app_cid" "capability_scope" "peer" "session_id" "session-id" "to")
+                                       pv (or (get nested "peer") (get raw-args "peer"))
+                                       stamped (cond-> n-clean
+                                                 (string? pv) (assoc "peer" (schema/lower-trim pv))
+                                                 (:app-origin pol) (assoc "app_origin" (str (:app-origin pol)))
+                                                 (:app-cid pol) (assoc "app_cid" (str (:app-cid pol)))
+                                                 (:capability-scope pol) (assoc "capability_scope" (str (:capability-scope pol))))]
+                                   (assoc-in raw-req ["params" "arguments"] (assoc t-clean "args" stamped)))
+                                 raw-req)
+                       gk (when (and (:app-origin pol) (:app-cid pol)) [(str (:app-origin pol)) (str (:app-cid pol))])]
+                   (cond-> {:ok? true :action :confirm-and-execute :safety :mutating :tool tool-name
+                            :cmd (:cmd cls) :cmd-map cmd-map :rpc-req patched :diagnostics []}
+                     gk (assoc :grant-key gk)))
+
+                 :else
+                 (reject-decision req-id -32001 (str "Mutating tool blocked in read-only app bridge: " tool-name " (" (:cmd cls) ")")
+                                  :mcp-bridge-mutation-denied {:tool tool-name :cmd (:cmd cls)})))))
+         t-mode env-res)))))
+
+(defn sanitize-mcp-bridge-payload
+  "Redacts sensitive keys recursively and sanitizes embedded JSON text items in `[\"result\" \"content\"]`."
+  [resp-clj parse-json-fn write-json-fn]
+  (let [s1 (sanitize-bridge-response resp-clj)
+        content (schema/safe-map-get (schema/safe-map-get s1 "result") "content")]
+    (if-not (sequential? content)
+      s1
+      (assoc-in s1 ["result" "content"]
+                (mapv (fn [item]
+                        (if (and (map? item) (= "text" (schema/safe-map-get item "type"))
+                                 (string? (schema/safe-map-get item "text"))
+                                 (let [t (str/trim (schema/safe-map-get item "text"))]
+                                   (or (str/starts-with? t "{") (str/starts-with? t "["))))
+                          (try (assoc item "text" (write-json-fn (sanitize-bridge-response (parse-json-fn (schema/safe-map-get item "text")))))
+                               (catch #?(:clj Exception :cljs :default) _ item))
+                          item))
+                      content)))))
+
+(defn record-bridge-decision-stats
+  "Pure reducer updating bridge stats counters and diagnostics from a bridge `decision`."
+  [stats decision]
+  (let [st1 (update (or stats {}) :requests schema/inc0)]
+    (if (:ok? decision)
+      (update st1 :allowed schema/inc0)
+      (-> st1 (update :denied schema/inc0) (update :diagnostics (fnil into []) (or (:diagnostics decision) []))))))
+
+(defn plan-bridge-decision-action
+  "Pure planner translating an `evaluate-bridge-request` decision into an execution plan."
+  [decision has-confirm-fn? parse-json-fn write-json-fn]
+  (case (:action decision)
+    (:ignore-notification :ignore-response) {:plan :ignore}
+    (:reject :direct-response)
+    (if-let [resp (:rpc-response decision)]
+      {:plan :reply :envelope (wrap-bridge-envelope (sanitize-mcp-bridge-payload resp parse-json-fn write-json-fn))}
+      {:plan :ignore})
+    :execute-rpc {:plan :execute-rpc :req-id (schema/safe-map-get (:rpc-req decision) "id") :rpc-req (:rpc-req decision)}
+    :confirm-and-execute
+    (let [req-id (schema/safe-map-get (:rpc-req decision) "id")]
+      (if-not has-confirm-fn?
+        {:plan :deny :req-id req-id :code -32002 :message "User confirmation callback required for mutating MCP tool"}
+        {:plan :confirm-and-execute :req-id req-id :rpc-req (:rpc-req decision)
+         :confirm-payload {"tool" (:tool decision) "cmd" (:cmd decision) "cmdMap" (:cmd-map decision) "rpcReq" (:rpc-req decision)}}))
+    {:plan :ignore}))
+
+(defn attributed-bc-envelope?
+  "True iff `env-clj` is a same-origin attributed artifact-app BroadcastChannel envelope with a valid scoped reply channel."
+  [env-clj src-origin self-origin]
+  (boolean (and (map? env-clj)
+                (= mcp-bridge-channel (schema/safe-map-get env-clj "channel"))
+                (or (some? (schema/safe-map-get env-clj "app_origin")) (some? (schema/safe-map-get env-clj "app_cid")))
+                (= src-origin self-origin)
+                (valid-bc-reply-channel? (schema/safe-map-get env-clj "reply_channel")))))
+
+(defn build-bc-scoped-reply
+  "Attaches optional `reply_channel` and `client_id` routing fields to a BroadcastChannel reply map."
+  [msg-map reply-ch client-id]
+  (cond-> msg-map reply-ch (assoc "reply_channel" reply-ch) client-id (assoc "client_id" client-id)))
+
+(defn plan-attributed-bc-request
+  "Pure planner for attributed artifact-app BroadcastChannel MCP requests."
+  [{:keys [env-clj verify-app-fn allowed-paid-plugin-ops prepare-rpc-fn]}]
+  (let [raw-req (schema/safe-map-get env-clj "payload")
+        shape (validate-attributed-bc-request raw-req)]
+    (case (:action shape)
+      :ignore {:plan :ignore}
+      :reject {:plan :deny :req-id (when (map? raw-req) (schema/safe-map-get raw-req "id")) :code (:code shape) :message (:message shape)}
+      :ok
+      (let [req-id (schema/safe-map-get raw-req "id")
+            id-chk (verify-app-fn (str (schema/safe-map-get env-clj "app_origin")) (str (schema/safe-map-get env-clj "app_cid")))]
+        (if-not (:ok? id-chk)
+          {:plan :deny :req-id req-id :code -32003 :message (str "App origin verification failed: " (name (:error id-chk)))}
+          (let [method (str (schema/safe-map-get raw-req "method"))
+                stripped-res (strip-caller-app-fields (or (schema/safe-map-get raw-req "params") {}))]
+            (if-not (:ok? stripped-res)
+              {:plan :deny :req-id req-id :code -32003 :message (name (:error stripped-res))}
+              (let [params (:value stripped-res)
+                    tool-name (str (schema/safe-map-get params "name"))
+                    raw-args (or (schema/safe-map-get params "arguments") {})
+                    scope (classify-app-rpc-scope method tool-name raw-args {:allowed-paid-plugin-ops (or allowed-paid-plugin-ops #{})})
+                    safe-params (if (and (not= :paid-mutation scope) (map? (schema/safe-map-get params "arguments")))
+                                  (assoc params "arguments" (strip-payment-fields raw-args)) params)
+                    cmd (str (schema/safe-map-get raw-args "cmd"))
+                    nested (or (schema/safe-map-get raw-args "args") {})
+                    op (str (or (schema/safe-map-get raw-args "op") (schema/safe-map-get nested "op") ""))
+                    peer (str (or (schema/safe-map-get nested "peer") (schema/safe-map-get raw-args "peer") ""))
+                    eff-req (prepare-rpc-fn raw-req safe-params tool-name cmd id-chk)]
+                (cond
+                  (and (= tool-name "bitecho_ctl") (= cmd "rpc") (contains-smuggled-session-key? raw-args))
+                  {:plan :deny :req-id req-id :code -32001 :message "Explicit session_id/to not permitted on bridged artifact RPC"}
+                  (= :forbidden scope) {:plan :deny :req-id req-id :code -32003 :message "Operation forbidden for artifact app"}
+                  (= :public-read scope) {:plan :execute :req-id req-id :eff-req eff-req}
+                  (contains? #{:sensitive-read :mutation :paid-mutation} scope)
+                  {:plan :prompt-and-execute :req-id req-id :eff-req eff-req :scope scope
+                   :modal-opts {:app-origin (:app-origin id-chk) :cid (:cid id-chk) :authority (:authority id-chk)
+                                :scope scope :tool tool-name :cmd cmd :op op :peer peer
+                                :paid-summary (when (= :paid-mutation scope) (format-paid-mutation-confirm-summary raw-args))}}
+                  :else {:plan :deny :req-id req-id :code -32003 :message "Operation forbidden for artifact app"})))))))))
+
+(defn validate-artifact-app-launch
+  "Pure validation & mount-spec builder for `launchArtifactApp`."
+  [{:keys [opts computed-cid]}]
+  (let [m (if (map? opts) opts {})
+        html-str (str (:html m))
+        claimed-cid (schema/lower-trim (str (:cid m)))
+        art-chk (if-not (and (not (str/blank? claimed-cid)) (= claimed-cid computed-cid))
+                  {:ok? false :error :artifact-cid-mismatch}
+                  (validate-hosted-html-artifact
+                   {:authority (schema/kget m :authority :pubkey) :path (:path m) :cid claimed-cid
+                    :media-type (or (schema/kget m :mediaType :media-type :media_type) "text/html")
+                    :signature-verified? (boolean (schema/kget m :signatureVerified :signature-verified?))
+                    :html html-str}))]
+    (if-not (:ok? art-chk)
+      {:ok? false :error (:error art-chk)}
+      {:ok? true :art-chk art-chk :wrapped-html (wrap-sandboxed-html-srcdoc html-str)})))
+
+(defn build-artifact-app-mount-spec
+  "Pure builder for `launchArtifactApp` mount options, iframe init message, and result extras."
+  [opts art-chk mount-nonce]
+  {:mount-opts (assoc opts :sandboxedNullOrigin true :appOrigin (:app-origin art-chk) :appCid (:cid art-chk)
+                      :mountNonce mount-nonce
+                      :allowedPeers (or (schema/kget opts :allowedPeers :allowed-peers) [])
+                      :allowedOps (or (schema/kget opts :allowedOps :allowed-ops) []))
+   :init-message {"channel" mcp-bridge-channel "type" "init" "mount_nonce" mount-nonce
+                  "app_origin" (:app-origin art-chk) "app_cid" (:cid art-chk)}
+   :result-extras {"appOrigin" (:app-origin art-chk) "cid" (:cid art-chk) "grantKey" (:grant-key art-chk)
+                   "mountNonce" mount-nonce "sandbox" "allow-scripts"}})
+
+(defn grant-modal-spec
+  "Pure UI spec for the Artifact App permission confirmation modal."
+  [scope body-text]
+  (let [paid? (= :paid-mutation scope)
+        accent (if paid? "#f59e0b" "#38bdf8")
+        btn-bg (if paid? "#d97706" "#0284c7")]
+    {:overlay-css "position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.78);display:flex;align-items:center;justify-content:center;font-family:ui-sans-serif,system-ui,sans-serif;"
+     :card-css (str "background:#0f172a;color:#e2e8f0;border:1px solid " accent ";border-radius:10px;padding:18px;max-width:520px;width:92%;box-shadow:0 16px 40px rgba(0,0,0,0.6);")
+     :title-css (str "margin:0 0 10px;font-size:15px;color:" accent ";")
+     :title-text (if paid? "BitEcho Paid RPC Confirmation (ONE-SHOT)"
+                     (str "BitEcho Artifact App Permission Request (" (str/upper-case (name scope)) ")"))
+     :body-css "font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;background:#0b1220;padding:10px;border-radius:6px;border:1px solid #334155;margin-bottom:14px;"
+     :body-text body-text
+     :btn-row-css "display:flex;gap:10px;justify-content:flex-end;"
+     :deny-css "padding:8px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font-weight:600;"
+     :allow-css (str "padding:8px 14px;border-radius:6px;border:1px solid " btn-bg ";background:" btn-bg ";color:#fff;cursor:pointer;font-weight:600;")
+     :allow-text (if paid? "Approve Paid Call (Once)" "Allow for Session (30m)")}))
+
+(defn verify-attributed-app-pointer
+  "Pure verifier for attributed artifact-app origin + CID against cached/light-state pointers."
+  [app-origin app-cid cached light-state match-ptr-fn verify-ptr-fn]
+  (let [norm-cid (when (string? app-cid) (schema/lower-trim app-cid))
+        parsed (parse-app-origin app-origin)
+        all-ptrs (when light-state (vals (core-record/state-all-pointers light-state)))
+        eff (match-ptr-fn parsed norm-cid all-ptrs cached verify-ptr-fn)]
+    (verify-app-grant-identity
+     {:app-origin app-origin :app-cid norm-cid :pointer-authority (:authority eff)
+      :pointer-path (:path eff) :pointer-target-cid (:target-cid eff)
+      :pointer-sig-ok? (true? (:sig-ok? eff))})))

@@ -6,9 +6,8 @@
      `/sandbox-frame` CSP/HTML invariants, and Rule-6 asset validator.
    - Pure per-`(app_origin, cid, scope)` session grant lifecycle (`transition-app-grants`,
      `check-app-grant`, `classify-app-rpc-scope`, `strip-payment-fields`, `strip-caller-app-fields`)."
-  (:require [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.mcp-bridge :as mcp-bridge]
-            [bitecho.plugin.artifact-browser :as ab]
+  (:require [bitecho.plugin.artifact-browser :as ab]
+            [bitecho.schema :as schema]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -86,7 +85,7 @@
                (= :artifact-too-large (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html" :size-bytes 900000})))
                (= :invalid-artifact-size (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html"})))
                (= :invalid-artifact-size (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html" :size-bytes "100"})))
-               (= "text/markdown" (hub-storage/infer-artifact-media-type "plans/notes.md" "text/html"))))))
+               (= "text/markdown" (schema/infer-artifact-media-type "plans/notes.md" "text/html"))))))
 
   (testing "/sandbox-frame headers, HTML, Markdown link safety, and asset validator"
     (let [hdrs ab/sandbox-frame-headers
@@ -178,8 +177,8 @@
              (= {:ok? false :error :relay-params-depth-exceeded}
                 (ab/strip-caller-app-fields (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18))))
              (= [false true :ignore :reject]
-                [(mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")
-                 (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")
+                [(ab/valid-bc-reply-channel? "bitecho-mcp-v1")
+                 (ab/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")
                  (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))
                  (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 303 "method" "tools/call"
                                                               "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}}))]))))

@@ -13,9 +13,9 @@
         on success/failure."
   (:require [bitecho.crypto :as crypto]
             #?(:clj [bitecho.fressian :as fressian])
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.primitive.blob :as chunk-const]
+            [bitecho.schema :as schema]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [clojure.data.json :as json])
@@ -94,9 +94,9 @@
                  delta (gen/choose 0 (* 50 1024 1024))
                  chunk-sz (gen/elements [65536 196608 262144 1048576])]
                 (let [b2 (+ b1 delta)
-                      t1 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
-                      t2 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b2 "chunk_size" chunk-sz})
-                      t1-again (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
+                      t1 (schema/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
+                      t2 (schema/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b2 "chunk_size" chunk-sz})
+                      t1-again (schema/compute-ctl-request-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})
                       sh1 (conn-core/compute-ctl-timeout-ms verb {"cmd" verb "total_bytes" b1 "chunk_size" chunk-sz})]
                   (and (= t1 t1-again)
                        (>= t1 60000)
@@ -112,8 +112,8 @@
                  c1 (gen/choose 1 200)
                  dc (gen/choose 0 200)]
                 (let [c2 (+ c1 dc)
-                      t1 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "chunks_count" c1})
-                      t2 (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "chunks_count" c2})]
+                      t1 (schema/compute-ctl-request-timeout-ms verb {"cmd" verb "chunks_count" c1})
+                      t2 (schema/compute-ctl-request-timeout-ms verb {"cmd" verb "chunks_count" c2})]
                   (and (>= t1 60000)
                        (<= t1 1800000)
                        (>= t2 t1)
@@ -121,19 +121,19 @@
 
 (deftest ^:fast ctl-artifact-timeout-scaling-unit-test
   (testing "Defaults preserve backwards-compatibility while raising chunked verbs far above 10s"
-    (is (and (= 10000 (cli/compute-ctl-request-timeout-ms "status" {"cmd" "status"}))
-             (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-put" {"cmd" "artifact-put"}))
-             (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-get" {"cmd" "artifact-get"}))
-             (>= (cli/compute-ctl-request-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)
-             (>= (cli/compute-ctl-request-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)
+    (is (and (= 10000 (schema/compute-ctl-request-timeout-ms "status" {"cmd" "status"}))
+             (= 60000 (schema/compute-ctl-request-timeout-ms "artifact-put" {"cmd" "artifact-put"}))
+             (= 60000 (schema/compute-ctl-request-timeout-ms "artifact-get" {"cmd" "artifact-get"}))
+             (>= (schema/compute-ctl-request-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)
+             (>= (schema/compute-ctl-request-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)
              (>= (conn-core/compute-ctl-timeout-ms "artifact-put-chunked" {"cmd" "artifact-put-chunked"}) 300000)))
     (is (>= (conn-core/compute-ctl-timeout-ms "artifact-get-chunked" {"cmd" "artifact-get-chunked"}) 300000)))
 
   (testing "Multi-MiB payloads scale above 60s and cap at 30 minutes"
-    (let [t-20m (cli/compute-ctl-request-timeout-ms
+    (let [t-20m (schema/compute-ctl-request-timeout-ms
                  "artifact-put-chunked"
                  {"cmd" "artifact-put-chunked" "total_bytes" (* 20 1024 1024) "chunk_size" 196608})
-          t-huge (cli/compute-ctl-request-timeout-ms
+          t-huge (schema/compute-ctl-request-timeout-ms
                   "artifact-put-chunked"
                   {"cmd" "artifact-put-chunked" "total_bytes" (* 500 1024 1024) "chunk_size" 196608})]
       (is (and (> t-20m 300000)

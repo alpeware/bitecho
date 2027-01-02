@@ -11,7 +11,6 @@
      `hydrate-artifact-get-async!` CID guard, `run-bounded-workers!`)."
   (:require [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -22,8 +21,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.grant :as ct]
@@ -277,7 +274,7 @@
                       args (into [mode-verb "--control-port" (str port) "--max-epoch-skew" (str skew)
                                   "--transport" tr "--relay-url" "https://ns1.bitecho.org/relay/v1"
                                   "--trusted-directory-pubkeys" "none"] extra)
-                      parsed (light-args/parse-light-node-args args {:getenv (constantly nil) :default-state-dir "/tmp/test-ln" :default-verb "get"})]
+                      parsed (schema/parse-light-node-args args {:getenv (constantly nil) :default-state-dir "/tmp/test-ln" :default-verb "get"})]
                   (and (= expected-mode (:mode parsed)) (= port (:control-port parsed)) (= skew (:max-epoch-skew parsed))
                        (= (keyword tr) (:transport parsed)) (= "https://ns1.bitecho.org" (:relay-url parsed))
                        (= #{} (:trusted-directory-pubkeys parsed))))))
@@ -304,19 +301,19 @@
 
 (deftest cli-seams-protocols-and-directory-contracts-test
   (testing "CLI flag preservation (spend-dac-*, storage-put, canonical aliases), verb completeness & protocols introspection"
-    (let [issue-m (cli/build-cmd-map "spend-dac-issue" ["--dac-id" "dac-01" "--holder" "aabbcc" "--max-amount" "5000" "--allowed-ops" "transfer" "--expires-epoch" "999"])
-          issue-m2 (cli/build-cmd-map "spend-dac-issue" ["--dac-id" "d2" "--holder" "bb" "--cap" "7500" "--expiry-epoch" "888"])
-          spend-m (cli/build-cmd-map "spend-dac-spend" ["--dac-id" "dac-01" "--op" "transfer" "--recipient" "ddeeff" "--amount" "1000" "--nonce" "n-1"])
-          revoke-m (cli/build-cmd-map "spend-dac-revoke" ["--dac-id" "dac-01"])
-          put-m (cli/build-cmd-map "storage-put" ["--subnet-id" "bitecho.org/lab-01" "--slot" "s1" "--text" "hello-bitecho"])
-          verbs cli/supported-cli-verbs
+    (let [issue-m (schema/build-cmd-map "spend-dac-issue" ["--dac-id" "dac-01" "--holder" "aabbcc" "--max-amount" "5000" "--allowed-ops" "transfer" "--expires-epoch" "999"])
+          issue-m2 (schema/build-cmd-map "spend-dac-issue" ["--dac-id" "d2" "--holder" "bb" "--cap" "7500" "--expiry-epoch" "888"])
+          spend-m (schema/build-cmd-map "spend-dac-spend" ["--dac-id" "dac-01" "--op" "transfer" "--recipient" "ddeeff" "--amount" "1000" "--nonce" "n-1"])
+          revoke-m (schema/build-cmd-map "spend-dac-revoke" ["--dac-id" "dac-01"])
+          put-m (schema/build-cmd-map "storage-put" ["--subnet-id" "bitecho.org/lab-01" "--slot" "s1" "--text" "hello-bitecho"])
+          verbs schema/supported-cli-verbs
           {:keys [pubkey privkey state]} (make-node "seams-1")
           empty-put (hub-dispatch/handle-command state {"cmd" "storage-put" "subnet_id" "bitecho.org/lab-01" "slot" "empty" "local_only" true} privkey)
           dir-reg (hub-dispatch/handle-command state {"cmd" "directory-register" "nickname" "unif4-nick" "domain" "bitecho.org"} privkey)
           pub-res (hub-dispatch/handle-command state {"cmd" "capability-publish" "subnet_id" "bitecho.org/lab-01"
                                                       "capability_id" "cap-1" "capability_type" "storage/blob-pinning"
                                                       "price_echo" 10 "burn_floor" 1 "seq" 1} privkey)
-          proto-res (hub-dispatch/handle-command (:state pub-res) (cli/build-cmd-map "protocols" ["--subnet-id" "bitecho.org/lab-01"]) privkey)
+          proto-res (hub-dispatch/handle-command (:state pub-res) (schema/build-cmd-map "protocols" ["--subnet-id" "bitecho.org/lab-01"]) privkey)
           unk (hub-dispatch/handle-command state {"cmd" "nonexistent-verb-xyz"} privkey)
           bad-dir (hub-identity/commit-directory-register-outcome (:state unk) {:response {"ok" true "nickname" "alice"}} {:ok? true :status 200 :descriptor {"bad" "sig"}})
           committed-403 (hub-common/fx-res (hub-storage/commit-pointer-replication-outcome state {:response {"ok" true "cid" "abc"}} {:ok? false :status 403 :stage :put-blob}))
@@ -346,9 +343,9 @@
                (and (= hub-ops/current-state-schema-version (:state-schema-version migrated))
                     (= {:seq 0 :offset 0} (:events-cursor migrated)) (= {:seq 42 :offset 8192} (:events-cursor with-cur)))
                (= "https://ns1.bitecho.org"
-                  (relay/normalize-relay-base-url "https://ns1.bitecho.org/relay/v1")
-                  (relay/normalize-relay-base-url "https://ns1.bitecho.org/relay/v1/")
-                  (relay/normalize-relay-base-url "https://ns1.bitecho.org/"))
+                  (schema/normalize-relay-base-url "https://ns1.bitecho.org/relay/v1")
+                  (schema/normalize-relay-base-url "https://ns1.bitecho.org/relay/v1/")
+                  (schema/normalize-relay-base-url "https://ns1.bitecho.org/"))
                (= {:needed? true :kind :capability-list :subnet "bitecho.org/lab-01" :prefix "subnet/bitecho.org/lab-01/capability/"}
                   (select-keys plan [:needed? :kind :subnet :prefix]))
                (and (= "0.23.28" config/version)
@@ -558,19 +555,19 @@
                  cid (gen/not-empty gen/string-alphanumeric)
                  path-seg (gen/not-empty gen/string-alphanumeric)]
                 (let [d {:default-state-dir "/tmp/test-ln"}
-                      p-status (light-args/parse-light-node-args ["ctl" "status"] d)
-                      p-inbox (light-args/parse-light-node-args ["ctl" "inbox" "--peek"] d)
-                      p-get (light-args/parse-light-node-args ["ctl" "get" "--sync" "--cid" cid] d)
-                      p-send (light-args/parse-light-node-args ["ctl" "send" "--session-id" sid "--text" txt "--burn" "0"] d)
-                      p-serve (light-args/parse-light-node-args ["serve" "--events-out" (str "/tmp/" path-seg ".jsonl")] d)
-                      p-bcast (light-args/parse-light-node-args ["ctl" "broadcast" "--subnet" "bitecho.org/dev" "--text" txt] d)
-                      p-put (light-args/parse-light-node-args ["ctl" "put" "--subnet" "bitecho.org/dev" "--path" path-seg "--text" txt] d)
-                      p-wait (light-args/parse-light-node-args ["ctl" "wait" "--timeout-ms" "250"] d)
-                      p-acc (light-args/parse-light-node-args ["ctl" "accept" "--session-id" sid] d)
-                      p-ans (light-args/parse-light-node-args ["ctl" "p2p-answer" "--session-id" sid "--offer" txt] d)
-                      c-inbox (cli/build-cmd-map "inbox" ["--peek"])
-                      c-send (cli/build-cmd-map "send" ["--session-id" sid "--text" txt "--burn" "0"])
-                      c-get (cli/build-cmd-map "get" ["--sync" "--cid" cid])]
+                      p-status (schema/parse-light-node-args ["ctl" "status"] d)
+                      p-inbox (schema/parse-light-node-args ["ctl" "inbox" "--peek"] d)
+                      p-get (schema/parse-light-node-args ["ctl" "get" "--sync" "--cid" cid] d)
+                      p-send (schema/parse-light-node-args ["ctl" "send" "--session-id" sid "--text" txt "--burn" "0"] d)
+                      p-serve (schema/parse-light-node-args ["serve" "--events-out" (str "/tmp/" path-seg ".jsonl")] d)
+                      p-bcast (schema/parse-light-node-args ["ctl" "broadcast" "--subnet" "bitecho.org/dev" "--text" txt] d)
+                      p-put (schema/parse-light-node-args ["ctl" "put" "--subnet" "bitecho.org/dev" "--path" path-seg "--text" txt] d)
+                      p-wait (schema/parse-light-node-args ["ctl" "wait" "--timeout-ms" "250"] d)
+                      p-acc (schema/parse-light-node-args ["ctl" "accept" "--session-id" sid] d)
+                      p-ans (schema/parse-light-node-args ["ctl" "p2p-answer" "--session-id" sid "--offer" txt] d)
+                      c-inbox (schema/build-cmd-map "inbox" ["--peek"])
+                      c-send (schema/build-cmd-map "send" ["--session-id" sid "--text" txt "--burn" "0"])
+                      c-get (schema/build-cmd-map "get" ["--sync" "--cid" cid])]
                   (and (= "ctl" (:verb p-status)) (= "status" (:ctl-subverb p-status))
                        (= "ctl" (:verb p-inbox)) (= "inbox" (:ctl-subverb p-inbox)) (true? (get c-inbox "peek"))
                        (= "ctl" (:verb p-get)) (= "get" (:ctl-subverb p-get)) (true? (get c-get "sync")) (= cid (get c-get "cid"))

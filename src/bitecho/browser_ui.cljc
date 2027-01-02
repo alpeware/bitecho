@@ -5,7 +5,6 @@
   (:require [bitecho.crypto.key-provider :as kp]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
-            [bitecho.hub.storage :as hub-storage]
             [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]
@@ -254,7 +253,7 @@
      :eff-cid (str/lower-case (str (or res-cid target-cid "")))
      :response (reduce (fn [m [k v]] (if (some? v) (assoc m k v) m))
                        {"ok" true "cid" (or res-cid target-cid) "subnet_id" resolved-sub
-                        "bytes_length" blen "media_type" (hub-storage/infer-artifact-media-type resolved-path raw-ct)
+                        "bytes_length" blen "media_type" (schema/infer-artifact-media-type resolved-path raw-ct)
                         "signature_verified" sig-ok? "remote" true}
                        [["path" resolved-path] ["text" txt] ["bytes_base64" b64]
                         ["authority" (:pointer/authority ptr-meta)] ["seq" (:pointer/seq ptr-meta)]

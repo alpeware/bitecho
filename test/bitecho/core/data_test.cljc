@@ -5,7 +5,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as read-index]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
@@ -17,8 +16,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
@@ -735,8 +732,8 @@
                (true? (get-in seeded-res [:policy-boot :ok?]))
                (true? (get-in persisted-res [:policy-boot :ok?]))
                (false? (get-in rollback-res [:policy-boot :ok?]))
-               (some #(= "--seed-genesis-policy" (:flag %)) flags/flag-registry)))
-      (is (some #{"--seed-genesis-policy"} cli/known-command-flags)))))
+               (some #(= "--seed-genesis-policy" (:flag %)) schema/flag-registry)))
+      (is (some #{"--seed-genesis-policy"} schema/known-command-flags)))))
 
 ;; Graduated from test/bitecho/p4_b_blob_manifest_cid_unification_test.cljc (Wave 9B)
 
@@ -1069,8 +1066,8 @@
                 (let [ws #(if sync? (conj % "--sync") %)
                       path (str "plans/item-" idx ".edn") slot (str "slot-" idx) cap (str "cap-" idx) bip (str "BIP-0" (+ 10 idx))]
                   (every? (fn [[verb toks exp-cmd]]
-                            (let [m (cli/build-cmd-map verb toks)]
-                              (and (:ok? (cli/validate-ctl-flags verb [] toks)) (= exp-cmd (get m "cmd")) (= sync? (true? (get m "sync"))))))
+                            (let [m (schema/build-cmd-map verb toks)]
+                              (and (:ok? (schema/validate-ctl-flags verb [] toks)) (= exp-cmd (get m "cmd")) (= sync? (true? (get m "sync"))))))
                           [["get" (ws ["--subnet-id" sub "--path" path]) "artifact-get"]
                            ["get" (ws ["--subnet-id" sub "--slot-id" slot]) "storage-get"]
                            ["get" (ws ["--subnet-id" sub "--capability-id" cap]) "capability-resolve"]
@@ -1133,14 +1130,14 @@
                   (let [c (chunk-const/resolve-read-target-cid @s verb cm)] (cb (if-let [b (get @disk-a c)] (chunk-const/inject-hydrated-blob @s c b) @s))))))
             :hydrate-pointer-readthrough! (fn [s _ _ _ cb] (cb @s))}
         ctx {:state-atom sa :state-file "/tmp/s/state.fressian" :conn-atom (atom {:phase :connected :generation 1}) :identity {:pubkey (:pubkey daemon) :privkey-bytes (:privkey daemon)} :bootstrap {} :conn-opts {}}
-        r0 (ln-shared/handle-serve-line! (cli/build-cmd-map "get" ["--subnet-id" sub "--path" path]) ctx io)
+        r0 (ln-shared/handle-serve-line! (schema/build-cmd-map "get" ["--subnet-id" sub "--path" path]) ctx io)
         _ (reset! remote-a a43)
-        r-nosync (ln-shared/handle-serve-line! (cli/build-cmd-map "get" ["--subnet-id" sub "--path" path]) ctx io)
-        r-sync (ln-shared/handle-serve-line! (cli/build-cmd-map "get" ["--sync" "--subnet-id" sub "--path" path]) ctx io)
+        r-nosync (ln-shared/handle-serve-line! (schema/build-cmd-map "get" ["--subnet-id" sub "--path" path]) ctx io)
+        r-sync (ln-shared/handle-serve-line! (schema/build-cmd-map "get" ["--sync" "--subnet-id" sub "--path" path]) ctx io)
         st55 (:state (hub-storage/hydrate-fetched-pointer-and-blob (:state daemon) :artifact-path sub path (:pointer a55) (:bytes a55)))
         eqv (hub-storage/hydrate-fetched-pointer-and-blob st55 :artifact-path sub path (:pointer a55e) (:bytes a55e))]
     (is (and (= [42 42 43] [(get r0 "seq") (get r-nosync "seq") (get r-sync "seq")])
-             (false? (get (cli/build-cmd-map "get" ["--sync=false" "--subnet-id" sub "--path" path]) "sync"))
-             (false? (get (cli/build-cmd-map "list" ["--local-only=false" "--subnet-id" sub "--prefix" "plans/"]) "local_only"))
-             (= :invalid-cli-flags (:mode (args/parse-light-node-args ["ctl" "get" "--sync=maybe" "--subnet-id" sub "--path" path] {:default-state-dir "/tmp/s"})))
+             (false? (get (schema/build-cmd-map "get" ["--sync=false" "--subnet-id" sub "--path" path]) "sync"))
+             (false? (get (schema/build-cmd-map "list" ["--local-only=false" "--subnet-id" sub "--prefix" "plans/"]) "local_only"))
+             (= :invalid-cli-flags (:mode (schema/parse-light-node-args ["ctl" "get" "--sync=maybe" "--subnet-id" sub "--path" path] {:default-state-dir "/tmp/s"})))
              (true? (:equivocation? eqv)) (= :remote-pointer-equivocation (:error eqv))))))

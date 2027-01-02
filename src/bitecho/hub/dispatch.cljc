@@ -14,7 +14,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.envelope :as admit]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
@@ -469,23 +468,23 @@
          raw-effective (if (map? nested-args) (merge nested-args (dissoc cmd-map "args" :args)) cmd-map)
          raw-cmd (schema/kget raw-effective "cmd" :cmd)]
      (wrap-out
-      (if (or (cli/help-requested? cmd-map) (cli/help-requested? raw-effective))
-        (plain-res state (assoc (cli/public-help-payload (when (and (string? raw-cmd) (not= raw-cmd "help")) raw-cmd))
+      (if (or (schema/help-requested? cmd-map) (schema/help-requested? raw-effective))
+        (plain-res state (assoc (schema/public-help-payload (when (and (string? raw-cmd) (not= raw-cmd "help")) raw-cmd))
                                 "verb" (str (or raw-cmd "help"))))
         (let [effective-map (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "query" "wait-event"} (str raw-cmd))
-                              (cli/desugar-cli-cmd-map raw-effective)
+                              (schema/desugar-cli-cmd-map raw-effective)
                               raw-effective)
               legacy-verb (or (get effective-map "legacy_verb")
                               (when (and (nil? (get raw-effective "canonical_cmd"))
                                          (string? raw-cmd)
-                                         (contains? cli/verb-alias-desugar-table raw-cmd)
-                                         (not (contains? cli/canonical-cli-verbs-set raw-cmd)))
+                                         (contains? schema/verb-alias-desugar-table raw-cmd)
+                                         (not (contains? schema/canonical-cli-verbs-set raw-cmd)))
                                 raw-cmd))
               legacy-diag (when legacy-verb
                             {:fx/type :fx/diagnose :reason :legacy-verb-used
                              :legacy-verb legacy-verb
                              :canonical-verb (or (get effective-map "canonical_cmd")
-                                                 (get-in cli/verb-alias-desugar-table [legacy-verb :canonical]))})
+                                                 (get-in schema/verb-alias-desugar-table [legacy-verb :canonical]))})
               state (if legacy-verb (hub-common/bump-diag state :legacy-verb-used) state)
               cmd-name (schema/kget effective-map "cmd" :cmd)
               raw-min-balance (schema/kget effective-map "min_balance" "min-balance" :min-balance :min_balance)

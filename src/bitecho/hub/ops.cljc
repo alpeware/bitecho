@@ -7,7 +7,6 @@
      subtracted `diag-delta-effects` (`M1`) and shared `common/strip-secret-keys` (`Lumen 464 L1`)."
   (:require [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
@@ -1868,29 +1867,10 @@
                                "Directory lookup uses 'get --name <domain/nickname>'; '--domain' is only for 'put'.")}
                    [{:fx/type :fx/diagnose :code :unsupported-cli-flag :reason :unsupported-cli-flag :verb v :flag fl}])))
 
-(def ^:private canonical-help-verbs
-  ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"])
-
 (defn exec-help
-  "Returns canonical public CLI help payload derived directly from `bitecho.config.flags` and `bitecho.schema`."
+  "Returns canonical public CLI help payload derived directly from `bitecho.schema`."
   [state opts]
-  (let [active-set (set (flags/active-cli-flag-names))
-        all-reg-set (set (map :flag flags/flag-registry))
-        pub-flags (filterv (fn [f]
-                             (and (not (contains? flags/unwired-envelope-v2-pin-flags f))
-                                  (or (not (contains? all-reg-set f))
-                                      (contains? active-set f))))
-                           schema/known-command-flags)]
-    (common/hub-ok state
-                   (if-let [f (:public-help-fn opts)]
-                     (f)
-                     {"ok" true
-                      "help" true
-                      "usage" "bitecho-light-node <verb> [flags]  (run 'help <verb>' for per-verb usage, flags, and examples)"
-                      "verbs" canonical-help-verbs
-                      "onboarding_verbs" ["faucet-claim"]
-                      "modes" ["one-shot" "serve" "ctl" "wait" "mcp"]
-                      "flags" pub-flags}))))
+  (common/hub-ok state (if-let [f (:public-help-fn opts)] (f) (schema/public-help-payload))))
 
 (defn step-ops-hub
   "Pure canonical hub step reducer `(step-ops-hub slice event) -> [slice' canonical-fx]`.

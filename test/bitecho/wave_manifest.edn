@@ -2,8 +2,8 @@
 ;; Every listed ns and defn MUST be absent from `src/` and is folded into
 ;; `deleted-zero-caller-defs` so deleted strata can never return.
 ;; `:min-delta-total-sexprs` is the honest upper bound on `Δtotal-sexprs` vs merge-base.
-{:wave "BIP-082-W3a"
- :base-ref "11a3a29875c51c011fab5a3df5ef6d8c5cecdf3d"
+{:wave "BIP-082-W3b"
+ :base-ref "2c9ea1a6903d9d558acf454bd31241a0d6359ee1"
  :deleted-nses [bitecho.shell.bootstrap-codec
                 bitecho.runtime
                 bitecho.shell.runtime-adapter
@@ -61,7 +61,14 @@
                 bitecho.index.statusz-dashboard
                 bitecho.index.artifact-browser
                 bitecho.backup.core
-                bitecho.shell.tracker-fold]
+                bitecho.shell.tracker-fold
+                ;; BIP-082-W3b Declarative Layer-0 schema.cljc CLI/Flags/MCP Gate + Artifact-Browser MCP Bridge (6 deleted src/ namespaces)
+                bitecho.config.flags
+                bitecho.light-node.args
+                bitecho.light-node.cli
+                bitecho.light-node.mcp
+                bitecho.light-node.mcp-bridge
+                bitecho.browser-cli]
  :deleted-defns ["admit-bounded-peer"
                  "admit-bounded-waiter"
                  "admit-bounded-peer-entry!"
@@ -140,6 +147,8 @@
                  "verify-a2-co-signed-receipt"
                  "canonical-a2-receipt-signing-payload"
                  ;; BIP-082-W2b retired wall-clock fallback in SCI sandbox
-                 "now-ms-default"]
- :min-delta-total-sexprs -8739
- :note "BIP-082-W3a: Extract non-consensus plugins/{tracker,artifact-browser,rolodex-backup} (consolidating tracker+dashboards 3->1) and unify mechanical cap/datalog.cljc, deleting 8 legacy src/ namespaces and retiring src/bitecho/{index,backup}/."}
+                 "now-ms-default"
+                 ;; BIP-082-W3b retired host process-env reader in pure CLI arg parser
+                 "default-process-env"]
+ :min-delta-total-sexprs -2474
+ :note "BIP-082-W3b: Fold & deduplicate declarative CLI verbs, flag-registry, args, --help, MCP JSON-RPC/HTTP, and pure Browser CLI inventories/normalizers into Layer-0 schema.cljc (zero upward requires/wall-clock/env), fold mcp_bridge.cljc into pure bitecho.plugin.artifact-browser, move browser runtime glue to shell/browser.cljc, delete 6 legacy src/ namespaces, and retire src/bitecho/config/."}

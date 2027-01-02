@@ -27,6 +27,7 @@
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.http :as http])
             #?(:clj [bitecho.shell.mesh :as shell-mesh])
@@ -1240,8 +1241,8 @@
                (nil? (subnet/normalize-principal-or-pubkey bad-pid))
                (= good-pid (storage/normalize-capability-id good-pid))
                (nil? (storage/normalize-capability-id bad-pid))
-               (true? (hub-common/valid-pubkey-hex? good-pid))
-               (false? (hub-common/valid-pubkey-hex? bad-pid))
+               (true? (schema/valid-pubkey-hex? good-pid))
+               (false? (schema/valid-pubkey-hex? bad-pid))
                (= good-pid (hub-common/normalize-pubkey-hex (str/upper-case good-pid)))
                (false? (:ok? default-res))
                (= :legacy-v0-identity-rejected (get-in default-res [:diagnose :reason]))

@@ -14,11 +14,11 @@
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
-            [bitecho.light-node.cli :as cli]
             [bitecho.plugin.artifact-browser :as artifact-browser]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as registry]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.schema :as schema]
             [bitecho.sci.sandbox :as sci-plugin]
             #?(:clj [bitecho.shell.http :as http])
             [bitecho.test-envelope-helpers :as env2-h]
@@ -704,10 +704,10 @@
               (get-in (pipeline/dry-run-quote-service gw-priv {:service-id "hidden-oracle" :op :plugin.hidden-oracle/eval :current-epoch 500 :include-private? true}) [:quote :max-price-ech])
               (boolean (get-in reg-priv [:plugins "echo-calc" :advertise?]))
               (get-in reg-pub [:plugins "echo-calc" :advertise?])
-              (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--advertise"]) "advertise")
-              (get (cli/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--no-advertise"]) "advertise")
-              (get (cli/build-cmd-map "service" ["list"]) "subcommand")
-              (mapv #(get (cli/build-cmd-map "service" ["quote" "--peer" bob-pk "--service" "echo-calc" "--op" "plugin.echo-calc/eval"]) %)
+              (get (schema/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--advertise"]) "advertise")
+              (get (schema/build-cmd-map "plugin" ["enable" "--name" "echo-calc" "--no-advertise"]) "advertise")
+              (get (schema/build-cmd-map "service" ["list"]) "subcommand")
+              (mapv #(get (schema/build-cmd-map "service" ["quote" "--peer" bob-pk "--service" "echo-calc" "--op" "plugin.echo-calc/eval"]) %)
                     ["subcommand" "service_id" "op" "peer"])]))))
 
   (testing "Browser :paid-mutation scope isolation, strip-payment-fields & confirmation summary"

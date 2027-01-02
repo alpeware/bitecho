@@ -5,7 +5,6 @@
    - Pure `bitecho.vcs.checkout` planning, materialization, ENOSPC fail-closed, `plan-export-git`,
      CLI flags/parser, remote mirror/fetch/apply async workflow, and OS filesystem E2E."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -14,7 +13,6 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.primitive.pointer :as record]
             [bitecho.schema :as schema]
@@ -361,22 +359,22 @@
     (doseq [flag ["--tree-cid" "--out-dir" "--max-checkout-bytes"
                   "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid"]]
       (is (and (contains? schema/value-taking-cli-flags flag)
-               (some #(= flag (:flag %)) flags/flag-registry)
-               (contains? (set cli/known-command-flags) flag)
+               (some #(= flag (:flag %)) schema/flag-registry)
+               (contains? (set schema/known-command-flags) flag)
                (contains? schema/ctl-allowed-flags-set flag)))
       (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "--- a/x.txt"] schema/ctl-allowed-flags-set)))))
-    (is (contains? cli/all-recognized-cli-verbs-set "vcs"))
+    (is (contains? schema/all-recognized-cli-verbs-set "vcs"))
     (let [cid-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           cid-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           diff-str "--- a/src/app.txt\n+++ b/src/app.txt\n@@ -1 +1 @@\n-old\n+new\n"
           p-fetch (vcs-checkout/parse-vcs-ctl-command ["vcs" "fetch" "--tree-cid" cid-a "--subnet-id" "bitecho.org/dev"])
           p-import (vcs-checkout/parse-vcs-ctl-command ["vcs" "import" "--in-dir" "/tmp/repo" "--subnet-id" "bitecho.org/dev" "--path" "/vcs/app/main" "--seq" "2" "--burn" "10"])
           p-apply (vcs-checkout/parse-vcs-ctl-command ["vcs" "apply" "--base-tree-cid" cid-a "--patch" diff-str "--expected-result-tree-cid" cid-b "--local-only"])
-          cm-apply (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" cid-a "--patch" diff-str "--subnet-id" "bitecho.org/dev"])
+          cm-apply (schema/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" cid-a "--patch" diff-str "--subnet-id" "bitecho.org/dev"])
           p-chk (vcs-checkout/parse-vcs-ctl-command ["vcs" "checkout" "--tree-cid" cid-a "--out-dir" "/tmp/out" "--max-checkout-bytes" "1048576"])
           p-pos (vcs-checkout/parse-vcs-ctl-command ["vcs" "checkout" cid-a "/tmp/out"])
           p-git (vcs-checkout/parse-vcs-ctl-command ["vcs" "export-git" "--tree-cid" cid-a "--out" "/tmp/out.fi"])
-          hp (cli/public-help-payload "vcs")
+          hp (schema/public-help-payload "vcs")
           a-bs (fressian/utf8->bytes "alpha\n")
           b-bs (fressian/utf8->bytes "beta\n")
           c-bs (fressian/utf8->bytes "untouched\n")
@@ -428,9 +426,9 @@
                   (assoc-in [:artifact-blobs cid] {:blob/cid cid :blob/bytes ba}))
           written (atom {})
           sa (atom st0)
-          cm-chk (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid-hub "--out-dir" "/tmp/vcs-out" "--max-checkout-bytes" "4096"])
+          cm-chk (schema/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid-hub "--out-dir" "/tmp/vcs-out" "--max-checkout-bytes" "4096"])
           r-chk (hub-dispatch/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
-          cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid-hub "--out" "/tmp/vcs.fi"])
+          cm-git (schema/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid-hub "--out" "/tmp/vcs.fi"])
           r-git (hub-dispatch/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
           out-git (ln-shared/maybe-write-artifact-out-file! "vcs" cm-git (hub-common/fx-reply r-git) sa {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
           out-chk (ln-shared/maybe-write-artifact-out-file! "vcs" cm-chk (hub-common/fx-reply r-chk) sa {:materialize-vcs-checkout! (fn [pl dest] (swap! written assoc dest (count (:files pl))) {:ok? true :files-written (count (:files pl))})})]
@@ -460,7 +458,7 @@
                (some #(= :vcs-materialize-checkout (:action %)) (:effects r-chk))
                (true? (hub-common/fx-reply r-git "ok"))
                (str/includes? (hub-common/fx-reply r-git "stream") "README.md")
-               (= "vcs-unknown-subcommand" (hub-common/fx-reply (hub-dispatch/handle-command st0 (cli/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid-hub]) priv-bytes "bitecho.org/dev") "error"))
+               (= "vcs-unknown-subcommand" (hub-common/fx-reply (hub-dispatch/handle-command st0 (schema/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid-hub]) priv-bytes "bitecho.org/dev") "error"))
                (= "vcs-missing-tree-blob" (hub-common/fx-reply (hub-dispatch/handle-command (update st0 :artifact-blobs dissoc tree-cid-hub) cm-chk priv-bytes "bitecho.org/dev") "error"))))
       (is (= [true true nil true true 1] [(:ok? out-git) (contains? @written "/tmp/vcs.fi") (hub-common/fx-reply out-git "stream") (:ok? out-chk) (:applied? out-chk) (get @written "/tmp/vcs-out")])))))
 
@@ -600,13 +598,13 @@
            (.mkdirs git-dir) (spit (io/file git-dir "HEAD") "ref: refs/heads/main\n")
            (.mkdirs sub-dir) (spit (io/file src-dir "README.md") "line1\nline2\n")
            (spit script-f "#!/bin/sh\necho hi\n") (.setExecutable script-f true false))
-         (let [imp (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath src-dir) "--local-only"]) sa ident state-file nil)
+         (let [imp (jvm-shell/handle-jvm-vcs! (schema/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath src-dir) "--local-only"]) sa ident state-file nil)
                t0-cid (hub-common/fx-reply imp "tree_cid")]
            (is (= [true 2] [(hub-common/fx-reply imp "ok") (hub-common/fx-reply imp "files_count")]))
            (spit patch-file "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line2-patched\n")
-           (let [app (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath patch-file) "--local-only"]) sa ident state-file nil)
+           (let [app (jvm-shell/handle-jvm-vcs! (schema/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath patch-file) "--local-only"]) sa ident state-file nil)
                  t1-cid (hub-common/fx-reply app "candidate_tree_cid")
-                 chk (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" (.getAbsolutePath checkout-dir) "--local-only"]) sa ident state-file nil)
+                 chk (jvm-shell/handle-jvm-vcs! (schema/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" (.getAbsolutePath checkout-dir) "--local-only"]) sa ident state-file nil)
                  mat (ln-shared/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" (.getAbsolutePath checkout-dir)} (hub-common/fx-reply chk) sa @#'jvm-shell/jvm-artifact-io)
                  sym-dir (io/file tmp-root "sym-src")
                  sym-patch (io/file tmp-root "sym.patch")]
@@ -616,8 +614,8 @@
              (.mkdirs sym-dir)
              (Files/createSymbolicLink (.toPath (io/file sym-dir "link.txt")) (.toPath (io/file src-dir "README.md")) (into-array FileAttribute []))
              (Files/createSymbolicLink (.toPath sym-patch) (.toPath patch-file) (into-array FileAttribute []))
-             (is (= "vcs-symlink-not-supported" (hub-common/fx-reply (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath sym-dir) "--local-only"]) sa ident state-file nil) "error")))
-             (is (= "vcs-symlink-not-supported" (hub-common/fx-reply (jvm-shell/handle-jvm-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath sym-patch) "--local-only"]) sa ident state-file nil) "error")))))
+             (is (= "vcs-symlink-not-supported" (hub-common/fx-reply (jvm-shell/handle-jvm-vcs! (schema/build-cmd-map "vcs" ["vcs" "import" "--in-dir" (.getAbsolutePath sym-dir) "--local-only"]) sa ident state-file nil) "error")))
+             (is (= "vcs-symlink-not-supported" (hub-common/fx-reply (jvm-shell/handle-jvm-vcs! (schema/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" (.getAbsolutePath sym-patch) "--local-only"]) sa ident state-file nil) "error")))))
          (finally
            (delete-tree-rf! tmp-root))))
      :cljs
@@ -639,13 +637,13 @@
          (.writeFileSync fs (.join npath src-dir "bin" "hello.sh") "#!/bin/sh\necho hi\n")
          (.chmodSync fs (.join npath src-dir "bin" "hello.sh") 0755)
          (let [imp (atom nil) app (atom nil) chk (atom nil)]
-           (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" src-dir "--local-only"]) sa ident state-file nil #(reset! imp %))
+           (node-main/handle-node-vcs! (schema/build-cmd-map "vcs" ["vcs" "import" "--in-dir" src-dir "--local-only"]) sa ident state-file nil #(reset! imp %))
            (let [t0-cid (get (hub-common/fx-reply @imp) "tree_cid")]
              (is (= [true 2] [(get (hub-common/fx-reply @imp) "ok") (get (hub-common/fx-reply @imp) "files_count")]))
              (.writeFileSync fs patch-file "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line2-node\n")
-             (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" patch-file "--local-only"]) sa ident state-file nil #(reset! app %))
+             (node-main/handle-node-vcs! (schema/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" patch-file "--local-only"]) sa ident state-file nil #(reset! app %))
              (let [t1-cid (get (hub-common/fx-reply @app) "candidate_tree_cid")]
-               (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" checkout-dir "--local-only"]) sa ident state-file nil #(reset! chk %))
+               (node-main/handle-node-vcs! (schema/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" t1-cid "--out-dir" checkout-dir "--local-only"]) sa ident state-file nil #(reset! chk %))
                (let [mat (node-main/maybe-write-artifact-out-file! "vcs" {"cmd" "vcs" "out_dir" checkout-dir} (hub-common/fx-reply @chk) sa)
                      sym-dir (.join npath tmp-root "sym-src")
                      sym-patch (.join npath tmp-root "sym.patch")
@@ -656,8 +654,8 @@
                  (.mkdirSync fs sym-dir #js {:recursive true})
                  (.symlinkSync fs (.join npath src-dir "README.md") (.join npath sym-dir "link.txt"))
                  (.symlinkSync fs patch-file sym-patch)
-                 (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "import" "--in-dir" sym-dir "--local-only"]) sa ident state-file nil #(reset! sym-res %))
-                 (node-main/handle-node-vcs! (cli/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" sym-patch "--local-only"]) sa ident state-file nil #(reset! sym-app %))
+                 (node-main/handle-node-vcs! (schema/build-cmd-map "vcs" ["vcs" "import" "--in-dir" sym-dir "--local-only"]) sa ident state-file nil #(reset! sym-res %))
+                 (node-main/handle-node-vcs! (schema/build-cmd-map "vcs" ["vcs" "apply" "--base-tree-cid" t0-cid "--patch-file" sym-patch "--local-only"]) sa ident state-file nil #(reset! sym-app %))
                  (is (= "vcs-symlink-not-supported" (get (hub-common/fx-reply @sym-res) "error") (get (hub-common/fx-reply @sym-app) "error")))
                  ;; nofollow zero fallback
                  (is (= :vcs-symlink-not-supported (:error (node-main/read-node-regular-nofollow-bounded (.join npath sym-dir "link.txt") "link.txt" 1024 :vcs-file-too-large :vcs-invalid-source-dir {:force-zero-nofollow? true}))))

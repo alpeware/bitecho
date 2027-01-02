@@ -468,64 +468,11 @@
                 (and (pos? burn) (some? (:balance acct)))
                 (update-in [:account :balance] - burn))})))
 
-(def ^:private pubkey-88-pattern (re-pattern (str "^" principal/ed25519-spki-prefix-hex "[0-9a-f]{64}$")))
-(def ^:private pubkey-64-pattern #"^[0-9a-f]{64}$")
-(def ^:private petname-pattern #"^[a-zA-Z0-9._-]{1,64}$")
-
-(defn valid-pubkey-hex?
-  "Returns true iff `s` is a checksum-verified v1 `echp1...` Principal ID,
-   an 88-char DER SPKI hex string, or a 64-char raw Ed25519 hex string."
-  [s]
-  (boolean
-   (when (schema/non-blank-str? s)
-     (let [t (str/trim s)
-           tl (str/lower-case t)]
-       (cond
-         (str/starts-with? tl "echp1")
-         (true? (:ok? (crypto/bech32m->principal tl)))
-
-         (re-matches pubkey-88-pattern tl)
-         (platform/safe-try #(let [b (basalt/hex->bytes tl)]
-                               (and (some? b) (= 44 (fressian/count-bytes b)))) false)
-
-         (re-matches pubkey-64-pattern tl)
-         (platform/safe-try #(let [b (basalt/hex->bytes tl)]
-                               (and (some? b) (= 32 (fressian/count-bytes b)))) false)
-
-         :else false)))))
-
 (defn normalize-pubkey-hex
   "Returns canonical lowercase v1 `echp1...` Principal ID or 88-char DER SPKI pubkey hex string
-   when `valid-pubkey-hex?`, else nil."
+   when `schema/valid-pubkey-hex?`, else nil."
   [s]
-  (when (valid-pubkey-hex? s)
-    (let [t (schema/lower-trim s)]
-      (cond
-        (str/starts-with? t "echp1") t
-        (= (count t) 64) (str principal/ed25519-spki-prefix-hex t)
-        :else t))))
-
-(defn valid-petname?
-  "Returns true iff `s` is a valid petname (non-pubkey, non-Bech32m, matching `^[a-zA-Z0-9._-]{1,64}$`)."
-  [s]
-  (boolean
-   (when (schema/non-blank-str? s)
-     (let [t (str/trim s)
-           stripped (if (str/starts-with? t "@") (subs t 1) t)]
-       (and (not (str/blank? stripped))
-            (not (valid-pubkey-hex? t))
-            (not (valid-pubkey-hex? stripped))
-            (not (and (str/starts-with? (str/lower-case t) "ech1")
-                      (some? (crypto/bech32m->pubkey t))))
-            (boolean (re-matches petname-pattern stripped)))))))
-
-(defn normalize-petname
-  "Trims `s`, strips a single leading `@`, and lowercases when `valid-petname?`, else nil."
-  [s]
-  (when (valid-petname? s)
-    (let [t (str/trim s)
-          stripped (if (str/starts-with? t "@") (subs t 1) t)]
-      (str/lower-case stripped))))
+  (schema/normalize-principal-or-spki-hex s))
 
 (defn pubkey->petname
   "Reverse lookup returning canonical petname bound to `(normalize-pubkey-hex pubkey)`, or nil."
@@ -538,9 +485,9 @@
         (some (fn [[p k]] (when (= (normalize-pubkey-hex k) norm-pub) p)) (:petnames state))))))
 
 (defn petname->pubkey
-  "Forward lookup in `(:petnames state)` returning pubkey bound to `(normalize-petname petname)`, or nil."
+  "Forward lookup in `(:petnames state)` returning pubkey bound to `(schema/normalize-petname petname)`, or nil."
   [state petname]
-  (when-let [norm-pname (normalize-petname petname)]
+  (when-let [norm-pname (schema/normalize-petname petname)]
     (get-in state [:petnames norm-pname])))
 
 (defn resolve-counterparty
@@ -548,7 +495,7 @@
   [state target]
   (if (or (nil? target) (and (string? target) (str/blank? target)))
     {:ok? false :error "missing-counterparty"}
-    (let [norm-pname (normalize-petname target)]
+    (let [norm-pname (schema/normalize-petname target)]
       (cond
         (and norm-pname (contains? (:petnames state) norm-pname))
         (let [pk (get-in state [:petnames norm-pname])]
@@ -561,7 +508,7 @@
               norm-pub (normalize-pubkey-hex (schema/kget pk :spki-hex :hex))]
           {:ok? true :pubkey norm-pub :petname (pubkey->petname state norm-pub)})
 
-        (valid-pubkey-hex? target)
+        (schema/valid-pubkey-hex? target)
         (let [norm-pub (normalize-pubkey-hex target)]
           {:ok? true :pubkey norm-pub :petname (pubkey->petname state norm-pub)})
 

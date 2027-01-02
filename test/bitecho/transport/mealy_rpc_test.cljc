@@ -1,17 +1,15 @@
 (ns bitecho.transport.mealy-rpc-test
   "Canonical Mealy Agent RPC, Hosted HTML Web-App Bridge, and Artifact Browser test suite
    (graduated from BIP-054 PR 1, PR 2 & BIP-055 PR 1)."
-  (:require [bitecho.browser-cli :as browser-cli]
-            #?(:clj [bitecho.crypto :as crypto])
+  (:require #?(:clj [bitecho.crypto :as crypto])
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.plugin.artifact-browser :as mcp-bridge]
             [bitecho.primitive.blob :as data]
+            [bitecho.schema :as schema]
+            [bitecho.shell.browser :as browser]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
@@ -154,12 +152,12 @@
       (is (not (str/includes? (str (get-in (first traces) [:data :note])) "secret123")))))
 
   (testing "CLI args, runtime init, verified-member-subnets boot seeding & rpc-responses lookup"
-    (let [parsed (light-args/parse-light-node-args ["serve" "--enable-mealy-rpc" "--mealy-allow-unsandboxed" "--mealy-workspace-roots" "/home/simonpure/src/alpeware,/tmp/ws" "--mealy-dev-members" (str alice-pk "," bob-pk)] {})
+    (let [parsed (schema/parse-light-node-args ["serve" "--enable-mealy-rpc" "--mealy-allow-unsandboxed" "--mealy-workspace-roots" "/home/simonpure/src/alpeware,/tmp/ws" "--mealy-dev-members" (str alice-pk "," bob-pk)] {})
           rt (light-rt/init-node-runtime {:mealy-rpc {:state (mealy-rpc/init-state {:enabled? true :workspace-roots ["/tmp/ws"] :allow-unsandboxed? true}) :procs {}}})
           st1 (hub-ops/seed-mealy-rpc-policy {:pubkey bob-pk} [alice-pk])
           [_ fx-ok] (peer-rpc/reduce-peer-rpc-server (:peer-rpc-state st1) {:type :admit-req :req-id "m-ok" :authenticated-sender alice-pk :op :mealy/launch :member-subnets (hub-ops/verified-member-subnets-for-peer st1 alice-pk) :now-ms 5000 :req-ts-ms 5000})
           [_ fx-no] (peer-rpc/reduce-peer-rpc-server (:peer-rpc-state st1) {:type :admit-req :req-id "m-no" :authenticated-sender bob-pk :op :mealy/launch :member-subnets (hub-ops/verified-member-subnets-for-peer st1 bob-pk) :now-ms 5000 :req-ts-ms 5000})
-          disp (browser-cli/dispatch-browser-cli {:pubkey bob-pk :peer-rpc-responses {"rpc-1" {:ok? true :result {:session-id valid-sid-1 :privkey_hex "secret"}}}} "rpc-responses" {:req_id "rpc-1"} nil)]
+          disp (browser/dispatch-browser-cli {:pubkey bob-pk :peer-rpc-responses {"rpc-1" {:ok? true :result {:session-id valid-sid-1 :privkey_hex "secret"}}}} "rpc-responses" {:req_id "rpc-1"} nil)]
       (is (and (= [true true ["/home/simonpure/src/alpeware" "/tmp/ws"] [alice-pk bob-pk]]
                   [(:enable-mealy-rpc? parsed) (:mealy-allow-unsandboxed? parsed) (:mealy-workspace-roots parsed) (:mealy-dev-members parsed)])
                (and (true? (get-in rt [:mealy-rpc :state :enabled?]))
@@ -190,7 +188,7 @@
           ok-html (mcp-bridge/validate-hosted-html-artifact {:authority alice-pk :path "apps/mealy-studio/index.html" :cid sample-cid :media-type "text/html; charset=utf-8" :signature-verified? true :html "<!doctype html><html><body>hello</body></html>"})
           dec-ok (eval-req base-pol nonce {"cmd" "rpc" "app_origin" "bitecho-app://evil/x" "app_cid" "0000" "capability_scope" "admin"
                                            "args" {"peer" (str/upper-case bob-pk) "op" ":mealy/launch" "app_origin" "spoof" "app_cid" sample-cid-2 "capability_scope" "root"}})
-          cmd-put (cli/parse-cli-command ["put" "--subnet-id" "bitecho.org/dev" "--path" "apps/mealy-studio/index.html" "--media-type" "text/html" "--text" "<!doctype html><b>hi</b>"])]
+          cmd-put (schema/parse-cli-command ["put" "--subnet-id" "bitecho.org/dev" "--path" "apps/mealy-studio/index.html" "--media-type" "text/html" "--text" "<!doctype html><b>hi</b>"])]
       (is (and (= [true app-origin [app-origin sample-cid]] [(:ok? ok-html) (:app-origin ok-html) (:grant-key ok-html)])
                (= :artifact-signature-unverified (:error (mcp-bridge/validate-hosted-html-artifact {:authority alice-pk :path "apps/x.html" :cid sample-cid :media-type "text/html" :signature-verified? false :html "<b>x</b>"})))
                (= :invalid-hosted-html-media-type (:error (mcp-bridge/validate-hosted-html-artifact {:authority alice-pk :path "apps/x.html" :cid sample-cid :media-type "application/javascript" :signature-verified? true :html "alert(1)"})))
@@ -211,7 +209,7 @@
                    (get-in dec-ok [:rpc-req "params" "arguments" "args" "peer"]) (get-in dec-ok [:rpc-req "params" "arguments" "args" "app_origin"])
                    (get-in dec-ok [:rpc-req "params" "arguments" "args" "app_cid"]) (get-in dec-ok [:rpc-req "params" "arguments" "args" "capability_scope"])])
                (= ["text/html" "text/html; charset=utf-8" "text/html"]
-                  [(get-in cmd-put [:cmd-map "media_type"]) (hub-storage/infer-artifact-media-type "apps/studio/index.html" nil) (hub-storage/infer-artifact-media-type "apps/studio/index.html" "text/html")]))))
+                  [(get-in cmd-put [:cmd-map "media_type"]) (schema/infer-artifact-media-type "apps/studio/index.html" nil) (schema/infer-artifact-media-type "apps/studio/index.html" "text/html")]))))
     #?(:clj
        (let [html (slurp "resources/apps/mealy-studio.html")
              cid (crypto/sha256-hex (.getBytes ^String html "UTF-8"))
@@ -225,5 +223,5 @@
   (testing "exec-artifact-get bare-CID media_type and --req-id CLI flag"
     (let [blob (data/make-blob #?(:clj (.getBytes "<!doctype html><b>ok</b>" "UTF-8") :cljs (.encode (js/TextEncoder.) "<!doctype html><b>ok</b>")) "text/html")
           get-res (hub-dispatch/handle-command {:subnet-id "bitecho.org/dev" :artifact-blobs {(:blob/cid blob) blob}} {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "cid" (:blob/cid blob)} nil)]
-      (is (some #{"--req-id"} cli/known-command-flags))
+      (is (some #{"--req-id"} schema/known-command-flags))
       (is (= [true "text/html" false] [(hub-common/fx-reply get-res "ok") (hub-common/fx-reply get-res "media_type") (hub-common/fx-reply get-res "signature_verified")])))))

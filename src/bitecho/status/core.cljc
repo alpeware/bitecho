@@ -5,7 +5,6 @@
    Uses `safe-map-get` throughout to prevent CLJS `sorted-map` `CompareError` on
    string-keyed maps (such as `:petnames`)."
   (:require [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.economy.account :as account]
             [bitecho.schema :as schema]
@@ -82,7 +81,7 @@
         explicit-keys (set (or (schema/safe-map-get state :envelope-v2-explicit-cli-keys) #{}))
         cli-env2 (into {} (keep #(let [v (schema/safe-map-get state %)] (when (some? v) [% (boolean v)])))
                        [:envelope-v2-read? :envelope-v2-pin-enforce?])
-        eff-env2 (flags/resolve-effective-envelope-v2-policy
+        eff-env2 (schema/resolve-effective-envelope-v2-policy
                   cli-env2
                   (cond-> {:explicit-cli-keys explicit-keys}
                     (map? ptr-ov) (assoc :config-pointer-override ptr-ov)))
@@ -91,11 +90,11 @@
         base-echo (if (map? provided)
                     (let [b (if (contains? provided :keystore-security-tier)
                               provided
-                              (flags/build-security-flags-echo provided))]
+                              (schema/build-security-flags-echo provided))]
                       (if (map? ptr-ov)
                         (assoc b :envelope-v2-read? eff-read? :envelope-v2-emit? true :envelope-v2-pin-enforce? eff-pin-enf?)
                         b))
-                    (flags/build-security-flags-echo
+                    (schema/build-security-flags-echo
                      (into {:subnet-id (or (schema/safe-map-get state :subnet-id) "global")
                             :keystore-security-tier (or (schema/safe-map-get state :keystore-security-tier) :ephemeral-memory)
                             :envelope-v2-read? eff-read?
@@ -112,7 +111,7 @@
                                  [:subnet-id-overridden? :require-pqc-identity? :require-pqc?
                                   :require-pqc-validator-qc? :validator-pqc-qc-ready?
                                   :enable-peer-devops-admin?])))))
-        wire (flags/security-flags->wire base-echo)]
+        wire (schema/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))
            "keystore_tier" (get wire "keystore_security_tier"))))

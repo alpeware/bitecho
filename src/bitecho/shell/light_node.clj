@@ -19,10 +19,7 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.light-node.mcp :as mcp]
             [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
@@ -68,6 +65,8 @@
 (defn- url-enc [s] (java.net.URLEncoder/encode (str s) "UTF-8"))
 (defn- jvm-now-ms [] (System/currentTimeMillis))
 (defn- gen-nonce [] (str (jvm-now-ms) "-" (java.util.UUID/randomUUID)))
+(defn- jvm-getenv [k] (System/getenv k))
+(defn- jvm-resolve-proxy [] (schema/resolve-proxy-url nil jvm-getenv))
 
 (defonce ^{:doc "BIP-074A / BIP-081 W2: Single-authority JVM light-node runtime root via `driver/create-driver`."}
   jvm-light-runtime-atom
@@ -77,7 +76,7 @@
     {:root-extras
      {:mesh-chunk-handlers {} :state-writers {} :load-diagnostics {} :events-out-error-count 0
       :telemetry (status-core/init-light-runtime-telemetry
-                  (cache/init-cache-index) cache/default-max-cache-bytes cli/default-max-events-log-bytes)}})))
+                  (cache/init-cache-index) cache/default-max-cache-bytes schema/default-max-events-log-bytes)}})))
 
 (defn- call-sync-cb! [f]
   (let [p (promise)] (f #(deliver p %)) @p))
@@ -203,28 +202,26 @@
 ;; Pure State Sanitization & Argument Parsing
 ;; -----------------------------------------------------------------------------
 
-(def build-one-shot-cmd-map
-  "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.light-node.args`."
-  (fn [verb args]
-    (light-args/build-one-shot-cmd-map
-     verb args
-     {:parse-json jvm-parse-json-safe
-      :file-exists? #(.exists (io/file %))
-      :read-utf8! (partial ln-shared/try-nil slurp)
-      :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))})))
+(defn build-one-shot-cmd-map
+  "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.schema`."
+  [verb args]
+  (schema/build-one-shot-cmd-map
+   verb args
+   {:parse-json jvm-parse-json-safe
+    :file-exists? #(.exists (io/file %))
+    :read-utf8! (partial ln-shared/try-nil slurp)
+    :read-hex! #(ln-shared/try-nil (comp basalt/bytes->hex (fn [p] (Files/readAllBytes (.toPath (io/file p))))) %)}))
 
-(def parse-light-node-args
-  "Parses light-node command line arguments via shared `bitecho.light-node.args`."
-  (fn
-    ([args]
-     (parse-light-node-args args #(System/getenv %)))
-    ([args getenv-fn]
-     (light-args/parse-light-node-args
-      args
-      {:getenv getenv-fn
-       :default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
-       :build-cmd-map-fn build-one-shot-cmd-map
-       :default-verb "get"}))))
+(defn parse-light-node-args
+  "Parses light-node command line arguments via shared `bitecho.schema`."
+  ([args] (parse-light-node-args args jvm-getenv))
+  ([args getenv-fn]
+   (schema/parse-light-node-args
+    args
+    {:getenv getenv-fn
+     :default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
+     :build-cmd-map-fn build-one-shot-cmd-map
+     :default-verb "get"})))
 
 ;; -----------------------------------------------------------------------------
 ;; State Persistence & Identity Loading
@@ -1153,7 +1150,7 @@
   (let [res-promise (promise)]
     {:build-node-config (fn [id n o] (light-rt/build-validator-node-config id n o (crypto/generate-random-ice-creds)))
      :create-node api/create-node
-     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil)))
+     :build-remote-sdp (fn [n o] (light-rt/build-validator-remote-sdp n o crypto/normalize-fingerprint jvm-resolve-proxy))
      :make-callbacks (fn [client-node _settle!] (make-callbacks-fn client-node #(deliver res-promise %)))
      :start-tcp! api/start-tcp!
      :start-udp! (fn [n sdp cbs] (api/start! n sdp cbs) (configure-udp-receive-buffer! n))
@@ -1454,7 +1451,7 @@
           _ (reset! send-fn-atom send-fn)
           callbacks (make-client-callbacks client-node channel-id connected? send-fn-atom (assoc opts :identity identity))
           transport (:transport opts)
-          remote-sdp (light-rt/build-validator-remote-sdp node opts crypto/normalize-fingerprint #(light-args/resolve-proxy-url nil))]
+          remote-sdp (light-rt/build-validator-remote-sdp node opts crypto/normalize-fingerprint jvm-resolve-proxy)]
       (if (or (= transport :tcp) (= transport :connect))
         (try (api/start-tcp! client-node remote-sdp callbacks)
              (api/set-max-message-size! client-node)
@@ -1557,7 +1554,7 @@
 
 (defn- jvm-read-cmd-file-lines-with-ino!
   [cmd-file-path cursor]
-  (cli/read-lines-with-ino-adapter!
+  (schema/read-lines-with-ino-adapter!
    cmd-file-path cursor
    {:stat-meta jvm-file-key-and-size
     :read-lines! read-new-cmd-file-lines!}))
@@ -1605,7 +1602,7 @@
   (fn [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info]
     (ln-shared/dial-p2p-peer!
      state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info nil
-     {:resolve-proxy-url #(light-args/resolve-proxy-url nil)
+     {:resolve-proxy-url jvm-resolve-proxy
       :plan-dial-targets (fn [pk cands]
                            (let [ca (or (:conn-atom dial-info)
                                         (:conn-atom (meta state-atom))
@@ -1930,9 +1927,9 @@
 
 (def ^:private jvm-enrich-artifact-cmd-map
   (fn
-    ([verb cmd-map] (cli/enrich-artifact-cmd-map verb cmd-map nil jvm-artifact-io))
+    ([verb cmd-map] (schema/enrich-artifact-cmd-map verb cmd-map nil jvm-artifact-io))
     ([verb cmd-map default-relay-url]
-     (cli/enrich-artifact-cmd-map verb cmd-map default-relay-url jvm-artifact-io))))
+     (schema/enrich-artifact-cmd-map verb cmd-map default-relay-url jvm-artifact-io))))
 
 (def ^:private jvm-post-artifact-to-relay!
   "Uploads blob + pointer to `raw-relay-url` via `ln-shared/post-artifact-to-relay!` (fail-closed, Rule 5)."
@@ -2128,7 +2125,7 @@
         fetch-remote!
         (fn [urls cid sub-id max-bytes cb]
           (let [norm-cid (schema/lower-trim (str cid))
-                clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
+                clean-urls (vec (distinct (keep schema/normalize-relay-base-url urls)))
                 eff-opts (cond-> (assoc rpc-opts :subnet sub-id)
                            (some? max-bytes) (assoc :max-bytes (long max-bytes)))]
             (loop [rem clean-urls]
@@ -2215,7 +2212,7 @@
    (fn
      ([verb m] (jvm-enrich-artifact-cmd-map verb m))
      ([verb m rurl]
-      (let [eff-v (cli/effective-artifact-domain-verb verb m)
+      (let [eff-v (schema/effective-artifact-domain-verb verb m)
             art-io (if (= eff-v "artifact-put")
                      (dissoc jvm-artifact-io :fetch-relay-pointer-seq)
                      (assoc jvm-artifact-io
@@ -2223,7 +2220,7 @@
                             (fn [r p & [s]]
                               (let [{:keys [id state-atom]} (get-ctx-fn)]
                                 (fetch-relay-pointer-seq r p s {:state-atom state-atom :identity id})))))]
-        (cli/enrich-artifact-cmd-map verb m rurl art-io))))
+        (schema/enrich-artifact-cmd-map verb m rurl art-io))))
    :fetch-remote-pointer-seq! (fn [rurl sub-id ptr-path cb]
                                 (let [{:keys [id state-atom]} (get-ctx-fn)]
                                   (cb (fetch-relay-pointer-seq-result rurl ptr-path sub-id {:state-atom state-atom :identity id}))))
@@ -2321,7 +2318,7 @@
         (not (schema/non-blank-str? subverb)) {"error" "missing-subverb"}
         (= subverb "wait-event") (build-one-shot-cmd-map "wait" subargs)
         :else
-        (let [sync-flag? (some #(light-args/has-bool-flag? raw-tokens %) ["--sync" "--auto-sync"])
+        (let [sync-flag? (some #(schema/has-bool-flag? raw-tokens %) ["--sync" "--auto-sync"])
               m (build-one-shot-cmd-map subverb subargs)]
           (if (and sync-flag? (not (contains? m "sync")) (not (contains? m :sync))
                    (#{"account" "escrows"} (get m "cmd")))
@@ -3026,7 +3023,7 @@
                     (loop []
                       (if-let [line (.readLine reader)]
                         (do (when-not (str/blank? line) (run-line! line)) (recur))
-                        (when (light-args/keep-alive-on-stdin-eof? opts)
+                        (when (schema/keep-alive-on-stdin-eof? opts)
                           (while @daemon-running? (sleep-or-stop! 1000)))))))
                 (finally (cleanup!)))))
           (catch Throwable t
@@ -3107,7 +3104,7 @@
                               (swap! io-root-atom assoc-in [:active-ctx :state-atom] a)
                               a))
       :resolve-relay-url #(light-rt/resolve-effective-relay-url
-                           %1 %2 (or (light-args/resolve-relay-url nil (fn [k] (System/getenv k)))
+                           %1 %2 (or (schema/resolve-relay-url nil jvm-getenv)
                                      (infer-bootstrap-relay-url %2 %1)))
       :fetch-directory-descriptor! (cps fetch-directory-descriptor!)
       :sync-account! (cps maybe-sync-account-state!)
@@ -3245,9 +3242,9 @@
             (recur (+ total n))))))))
 
 (defn run-mcp-http!
-  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `mcp/handle-mcp-http-request!`."
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server via `schema/handle-mcp-http-request!`."
   [opts]
-  (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
+  (let [bind-res (schema/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
     (if-not (:ok? bind-res)
       (do (err-json! {"event" "diagnose" "reason" (name (:error bind-res)) "effects" (:effects bind-res)})
           {:ok? false :error (:error bind-res)})
@@ -3262,7 +3259,7 @@
                         (let [rh (.getResponseHeaders ex)]
                           (doseq [[k v] hdrs] (.set rh ^String k ^String v))))
             send-json! (fn [^com.sun.net.httpserver.HttpExchange exchange status payload origin]
-                         (set-hdrs! exchange (mcp/mcp-http-response-headers origin))
+                         (set-hdrs! exchange (schema/mcp-http-response-headers origin))
                          (if (some? payload)
                            (let [bytes (.getBytes (json/write-str payload) StandardCharsets/UTF_8)]
                              (.sendResponseHeaders exchange (int status) (alength bytes))
@@ -3271,7 +3268,7 @@
             exec-cmd-sync! (fn [cmd-map on-cmd-resp]
                              (let [p (promise)]
                                (binding [*out* *err*]
-                                 (mcp/execute-mcp-command-async!
+                                 (schema/execute-mcp-command-async!
                                   state-dir state-atom identity bootstrap effective-relay-url
                                   cmd-map opts mcp-io #(deliver p %)))
                                (on-cmd-resp @p)))
@@ -3280,11 +3277,11 @@
                         (try
                           (let [req-headers (.getRequestHeaders exchange)
                                 uri (.getRequestURI exchange)]
-                            (mcp/handle-mcp-http-request!
+                            (schema/handle-mcp-http-request!
                              {:method (str (.getRequestMethod exchange))
                               :path (str (or (.getRawPath uri) (.getPath uri) ""))
                               :origin (.getFirst req-headers "Origin")
-                              :content-length (mcp/parse-mcp-content-length (.getFirst req-headers "Content-Length"))}
+                              :content-length (schema/parse-mcp-content-length (.getFirst req-headers "Content-Length"))}
                              {:host host
                               :port-fn (constantly actual-port)
                               :pubkey (:pubkey-hex identity)
@@ -3292,10 +3289,10 @@
                               :emit-diag! err-json!
                               :send-json! (fn [status payload origin] (send-json! exchange status payload origin))
                               :send-cors-preflight! (fn [origin]
-                                                      (set-hdrs! exchange (mcp/mcp-http-cors-preflight-headers origin))
+                                                      (set-hdrs! exchange (schema/mcp-http-cors-preflight-headers origin))
                                                       (.sendResponseHeaders exchange 204 -1))
                               :send-empty! (fn [status] (.sendResponseHeaders exchange (int status) -1))
-                              :handle-jsonrpc-body-async mcp/handle-mcp-http-jsonrpc-body-async
+                              :handle-jsonrpc-body-async schema/handle-mcp-http-jsonrpc-body-async
                               :parse-json jvm-parse-json-safe
                               :write-json json/write-str
                               :exec-cmd-async! exec-cmd-sync!
@@ -3307,11 +3304,11 @@
                                         "error" (or (.getMessage e) "internal-error")})
                             (try (send-json! exchange 500 {"ok" false "error" "internal-error"} nil)
                                  (catch Exception _ nil))))))
-            snip (mcp/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
+            snip (schema/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
         (.createContext server "/" handler)
         (.setExecutor server executor)
         (.start server)
-        (err-json! (mcp/mcp-http-ready-event
+        (err-json! (schema/mcp-http-ready-event
                     {:host host :port actual-port :pubkey (:pubkey-hex identity)
                      :url (:url snip) :http-config (:http-config snip)}))
         (let [stop-fn (fn [] (.stop server 0) (.shutdownNow executor))]
@@ -3333,13 +3330,13 @@
                 (init-jvm-mcp-context opts)
                 mcp-io (assoc io :execute-hydrated-command-async! ln-shared/execute-hydrated-command-async!)
                 exec-cmd-async! (fn [cmd-map on-done]
-                                  (mcp/execute-mcp-command-async!
+                                  (schema/execute-mcp-command-async!
                                    state-dir state-atom identity bootstrap effective-relay-url
                                    cmd-map opts mcp-io on-done))]
             (loop []
               (when-let [line (.readLine ^BufferedReader in-reader)]
                 (let [p (promise)]
-                  (mcp/handle-mcp-jsonrpc-line-async!
+                  (schema/handle-mcp-jsonrpc-line-async!
                    line jvm-parse-json-safe json/write-str
                    exec-cmd-async! #(deliver p %))
                   (when-let [rpc-resp @p]

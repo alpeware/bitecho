@@ -1,28 +1,30 @@
 (ns bitecho.light-node.cli-test
-  "Automated flag inventory, tokenizer, and command parser tests for bitecho.light-node.cli (Rules 1 & 6)."
+  "JVM CLI control-server, statusz, faucet-claim, directory HTTP, and escrow/artifact E2E tests (Rules 1-6)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.mcp :as mcp]
             [bitecho.primitive.blob :as data]
-            [bitecho.schema :as puzzle]
+            [bitecho.schema :as schema]
             [bitecho.sci.sandbox]
             [bitecho.shell.http :as http]
             [bitecho.shell.infra :as infra]
+            [bitecho.shell.light-node :as shell]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state-machine :as sm]
             [bitecho.test-envelope-helpers :as env2-h]
+            [bitecho.transport.rpc :as rpc]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -31,199 +33,164 @@
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
            [java.net InetSocketAddress URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
            [javax.net.ssl SSLContext]))
 
-;; =============================================================================
-;; 1. Verb Inventory Verification (Rule 6)
-;; =============================================================================
+(deftest test-jvm-control-server-and-help-e2e
+  (testing "JVM start-control-server! handles ctl status/send/wait/argv and --help never creates state-dir"
+    (let [state-dir (.toFile (Files/createTempDirectory "bitecho-ctl-test-" (into-array FileAttribute [])))
+          no-mkdir (io/file state-dir "no-create")
+          identity (shell/load-or-create-light-identity! (str state-dir) {:ephemeral-keystore? true})
+          state-atom (atom (hub-pers/init-light-state identity {}))
+          conn-atom (atom {:phase :disconnected})
+          cmd-lock (Object.)
+          ctrl-svc (shell/start-control-server!
+                    (str state-dir)
+                    {:state-atom state-atom :conn-atom conn-atom :identity identity
+                     :state-file (str (io/file state-dir "state.fressian"))
+                     :cmd-lock cmd-lock :serve-cmd-lock cmd-lock}
+                    {:control-port 0})]
+      (try
+        (let [help-res (shell/run-light-node-cli! ["--help" "--state-dir" (str no-mkdir)])
+              st-res (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "status"])]
+          (is (and (true? (get help-res "help")) (false? (.exists no-mkdir)) (true? (get st-res "ok")))))
+        (swap! state-atom assoc-in [:sessions "sess-1"]
+               {:state "open" :peer "02112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00"
+                :tx-key (byte-array 32) :rx-key (byte-array 32) :outbox {}})
+        (let [send-res (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "send" "--session-id" "sess-1" "--text" "hi"])
+              wait-res (shell/run-light-node-cli! ["ctl" "--state-dir" (str state-dir) "wait" "--timeout-ms" "120"])]
+          (is (and (true? (get send-res "queued")) (true? (get wait-res "ok")) (empty? (get wait-res "events")))))
+        (swap! state-atom assoc :account {:balance 5000 :spendable 5000 :seq 0} :connected? true)
+        (reset! conn-atom {:ok? true :phase :open :transport :http-relay :send-fn (fn [_] true)})
+        (let [ctl-info (json/read-str (slurp (io/file state-dir "control.json")))
+              argv-res (shell/post-control-request!
+                        (get ctl-info "port") (get ctl-info "token")
+                        {"argv" ["--state-dir" (str state-dir) "broadcast" "--subnet-id" "homebrew-cafe" "--text" "hi" "--burn" "100"]}
+                        5000)]
+          (is (and (true? (get argv-res "mesh_submitted")) (= 4900 (get-in @state-atom [:account :spendable])))))
+        (finally
+          (when ctrl-svc (try ((:stop! ctrl-svc)) (catch Exception _ nil)))
+          (env2-h/delete-dir-recursively! state-dir))))))
 
-(deftest test-supported-verbs-inventory
-  (testing "Exact 77 canonical verbs in supported-cli-verbs"
-    (is (and (= 77 (count cli/supported-cli-verbs))
-             (= (count (distinct cli/supported-cli-verbs)) (count cli/supported-cli-verbs))
-             (= cli/supported-cli-verbs (vec (sort cli/supported-cli-verbs)))
-             (every? #(re-matches #"^[a-z0-9]+(-[a-z0-9]+)*$" %) cli/supported-cli-verbs)))
-    (is (= (set cli/supported-cli-verbs) cli/supported-cli-verbs-set)))
+(defspec ^{:doc "Pure hub-ops/format-statusz-response formats wire, HTTP fallback, and error outcomes cleanly."}
+  prop-format-statusz-response-invariants 30
+  (prop/for-all [ok? gen/boolean
+                 transport (gen/elements [:wire :http])
+                 fallback? gen/boolean
+                 epoch (gen/choose 1 500000)]
+                (let [resp (hub-ops/format-statusz-response
+                            (if ok?
+                              {:ok? true :transport transport :fallback? fallback? :statusz {"ok" true "epoch" epoch}}
+                              {:ok? false :transport transport :fallback? fallback? :error :statusz-http-failed}))]
+                  (and (= [ok? "statusz" (name transport) fallback?]
+                          [(get resp "ok") (get resp "cmd") (get resp "transport") (get resp "fallback")])
+                       (if ok? (= epoch (get-in resp ["statusz" "epoch"])) (string? (get resp "error")))))))
 
-  (testing "Presence of Milestone 2, 3, 4, D22, D29, and D30 governance/bounty/artifact verbs"
-    (doseq [v ["artifact-put" "artifact-get" "artifact-list" "artifact-revoke" "bounties"
-               "storage-put" "storage-get" "storage-list" "capability-publish" "capability-resolve"
-               "capability-list" "puzzle-hash" "puzzle-eval" "lock-intent" "release-intent"
-               "bip-consent" "bip-object" "bip-status" "bip-submit" "bounty-create" "bounty-settle"
-               "status" "identity" "help" "subscribe-subnets" "wait"]]
-      (is (contains? cli/supported-cli-verbs-set v)))))
+(deftest test-jvm-statusz-wire-http-fallback-and-callbacks
+  (let [kp (crypto/generate-keypair "ctl-statusz-e2e")
+        pk (env2-h/kp->pk-hex kp)
+        ident {:pubkey-hex pk :privkey-bytes (:private kp)}
+        srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        body (.getBytes (json/write-str {"ok" true "role" "relay" "epoch" 222900}) StandardCharsets/UTF_8)]
+    (.createContext srv "/statusz"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (.set (.getResponseHeaders ex) "Content-Type" "application/json; charset=utf-8")
+                        (.sendResponseHeaders ex 200 (alength body))
+                        (with-open [os (.getResponseBody ex)] (.write os body)))))
+    (.start srv)
+    (try
+      (let [u (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
+            mk-st #(atom (hub-pers/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+            [s1 s2 s3] [(mk-st) (mk-st) (mk-st)]
+            r1 (shell/handle-jvm-statusz! {"cmd" "statusz" "relay_url" u} s1 ident u
+                                          {:wire-send! (fn [_ cb] (cb {:ok? true :data {"ok" true "epoch" 222901}}))})
+            r2 (shell/handle-jvm-statusz! {"cmd" "statusz" "relay_url" u} s2 ident u
+                                          {:wire-send! (fn [_ cb] (cb {:ok? false :error :wire-timeout}))})
+            r3 (shell/handle-jvm-statusz! {"cmd" "statusz" "relay_url" u "relay_only" true} s3 ident u
+                                          {:wire-send! (fn [_ _] (throw (ex-info "unexpected" {})))})
+            st-map {:bootstrap {:nodes {:node1 {:node-id "node1" :ip "10.0.0.1" :port 5010}
+                                        :ns2 {:ip "10.0.0.2" :port 5010}
+                                        :ns1 {:node-id "ns1" :ip "10.0.0.4" :port 5010}}}}
+            sent (atom nil)
+            settled (atom :unset)
+            cbs (ln-shared/make-statusz-query-callbacks
+                 :mc ident (rpc/make-rpc-req "stz-1" :statusz {}) #(reset! settled %)
+                 {:api-send! (fn [n bs cid] (reset! sent [n bs cid])) :bytes-pred bytes?})]
+        ((:on-open cbs) {:channel-id 7})
+        ((:on-message cbs) {:channel-id 7 :payload (fressian/encode-wire (rpc/make-rpc-res "stz-1" true {"ok" true "epoch" 99}))})
+        (is (and (= ["wire" false nil] [(hub-common/fx-reply r1 "transport") (hub-common/fx-reply r1 "fallback") (get-in @s1 [:diagnostics :statusz-http-fallback])])
+                 (= ["http" true 1] [(hub-common/fx-reply r2 "transport") (hub-common/fx-reply r2 "fallback") (get-in @s2 [:diagnostics :statusz-http-fallback])])
+                 (= ["http" false] [(hub-common/fx-reply r3 "transport") (hub-common/fx-reply r3 "fallback")])
+                 (= "ns2" (:node-id (hub-ops/resolve-statusz-target-node st-map (hub-ops/prepare-statusz-query st-map {"cmd" "statusz" "peer" "ns2"} {}) {})))
+                 (= "ns1" (:node-id (hub-ops/resolve-statusz-target-node st-map (hub-ops/prepare-statusz-query st-map {"cmd" "statusz" "relay_url" "https://bitecho.org"} {}) {})))
+                 (= 7 (nth @sent 2))
+                 (= 99 (get-in @settled [:data "epoch"])))))
+      (finally (.stop srv 0)))))
 
-;; =============================================================================
-;; 2. CLI String Tokenizer
-;; =============================================================================
+(defspec ^{:doc "Pure faucet challenge replay determinism and build-spend-dac-claim-request acceptance + fail-closed validation."}
+  prop-faucet-claim-challenge-and-pop-invariants 25
+  (prop/for-all [seed (gen/not-empty gen/string-alphanumeric)
+                 now-ms gen/nat]
+                (let [fkp (crypto/generate-keypair (str "fc-f-" seed))
+                      hkp (crypto/generate-keypair (str "fc-h-" seed))
+                      fpk (env2-h/kp->pk-hex fkp)
+                      hpk (env2-h/kp->pk-hex hkp)
+                      fst (:state (faucet/register-faucet-invite
+                                   (faucet/init-faucet-state {:network-uri "devnet.bitecho.org" :network-genesis-cid "abcd"
+                                                              :spend-dac-endpoint-enabled? true :faucet-vault-id "v1"
+                                                              :treasury-pubkey fpk :treasury-privkey (:private fkp)})
+                                   {:invite-code "INV-1" :expires-epoch 1000}))
+                      ch1 (faucet/issue-faucet-challenge fst {:network-uri "devnet.bitecho.org"} now-ms)
+                      ch1b (faucet/issue-faucet-challenge fst {:network-uri "devnet.bitecho.org"} now-ms)
+                      nonce (get-in ch1 [:challenge :nonce])
+                      req (hub-sync/build-spend-dac-claim-request
+                           {:holder-privkey (:private hkp) :holder-pubkey hpk :network-uri "devnet.bitecho.org" :nonce nonce :invite-code "INV-1"})
+                      bad (hub-sync/build-spend-dac-claim-request
+                           {:holder-privkey nil :holder-pubkey hpk :network-uri "devnet.bitecho.org" :nonce nonce :invite-code "INV-1"})
+                      body (:body req)
+                      iss (faucet/reduce-faucet-spend-dac-issue
+                           (:state ch1) {:nonce (get body "nonce") :network-uri "devnet.bitecho.org"
+                                         :holder-pubkey (get body "holder_pubkey") :holder-pop-sig (get body "holder_pop_sig")
+                                         :invite-code "INV-1" :epoch 10}
+                           (inc now-ms))]
+                  (and (= ch1 ch1b) (:ok? req) (:ok? iss) (false? (:ok? bad))
+                       (some #(= :fx/diagnose (:fx/type %)) (:effects bad))))))
 
-(deftest test-tokenize-cli-string
-  (testing "Basic whitespace tokenization"
-    (is (= ["transfer" "--to" "alice" "--amount" "100"]
-           (cli/tokenize-cli-string "transfer --to alice --amount 100"))))
-
-  (testing "Double quoted strings with internal whitespace"
-    (is (= ["send" "--to" "bob" "--message" "hello world from bitecho"]
-           (cli/tokenize-cli-string "send --to bob --message \"hello world from bitecho\""))))
-
-  (testing "Single quoted strings"
-    (is (= ["send" "--to" "bob" "--text" "simple text"]
-           (cli/tokenize-cli-string "send --to bob --text 'simple text'"))))
-
-  (testing "Escaped quotes inside strings"
-    (is (= ["send" "--message" "quote \"here\" works"]
-           (cli/tokenize-cli-string "send --message \"quote \\\"here\\\" works\""))))
-
-  (testing "Empty or blank strings"
-    (is (= [] (cli/tokenize-cli-string "")))
-    (is (= [] (cli/tokenize-cli-string "   \t\n  "))))
-
-  (testing "Multiple spaces between tokens"
-    (is (= ["status" "--verbose"]
-           (cli/tokenize-cli-string "   status    --verbose   ")))))
-
-;; =============================================================================
-;; 3. Parse CLI Command
-;; =============================================================================
-
-(deftest test-parse-cli-command-verbs-and-flags
-  (testing "CLI string command parsing across verbs & flags"
-    (doseq [[line verb expected-fields]
-            [["transfer --to 302a... --amount 500 --seq 42" "transfer" {"receiver" "302a..." "amount" 500 "seq" 42}]
-             ["storage-put --subnet nexus --slot profile --data '{\"name\":\"alice\"}' --seq 3" "storage-put"
-              {"subnet_id" "nexus" "slot" "profile" "data" "{\"name\":\"alice\"}" "seq" 3}]
-             ["storage-get --subnet nexus --slot profile --min-seq 2" "storage-get"
-              {"subnet_id" "nexus" "slot" "profile" "min_seq" 2 "min_expected_seq" 2}]
-             ["storage-list --subnet-id nexus" "storage-list" {"subnet_id" "nexus"}]
-             ["capability-publish --subnet nexus --capability-id uop-relu --capability-type compute/uop-kernel --price-echo 250 --burn-floor 10 --target-cid 012345 --seq 2 --metadata '{\"speed\":1}'"
-              "capability-publish" {"subnet_id" "nexus" "capability_id" "uop-relu" "capability_type" "compute/uop-kernel"
-                                    "price_echo" 250 "burn_floor" 10 "target_cid" "012345" "seq" 2 "metadata" "{\"speed\":1}"}]
-             ["capability-resolve --subnet nexus --capability-id uop-relu --authority 302a... --path my/path --min-expected-seq 5"
-              "capability-resolve" {"subnet_id" "nexus" "capability_id" "uop-relu" "authority" "302a..." "path" "my/path" "min_seq" 5 "min_expected_seq" 5}]
-             ["capability-list --subnet-id nexus --capability-type compute/uop-kernel --authority 302a..."
-              "capability-list" {"subnet_id" "nexus" "capability_type" "compute/uop-kernel" "authority" "302a..."}]
-             ["puzzle-hash --puzzle-source '(+ 1 2)'" "puzzle-hash" {"puzzle_source" "(+ 1 2)"}]
-             ["puzzle-eval --puzzle-source '(= 1 1)' --solution '[]' --amount 500 --receiver bob --payer alice --deliverable-hash dhash --puzzle-hash phash --timeout-epoch 50 --epoch 10 --intent-id eid-10 --subnet-id nexus"
-              "puzzle-eval" {"puzzle_source" "(= 1 1)" "solution" "[]" "amount" 500 "receiver" "bob" "payer" "alice"
-                             "deliverable_hash" "dhash" "puzzle_hash" "phash" "timeout_epoch" 50 "epoch" 10 "intent_id" "eid-10" "subnet_id" "nexus"}]
-             ["lock-intent --to bob --amount 1000 --deliverable-hash dhash123 --puzzle-hash phash456 --puzzle-source '(+ 1 1)' --expires-epoch 10"
-              "lock-intent" {"puzzle_hash" "phash456" "puzzle_source" "(+ 1 1)" "deliverable_hash" "dhash123" "amount" 1000 "expires_epoch" 10}]
-             ["release-intent --escrow-id eid-1 --puzzle-source '(and true true)' --solution '{\"x\":1}'"
-              "release-intent" {"escrow_id" "eid-1" "puzzle_source" "(and true true)" "solution" "{\"x\":1}"}]]]
-      (let [res (cli/parse-cli-command line)]
-        (is (true? (:ok? res)))
-        (is (= verb (:verb res)))
-        (doseq [[k v] expected-fields]
-          (is (= v (get-in res [:cmd-map k])))))))
-
-  (testing "Map input parsing"
-    (let [res (cli/parse-cli-command {"cmd" "status"})]
-      (is (and (true? (:ok? res))
-               (= "status" (:verb res))
-               (true? (:deprecated? res))))
-      (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map res))))
-    (let [res2 (cli/parse-cli-command {:verb "transfer" :to "alice" :amount 100})]
-      (is (and (true? (:ok? res2))
-               (= "transfer" (:verb res2))
-               (= "alice" (get-in res2 [:cmd-map "to"]))))))
-
-  (testing "Unknown verb rejected with structured error (Rule 5)"
-    (let [res (cli/parse-cli-command "unknown-hack --flag 1")]
-      (is (and (false? (:ok? res))
-               (= :invalid-verb (:error res))
-               (= "unknown-hack" (:verb res))))
-      (is (vector? (:supported-verbs res))))))
-
-;; =============================================================================
-;; 4. Generative Invariant Property Checks (Rule 1)
-;; =============================================================================
-
-(defspec ^{:doc "Property: All supported verbs parse cleanly from vector and string format"}
-  prop-all-supported-verbs-parse 55
-  (prop/for-all [idx (gen/choose 0 (dec (count cli/supported-cli-verbs)))]
-                (let [verb (nth cli/supported-cli-verbs idx)
-                      res-vec (cli/parse-cli-command [verb])
-                      res-str (cli/parse-cli-command verb)]
-                  (and (true? (:ok? res-vec))
-                       (true? (:ok? res-str))
-                       (= verb (:verb res-vec))
-                       (= verb (:verb res-str))
-                       (= verb (get-in res-vec [:cmd-map "cmd"]))
-                       (= verb (get-in res-str [:cmd-map "cmd"]))))))
-
-(defspec ^{:doc "Property: Arbitrary unrecognized strings fail closed with :invalid-verb"}
-  prop-unrecognized-verbs-fail-closed 30
-  (prop/for-all [rnd-name (gen/fmap #(str "x-" %) (gen/not-empty gen/string-alphanumeric))]
-                (if (cli/supported-cli-verbs-set (str/lower-case rnd-name))
-                  true
-                  (let [res (cli/parse-cli-command rnd-name)]
-                    (and (false? (:ok? res))
-                         (= :invalid-verb (:error res))
-                         (= (str/lower-case rnd-name) (:verb res)))))))
-
-;; =============================================================================
-;; Graduated from Standalone MCP HTTP & Flag Contracts (Wave 9B)
-;; =============================================================================
-
-(defspec ^{:doc "validate-mcp-http-bind accepts strictly loopback hosts with valid ports 0..65535 and fails closed on non-loopback hosts."}
-  prop-validate-mcp-http-bind-loopback-and-fail-closed 100
-  (prop/for-all [host (gen/elements ["127.0.0.1" "::1" "localhost" " 127.0.0.1 " nil])
-                 bad-host (gen/elements ["0.0.0.0" "::" "192.168.1.5" "10.0.0.1" "evil.example.com" "127.0.0.2"])
-                 port (gen/choose 1 65535)]
-                (let [ok-r (mcp/validate-mcp-http-bind host port)
-                      bad-r (mcp/validate-mcp-http-bind bad-host port)]
-                  (and (:ok? ok-r)
-                       (contains? #{"127.0.0.1" "::1" "localhost"} (:host ok-r))
-                       (= port (:port ok-r))
-                       (empty? (:effects ok-r))
-                       (false? (:ok? bad-r))
-                       (= :non-loopback-mcp-bind-rejected (:error bad-r))
-                       (some #(= :non-loopback-mcp-bind-rejected (:reason %)) (:effects bad-r))))))
-
-(defspec ^{:doc "validate-mcp-http-request accepts loopback origins within body ceiling and rejects non-loopback origins with 403 + :diagnose."}
-  prop-validate-mcp-http-request-origin-and-body-bounds 100
-  (prop/for-all [origin (gen/elements [nil "" "null" "http://127.0.0.1:7878" "http://localhost:3000" "http://[::1]:7878"])
-                 bad-origin (gen/elements ["https://evil.com" "http://192.168.1.10:8080" "http://localhost.evil.com" "https://127.0.0.1.attacker.tld"])
-                 body-len (gen/choose 0 mcp/max-mcp-http-body-bytes)]
-                (let [ok-r (mcp/validate-mcp-http-request {:method "POST" :path "/mcp" :origin origin :body-bytes body-len})
-                      bad-r (mcp/validate-mcp-http-request {:method "POST" :path "/mcp" :origin bad-origin :body-bytes 128})]
-                  (and (:ok? ok-r)
-                       (= :mcp-rpc (:route ok-r))
-                       (empty? (:effects ok-r))
-                       (false? (:ok? bad-r))
-                       (= 403 (:status bad-r))
-                       (= :mcp-http-origin-rejected (:error bad-r))
-                       (some #(= :mcp-http-origin-rejected (:reason %)) (:effects bad-r))))))
-
-(deftest mcp-http-bind-request-snippet-and-flags-test
-  (testing "out-of-range ports, oversized body, /healthz, OPTIONS preflight, and unknown route"
-    (let [neg (mcp/validate-mcp-http-bind "127.0.0.1" -1)
-          hi (mcp/validate-mcp-http-bind "127.0.0.1" 70000)
-          big (mcp/validate-mcp-http-request {:method "POST" :path "/mcp" :body-bytes (inc mcp/max-mcp-http-body-bytes)})
-          hz (mcp/validate-mcp-http-request {:method "GET" :path "/healthz" :body-bytes 0})
-          opt (mcp/validate-mcp-http-request {:method "OPTIONS" :path "/mcp" :origin "http://localhost:3000" :body-bytes 0})
-          bad-path (mcp/validate-mcp-http-request {:method "GET" :path "/unknown" :body-bytes 0})
-          snip (mcp/build-claude-mcp-config-snippet {:host "127.0.0.1" :port 7878 :binary-path "/Applications/bitecho-mcp-darwin-arm64"})
-          parsed (light-args/parse-light-node-args ["light-node" "mcp" "--mcp-port" "7878" "--mcp-host" "127.0.0.1" "--state-dir" "/tmp/dave"]
-                                                   {:default-state-dir "/tmp/dave"})
-          flag-names (set (map :flag flags/flag-registry))]
-      (is (and (false? (:ok? neg))
-               (= :invalid-mcp-port (:error neg))
-               (false? (:ok? hi))
-               (= 413 (:status big))
-               (= :mcp-http-body-too-large (:error big))
-               (= :healthz (:route hz))
-               (= :cors-preflight (:route opt))
-               (= 404 (:status bad-path))
-               (= "http://127.0.0.1:7878/mcp" (:url snip))
-               (= "/Applications/bitecho-mcp-darwin-arm64" (get-in snip [:stdio-config "mcpServers" "bitecho" "command"]))
-               (= :mcp (:mode parsed))
-               (= 7878 (:mcp-port parsed))
-               (= "127.0.0.1" (:mcp-host parsed))
-               (contains? (set cli/known-command-flags) "--mcp-port")
-               (contains? flag-names "--mcp-port")))
-      (is (contains? flag-names "--mcp-host")))))
+(deftest test-jvm-handle-faucet-claim-e2e
+  (let [fkp (crypto/generate-keypair "fc-e2e-f")
+        hkp (crypto/generate-keypair "fc-e2e-h")
+        fpk (env2-h/kp->pk-hex fkp)
+        hpk (env2-h/kp->pk-hex hkp)
+        f-atom (atom (:state (faucet/register-faucet-invite
+                              (faucet/init-faucet-state {:network-uri "devnet.bitecho.org" :network-genesis-cid "abcd"
+                                                         :spend-dac-endpoint-enabled? true :faucet-vault-id "v-e2e"
+                                                         :treasury-pubkey fpk :treasury-privkey (:private fkp)})
+                              {:invite-code "E2E-42" :expires-epoch 1000})))
+        srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]
+    (.createContext srv "/faucet/v1/"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [u (.getRequestURI ex)]
+                          (http/handle-faucet-endpoint
+                           ex {:request/method (keyword (.getRequestMethod ex))
+                               :request/uri {:path (.getPath u) :query (.getRawQuery u)}
+                               :request/remote-ip "127.0.0.1"}
+                           f-atom {:network-uri "devnet.bitecho.org"} nil nil)))))
+    (.start srv)
+    (try
+      (let [base-url (str "http://127.0.0.1:" (.getPort (.getAddress srv)))
+            sa (atom (hub-pers/init-light-state {:pubkey-hex hpk} {:subnet-id "devnet.bitecho.org"}))
+            id {:pubkey-hex hpk :privkey-bytes (:private hkp)}
+            cm {"cmd" "faucet-claim" "faucet_url" base-url "invite_code" "E2E-42" "subnet_id" "devnet.bitecho.org"}
+            r1 (shell/handle-jvm-faucet-claim! cm sa id)
+            r2 (shell/handle-jvm-faucet-claim! cm sa id)]
+        (is (and (true? (hub-common/fx-reply r1 "claimed"))
+                 (false? (hub-common/fx-reply r2 "claimed"))
+                 (= 1 (get-in @sa [:diagnostics :faucet-claim-failed])))))
+      (finally (.stop srv 0)))))
 
 ;; Graduated from test/bitecho/bip026_cli_hardening_test.clj (Wave 9B)
 
@@ -278,7 +245,7 @@
                               :receiver (:hex receiver)
                               :amount 1000
                               :deliverable-hash d-hash
-                              :puzzle-hash (puzzle/standard-htlc-cid)
+                              :puzzle-hash (schema/standard-htlc-cid)
                               :created-epoch 1
                               :expires-epoch 20
                               :epoch 1
@@ -328,7 +295,7 @@
                      :receiver (:hex receiver)
                      :amount 1000
                      :deliverable-hash d-hash
-                     :puzzle-hash (puzzle/standard-htlc-cid)
+                     :puzzle-hash (schema/standard-htlc-cid)
                      :created-epoch 5
                      :expires-epoch 25
                      :epoch 5}
@@ -375,7 +342,7 @@
           receiver (gen-kp)
           preimage "bip026-snap-secret"
           d-hash (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes preimage)))
-          htlc-cid (puzzle/standard-htlc-cid)
+          htlc-cid (schema/standard-htlc-cid)
           eid "escrow-b8-snap-1"
           val-state (-> (sm/init-state [] (:hex val-kp))
                         (assoc :epoch 10
@@ -387,7 +354,7 @@
                                                   :amount 1000
                                                   :deliverable-hash d-hash
                                                   :puzzle-hash htlc-cid
-                                                  :puzzle-source puzzle/standard-htlc-puzzle-source
+                                                  :puzzle-source schema/standard-htlc-puzzle-source
                                                   :created-epoch 5
                                                   :expires-epoch 25
                                                   :status :locked}))
@@ -403,7 +370,7 @@
       (is (:ok? ver) "Baseline sanity: validator chain-state snapshot verifies cleanly")
       (is (= htlc-cid (:puzzle-hash synced-esc))
           "B8-c: verify-chain-state-snapshot MUST preserve :puzzle-hash")
-      (is (= puzzle/standard-htlc-puzzle-source (:puzzle-source synced-esc))
+      (is (= schema/standard-htlc-puzzle-source (:puzzle-source synced-esc))
           "B8-c: verify-chain-state-snapshot MUST preserve :puzzle-source")
 
       ;; Receiver-safe local eval-puzzle pre-check
@@ -422,7 +389,7 @@
                                       :amount 1000
                                       :deliverable-hash d-hash
                                       :puzzle-hash htlc-cid
-                                      :puzzle-source puzzle/standard-htlc-puzzle-source
+                                      :puzzle-source schema/standard-htlc-puzzle-source
                                       :created-epoch 5
                                       :expires-epoch 25
                                       :status :locked})
@@ -453,12 +420,12 @@
 
 (deftest scen-b9-s5-1-directory-http-and-hierarchical-uri-test
   (testing "Baseline sanity: valid-petname? remains strict leaf-only"
-    (is (true? (hub-common/valid-petname? "alice")))
-    (is (false? (hub-common/valid-petname? "alice/bob"))))
+    (is (true? (schema/valid-petname? "alice")))
+    (is (false? (schema/valid-petname? "alice/bob"))))
 
   (testing "B9: cli parses --subnet/--subnet-id on directory-register and directory-lookup"
-    (let [reg-cmd (cli/build-cmd-map "directory-register" ["--subnet" "devnet.bitecho.org" "--name" "root/protocol/dev/lumen"])
-          lkp-cmd (cli/build-cmd-map "directory-lookup" ["--subnet-id" "devnet.bitecho.org" "--name" "root/protocol/dev/lumen"])]
+    (let [reg-cmd (schema/build-cmd-map "directory-register" ["--subnet" "devnet.bitecho.org" "--name" "root/protocol/dev/lumen"])
+          lkp-cmd (schema/build-cmd-map "directory-lookup" ["--subnet-id" "devnet.bitecho.org" "--name" "root/protocol/dev/lumen"])]
       (is (= "devnet.bitecho.org" (get reg-cmd "domain"))
           "B9: directory-register --subnet MUST set domain/subnet")
       (is (= "root/protocol/dev/lumen" (get reg-cmd "nickname")))
@@ -648,14 +615,14 @@
                (= 5000 (get-in (:state bad-cid-res) [:account :spendable]))))))
 
   (testing "B10-e (S5.3): dac-attach and dac-revoke parse all flags & are registered in known-command-flags"
-    (let [attach-cmd (cli/build-cmd-map "dac-attach" ["--dac-file" "/tmp/d.json"])
-          revoke-cmd (cli/build-cmd-map "dac-revoke"
-                                        ["--dac-id" "d1"
-                                         "--agent-pubkey" "abcd"
-                                         "--revoked-epoch" "50"
-                                         "--signature" "beef"
-                                         "--anchor-pubkey" "cafe"])
-          known (set cli/known-command-flags)]
+    (let [attach-cmd (schema/build-cmd-map "dac-attach" ["--dac-file" "/tmp/d.json"])
+          revoke-cmd (schema/build-cmd-map "dac-revoke"
+                                           ["--dac-id" "d1"
+                                            "--agent-pubkey" "abcd"
+                                            "--revoked-epoch" "50"
+                                            "--signature" "beef"
+                                            "--anchor-pubkey" "cafe"])
+          known (set schema/known-command-flags)]
       (is (= "/tmp/d.json" (get attach-cmd "dac_file"))
           "S5.3: dac-attach MUST parse --dac-file")
       (is (= "d1" (get revoke-cmd "dac_id"))

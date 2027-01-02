@@ -16,7 +16,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
@@ -1113,9 +1112,9 @@
 (deftest d4-cli-verb-inventory-and-desugar-test
   (testing "Rule 6: All 5 D4 verbs are registered in supported-cli-verbs, desugar cleanly, and parse via parse-cli-command"
     (doseq [v ["spend-dac-issue" "spend-dac-list" "spend-dac-revoke" "spend-dac-spend" "vault-status"]]
-      (is (contains? cli/supported-cli-verbs-set v) (str "Missing verb in supported-cli-verbs: " v))
-      (is (contains? cli/verb-alias-desugar-table v) (str "Missing verb in legacy-verb-desugar-table: " v))
-      (let [parsed (cli/parse-cli-command [v])]
+      (is (contains? schema/supported-cli-verbs-set v) (str "Missing verb in supported-cli-verbs: " v))
+      (is (contains? schema/verb-alias-desugar-table v) (str "Missing verb in legacy-verb-desugar-table: " v))
+      (let [parsed (schema/parse-cli-command [v])]
         (is (true? (:ok? parsed)) (pr-str parsed))
         (is (= v (:verb parsed)))))))
 
@@ -1382,7 +1381,7 @@
              (false? (hub-pers/should-attempt-inband-chain-state-fallback? {:transport :connect}))
              (true? (hub-pers/should-attempt-inband-chain-state-fallback? {}))
              (true? (hub-pers/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"}))
-             (some #{"--relay-only"} cli/known-command-flags)))
+             (some #{"--relay-only"} schema/known-command-flags)))
     ;; Backup relay fallback chain: primary + backup ns1->ns2->ns3 deduplicated in order
     (let [devnet-boot {:nodes {:n1 {:ip "35.212.172.159"}}}
           urls (hub-pers/bootstrap-relay-urls devnet-boot {})]
@@ -1724,8 +1723,8 @@
 
 (deftest gate6-light-node-storage-delta-e2e-cli-and-persistence-test
   (testing "CLI parses --mode, light-node runs reset -> swap -> storage-get -> sanitize -> cold cache hydrate"
-    (is (some #{"--mode"} cli/known-command-flags))
-    (let [parsed (:cmd-map (cli/parse-cli-command ["put" "--slot" "s1" "--mode" "swap" "--data" "{:a 1}"]))]
+    (is (some #{"--mode"} schema/known-command-flags))
+    (let [parsed (:cmd-map (schema/parse-cli-command ["put" "--slot" "s1" "--mode" "swap" "--data" "{:a 1}"]))]
       (is (= "storage-put" (get parsed "cmd")))
       (is (= "swap" (get parsed "mode"))))
     (let [{:keys [priv pub]} (make-kp)

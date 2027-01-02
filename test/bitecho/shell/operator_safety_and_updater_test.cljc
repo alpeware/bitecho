@@ -1,7 +1,6 @@
 (ns bitecho.shell.operator-safety-and-updater-test
   "Canonical domain test suite: subnet session updater, operator safety, contracts, and state identity."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -19,7 +18,6 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as hub-wire]
             [bitecho.lifecycle.lock-core :as lock-core]
-            [bitecho.light-node.cli :as cli]
             [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as record]
@@ -860,11 +858,11 @@
 ;;        --trusted-dac-anchors Explicit Clearance, & artifact-get --out
 ;; =============================================================================
 
-(defspec ^{:doc "Row 3 Property: Every entry in bitecho.config.flags/flag-registry has valid schema and is present in cli/known-command-flags."}
+(defspec ^{:doc "Row 3 Property: Every entry in bitecho.schema/flag-registry has valid schema and is present in schema/known-command-flags."}
   prop-row3-flag-registry-schema-and-parity 30
-  (prop/for-all [idx (gen/choose 0 (dec (count flags/flag-registry)))]
-                (let [spec (nth flags/flag-registry idx)
-                      known-set (set cli/known-command-flags)]
+  (prop/for-all [idx (gen/choose 0 (dec (count schema/flag-registry)))]
+                (let [spec (nth schema/flag-registry idx)
+                      known-set (set schema/known-command-flags)]
                   (and (string? (:flag spec))
                        (str/starts-with? (:flag spec) "--")
                        (keyword? (:config-key spec))
@@ -891,11 +889,11 @@
                              :set ["serve" "--trusted-dac-anchors" (str/join "," cli-anchors)]
                              :clear-flag ["serve" "--clear-trusted-dac-anchors"]
                              :clear-empty-string ["serve" "--trusted-dac-anchors" ""])
-                      cli-spec (flags/parse-trusted-dac-anchors-arg argv)
-                      rec (flags/reconcile-trusted-dac-anchors st0 cli-spec nil)
+                      cli-spec (schema/parse-trusted-dac-anchors-arg argv)
+                      rec (schema/reconcile-trusted-dac-anchors st0 cli-spec nil)
                       st1 (:state rec)
                       effs (:effects rec)
-                      echo (flags/build-security-flags-echo
+                      echo (schema/build-security-flags-echo
                             {:subnet-id (:subnet-id st1)
                              :subnet-id-overridden? false
                              :trusted-dac-anchors (:trusted-dac-anchors st1)
@@ -970,7 +968,7 @@
                  fname (gen/not-empty gen/string-alphanumeric)
                  nbytes (gen/choose 0 65536)]
                 (let [out-path (str "/tmp/" fname ".bin")
-                      cmd (cli/build-cmd-map "artifact-get" ["--cid" cid "--out" out-path])
+                      cmd (schema/build-cmd-map "artifact-get" ["--cid" cid "--out" out-path])
                       bloated-resp {"ok" true
                                     "cid" cid
                                     "path" "artifacts/test.bin"
@@ -980,7 +978,7 @@
                                     "data_hex" "deadbeef"
                                     "text" "some huge payload"
                                     "data" "some huge payload"}
-                      compact (flags/format-artifact-get-out-receipt bloated-resp out-path nbytes)]
+                      compact (schema/format-artifact-get-out-receipt bloated-resp out-path nbytes)]
                   (and (= out-path (get cmd "out_file"))
                        (true? (get compact "ok"))
                        (= cid (get compact "cid"))
@@ -1010,7 +1008,7 @@
              ctx {:state-atom state-atom
                   :identity {:pubkey-hex pub-hex :privkey-bytes (:private kp)}
                   :conn-opts {}}
-             cmd-map (cli/build-cmd-map "artifact-get" ["--cid" cid "--out" (.getAbsolutePath out-file)])
+             cmd-map (schema/build-cmd-map "artifact-get" ["--cid" cid "--out" (.getAbsolutePath out-file)])
              resp (shell-light/handle-serve-line! cmd-map ctx)]
          (try
            (is (and (true? (get resp "ok"))
@@ -1025,7 +1023,7 @@
                     (= (vec payload-bytes) (vec (Files/readAllBytes (.toPath out-file))))))
 
            ;; Writing to an existing directory path must fail closed with canonical error + counted diagnose
-           (let [bad-cmd (cli/build-cmd-map "artifact-get" ["--cid" cid "--out" (.getAbsolutePath temp-dir)])
+           (let [bad-cmd (schema/build-cmd-map "artifact-get" ["--cid" cid "--out" (.getAbsolutePath temp-dir)])
                  bad-resp (shell-light/handle-serve-line! bad-cmd ctx)]
              (is (and (false? (get bad-resp "ok"))
                       (= "artifact-out-write-failed" (get bad-resp "error"))
@@ -1114,7 +1112,7 @@
                 (let [kp (crypto/generate-keypair "bip022-row7-local-only-seed")
                       pub-hex (basalt/bytes->hex (:public kp))
                       st0 (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id sub})
-                      cmd (cli/build-cmd-map "storage-put" ["--subnet-id" sub "--slot" slot "--data" payload "--local-only"])
+                      cmd (schema/build-cmd-map "storage-put" ["--subnet-id" sub "--slot" slot "--data" payload "--local-only"])
                       res (hub-dispatch/handle-command st0 cmd (:private kp))
                       st1 (:state res)
                       resp (hub-common/fx-reply res)]
@@ -1213,7 +1211,7 @@
 ;; =============================================================================
 
 (deftest gate-0b-n5-flag-truthfulness-and-status-projection-test
-  (let [reg (into {} (map (juxt :flag identity)) flags/flag-registry)]
+  (let [reg (into {} (map (juxt :flag identity)) schema/flag-registry)]
     (testing "N5: status-only flags are honestly downgraded from :enforcing to :status-only"
       (is (= :status-only (:status (get reg "--envelope-v2-pin-enforce"))))
       (is (= :status-only (:status (get reg "--enable-vault-dac-issuance")))))
@@ -1228,9 +1226,9 @@
         (is (true? (get-in st-on ["security_flags" "peer_devops_admin_enabled"])))))
     (testing "N4 (Simon Decision 2): --envelope-v2-emit is removed from registry/CLI and rejected fail-closed; maybe-upgrade-command-envelopes is unconditional"
       (is (nil? (get reg "--envelope-v2-emit")))
-      (is (not (some #{"--envelope-v2-emit"} cli/known-command-flags)))
-      (let [r-false (flags/parse-envelope-v2-flags ["--envelope-v2-emit=false"])
-            r-bare (flags/parse-envelope-v2-flags ["--envelope-v2-emit"])
+      (is (not (some #{"--envelope-v2-emit"} schema/known-command-flags)))
+      (let [r-false (schema/parse-envelope-v2-flags ["--envelope-v2-emit=false"])
+            r-bare (schema/parse-envelope-v2-flags ["--envelope-v2-emit"])
             upgraded (hub-dispatch/maybe-upgrade-command-envelopes
                       {}
                       [{:agent-pubkey "pk1" :event {:type :receive-gossip}}]
@@ -1275,7 +1273,7 @@
                                        :let [f (io/file p)]
                                        :when (.exists f)]
                                    [p (slurp f)]))
-             enforcing-flags (filter #(= :enforcing (:status %)) flags/flag-registry)]
+             enforcing-flags (filter #(= :enforcing (:status %)) schema/flag-registry)]
          (is (seq enforcing-flags))
          (doseq [{:keys [flag config-key shells]} enforcing-flags
                  sh shells]

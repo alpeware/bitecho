@@ -1529,8 +1529,8 @@
                       (string? (:caller-ephemeral-pub msg))
                       (string? (:signature msg))
                       (integer? (:epoch msg))
-                      (common/valid-pubkey-hex? (:caller msg))
-                      (common/valid-pubkey-hex? (:callee msg)))
+                      (schema/valid-pubkey-hex? (:caller msg))
+                      (schema/valid-pubkey-hex? (:callee msg)))
            [state []]
            (let [expected-sid (hub-msg/compute-session-id (:caller msg) (:callee msg) (:caller-ephemeral-pub msg))
                  expected-hash-legacy (compute-offer-hash msg)
@@ -2019,7 +2019,7 @@
    (try
      (if-not (and (map? msg)
                   (string? (:session-id msg)) (not (str/blank? (:session-id msg)))
-                  (string? (:sender msg)) (common/valid-pubkey-hex? (:sender msg))
+                  (string? (:sender msg)) (schema/valid-pubkey-hex? (:sender msg))
                   (string? (:signature msg)) (not (str/blank? (:signature msg))))
        [state []]
        (let [session-id (:session-id msg)
@@ -2055,8 +2055,8 @@
   [state msg crypto-mode]
   (try
     (if-not (and (map? msg)
-                 (common/valid-pubkey-hex? (:caller msg))
-                 (common/valid-pubkey-hex? (:callee msg))
+                 (schema/valid-pubkey-hex? (:caller msg))
+                 (schema/valid-pubkey-hex? (:callee msg))
                  (every? #(and (string? %) (not (str/blank? %))) [(:offer-hash msg) (:home-node msg) (:signature msg)])
                  (integer? (:epoch msg))
                  (integer? (:burn msg))
@@ -2117,7 +2117,7 @@
   (try
     (if-not (and (map? msg)
                  (string? (:caller msg)) (= (common/normalize-pubkey-hex (:caller msg)) (common/normalize-pubkey-hex (:pubkey state)))
-                 (common/valid-pubkey-hex? (:callee msg))
+                 (schema/valid-pubkey-hex? (:callee msg))
                  (every? #(and (string? %) (not (str/blank? %))) [(:offer-hash msg) (:callee-x25519 msg) (:signature msg)])
                  (integer? (:epoch msg))
                  (map? (:delivery-ack msg)))
@@ -2214,7 +2214,7 @@
    (try
      (if-not (and (map? msg)
                   (string? (:session-id msg)) (not (str/blank? (:session-id msg)))
-                  (string? (:caller msg)) (common/valid-pubkey-hex? (:caller msg))
+                  (string? (:caller msg)) (schema/valid-pubkey-hex? (:caller msg))
                   (string? (:callee msg)) (= (common/normalize-pubkey-hex (:callee msg)) (common/normalize-pubkey-hex (:pubkey state)))
                   (string? (:offer-hash msg)) (not (str/blank? (:offer-hash msg)))
                   (string? (:caller-x25519 msg)) (not (str/blank? (:caller-x25519 msg)))

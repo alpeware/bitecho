@@ -25,7 +25,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]
@@ -3232,10 +3231,10 @@
       (is (not= root-ep10 root-ep25))))
 
   (testing "V3: CLI directory-register / lookup / verify preserves hierarchical slash paths"
-    (let [reg-cmd (cli/parse-cli-command "directory-register --name root/protocol/dev/nexus --domain devnet.bitecho.org --local-only")
-          reg-dom-cmd (cli/parse-cli-command "directory-register --name devnet.bitecho.org/root/protocol/dev/nexus --local-only")
-          lookup-cmd (cli/parse-cli-command "directory-lookup --name root/protocol/dev/nexus --domain devnet.bitecho.org")
-          verify-cmd (cli/parse-cli-command "directory-verify --name devnet.bitecho.org/root/protocol/dev/nexus")]
+    (let [reg-cmd (puzzle/parse-cli-command "directory-register --name root/protocol/dev/nexus --domain devnet.bitecho.org --local-only")
+          reg-dom-cmd (puzzle/parse-cli-command "directory-register --name devnet.bitecho.org/root/protocol/dev/nexus --local-only")
+          lookup-cmd (puzzle/parse-cli-command "directory-lookup --name root/protocol/dev/nexus --domain devnet.bitecho.org")
+          verify-cmd (puzzle/parse-cli-command "directory-verify --name devnet.bitecho.org/root/protocol/dev/nexus")]
       (is (and (= "directory-register" (:cmd reg-cmd))
                (= "root/protocol/dev/nexus" (get-in reg-cmd [:cmd-map "nickname"]))
                (= "devnet.bitecho.org" (get-in reg-cmd [:cmd-map "domain"]))

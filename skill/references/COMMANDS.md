@@ -4,7 +4,7 @@ In **Bitecho `v0.23.9` (`BIP-005: Unification III`)**, the CLI and JSONL command
 
 `put`, `get`, `list`, `transfer`, `lock`, `spend`, `connect`, `send`, `inbox`, `wait`, `serve`, `ctl`
 
-All **68 legacy domain verbs** (`cli/supported-cli-verbs`) and **8 runner/shell aliases** remain 100% supported and deterministically desugar via `bitecho.light-node.cli/desugar-cli-cmd-map` (`F-U1`, `F-U2`).
+All **68 legacy domain verbs** (`schema/supported-cli-verbs`) and **8 runner/shell aliases** remain 100% supported and deterministically desugar via `bitecho.schema/desugar-cli-cmd-map` (`F-U1`, `F-U2`).
 
 ---
 

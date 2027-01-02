@@ -3,7 +3,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
-            [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
@@ -20,10 +19,7 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
-            [bitecho.light-node.mcp :as mcp]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.primitive.blob :as data]
@@ -2423,16 +2419,16 @@
                      "--relay-only"
                      "--spend-dac" "dac-dl-1"
                      "--timeout-ms" "2500"]
-          parsed-sync (cli/parse-cli-command sync-argv)
+          parsed-sync (puzzle/parse-cli-command sync-argv)
           cm-sync (:cmd-map parsed-sync)
-          args-sync (light-args/parse-light-node-args sync-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2b-cli"})
+          args-sync (puzzle/parse-light-node-args sync-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2b-cli"})
           local-argv ["query"
                       "--datalog" "{:where []}"
                       "--sync"
                       "--local-only"]
-          parsed-local (cli/parse-cli-command local-argv)
+          parsed-local (puzzle/parse-cli-command local-argv)
           cm-local (:cmd-map parsed-local)
-          flag-chk (cli/validate-ctl-flags "query" (rest sync-argv))]
+          flag-chk (puzzle/validate-ctl-flags "query" (rest sync-argv))]
       (is (true? (:ok? flag-chk)) (pr-str flag-chk))
       (is (and (= :one-shot (:mode args-sync))
                (= "datalog-query" (get-in args-sync [:cmd-map "cmd"]))
@@ -2486,7 +2482,7 @@
           ;; 2. Happy path through execute-mcp-command-async! with canonical "query"
           mcp-out (let [sa (atom base-st)
                         out (atom ::pending)]
-                    (mcp/execute-mcp-command-async!
+                    (puzzle/execute-mcp-command-async!
                      nil sa id nil nil
                      {"cmd" "query" "datalog" (str "{:subnet-id \"" (:subnet-id fix) "\" :where [{:attr :cap/id :op := :val \"c1\"}]}") "sync" true}
                      {:no-poll? true :release-generation 2}
@@ -2653,7 +2649,7 @@
                  _ (jvm-ln/save-light-state! state-file st0)
                  q-str (str "{:subnet-id \"" (:subnet-id fix) "\" :where [{:attr :cap/id :op := :val \"c1\"}]}")
                  run-cli! (fn [argv extra-opts]
-                            (let [parsed (light-args/parse-light-node-args argv {})]
+                            (let [parsed (puzzle/parse-light-node-args argv {})]
                               (jvm-ln/run-one-shot!
                                (merge parsed
                                       ks-opts
@@ -3095,8 +3091,8 @@
           res-ephem (hub-dispatch/handle-command (assoc base-st :ephemeral-node? true :archival-keyboxes {})
                                                  cmd-ok nil)
           cli-argv ["get" "--subnet-id" subnet-id "--head-cid" (:snapshot-cid s1) "--max-snapshots" "32" "--reader-pubkey" (:pub-hex (:ed reader))]
-          cmd-cli (cli/build-cmd-map "telemetry-reconstruct" (rest cli-argv))
-          parsed-args (light-args/parse-light-node-args cli-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2c-ln"})]
+          cmd-cli (puzzle/build-cmd-map "telemetry-reconstruct" (rest cli-argv))
+          parsed-args (puzzle/parse-light-node-args cli-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2c-ln"})]
       (is (true? (hub-common/fx-reply res-ok "ok")) (pr-str res-ok))
       (is (and (= 2 (hub-common/fx-reply res-ok "count"))
                (= false (hub-common/fx-reply res-missing-head "ok"))
@@ -3112,8 +3108,8 @@
                (= 32 (get cmd-cli "max_snapshots"))
                (= :one-shot (:mode parsed-args))
                (= "telemetry-reconstruct" (get-in parsed-args [:cmd-map "cmd"]))
-               (contains? (set cli/known-command-flags) "--max-snapshots")))
-      (is (contains? (set (map :flag flags/flag-registry)) "--max-snapshots"))))
+               (contains? (set puzzle/known-command-flags) "--max-snapshots")))
+      (is (contains? (set (map :flag puzzle/flag-registry)) "--max-snapshots"))))
 
   #?(:clj
      (testing "JVM keystore.enc.edn archival keybox lifecycle + Keybox-First ordering + non-blocking startup crash recovery"

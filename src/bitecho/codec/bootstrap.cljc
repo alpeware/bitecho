@@ -12,17 +12,6 @@
             [bitecho.util.platform :as platform]
             [clojure.string :as str]))
 
-(defn- normalize-relay-base-url
-  "Local §5.7-acyclic mirror of `relay/normalize-relay-base-url` so `bootstrap-codec`
-   never requires `bitecho.core.protocol.relay` (which requires `bitecho.rpc.envelope-v2`)."
-  [relay-url]
-  (when (schema/non-blank-str? relay-url)
-    (-> relay-url
-        str/trim
-        (str/replace #"/+$" "")
-        (str/replace #"/relay/v1(/+.*)?$" "")
-        (str/replace #"/+$" ""))))
-
 (def valid-pubkey-regex
   "Matches either a 64-hex raw public key or an 88-hex SubjectPublicKeyInfo string."
   #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$")
@@ -115,7 +104,7 @@
          expires-ep (when-let [ee (:expires-epoch data)] (schema/parse-long-safe ee nil))
          sig (when-let [s (:signature data)] (str/trim (str s)))
          pproof (when (map? (:principal-proof data)) (:principal-proof data))
-         relay-url (or (when-let [ru (:relay-url data)] (normalize-relay-base-url ru))
+         relay-url (or (when-let [ru (:relay-url data)] (schema/normalize-relay-base-url ru))
                        (when (and default-bitecho-relay? (= dom "bitecho.org"))
                          "https://ns1.bitecho.org"))
          gen-cid (when-let [g (:network-genesis-cid data)]
@@ -230,7 +219,7 @@
          gen-cid (some-> (find-header #"(?i)^Network Genesis CID:\s*([0-9a-fA-F]{64})") str/lower-case)
          relay-match (or (find-header #"(?i)^Relay URL:\s*([^\s]+)")
                          (find-header #"(?i)^relay[=:]\s*([^\s]+)"))
-         relay-url (or (when relay-match (normalize-relay-base-url relay-match))
+         relay-url (or (when relay-match (schema/normalize-relay-base-url relay-match))
                        (when (and default-bitecho-relay? (= dom "bitecho.org"))
                          "https://ns1.bitecho.org"))
          network (keyword (str/lower-case (or net-str "devnet")))

@@ -43,7 +43,6 @@
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
-            [bitecho.hub.common :as hub-common]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
@@ -5788,7 +5787,7 @@
                  (map? relay-st)
                  (map? gov-st)
                  (= 32 (fressian/count-bytes sym-key))
-                 (true? (hub-common/valid-pubkey-hex? auth-pk))
+                 (true? (schema/valid-pubkey-hex? auth-pk))
                  host-proof-ok?
                  (some? acme-proto/base64url-encode))]
     {:ok ok?

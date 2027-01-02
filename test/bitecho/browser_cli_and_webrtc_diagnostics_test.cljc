@@ -2,17 +2,15 @@
   "Strict TDD (Rule 1) generative, model-based, and inventory test suite for:
    1. Single-authority multi-peer WebRTC lifecycle & zero-silent-loss diagnostics (Rules 4 & 5).
    2. Browser Light Node Console CLI parity (`BitechoLightNode`) and automated verb inventory (Rule 6)."
-  (:require [bitecho.browser-cli :as browser-cli]
-            #?(:cljs [bitecho.browser-main :as browser-main])
+  (:require #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [clojure.set :as set]
-            #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -211,56 +209,11 @@
           (is (nil? (:mesh-conns sanitized))))))))
 
 ;; =============================================================================
-;; 4. Rule 1 & Rule 6 Generative Property: Browser CLI Parity & Normalization
+;; 4. Browser CLI Dispatch & CLJS Global Surface Verification (Rule 6)
 ;; =============================================================================
 
-(def ^:private all-cli-verbs-vec
-  (vec (sort cli/all-recognized-cli-verbs-set)))
-
-(defspec ^{:doc "Rule 1/6 Property: Every recognized CLI verb has a reversible camelCase JS method
-                 name, normalizes cleanly via browser-cli/normalize-cli-invocation, and either
-                 maps to a supported browser command or returns an explicit counted
-                 :unsupported-in-browser diagnostic (never silently omitted)."}
-  prop-browser-cli-verb-normalization-and-parity 100
-  (prop/for-all [verb (gen/elements all-cli-verbs-vec)
-                 use-camel? gen/boolean]
-                (let [js-name (browser-cli/verb->js-method-name verb)
-                      back (browser-cli/js-method-name->verb js-name)
-                      invoked (if use-camel? js-name verb)
-                      norm (browser-cli/normalize-cli-invocation invoked {:sessionId "sess-1" :subnetId "global"})]
-                  (and (= verb back)
-                       (if (contains? browser-cli/browser-unsupported-verbs verb)
-                         (and (false? (:ok? norm))
-                              (= :unsupported-in-browser (:error norm))
-                              (= :fx/diagnose (get-in norm [:diagnose :fx/type]))
-                              (= verb (:verb norm)))
-                         (and (true? (:ok? norm))
-                              (= verb (:verb norm))
-                              (= "sess-1" (get-in norm [:cmd-map "session_id"]))
-                              (= "global" (get-in norm [:cmd-map "subnet_id"]))))))))
-
-;; =============================================================================
-;; 5. Rule 6 Automated CLI Verb-Parity Inventory Test
-;; =============================================================================
-
-(deftest test-browser-cli-verb-parity-inventory
-  (testing "100% of cli/all-recognized-cli-verbs-set is accounted for in browser-cli/browser-cli-verb-inventory"
-    (let [inv browser-cli/browser-cli-verb-inventory
-          inv-verbs (set (keys inv))
-          js-names (mapv :js-method (vals inv))]
-      (is (= cli/all-recognized-cli-verbs-set inv-verbs)
-          "Every Node/JVM CLI verb must be tracked in browser-cli-verb-inventory")
-      (is (= (count js-names) (count (distinct js-names)))
-          "Every CLI verb must map to a unique camelCase JS method name")
-      ;; Only genuinely OS-impossible verbs are marked unsupported-in-browser (BIP-046 W1c 4.1 retired "daemon")
-      (is (= #{"serve" "mcp"} browser-cli/browser-unsupported-verbs))
-      (doseq [v browser-cli/browser-unsupported-verbs]
-        (is (= :unsupported-in-browser (get-in inv [v :support])))
-        (is (string? (get-in inv [v :reason]))))
-      (doseq [v (set/difference cli/all-recognized-cli-verbs-set browser-cli/browser-unsupported-verbs)]
-        (is (= :supported (get-in inv [v :support])) (str "Verb should be supported in browser: " v)))))
-
-  (testing "Pure browser-cli/dispatch-browser-cli executes core light-node verbs with camelCase params"
+(deftest test-browser-cli-dispatch-and-global-surface
+  (testing "Pure browser/dispatch-browser-cli executes core light-node verbs with camelCase params"
     (let [kp (crypto/generate-keypair)
           pub-hex (fressian/bytes->hex (:public-key kp))
           priv (:private-key kp)
@@ -268,20 +221,13 @@
                :subnet-id "global"
                :mesh-conns (browser/initial-mesh-conns-state)
                :light-state (hub-pers/init-light-state {:pubkey-hex pub-hex} {:subnet-id "global"})}
-          ;; status
-          r-status (browser-cli/dispatch-browser-cli st0 "status" {} priv)
-          ;; help
-          r-help (browser-cli/dispatch-browser-cli st0 "help" {} priv)
-          ;; petname-set via camelCase verb + camelCase params
-          r-pn-set (browser-cli/dispatch-browser-cli st0 "petnameSet" {:petname "alice" :pubkey pub-hex :overwrite true} priv)
-          ;; petname-list on updated state
-          r-pn-list (browser-cli/dispatch-browser-cli (:state r-pn-set) "petname-list" {} priv)
-          ;; subscribe-subnets via camelCase
-          r-sub (browser-cli/dispatch-browser-cli (:state r-pn-list) "subscribeSubnets" {:subnets ["devnet" "ops"]} priv)
-          ;; unsupported OS daemon verb fails explicitly with counted diagnose
-          r-serve (browser-cli/dispatch-browser-cli st0 "serve" {} priv)
-          ;; unknown verb fails closed with counted diagnose
-          r-unknown (browser-cli/dispatch-browser-cli st0 "nonexistent-verb-xyz" {} priv)]
+          r-status (browser/dispatch-browser-cli st0 "status" {} priv)
+          r-help (browser/dispatch-browser-cli st0 "help" {} priv)
+          r-pn-set (browser/dispatch-browser-cli st0 "petnameSet" {:petname "alice" :pubkey pub-hex :overwrite true} priv)
+          r-pn-list (browser/dispatch-browser-cli (:state r-pn-set) "petname-list" {} priv)
+          r-sub (browser/dispatch-browser-cli (:state r-pn-list) "subscribeSubnets" {:subnets ["devnet" "ops"]} priv)
+          r-serve (browser/dispatch-browser-cli st0 "serve" {} priv)
+          r-unknown (browser/dispatch-browser-cli st0 "nonexistent-verb-xyz" {} priv)]
       (is (and (true? (:ok? r-status))
                (true? (hub-common/fx-reply r-status "ok"))
                (true? (:ok? r-help))
@@ -297,38 +243,18 @@
                (= "invalid-verb" (hub-common/fx-reply r-unknown "error"))))
       (is (some #(= :invalid-verb (:kind %)) (:effects r-unknown)))))
 
-  #?(:clj
-     (testing "JVM source audit: browser_main.cljs wires BitechoLightNode and single-authority mesh-conns (no orphaned aux-conn-atom)"
-       (let [bm-src (slurp "src/bitecho/browser_main.cljs")
-             sh-src (slurp "src/bitecho/shell/browser.cljc")]
-         (is (and (str/includes? bm-src "BitechoLightNode")
-                  (str/includes? bm-src "summarize-mesh-diagnostics")
-                  (str/includes? bm-src "transition-mesh-peer")))
-         (is (not (str/includes? bm-src "aux-conn-atom"))
-             "Orphaned local aux-conn-atom must be removed in favor of single-authority :mesh-conns")
-         (is (str/includes? sh-src "transition-mesh-peer"))
-         (is (str/includes? sh-src "summarize-mesh-diagnostics")))))
-
   #?(:cljs
-     (testing "CLJS runtime: BitechoLightNode exposes all CLI verbs + exec/cli/help/verbs/peers on globalThis"
+     (testing "CLJS runtime: BitechoLightNode exposes all CLI verbs + exec/schema/help/verbs/peers on globalThis"
        (let [na (browser-main/init-node {:peer-id "cljs-parity-node"})
              ln (aget js/globalThis "BitechoLightNode")
              bb (aget js/globalThis "BitechoBrowser")
              st (browser-main/get-status na)]
-         (is (some? na))
-         (is (some? st))
-         (is (some? ln) "BitechoLightNode must be exposed on globalThis")
-         (is (some? bb) "BitechoBrowser must remain exposed on globalThis")
-         (is (and (fn? (aget ln "exec"))
-                  (fn? (aget ln "cli"))
-                  (fn? (aget ln "help"))
-                  (fn? (aget ln "verbs"))
-                  (fn? (aget ln "peers"))
-                  (fn? (aget ln "reconnect"))
-                  (fn? (aget ln "autoUpdaterStatus"))))
-         (doseq [[_verb {:keys [js-method]}] browser-cli/browser-cli-verb-inventory]
-           (is (fn? (aget ln js-method))
-               (str "Missing BitechoLightNode." js-method)))
+         (is (and (some? na) (some? st) (some? ln) (some? bb)
+                  (fn? (aget ln "exec")) (fn? (aget ln "cli")) (fn? (aget ln "help"))
+                  (fn? (aget ln "verbs")) (fn? (aget ln "peers"))
+                  (fn? (aget ln "reconnect")) (fn? (aget ln "autoUpdaterStatus"))))
+         (doseq [[_verb {:keys [js-method]}] schema/browser-cli-verb-inventory]
+           (is (fn? (aget ln js-method)) (str "Missing BitechoLightNode." js-method)))
          (browser-main/stop-node na)))))
 
 ;; =============================================================================
@@ -380,13 +306,13 @@
                            :petnames {}
                            :petname-meta {}
                            :light-state (hub-pers/init-light-state {:pubkey-hex norm-pk} {:subnet-id "global"})}
-                      merged (browser-cli/merge-petname-entry st0 raw-pk {:petname pname
-                                                                          :voice-id voice-id
-                                                                          :color color})
+                      merged (schema/merge-petname-entry st0 raw-pk {:petname pname
+                                                                     :voice-id voice-id
+                                                                     :color color})
                       st1 (:state merged)
                       sender (if known-sender? norm-pk norm-other)
                       same-pk? (= sender norm-pk)
-                      ev (browser-cli/normalize-browser-event
+                      ev (schema/normalize-browser-event
                           st1
                           {:type ev-type
                            :session-id "sess-1"
@@ -395,7 +321,7 @@
                            :seq seq-num
                            :text text
                            :timestamp-ms ts-ms})
-                      js-map (browser-cli/event->js-map ev)
+                      js-map (schema/event->js-map ev)
                       required-keys #{"eventId" "type" "sessionId" "subnetId" "from"
                                       "fromPetname" "voiceId" "color" "seq" "text" "timestampMs"}]
                   (and (true? (:ok? merged))
@@ -427,19 +353,19 @@
                            :petnames {}
                            :petname-meta {}
                            :light-state (hub-pers/init-light-state {:pubkey-hex norm-pk} {:subnet-id "global"})}
-                      r1 (browser-cli/merge-petname-entry st0 raw-pk {:petname pname
-                                                                      :voiceId voice-id
-                                                                      :color color})
+                      r1 (schema/merge-petname-entry st0 raw-pk {:petname pname
+                                                                 :voiceId voice-id
+                                                                 :color color})
                       st1 (:state r1)
-                      resolved1 (browser-cli/resolve-petname-entry st1 norm-pk)
-                      listed1 (browser-cli/list-petname-entries st1)
+                      resolved1 (schema/resolve-petname-entry st1 norm-pk)
+                      listed1 (schema/list-petname-entries st1)
                       ;; Updating only :color must preserve existing :petname and :voice-id
-                      r2 (browser-cli/merge-petname-entry st1 norm-pk {:color new-color})
+                      r2 (schema/merge-petname-entry st1 norm-pk {:color new-color})
                       st2 (:state r2)
-                      resolved2 (browser-cli/resolve-petname-entry st2 norm-pk)
+                      resolved2 (schema/resolve-petname-entry st2 norm-pk)
                       ;; Persistence sanitization (Rule 4) must keep :petnames and :petname-meta
                       persisted (browser/sanitize-state-for-persistence st2)
-                      resolved-persisted (browser-cli/resolve-petname-entry persisted norm-pk)]
+                      resolved-persisted (schema/resolve-petname-entry persisted norm-pk)]
                   (and (true? (:ok? r1))
                        (= norm-pk (:pubkey resolved1))
                        (= pname (:petname resolved1))
@@ -462,11 +388,11 @@
                  text gen-multiline-utf8
                  use-object? gen/boolean]
                 (let [msg-res (if use-object?
-                                (browser-cli/normalize-send-message-args {:sessionId target-id :text text} nil)
-                                (browser-cli/normalize-send-message-args target-id text))
+                                (schema/normalize-send-message-args {:sessionId target-id :text text} nil)
+                                (schema/normalize-send-message-args target-id text))
                       bcast-res (if use-object?
-                                  (browser-cli/normalize-send-broadcast-args {:subnetId target-id :text text} nil)
-                                  (browser-cli/normalize-send-broadcast-args target-id text))]
+                                  (schema/normalize-send-broadcast-args {:subnetId target-id :text text} nil)
+                                  (schema/normalize-send-broadcast-args target-id text))]
                   (and (true? (:ok? msg-res))
                        (= target-id (:session-id msg-res))
                        (= text (:text msg-res))
@@ -481,9 +407,9 @@
                 (let [payload-bytes (fressian/utf8->bytes payload-str)
                       true-cid (fressian/bytes->hex (crypto/sha256 payload-bytes))
                       tampered-bytes (fressian/utf8->bytes (str payload-str "!"))
-                      ok-res (browser-cli/verify-artifact-bytes true-cid payload-bytes)
-                      bad-res (browser-cli/verify-artifact-bytes true-cid tampered-bytes)
-                      plan (browser-cli/build-artifact-fetch-plan {:cid true-cid})]
+                      ok-res (browser/verify-artifact-bytes true-cid payload-bytes)
+                      bad-res (browser/verify-artifact-bytes true-cid tampered-bytes)
+                      plan (schema/build-artifact-fetch-plan {:cid true-cid})]
                   (and (true? (:ok? ok-res))
                        (= true-cid (:cid ok-res))
                        (false? (:ok? bad-res))
@@ -498,47 +424,25 @@
                           (:urls plan))))))
 
 (deftest test-d40-4-headless-browser-api-contract
-  (testing "Pure API version constant (v1.1.0 additive over v1.0.0) and fail-closed artifact/messaging edge cases"
-    (is (and (= "1.1.0" browser-cli/api-version)
-             (false? (:ok? (browser-cli/normalize-send-message-args "" "hello")))
-             (false? (:ok? (browser-cli/normalize-send-message-args "sess-1" nil)))
-             (false? (:ok? (browser-cli/normalize-send-broadcast-args "" "hello")))
-             (false? (:ok? (browser-cli/normalize-send-broadcast-args "sub-1" nil)))))
-    (let [bad-cid (browser-cli/build-artifact-fetch-plan {:cid "not-a-hex-cid"})
-          bad-path (browser-cli/build-artifact-fetch-plan {:subnet "hive" :path "../etc/passwd"})
-          sub-plan (browser-cli/build-artifact-fetch-plan {:subnet "hive" :path "voicepacks/en.bin" :baseUrl "https://custom.bitecho.org/"})]
-      (is (and (false? (:ok? bad-cid))
-               (= :invalid-cid (:error bad-cid))
-               (= :fx/diagnose (get-in bad-cid [:diagnose :fx/type]))
-               (false? (:ok? bad-path))
-               (= :invalid-artifact-path (:error bad-path))
-               (true? (:ok? sub-plan))))
-      (is (= ["https://custom.bitecho.org/hive/voicepacks/en.bin"] (:urls sub-plan))))
-    ;; BIP-017a CLI verbs & flags inventory check (Rule 6)
-    (doseq [v ["artifact-put-chunked" "artifact-get-chunked" "artifact-manifest-verify"]]
-      (is (and (contains? cli/all-recognized-cli-verbs-set v)
-               (contains? browser-cli/browser-cli-verb-inventory v)
-               (= :supported (get-in browser-cli/browser-cli-verb-inventory [v :support])))))
-    (doseq [f ["--chunk-size" "--concurrency" "--resume-dir" "--grace-epochs" "--max-bytes"]]
-      (is (some #{f} cli/known-command-flags)))
-    (let [put-cmd (cli/build-cmd-map "artifact-put-chunked"
-                                     ["--file" "af_heart.bin" "--chunk-size" "65536"
-                                      "--concurrency" "2" "--grace-epochs" "4" "--max-bytes" "523264"])
-          get-cmd (cli/build-cmd-map "artifact-get-chunked"
-                                     ["--cid" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--resume-dir" "/tmp/r"
-                                      "--concurrency" "3" "--max-bytes" "523264"])
-          ver-cmd (cli/build-cmd-map "artifact-manifest-verify"
-                                     ["--cid" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "--grace-epochs" "4"])]
-      (is (and (= "artifact-put-chunked" (get put-cmd "cmd"))
-               (= 65536 (get put-cmd "chunk_size"))
-               (= 2 (get put-cmd "concurrency"))
-               (= 4 (get put-cmd "grace_epochs"))
-               (= 523264 (get put-cmd "max_bytes"))
-               (= "artifact-get-chunked" (get get-cmd "cmd"))
-               (= "/tmp/r" (get get-cmd "resume_dir"))
-               (= 3 (get get-cmd "concurrency"))
-               (= "artifact-manifest-verify" (get ver-cmd "cmd"))))
-      (is (= 4 (get ver-cmd "grace_epochs")))))
+  (testing "Pure API version constant (v1.1.0), fail-closed artifact/messaging edge cases, and chunked flags"
+    (is (and (= "1.1.0" schema/api-version)
+             (not-any? :ok? [(schema/normalize-send-message-args "" "hello")
+                             (schema/normalize-send-message-args "sess-1" nil)
+                             (schema/normalize-send-broadcast-args "" "hello")
+                             (schema/normalize-send-broadcast-args "sub-1" nil)])))
+    (let [bad-cid (schema/build-artifact-fetch-plan {:cid "not-a-hex-cid"})
+          bad-path (schema/build-artifact-fetch-plan {:subnet "hive" :path "../etc/passwd"})
+          sub-plan (schema/build-artifact-fetch-plan {:subnet "hive" :path "voicepacks/en.bin" :baseUrl "https://custom.bitecho.org/"})
+          put-cmd (schema/build-cmd-map "artifact-put-chunked" ["--file" "af_heart.bin" "--chunk-size" "65536" "--concurrency" "2" "--grace-epochs" "4" "--max-bytes" "523264"])
+          get-cmd (schema/build-cmd-map "artifact-get-chunked" ["--cid" (apply str (repeat 64 "a")) "--resume-dir" "/tmp/r" "--concurrency" "3" "--max-bytes" "523264"])]
+      (is (and (= [:invalid-cid :fx/diagnose :invalid-artifact-path ["https://custom.bitecho.org/hive/voicepacks/en.bin"]]
+                  [(:error bad-cid) (get-in bad-cid [:diagnose :fx/type]) (:error bad-path) (:urls sub-plan)])
+               (every? #(= :supported (get-in schema/browser-cli-verb-inventory [% :support]))
+                       ["artifact-put-chunked" "artifact-get-chunked" "artifact-manifest-verify"])
+               (every? (set schema/known-command-flags) ["--chunk-size" "--concurrency" "--resume-dir" "--grace-epochs" "--max-bytes"])
+               (= [65536 2 4 523264 "/tmp/r" 3]
+                  [(get put-cmd "chunk_size") (get put-cmd "concurrency") (get put-cmd "grace_epochs")
+                   (get put-cmd "max_bytes") (get get-cmd "resume_dir") (get get-cmd "concurrency")])))))
 
   #?(:cljs
      (testing "CLJS runtime: BitechoLightNode v1.1.0 exposes all v1.0.0 + v1.1.0 additive methods, apiVersion, and error-isolated onEvent"

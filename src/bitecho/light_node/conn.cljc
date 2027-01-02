@@ -3,8 +3,6 @@
    Consumed identically by Node.js (`node_main.cljs`), JVM (`shell/light_node.clj`),
    and browser/sim shells so zero connection state-machine logic is duplicated across shells."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config.flags :as flags]
-            [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
@@ -15,7 +13,6 @@
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as cache]
             [bitecho.schema :as schema]
             [bitecho.sync.core :as sync-core]
@@ -341,15 +338,15 @@
                                  true (into (keep #(when (contains? opts %) [% (boolean (get opts %))])
                                                   [:require-pqc-identity? :require-pqc? :envelope-v2-read? :envelope-v2-pin-enforce?]))
                                  (contains? opts :envelope-v2-explicit-cli-keys) (assoc :envelope-v2-explicit-cli-keys (set (:envelope-v2-explicit-cli-keys opts))))
-             dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
-                                                          (:trusted-dac-anchors-spec opts)
-                                                          (:trusted-dac-anchors bootstrap))
+             dac-rec (schema/reconcile-trusted-dac-anchors initial-state-raw
+                                                           (:trusted-dac-anchors-spec opts)
+                                                           (:trusted-dac-anchors bootstrap))
              gen-rec (hub-pers/reconcile-network-genesis-cid (:state dac-rec)
                                                              (or (:network-genesis-cid opts)
                                                                  (:network-genesis-cid bootstrap)))
              st (:state gen-rec)
-             sec-echo (flags/security-flags->wire
-                       (flags/build-security-flags-echo
+             sec-echo (schema/security-flags->wire
+                       (schema/build-security-flags-echo
                         (into (select-keys st [:subnet-id :trusted-dac-anchors :trusted-dac-anchors-provenance
                                                :trusted-deploy-authorities :pin-version :auto-update-pointer
                                                :keystore-security-tier :principal-id :sig-alg
@@ -390,11 +387,11 @@
    (first valid `http(s)://` URL when `--relay-url` is omitted), environment, bootstrap descriptor,
    or canonical `bitecho.org` default."
   [opts bootstrap env-relay-url]
-  (let [pool-first (some relay/normalize-valid-relay-url
+  (let [pool-first (some schema/normalize-valid-relay-url
                          (schema/kget-some opts :relay-urls :relay_urls))
         raw (or (schema/kget-some opts :relay-url :relay_url) (get-in opts [:relay :url]) pool-first env-relay-url (:relay-url bootstrap) (get-in bootstrap [:relay :url]) (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
     (when (schema/non-blank-str? raw)
-      (relay/normalize-relay-base-url raw))))
+      (schema/normalize-relay-base-url raw))))
 
 (def shuttle-verbs
   "Set of offline shuttle/airgap CLI verbs."
@@ -419,7 +416,7 @@
   [verb cmd-map opts effective-relay-url]
   (let [v (str verb)
         m (if (map? cmd-map) cmd-map {})
-        eff-domain-verb (cli/effective-artifact-domain-verb v m)
+        eff-domain-verb (schema/effective-artifact-domain-verb v m)
         local-only? (boolean (schema/kget-some m "local_only" "local-only" :local-only))
         shuttle-verb? (contains? shuttle-verbs v)
         sync-explicit? (boolean (or (:sync? opts) (schema/kget-some m "sync" :sync?)))
@@ -550,7 +547,7 @@
   (let [host (:host cand)
         port (int (or (:port cand) 443))
         transport (or (:transport cand) :https)]
-    (relay/normalize-relay-base-url
+    (schema/normalize-relay-base-url
      (or (:url cand)
          (str (name transport) "://" host ":" port "/relay/v1")))))
 
@@ -1301,9 +1298,9 @@
   "Pure cross-platform parser for newly read `--cmd-file` bytes."
   [safe-off read-n last-nl slice-utf8 utf8-byte-len]
   (let [nl-n (if (neg? last-nl) 0 (inc last-nl))
-        nl-lines (when (pos? nl-n) (mapcat cli/split-jsonl-commands (str/split-lines (slice-utf8 0 nl-n))))
+        nl-lines (when (pos? nl-n) (mapcat schema/split-jsonl-commands (str/split-lines (slice-utf8 0 nl-n))))
         tr-text (when (> read-n nl-n) (slice-utf8 nl-n read-n))
-        tr-cmds (when (seq tr-text) (cli/split-jsonl-commands tr-text))
+        tr-cmds (when (seq tr-text) (schema/split-jsonl-commands tr-text))
         tr-n (if-let [lc (last tr-cmds)]
                (if-let [idx (str/last-index-of tr-text lc)]
                  (utf8-byte-len (subs tr-text 0 (+ idx (count lc))))
@@ -1490,7 +1487,7 @@
               (* 365 24 3600 1000)
               (+ 5000 (max 0 (schema/long0 raw-timeout 30000))))
       (contains? #{"put" "artifact-put" "get" "artifact-get" "artifact-put-chunked" "artifact-get-chunked"} eff-verb)
-      (with-exp (cli/compute-ctl-request-timeout-ms eff-verb cmd-map))
+      (with-exp (schema/compute-ctl-request-timeout-ms eff-verb cmd-map))
       (contains? #{"export-state" "import-state"} subverb) (with-exp 30000)
       :else (if explicit-ms (+ 1000 explicit-ms) 10000))))
 
@@ -1528,7 +1525,7 @@
                                 :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
                                 :cache-budget-bytes (schema/long0 (:cache-budget-bytes tm) cache/default-max-cache-bytes)
                                 :events-log-bytes (schema/long0 (:events-log-bytes tm))
-                                :events-log-max-bytes (schema/long0 (:events-log-max-bytes tm) cli/default-max-events-log-bytes)}
+                                :events-log-max-bytes (schema/long0 (:events-log-max-bytes tm) schema/default-max-events-log-bytes)}
                                extra-storage)
                   (number? host-free-bytes) (assoc :host-free-disk-bytes (long host-free-bytes)))
         act-thr (get-in tm [:os-threshold-state :active])]

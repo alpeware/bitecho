@@ -14,11 +14,10 @@
             [bitecho.hub.economy :as hub-econ]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
+            [bitecho.schema :as schema]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.test-envelope-helpers :as env2-h]
@@ -279,10 +278,10 @@
       (is (= (:blob/cid blob) (hub-common/fx-reply hyd-status "cid"))))))
 
 ;; =============================================================================
-;; #21: Portability export-state / import-state via real `cli/parse-cli-command`
+;; #21: Portability export-state / import-state via real `schema/parse-cli-command`
 ;; =============================================================================
 
-(defspec ^{:doc "#21: export-state / import-state parse via cli/parse-cli-command, roundtrip cleanly, and fail closed on missing/tampered checksum."}
+(defspec ^{:doc "#21: export-state / import-state parse via schema/parse-cli-command, roundtrip cleanly, and fail closed on missing/tampered checksum."}
   prop-export-import-state-roundtrip-and-tamper-fail-closed 25
   (prop/for-all [ep (gen/choose 1 1000)
                  pn-idx (gen/choose 1 500)]
@@ -294,12 +293,12 @@
                                                        "petname" petname
                                                        "pubkey" (:pubkey peer)}
                                                       (:privkey n))
-                      exp-parsed (cli/parse-cli-command "export-state")
+                      exp-parsed (schema/parse-cli-command "export-state")
                       exp-res (hub-dispatch/handle-command (:state r1) (:cmd-map exp-parsed) (:privkey n))
                       snap-hex (hub-common/fx-reply exp-res "state_hex")
                       checksum (hub-common/fx-reply exp-res "sha256")
                       fresh (make-node (str "fresh-" pn-idx) {:epoch 0})
-                      imp-parsed (cli/parse-cli-command (str "import-state --state-hex " snap-hex " --sha256 " checksum))
+                      imp-parsed (schema/parse-cli-command (str "import-state --state-hex " snap-hex " --sha256 " checksum))
                       imp-res (hub-dispatch/handle-command (:state fresh) (:cmd-map imp-parsed) (:privkey fresh))
                       no-sha-imp (hub-dispatch/handle-command (:state fresh)
                                                               {"cmd" "import-state"
@@ -538,16 +537,16 @@
   (prop/for-all [out-path gen-path-slug
                  in-path gen-path-slug
                  sha gen-hex-64]
-                (let [exp-map (cli/build-cmd-map "export-state" ["--out" out-path])
-                      imp-map (cli/build-cmd-map "import-state" ["--in" in-path "--sha256" sha])
-                      imp-in-only (cli/build-cmd-map "import-state" ["--in" in-path])]
-                  (and (contains? (set cli/known-command-flags) "--out")
-                       (contains? (set cli/known-command-flags) "--in")
+                (let [exp-map (schema/build-cmd-map "export-state" ["--out" out-path])
+                      imp-map (schema/build-cmd-map "import-state" ["--in" in-path "--sha256" sha])
+                      imp-in-only (schema/build-cmd-map "import-state" ["--in" in-path])]
+                  (and (contains? (set schema/known-command-flags) "--out")
+                       (contains? (set schema/known-command-flags) "--in")
                        (= {"cmd" "export-state" "out" out-path} exp-map)
                        (= {"cmd" "import-state" "in" in-path "sha256" sha} imp-map)
                        (= {"cmd" "import-state" "in" in-path} imp-in-only)))))
 
-(defspec ^{:doc "MATRIX-V3-21: args/build-one-shot-cmd-map hydrates import-state --in from JSON export and preserves explicit --sha256 override."}
+(defspec ^{:doc "MATRIX-V3-21: schema/build-one-shot-cmd-map hydrates import-state --in from JSON export and preserves explicit --sha256 override."}
   prop-import-state-in-file-hydration 25
   (prop/for-all [in-path gen-path-slug
                  hex-body (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 32))
@@ -559,10 +558,10 @@
                                               {"ok" true "state_hex" hex-body "sha256" file-sha}))
                               :file-exists? #(= % in-path)
                               :read-utf8! #(when (= % in-path) json-str)}
-                      from-json (args/build-one-shot-cmd-map "import-state" ["--in" in-path] io-cbs)
-                      with-override (args/build-one-shot-cmd-map "import-state" ["--in" in-path "--sha256" override-sha] io-cbs)
-                      missing-file (args/build-one-shot-cmd-map "import-state" ["--in" "/tmp/does-not-exist-m21.json"]
-                                                                (assoc io-cbs :file-exists? (constantly false)))]
+                      from-json (schema/build-one-shot-cmd-map "import-state" ["--in" in-path] io-cbs)
+                      with-override (schema/build-one-shot-cmd-map "import-state" ["--in" in-path "--sha256" override-sha] io-cbs)
+                      missing-file (schema/build-one-shot-cmd-map "import-state" ["--in" "/tmp/does-not-exist-m21.json"]
+                                                                  (assoc io-cbs :file-exists? (constantly false)))]
                   (and (= "import-state" (get from-json "cmd"))
                        (= hex-body (get from-json "state_hex"))
                        (= file-sha (get from-json "sha256"))
@@ -587,7 +586,7 @@
         :finish! (fn [_r code] (reset! exit-code code))
         :control-exists? (constantly true)
         :read-control-json (constantly {"port" 9999 "token" "tok"})
-        :build-cmd-map (fn [v a] (cli/build-cmd-map v a))
+        :build-cmd-map (fn [v a] (schema/build-cmd-map v a))
         :parse-json-or-raw (constantly parsed-resp)
         :write-utf8! (fn [p content] (reset! written [p content]) {:ok? true})
         :http-post-ctl! (fn [_port _tok _cmd _t on-res]
@@ -613,7 +612,7 @@
         :finish! (fn [_r code] (reset! exit-code code))
         :control-exists? (constantly true)
         :read-control-json (constantly {"port" 9999 "token" "tok"})
-        :build-cmd-map (fn [v a] (cli/build-cmd-map v a))
+        :build-cmd-map (fn [v a] (schema/build-cmd-map v a))
         :parse-json-or-raw (constantly parsed-resp)
         :write-utf8! (fn [_p _c] {:ok? false :error "ENOENT"})
         :http-post-ctl! (fn [_port _tok _cmd _t on-res]

@@ -9,8 +9,7 @@
    - Generation-tagged `reduce-rpc-client` command-sequence model (`defspec`)
    - Legacy HTTP 410 sunset enforcement & Tier 1 exemptions (`defspec`)
    - Fressian `:wire` roundtrip, JVM loopback `HttpServer` `POST /rpc/v1` integration & runtime telemetry."
-  (:require [bitecho.browser-cli :as browser-cli]
-            [bitecho.cap.datalog :as read-index]
+  (:require [bitecho.cap.datalog :as read-index]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -19,10 +18,9 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.kernel :as kernel]
-            [bitecho.light-node.args :as args]
-            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.primitive.grant :as spend-dac]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -83,12 +81,12 @@
 
 (defspec ^{:doc "Legacy verb desugaring emits diagnose."}
   prop-legacy-verb-desugaring-emits-diagnose 50
-  (let [legacy-verbs (vec (remove cli/canonical-cli-verbs-set (keys cli/verb-alias-desugar-table)))]
+  (let [legacy-verbs (vec (remove schema/canonical-cli-verbs-set (keys schema/verb-alias-desugar-table)))]
     (prop/for-all [lv (gen/elements legacy-verbs)]
-                  (let [parsed (cli/parse-cli-command [lv])
-                        entry (get cli/verb-alias-desugar-table lv)]
+                  (let [parsed (schema/parse-cli-command [lv])
+                        entry (get schema/verb-alias-desugar-table lv)]
                     (and (:ok? parsed) (true? (:deprecated? parsed))
-                         (contains? cli/canonical-cli-verbs-set (:canonical entry))
+                         (contains? schema/canonical-cli-verbs-set (:canonical entry))
                          (= (:canonical entry) (get-in parsed [:cmd-map "canonical_cmd"]))
                          (some #(and (= :fx/diagnose (:fx/type %)) (= :legacy-verb-used (:reason %))
                                      (= lv (:legacy-verb %)) (= (:canonical entry) (:canonical-verb %)))
@@ -233,12 +231,12 @@
                (= {:atom-count 2 :phase :open :generation 3} (get status-resp "runtime_root"))))))
 
   (testing "13 canonical verbs, query dispatch, spend --amount, connect --leave, bearer lock-intent, ctl --cmd-file & legacy diagnostics"
-    (let [hp (cli/public-help-payload)
+    (let [hp (schema/public-help-payload)
           id (make-id "verbs-1")
           st0 (-> (hub-pers/init-light-state id {:subnet-id "bitecho.org/dev" :subscribed-subnets #{"bitecho.org/dev" "bitecho.org/lab-01"}})
                   (assoc :account {:balance 50000 :spendable 50000 :epoch 10} :epoch 100))
           r-sub (hub-dispatch/handle-command st0 {"cmd" "subscribe-subnets" "subnets" ["bitecho.org/welcome-01" "bitecho.org/dev"]} (:privkey-bytes id))
-          unsub-p (cli/parse-cli-command ["connect" "--subnet" "bitecho.org/welcome-01" "--leave"])
+          unsub-p (schema/parse-cli-command ["connect" "--subnet" "bitecho.org/welcome-01" "--leave"])
           r-unsub (hub-dispatch/handle-command (:state r-sub) (:cmd-map unsub-p) (:privkey-bytes id))
           r-lock (hub-dispatch/handle-command st0 {"cmd" "lock-intent" "amount" 10000 "puzzle_source" "(fn [env sol] true)" "expires_epoch" 200} (:privkey-bytes id))
           posted (atom nil) emitted (atom nil)
@@ -247,30 +245,30 @@
                                        :build-cmd-map (fn [_ _] (throw (ex-info "unexpected" {})))
                                        :http-post-ctl! (fn [p t m _ cb] (reset! posted {:port p :token t :cmd-map m}) (cb {:ok? true :status 200 :body "{\"ok\":true}"}))
                                        :parse-json-or-raw (fn [_] {"ok" true}) :emit-raw! (fn [_] nil) :emit! #(reset! emitted %) :finish! (fn [r c] {:resp r :code c})})
-          dl-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["query" "--datalog" "[:find ?s :where [?e :subnet/id ?s]]"] {})) (:privkey-bytes id))
+          dl-res (hub-dispatch/handle-command st0 (:cmd-map (schema/parse-light-node-args ["query" "--datalog" "[:find ?s :where [?e :subnet/id ?s]]"] {})) (:privkey-bytes id))
           bad-dl (hub-dispatch/handle-command st0 {"cmd" "query" "datalog" "[:find ?s :where ("} (:privkey-bytes id))
           emp-dl (hub-dispatch/handle-command st0 {"cmd" "query"} (:privkey-bytes id))
-          ph-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["query" "--state-dir" "/tmp/f" "--puzzle-hash" "(fn [e s] true)"] {})) (:privkey-bytes id))
-          pe-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["query" "--state-dir" "/tmp/f" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"] {})) (:privkey-bytes id))
-          pr-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["query" "--protocols"] {})) (:privkey-bytes id))
-          cs-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["query" "--chain-state"] {})) (:privkey-bytes id))
+          ph-res (hub-dispatch/handle-command st0 (:cmd-map (schema/parse-light-node-args ["query" "--state-dir" "/tmp/f" "--puzzle-hash" "(fn [e s] true)"] {})) (:privkey-bytes id))
+          pe-res (hub-dispatch/handle-command st0 (:cmd-map (schema/parse-light-node-args ["query" "--state-dir" "/tmp/f" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"] {})) (:privkey-bytes id))
+          pr-res (hub-dispatch/handle-command st0 (:cmd-map (schema/parse-light-node-args ["query" "--protocols"] {})) (:privkey-bytes id))
+          cs-res (hub-dispatch/handle-command st0 (:cmd-map (schema/parse-light-node-args ["query" "--chain-state"] {})) (:privkey-bytes id))
           hp-res (hub-dispatch/handle-command st0 {"cmd" "help"} (:privkey-bytes id))
-          retired (args/parse-light-node-args ["status" "--state-dir" "/tmp/f"] {})
-          leg-res (hub-dispatch/handle-command st0 (cli/build-cmd-map "status" ["--state-dir" "/tmp/f"]) (:privkey-bytes id))
-          can-res (hub-dispatch/handle-command st0 (:cmd-map (args/parse-light-node-args ["get" "--state-dir" "/tmp/f"] {})) (:privkey-bytes id))
+          retired (schema/parse-light-node-args ["status" "--state-dir" "/tmp/f"] {})
+          leg-res (hub-dispatch/handle-command st0 (schema/build-cmd-map "status" ["--state-dir" "/tmp/f"]) (:privkey-bytes id))
+          can-res (hub-dispatch/handle-command st0 (:cmd-map (schema/parse-light-node-args ["get" "--state-dir" "/tmp/f"] {})) (:privkey-bytes id))
           ;; Browser legacy counter accumulation
           b0 {:light-state st0 :mesh-conns {}}
           br1 (browser/exec-browser-cli b0 "status" (:privkey-bytes id))
           br2 (browser/exec-browser-cli (:state br1) "status" (:privkey-bytes id))
           br3 (browser/exec-browser-cli (:state br2) "get" (:privkey-bytes id))
-          bd1 (browser-cli/dispatch-browser-cli b0 "status" {} (:privkey-bytes id))
-          bd2 (browser-cli/dispatch-browser-cli (:state bd1) "status" {} (:privkey-bytes id))
-          bd3 (browser-cli/dispatch-browser-cli (:state bd2) "get" {} (:privkey-bytes id))]
-      (is (and (and (= expected-13-canonical-verbs cli/canonical-cli-verbs (get hp "verbs") (hub-common/fx-reply hp-res "verbs"))
-                    (= 13 (count cli/canonical-cli-verbs)) (contains? cli/canonical-cli-verbs-set "query")
+          bd1 (browser/dispatch-browser-cli b0 "status" {} (:privkey-bytes id))
+          bd2 (browser/dispatch-browser-cli (:state bd1) "status" {} (:privkey-bytes id))
+          bd3 (browser/dispatch-browser-cli (:state bd2) "get" {} (:privkey-bytes id))]
+      (is (and (and (= expected-13-canonical-verbs schema/canonical-cli-verbs (get hp "verbs") (hub-common/fx-reply hp-res "verbs"))
+                    (= 13 (count schema/canonical-cli-verbs)) (contains? schema/canonical-cli-verbs-set "query")
                     (true? (get hp "ok")) (true? (get hp "help")))
                (= ["datalog-query" "puzzle-hash" "puzzle-eval" "discover" "directory-verify" "verify-subnet-anchor"]
-                  (mapv #(get-in (cli/parse-cli-command %) [:cmd-map "cmd"])
+                  (mapv #(get-in (schema/parse-cli-command %) [:cmd-map "cmd"])
                         [["query" "--datalog" "[:find ?e :where [?e :entity/type :howto/guide]]"]
                          ["query" "--puzzle-hash" "(fn [e s] true)"]
                          ["query" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"]
@@ -278,9 +276,9 @@
                          ["query" "--verify-name" "alice"]
                          ["query" "--verify-anchor" "--parent-subnet" "bitecho.org"]]))
                (= [10000 "release-intent" 10000]
-                  [(get-in (cli/parse-cli-command ["release-intent" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])
-                   (get-in (cli/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "cmd"])
-                   (get-in (cli/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])])
+                  [(get-in (schema/parse-cli-command ["release-intent" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])
+                   (get-in (schema/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "cmd"])
+                   (get-in (schema/parse-cli-command ["spend" "--escrow-id" "e1" "--amount" "10000" "--solution" "{}"]) [:cmd-map "amount"])])
                (and (= "unsubscribe-subnets" (get-in unsub-p [:cmd-map "cmd"])) (true? (hub-common/fx-reply r-unsub "ok"))
                     (not (contains? (set (hub-common/fx-reply r-unsub "subscribed_subnets")) "bitecho.org/welcome-01"))
                     (contains? (set (hub-common/fx-reply r-unsub "subscribed_subnets")) "bitecho.org/dev"))

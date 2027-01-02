@@ -11,8 +11,8 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node :as light-shell]
             [bitecho.state-machine :as sm]
@@ -127,16 +127,16 @@
                40
                (prop/for-all [verb (gen/elements ["offer" "connect" "rendezvous-offer"])
                               wait-ms (gen/choose 1 120000)]
-                             (let [t (cli/compute-ctl-request-timeout-ms verb {"cmd" verb "wait_open_ms" wait-ms})]
+                             (let [t (schema/compute-ctl-request-timeout-ms verb {"cmd" verb "wait_open_ms" wait-ms})]
                                (>= t (+ wait-ms 5000)))))]
       (is (:pass? res) (pr-str res)))
-    (is (= 10000 (cli/compute-ctl-request-timeout-ms "status" {"cmd" "status"})))
-    (is (= 60000 (cli/compute-ctl-request-timeout-ms "artifact-put" {"cmd" "artifact-put"}))))
+    (is (= 10000 (schema/compute-ctl-request-timeout-ms "status" {"cmd" "status"})))
+    (is (= 60000 (schema/compute-ctl-request-timeout-ms "artifact-put" {"cmd" "artifact-put"}))))
 
   (testing "evaluate-wait-open-outcome distinguishes open vs protocol timeout vs unobserved control channel"
-    (let [open-res (cli/evaluate-wait-open-outcome {"ok" true "session_id" "s1" "state" "offered"} "open" false)
-          to-res (cli/evaluate-wait-open-outcome {"ok" true "session_id" "s1" "state" "offered"} "offered" true)
-          unobs-res (cli/control-channel-unobserved-response 15000)]
+    (let [open-res (schema/evaluate-wait-open-outcome {"ok" true "session_id" "s1" "state" "offered"} "open" false)
+          to-res (schema/evaluate-wait-open-outcome {"ok" true "session_id" "s1" "state" "offered"} "offered" true)
+          unobs-res (schema/control-channel-unobserved-response 15000)]
       (is (and (= "open" (get open-res "state"))
                (false? (get open-res "wait_timed_out"))
                (= "offered" (get to-res "state"))
@@ -176,7 +176,7 @@
   (testing "CLI parser and core accept --petname, --name, and --nickname identically (generative)"
     (let [gen-pname (gen/such-that #(and (pos? (count %))
                                          (<= (count %) 24)
-                                         (hub-common/valid-petname? %))
+                                         (schema/valid-petname? %))
                                    gen/string-alphanumeric)
           res (tc/quick-check
                30

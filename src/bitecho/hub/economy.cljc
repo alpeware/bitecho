@@ -104,8 +104,8 @@
 
 (defn- valid-dac-rev-inputs?
   [{:keys [anchor-pubkey agent-pubkey dac-id revoked-epoch]}]
-  (and (string? anchor-pubkey) (common/valid-pubkey-hex? anchor-pubkey)
-       (string? agent-pubkey) (common/valid-pubkey-hex? agent-pubkey)
+  (and (string? anchor-pubkey) (schema/valid-pubkey-hex? anchor-pubkey)
+       (string? agent-pubkey) (schema/valid-pubkey-hex? agent-pubkey)
        (schema/non-blank-str? dac-id)
        (or (nil? revoked-epoch) (integer? revoked-epoch))))
 

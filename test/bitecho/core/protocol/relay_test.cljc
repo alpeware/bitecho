@@ -9,6 +9,7 @@
             [bitecho.primitive.envelope :as env2]
             #?(:clj [bitecho.primitive.grant :as spend-dac])
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as schema]
             #?(:clj [bitecho.shell.http :as jvm-http])
             [bitecho.shell.server-shared :as server-shared]
             [bitecho.sieve.core :as sieve]
@@ -240,19 +241,19 @@
 
 (deftest test-normalize-relay-base-url
   (testing "F-Relay-2: normalize-relay-base-url strips trailing slashes, /relay/v1 suffix, and any subpaths under /relay/v1"
-    (is (and (nil? (relay/normalize-relay-base-url nil))
-             (nil? (relay/normalize-relay-base-url ""))
-             (nil? (relay/normalize-relay-base-url "   "))
-             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org"))
-             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/"))
-             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org///"))
-             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/relay/v1"))
-             (= "https://bitecho.org" (relay/normalize-relay-base-url "https://bitecho.org/relay/v1/"))
-             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/   "))
-             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/poll"))
-             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/send/"))
-             (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/ack"))))
-    (is (= "http://127.0.0.1:8080" (relay/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/chain-state")))))
+    (is (and (nil? (schema/normalize-relay-base-url nil))
+             (nil? (schema/normalize-relay-base-url ""))
+             (nil? (schema/normalize-relay-base-url "   "))
+             (= "https://bitecho.org" (schema/normalize-relay-base-url "https://bitecho.org"))
+             (= "https://bitecho.org" (schema/normalize-relay-base-url "https://bitecho.org/"))
+             (= "https://bitecho.org" (schema/normalize-relay-base-url "https://bitecho.org///"))
+             (= "https://bitecho.org" (schema/normalize-relay-base-url "https://bitecho.org/relay/v1"))
+             (= "https://bitecho.org" (schema/normalize-relay-base-url "https://bitecho.org/relay/v1/"))
+             (= "http://127.0.0.1:8080" (schema/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/   "))
+             (= "http://127.0.0.1:8080" (schema/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/poll"))
+             (= "http://127.0.0.1:8080" (schema/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/send/"))
+             (= "http://127.0.0.1:8080" (schema/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/ack"))))
+    (is (= "http://127.0.0.1:8080" (schema/normalize-relay-base-url "http://127.0.0.1:8080/relay/v1/chain-state")))))
 
 (deftest test-validator-only-ledger-dispatch
   (testing "F-Relay-7: Validator-only ledger transactions are forwarded without polluting chat inboxes/broadcast ring"

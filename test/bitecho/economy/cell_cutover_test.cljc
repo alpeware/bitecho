@@ -2,11 +2,9 @@
   "Canonical Cell cutover, HTLC shadow mirror, 5-ledger deletion, and pre-deletion hardening test suite (graduated from Gates C1b, C2a, C2b2, E)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as htlc]
-            [bitecho.browser-cli :as browser-cli]
             [bitecho.cap.datalog :as datalog]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.circle :as circle]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
@@ -22,7 +20,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
@@ -522,7 +519,7 @@
           preimage (make-bytes-n "v2-preimage" 32)
           hid "htlc-live-200"
           lock-res (hub-dispatch/handle-command (mk-ln alice 10 1000)
-                                                (cli/build-cmd-map "htlc-lock" ["--htlc-id" hid "--receiver" (:principal-id bob) "--amount" "200" "--hashlock" (sha256-lower preimage) "--timelock-epoch" "40"])
+                                                (puzzle/build-cmd-map "htlc-lock" ["--htlc-id" hid "--receiver" (:principal-id bob) "--amount" "200" "--hashlock" (sha256-lower preimage) "--timelock-epoch" "40"])
                                                 (:privkey-bytes alice) (mk-opts alice))
           lock-env (first (hub-common/fx-envelopes lock-res))
           _ (is (true? (hub-common/fx-reply lock-res "ok")))
@@ -545,7 +542,7 @@
       (let [sm-direct1 (:state (sm/handle-event (make-shadow-sm-state init-bals 10 reg) lock-unwrapped))
             sz-mid (sz-of sm-direct1)
             claim-res (hub-dispatch/handle-command (mk-ln bob 11 500)
-                                                   (cli/build-cmd-map "htlc-claim" ["--htlc-id" hid "--preimage" (basalt/bytes->hex preimage)])
+                                                   (puzzle/build-cmd-map "htlc-claim" ["--htlc-id" hid "--preimage" (basalt/bytes->hex preimage)])
                                                    (:privkey-bytes bob) (mk-opts bob))
             claim-unwrapped (wrap-u (:event (first (hub-common/fx-envelopes claim-res))) bob (mk-signer bob) 11)
             sm-direct2 (:state (sm/handle-event (assoc sm-direct1 :epoch 11) claim-unwrapped))
@@ -567,12 +564,12 @@
             ed-ln (assoc (hub-pers/init-light-state {:pubkey (:pubkey-hex ed-alice)} {:network-uri net-uri})
                          :epoch 20 :chain-epoch 20 :account {:balance 1000 :spendable 1000 :seq 0 :deps []})
             lock-u (wrap-u (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command
-                                                                    ed-ln (cli/build-cmd-map "htlc-lock" ["--htlc-id" "htlc-ed-v2-1" "--receiver" (:pubkey-hex ed-bob) "--amount" "200" "--hashlock" (sha256-lower (make-bytes-n "ed-v2-ref-pre" 32)) "--timelock-epoch" "25"])
+                                                                    ed-ln (puzzle/build-cmd-map "htlc-lock" ["--htlc-id" "htlc-ed-v2-1" "--receiver" (:pubkey-hex ed-bob) "--amount" "200" "--hashlock" (sha256-lower (make-bytes-n "ed-v2-ref-pre" 32)) "--timelock-epoch" "25"])
                                                                     (:privkey-bytes ed-alice)))))
                            ed-alice eph-signer nil)
             ref-u (wrap-u (:event (first (hub-common/fx-envelopes (hub-dispatch/handle-command
                                                                    (assoc ed-ln :epoch 25 :chain-epoch 25)
-                                                                   (cli/build-cmd-map "htlc-refund" ["--htlc-id" "htlc-ed-v2-1"])
+                                                                   (puzzle/build-cmd-map "htlc-refund" ["--htlc-id" "htlc-ed-v2-1"])
                                                                    (:privkey-bytes ed-alice)))))
                           ed-alice eph-signer nil)
             sm1 (:state (sm/handle-event (make-shadow-sm-state {(:pubkey-hex ed-alice) (account/map->AccountState {:balance 1000 :seq 0 :deps []})
@@ -598,24 +595,24 @@
                (contains? relay/validator-only-relay-event-types ev)))
       (is (contains? env2/v2-generic-agent-event-types ev)))
     (doseq [verb ["htlc-lock" "htlc-claim" "htlc-refund"]]
-      (is (and (contains? cli/all-recognized-cli-verbs-set verb)
-               (contains? browser-cli/browser-cli-verb-inventory verb)
-               (true? (get (cli/public-help-payload verb) "ok")))))
-    (is (and (true? (:ok? (cli/validate-ctl-flags
+      (is (and (contains? puzzle/all-recognized-cli-verbs-set verb)
+               (contains? puzzle/browser-cli-verb-inventory verb)
+               (true? (get (puzzle/public-help-payload verb) "ok")))))
+    (is (and (true? (:ok? (puzzle/validate-ctl-flags
                            "htlc-lock"
                            ["--htlc-id" "h1" "--receiver" "echp1abc" "--amount" "200"
                             "--hashlock" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--timelock-epoch" "50"
                             "--asset-id" "ECHO" "--pair-role" "initiator"])))
-             (true? (:ok? (cli/validate-ctl-flags
+             (true? (:ok? (puzzle/validate-ctl-flags
                            "htlc-claim"
                            ["--htlc-id" "h1" "--preimage" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])))
-             (true? (:ok? (cli/validate-ctl-flags
+             (true? (:ok? (puzzle/validate-ctl-flags
                            "htlc-claim"
                            ["--htlc-id" "h1" "--preimage-hex" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])))
-             (true? (:ok? (cli/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"])))))
-    (let [m-lock (cli/build-cmd-map "htlc-lock" ["--htlc-id" "h1" "--to" "bob" "--amount" "200" "--hashlock" "abc" "--timelock-epoch" "50"])
-          m-claim (cli/build-cmd-map "htlc-claim" ["--htlc-id" "h1" "--preimage-hex" "deadbeef"])
-          m-ref (cli/build-cmd-map "htlc-refund" ["--htlc-id" "h1"])]
+             (true? (:ok? (puzzle/validate-ctl-flags "htlc-refund" ["--htlc-id" "h1"])))))
+    (let [m-lock (puzzle/build-cmd-map "htlc-lock" ["--htlc-id" "h1" "--to" "bob" "--amount" "200" "--hashlock" "abc" "--timelock-epoch" "50"])
+          m-claim (puzzle/build-cmd-map "htlc-claim" ["--htlc-id" "h1" "--preimage-hex" "deadbeef"])
+          m-ref (puzzle/build-cmd-map "htlc-refund" ["--htlc-id" "h1"])]
       (is (and (= "htlc-lock" (get m-lock "cmd"))
                (= "h1" (get m-lock "htlc_id"))
                (= "bob" (get m-lock "receiver"))
@@ -870,11 +867,11 @@
                       pol-unmasked-bad (cell/resolve-effective-cell-shadow-policy
                                         {:cell-shadow-mode :bogus}
                                         {:explicit-cli-keys #{} :config-pointer-override {:cell-shadow-mode :active-cutover}})
-                      sf-wire (flags/security-flags->wire (flags/build-security-flags-echo {:cell-shadow-mode :active-cutover}))
+                      sf-wire (puzzle/security-flags->wire (puzzle/build-security-flags-echo {:cell-shadow-mode :active-cutover}))
                       sz (status-core/merge-full-node-statusz-contract {"role" "leader"} {:cell-shadow-mode :active-cutover})
                       sh (cell/init-shadow-state {:mode :active-cutover :network-uri net-uri :network-genesis-cid fx-gen2-cid})
                       sum (cell/shadow-status-summary sh :active-cutover)
-                      reg-entry (first (filter #(= "--cell-shadow-mode" (:flag %)) flags/flag-registry))]
+                      reg-entry (first (filter #(= "--cell-shadow-mode" (:flag %)) puzzle/flag-registry))]
                   (and (= :enforcing (:status reg-entry))
                        (true? (:ok? p-ok))
                        (= :active-cutover (:cell-shadow-mode p-ok))

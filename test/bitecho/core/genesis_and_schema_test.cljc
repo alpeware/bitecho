@@ -22,8 +22,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.args :as light-args]
-            [bitecho.light-node.cli :as light-cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.principal :as principal]
@@ -1018,10 +1016,10 @@
 
 (deftest ^:fast test-cli-network-genesis-cid-flag-inventory-and-parsing
   (let [cid "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
-    (is (contains? (set light-cli/known-command-flags) "--network-genesis-cid"))
+    (is (contains? (set schema/known-command-flags) "--network-genesis-cid"))
     (is (contains? schema/value-taking-cli-flags "--network-genesis-cid"))
-    (let [parsed (light-args/parse-light-node-args ["serve" "--network-genesis-cid" cid] {})
-          omitted (light-args/parse-light-node-args ["serve"] {})]
+    (let [parsed (schema/parse-light-node-args ["serve" "--network-genesis-cid" cid] {})
+          omitted (schema/parse-light-node-args ["serve"] {})]
       (is (= cid (:network-genesis-cid parsed)))
       (is (not (contains? omitted :network-genesis-cid))))))
 
