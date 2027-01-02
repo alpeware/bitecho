@@ -22,10 +22,11 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.wire-ingress :as wire-ingress]
-            [bitecho.index.tracker :as tracker]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
+            [bitecho.plugin.tracker :as tracker]
+            #?(:clj [bitecho.plugin.tracker-fold :as tracker-fold])
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.grant :as grant]
@@ -34,7 +35,6 @@
             [bitecho.schema :as schema]
             [bitecho.sci.sandbox :as puzzle]
             [bitecho.shell.server-shared :as server-shared]
-            #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
             [bitecho.state-machine :as sm]
             [bitecho.status.core :as status-core]
             [bitecho.streamlet.core :as streamlet]

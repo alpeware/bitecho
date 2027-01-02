@@ -4,8 +4,7 @@
    Eliminates duplicated orchestration across `bitecho.node-main` (Node.js) and
    `bitecho.shell.light-node` (JVM) while keeping platform-specific IO isolated
    behind explicit `io` adapter maps and introducing zero new atoms."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
@@ -32,6 +31,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.observability.telemetry-archive :as tarchive]
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as admit]
             [bitecho.primitive.pointer :as core-record]
@@ -5200,19 +5200,20 @@
   (let [next-seq (inc (schema/long0 (:backup-seq state)))
         eff-sub (or subnet-id "bitecho.org/infra")
         packed (backup/pack-encrypted-backup {:key-provider key-provider :state state :subnet-id eff-sub :slot slot
-                                              :seq next-seq :node-role (or node-role :jvm) :now-ms (or ts (now-ms))})]
+                                              :seq next-seq :nonce-bytes (crypto/random-bytes 24)
+                                              :node-role (or node-role :jvm) :now-ms (or ts (now-ms))})]
     (if-not (:ok? packed)
       (let [err (errors/canonical-error (:error packed) {:stage "backup-pack"})]
         (on-done {:ok? false :error (:error err) :canonical-error err
-                  :state (errors/record-error-diagnostic state err) :effects (vec (:effects packed))}))
+                  :state (errors/record-error-diagnostic state err) :effects (:effects packed)}))
       (let [own-pk (kp/public-key key-provider)
             {:keys [blob pointer]} packed
             raw-bytes (:blob/bytes blob)
             rpc-sk (:privkey-bytes ident)
             base-url (when relay-url (artifact-endpoint-base-url relay-url))
             bpred (or bytes-pred some?)
-            can-default-rpc? (and (if (some? allow-default-rpc?) allow-default-rpc? true)
-                                  (string? base-url) (string? own-pk) (not (str/blank? own-pk))
+            can-default-rpc? (and (not (false? allow-default-rpc?))
+                                  (string? base-url) (schema/non-blank-str? own-pk)
                                   (bpred rpc-sk) (bpred raw-bytes) (some? send-http-rpc!))
             finish-ok! (fn [transport]
                          (let [st' (assoc state :backup-seq next-seq :backup-last-cid (:cid packed) :backup-path (:path packed))]

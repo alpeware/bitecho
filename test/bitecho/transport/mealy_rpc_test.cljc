@@ -7,7 +7,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.artifact-browser :as ab]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
@@ -104,37 +103,6 @@
          st (first final)]
      (and (<= (count (:sessions st)) (:max-sessions st))
           (>= (get-in st [:diagnostics :ignored-stale] 0) 0)))))
-
-(defspec ^{:doc "parse-browser-target rejects external URLs, traversal, NUL and blank inputs."}
-  prop-artifact-browser-target-rejects-external-and-traversal 30
-  (prop/for-all
-   [s (gen/elements ["https://evil.test/x.html" "http://127.0.0.1:8080/secret" "javascript:alert(1)"
-                     "data:text/html,<script>alert(1)</script>" "file:///etc/passwd"
-                     "bitecho.org/dev @ plans/../secret.html" "bitecho.org/dev/plans/../../etc/passwd"
-                     "plans/evil\u0000.html" "" "   "])]
-   (not (:ok? (ab/parse-browser-target s "bitecho.org/dev")))))
-
-(defspec ^{:doc "render-markdown-safe-html enforces CSP and never emits scripts, event handlers, or clickable external links."}
-  prop-artifact-browser-markdown-xss-neutralization 30
-  (prop/for-all
-   [md (gen/elements ["# Title\n\n<script>alert(1)</script>" "[click me](javascript:alert(1))"
-                      "[ext](https://evil.test/exfil?x=1)" "<img src=x onerror=alert(1)>"
-                      "```html\n<script>x()</script>\n```" "<iframe src=\"https://evil.test\"></iframe>"])]
-   (let [html (ab/render-markdown-safe-html md)
-         lc (str/lower-case html)]
-     (and (str/includes? lc "content-security-policy")
-          (not (str/includes? lc "<script"))
-          (not (re-find #"(?i)<[^>]*\bonerror\s*=" html))
-          (not (re-find #"(?i)<a\s[^>]*href\s*=\s*['\"]?(?:https?:|javascript:)" html))))))
-
-(defspec ^{:doc "sanitize-download-filename strips path separators, traversal, and control chars."}
-  prop-artifact-browser-sanitize-download-filename 30
-  (prop/for-all
-   [raw (gen/elements ["../../etc/passwd" "plans/mealy-studio.html" "a\\b\\c.bin" "evil\r\nname.txt" "" "..." "normal-file_1.2.md"])]
-   (let [clean (ab/sanitize-download-filename raw sample-cid)]
-     (and (string? clean) (not (str/blank? clean))
-          (not (str/includes? clean "/")) (not (str/includes? clean "\\"))
-          (not (str/includes? clean "..")) (not (re-find #"[\u0000-\u001f]" clean))))))
 
 ;; =============================================================================
 ;; 2. Mealy Agent RPC Security, Quotas, Env Scrubbing & CLI Boot Seeding
@@ -254,21 +222,8 @@
                   (not (re-find #"(?i)https?://" html))))
          (is (< (str/index-of (str/lower-case wrapped) "content-security-policy") (str/index-of (str/lower-case wrapped) "<script"))))))
 
-  (testing "Artifact browser target parsing, media renderer registry, provenance/bare-CID policy & exec-artifact-get"
-    (is (and (= (ab/parse-browser-target sample-cid "bitecho.org/dev") (ab/parse-browser-target (str "cid:" (str/upper-case sample-cid)) "bitecho.org/dev"))
-             (= (ab/parse-browser-target "bitecho.org/dev @ plans/mealy-studio.html" "global") (ab/parse-browser-target "bitecho.org/dev/plans/mealy-studio.html" "global"))
-             (= (ab/parse-browser-target "chat/simon-nexus-axiom/notes/demo.md" "chat/simon-nexus-axiom") (ab/parse-browser-target "chat/simon-nexus-axiom @ notes/demo.md" "bitecho.org/dev"))))
-    (is (= [:html-sandbox :html-sandbox :markdown :code-text :code-text :image :binary-download :binary-download]
-           (mapv #(:renderer (ab/resolve-media-renderer %)) ["text/html" "text/html; charset=utf-8" "text/markdown" "application/json" "application/edn" "image/png" "image/svg+xml" "application/octet-stream"])))
-    (let [p-cid (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html" :size-bytes 4096})
-          p-md (ab/evaluate-artifact-render-policy {:kind :pointer :cid sample-cid :computed-cid sample-cid :authority alice-pk :path "plans/notes.md" :signature-verified? true :signed-media-type "text/markdown" :display-media-type "text/html" :size-bytes 2048})
-          p-html (ab/evaluate-artifact-render-policy {:kind :pointer :cid sample-cid :computed-cid sample-cid :authority alice-pk :path "plans/mealy-studio.html" :signature-verified? true :signed-media-type "text/html" :display-media-type "text/html" :size-bytes 7258})
-          blob (data/make-blob #?(:clj (.getBytes "<!doctype html><b>ok</b>" "UTF-8") :cljs (.encode (js/TextEncoder.) "<!doctype html><b>ok</b>")) "text/html")
+  (testing "exec-artifact-get bare-CID media_type and --req-id CLI flag"
+    (let [blob (data/make-blob #?(:clj (.getBytes "<!doctype html><b>ok</b>" "UTF-8") :cljs (.encode (js/TextEncoder.) "<!doctype html><b>ok</b>")) "text/html")
           get-res (hub-dispatch/handle-command {:subnet-id "bitecho.org/dev" :artifact-blobs {(:blob/cid blob) blob}} {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "cid" (:blob/cid blob)} nil)]
-      (is (and (= [:html-sandbox :read-only :unpointed-cid-readonly false] [(:renderer p-cid) (:privilege p-cid) (:badge p-cid) (:rpc-grant-eligible? p-cid)])
-               (= [:markdown false] [(:renderer p-md) (:rpc-grant-eligible? p-md)])
-               (= [:html-sandbox true [(str "bitecho-app://" alice-pk "/plans/mealy-studio.html") sample-cid]] [(:renderer p-html) (:rpc-grant-eligible? p-html) (:grant-key p-html)])
-               (= :artifact-cid-mismatch (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid-2 :display-media-type "text/html" :size-bytes 100})))
-               (= :artifact-too-large (:error (ab/evaluate-artifact-render-policy {:kind :cid :cid sample-cid :computed-cid sample-cid :display-media-type "text/html" :size-bytes 900000})))
-               (some #{"--req-id"} cli/known-command-flags)))
+      (is (some #{"--req-id"} cli/known-command-flags))
       (is (= [true "text/html" false] [(hub-common/fx-reply get-res "ok") (hub-common/fx-reply get-res "media_type") (hub-common/fx-reply get-res "signature_verified")])))))

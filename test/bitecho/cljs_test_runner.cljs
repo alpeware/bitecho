@@ -7,6 +7,9 @@
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.browser-multichunk-reassembly-test]
+            [bitecho.cap.datalog-mode-b-test]
+            [bitecho.cap.datalog-test]
+            [bitecho.cap.telemetry-hydration-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
             [bitecho.chunked-artifact-put-get-fix-test]
             [bitecho.cold-start-keybox-hydration-test]
@@ -38,20 +41,17 @@
             [bitecho.http-compression-test]
             [bitecho.hub-persistence-test]
             [bitecho.hub-wire-ingress-test]
-            [bitecho.index.datalog-mode-b-test]
-            [bitecho.index.datalog-projections-test]
-            [bitecho.index.datalog-rolodex-test]
-            [bitecho.index.datalog-test]
-            [bitecho.index.entity-envelope-test]
-            [bitecho.index.telemetry-hydration-test]
             [bitecho.kernel-direct-hub-routes-test]
             [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
             [bitecho.light-node.unification-test]
-            [bitecho.live-tracker-artifact-fold-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.mcp-bridge-test]
             [bitecho.murmur.core-test]
             [bitecho.node-mesh-open-peers-test]
+            [bitecho.plugin.artifact-browser-test]
+            [bitecho.plugin.rolodex-backup-test]
+            [bitecho.plugin.tracker-fold-test]
+            [bitecho.plugin.tracker-test]
             [bitecho.rendezvous.core-test]
             [bitecho.rpc.envelope-pipeline-test]
             [bitecho.rpc.epoch-auth-test]
@@ -68,7 +68,6 @@
             [bitecho.shell.relay-defense-and-pointers-test]
             [bitecho.shell.server-shared-test]
             [bitecho.state-machine-portability-test]
-            [bitecho.statusz-dashboard-test]
             [bitecho.storage-pr4-client-voucher-test]
             [bitecho.storage-rpc-multichunk-put-test]
             [bitecho.storage.app-release-test]
@@ -76,7 +75,6 @@
             [bitecho.storage.sync-and-pinning-regressions-test]
             [bitecho.streamlet.core-test]
             [bitecho.track1b-agent-conns-tombstone-reap-test]
-            [bitecho.tracker-dashboard-test]
             [bitecho.transport.mealy-rpc-test]
             [bitecho.transport.peer-resilience-test]
             [bitecho.transport.peer-rpc-test]
@@ -160,10 +158,7 @@
                'bitecho.crypto.principal-test
                'bitecho.shell.operator-safety-and-updater-test
                'bitecho.shell.mesh-updater-audit-test
-               'bitecho.index.datalog-projections-test
-               'bitecho.index.datalog-rolodex-test
-               'bitecho.index.datalog-test
-               'bitecho.index.entity-envelope-test
+               'bitecho.cap.datalog-test
                'bitecho.marketplace-datalog-bounty-sci-test
                'bitecho.light-node.unification-test
                'bitecho.transport.rpc-unification-test
@@ -172,14 +167,15 @@
                'bitecho.dave-pilot-mcp-ux-and-redaction-test
                'bitecho.sci-sandbox-test
                'bitecho.http-compression-test
-               'bitecho.live-tracker-artifact-fold-test
+               'bitecho.plugin.tracker-test
+               'bitecho.plugin.tracker-fold-test
+               'bitecho.plugin.artifact-browser-test
+               'bitecho.plugin.rolodex-backup-test
                'bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test
                'bitecho.economy.bootstrap-sunset-test
                'bitecho.node-mesh-open-peers-test
                'bitecho.capability-publish-and-cross-subnet-query-test
                'bitecho.cold-start-keybox-hydration-test
-               'bitecho.tracker-dashboard-test
-               'bitecho.statusz-dashboard-test
                'bitecho.mcp-bridge-test
                'bitecho.vcs.core-test
                'bitecho.transport.peer-rpc-test
@@ -197,8 +193,8 @@
                'bitecho.economy.burn-and-accountability-test
                'bitecho.economy.cell-cutover-test
                'bitecho.economy.cell-shadow-test
-               'bitecho.index.datalog-mode-b-test
-               'bitecho.index.telemetry-hydration-test
+               'bitecho.cap.datalog-mode-b-test
+               'bitecho.cap.telemetry-hydration-test
                'bitecho.rpc.envelope-pipeline-test
                'bitecho.rpc.epoch-auth-test
                'bitecho.shell.relay-defense-and-pointers-test

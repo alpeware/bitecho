@@ -1,4 +1,4 @@
-(ns bitecho.index.datalog-mode-b-test
+(ns bitecho.cap.datalog-mode-b-test
   "Canonical Datalog Mode-B verification, witness election, archival telemetry, and LKG recovery test suite (graduated from BIP-050 Waves 1a–2c)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
@@ -19,7 +19,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as read-index]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
@@ -1660,7 +1659,7 @@
 ;; Graduated from bip050_wave2b_mode_b_and_lkg_test.cljc
 ;; =============================================================================
 
-(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* cap-dl/read-index-ops] (f))))
 
 (defn- make-sample-anchors
   [w1 w2 w3 v1 v2 v3 rel-gen]

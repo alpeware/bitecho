@@ -40,15 +40,13 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.hub.wire-ingress :as hub-wire]
-            [bitecho.index.entity-envelope :as entity-env]
-            [bitecho.index.tracker :as tracker]
-            [bitecho.index.tracker-dashboard :as tracker-dash]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as ln-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             #?(:clj [bitecho.main :as main])
             [bitecho.observability.core :as obs]
+            [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.envelope :as correlate]
             [bitecho.primitive.grant :as grant]
@@ -3567,7 +3565,7 @@
                              :fields {:title "Bad" :state :closed :evidence {} :blocking-gates [:gate-1]}}]}
           edn-str (pr-str bad-log)
           cid (crypto/sha256-hex (fressian/utf8->bytes edn-str))
-          res (tracker-dash/live-fold-pinned-actor-logs
+          res (tracker/live-fold-pinned-actor-logs
                [{:actor :nexus :cid cid :authority pk :seq 1 :log bad-log}]
                {:pinned-pubkeys {:nexus pk} :now-ms 2000})]
       (is (some #(= :invalid-closed-transition (:reason %)) (:diagnostics res))))))
@@ -3617,8 +3615,8 @@
     (let [c1 (make-cid "doc-1")
           rec {:subnet "bitecho.org/dev" :path "plans/bips/s3.md" :target c1 :seq 3 :leader-term 1
                :authority "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :mode :full}
-          env (entity-env/record->entity-envelope rec {:entity-type :artifact :updated-at-ms 12345})]
-      (is (and (= entity-env/envelope-schema (:schema env))
+          env (cap-dl/record->entity-envelope rec {:entity-type :artifact :updated-at-ms 12345})]
+      (is (and (= cap-dl/envelope-schema (:schema env))
                (= "plans/bips/s3.md" (:entity/id env))
                (= :artifact (:entity/type env))
                (= "bitecho.org/dev" (:entity/subnet env))
@@ -3626,7 +3624,7 @@
                (= c1 (:entity/cid env))
                (= :active (:entity/status env))))
       ;; Tombstone projects as :tombstoned
-      (let [env-t (entity-env/record->entity-envelope (assoc rec :target nil) {})]
+      (let [env-t (cap-dl/record->entity-envelope (assoc rec :target nil) {})]
         (is (= :tombstoned (:entity/status env-t)))))))
 
 ;; Graduated from test/bitecho/bip059_s4a2_live_wiring_test.cljc (Wave 9B)

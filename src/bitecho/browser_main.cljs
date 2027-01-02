@@ -2,8 +2,7 @@
   "Bitecho Browser Node static bundle entry point.
    Exposes high-level browser API on js/globalThis.BitechoBrowser and unified CLI parity API
    on js/globalThis.BitechoLightNode conforming to Rules 1-6."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.browser-cli :as browser-cli]
             [bitecho.browser-ui :as browser-ui]
             [bitecho.cap.witness :as witness]
@@ -30,9 +29,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.index.artifact-browser :as artifact-browser]
-            [bitecho.index.statusz-dashboard :as statusz-dashboard]
-            [bitecho.index.tracker :as tracker]
             [bitecho.kernel :as kernel]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
@@ -40,6 +36,9 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
+            [bitecho.plugin.artifact-browser :as artifact-browser]
+            [bitecho.plugin.rolodex-backup :as backup]
+            [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.pointer :as data]
@@ -3785,11 +3784,9 @@
         peer-arg (or (schema/kget cm "peer" :peer) "ns1")
         peer-norm (schema/lower-trim (str peer-arg))
         raw-tms (schema/kget cm "timeout_ms" :timeout_ms :timeout-ms)
-        clamped-tms (statusz-dashboard/clamp-statusz-timeout-ms raw-tms)
+        clamped-tms (tracker/clamp-statusz-timeout-ms raw-tms)
         q-opts (cond-> {:timeout-ms clamped-tms}
-                 (or (true? (get cm "relay_only"))
-                     (true? (:relay_only cm))
-                     (true? (:relay-only cm)))
+                 (true? (schema/kget cm "relay_only" :relay_only :relay-only))
                  (assoc :relay-only? true))]
     (cond
       (or (some? bad-url-val)
@@ -3808,7 +3805,7 @@
                      (let [nodes (mapv (fn [idx r] (browser-ui/format-statusz-node-entry (nth targets idx) (js->clj r :keywordize-keys false)))
                                        (range (count targets))
                                        (array-seq arr))
-                           fleet-sum (statusz-dashboard/summarize-fleet-telemetry
+                           fleet-sum (tracker/summarize-fleet-telemetry
                                       (mapv (fn [n] [(:peer n) n]) nodes))]
                        (res-js resolve {:ok true
                                         :cmd "statusz"
@@ -5397,7 +5394,7 @@
    `cmd: \"tracker-live-fold\"`): fetches all 4 signed actor-log pointers on `bitecho.org/dev`,
    verifies Ed25519 pointer signatures + `SHA-256 == cid` + pinned `{actor -> pubkey}` +
    persisted per-actor monotonic high-water `:prev-seqs`, folds via pure
-   `bitecho.index.tracker/fold-actor-logs` + `clj-datalog`, and returns canonical EDN snapshot
+   `bitecho.plugin.tracker/fold-actor-logs` + `clj-datalog`, and returns canonical EDN snapshot
    + per-actor freshness."
   [node-atom cmd-map resolve]
   (let [sub "bitecho.org/dev"
@@ -5811,7 +5808,8 @@
             {:keys [sub-id relay-base]} (browser/resolve-backup-endpoint opts node)
             prep (backup/prepare-encrypted-backup-unsigned
                   {:key-provider provider :state st :subnet-id sub-id
-                   :slot (or (:slot opts) backup/default-backup-slot) :seq next-seq :node-role :browser :now-ms (.now js/Date)})
+                   :slot (or (:slot opts) backup/default-backup-slot) :seq next-seq
+                   :nonce-bytes (crypto/random-bytes 24) :node-role :browser :now-ms (.now js/Date)})
             fail-err! (fn [dk ek detail & [extra]]
                         (let [err (errors/canonical-error ek detail)]
                           (record-browser-backup-diag! na (or dk (:error err)) (merge detail extra))

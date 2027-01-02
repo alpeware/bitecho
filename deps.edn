@@ -1,4 +1,4 @@
-{:paths ["src" "resources"]
+{:paths ["src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src" "resources"]
  :deps {org.clojure/clojure {:mvn/version "1.12.4"}
         org.clojure/core.async {:mvn/version "1.9.829-alpha2"}
         org.clojure/data.json {:mvn/version "2.5.1"}
@@ -19,7 +19,7 @@
                                    "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                                    "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]
                         :main-opts ["-m" "bitecho.main" "light-node"]}
-           :simulate {:extra-paths ["dev" "test"]
+           :simulate {:extra-paths ["dev" "test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"]
                       :extra-deps {elle/elle {:mvn/version "0.2.1"}
                                    spootnik/unilog {:mvn/version "0.7.31"}
                                    knossos/knossos {:mvn/version "0.3.8"}
@@ -29,7 +29,7 @@
                                  "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                                  "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"
                                  "-Dclojure.core.async.pool-size=32"]}
-           :jepsen {:extra-paths ["dev" "test"]
+           :jepsen {:extra-paths ["dev" "test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"]
                     :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
                                  org.clojure/data.fressian {:mvn/version "1.1.0"}
                                  elle/elle {:mvn/version "0.2.1"}
@@ -40,7 +40,7 @@
                                "--enable-native-access=ALL-UNNAMED"
                                "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                                "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]}
-           :fast {:extra-paths ["test"]
+           :fast {:extra-paths ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"]
                   :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
                                org.clojure/data.fressian {:mvn/version "1.1.0"}}
                   :main-opts ["-m" "bitecho.fast-test-runner"]
@@ -49,7 +49,7 @@
                              "--enable-native-access=ALL-UNNAMED"
                              "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                              "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]}
-           :test {:extra-paths ["test" "dev"]
+           :test {:extra-paths ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test" "dev"]
                   :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
                                org.clojure/data.fressian {:mvn/version "1.1.0"}
                                elle/elle {:mvn/version "0.2.1"}
@@ -60,7 +60,7 @@
                              "--enable-native-access=ALL-UNNAMED"
                              "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                              "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]}
-           :proof {:extra-paths ["test" "dev"]
+           :proof {:extra-paths ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test" "dev"]
                    :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
                                 org.clojure/data.fressian {:mvn/version "1.1.0"}
                                 elle/elle {:mvn/version "0.2.1"}
@@ -71,11 +71,11 @@
                               "--enable-native-access=ALL-UNNAMED"
                               "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                               "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]}
-           :test-cljs {:extra-paths ["test"]
+           :test-cljs {:extra-paths ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"]
                        :extra-deps {org.clojure/clojurescript {:mvn/version "1.11.132"}
                                     org.clojure/test.check {:mvn/version "1.1.1"}}
                        :main-opts ["-m" "bitecho.cljs-runner"]}
-           :test-cljs-fast {:extra-paths ["test"]
+           :test-cljs-fast {:extra-paths ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"]
                             :extra-deps {org.clojure/clojurescript {:mvn/version "1.11.132"}
                                          org.clojure/test.check {:mvn/version "1.1.1"}}
                             :main-opts ["-m" "bitecho.cljs-runner" "--fast"]}
@@ -85,8 +85,8 @@
                                  elle/elle {:mvn/version "0.2.1"}
                                  spootnik/unilog {:mvn/version "0.7.31"}
                                  knossos/knossos {:mvn/version "0.3.8"}}
-                  :main-opts ["-m" "clj-kondo.main" "--lint" "src" "test" "dev/bitecho/sim" "dev/bitecho/stress" "dev/bitecho/experiments"]}
+                  :main-opts ["-m" "clj-kondo.main" "--lint" "src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src" "test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test" "dev/bitecho/sim" "dev/bitecho/stress" "dev/bitecho/experiments"]}
            :format {:replace-deps {dev.weavejester/cljfmt {:mvn/version "0.16.1"}}
-                    :main-opts ["-m" "cljfmt.main" "fix" "src" "test" "dev/bitecho/sim" "dev/bitecho/stress" "dev/bitecho/experiments"]}
+                    :main-opts ["-m" "cljfmt.main" "fix" "src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src" "test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test" "dev/bitecho/sim" "dev/bitecho/stress" "dev/bitecho/experiments"]}
            :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}}
                    :ns-default build}}}

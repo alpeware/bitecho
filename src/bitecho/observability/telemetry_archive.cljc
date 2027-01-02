@@ -829,7 +829,7 @@
 
 (defn digest->telemetry-facts
   "Purely normalizes a decoded P-OBS-4 telemetry digest into bounded, IP-redacted
-   `:telemetry/*` fact maps ready for `bitecho.index.datalog`.
+   `:telemetry/*` fact maps ready for `bitecho.cap.datalog`.
    - Applies `obs/strip-raw-ip-fields` + case-insensitive IP key removal + embedded IPv4/IPv6 redaction.
    - Enforces `<= max-telemetry-pre-seal-bytes` (16 KiB) pre-seal canonical byte cap.
    - Bounds per-digest `:downtime-events` to `64` and `:daily-rollups` to `40` (most recent).

@@ -10,6 +10,7 @@
    - Legacy HTTP 410 sunset enforcement & Tier 1 exemptions (`defspec`)
    - Fressian `:wire` roundtrip, JVM loopback `HttpServer` `POST /rpc/v1` integration & runtime telemetry."
   (:require [bitecho.browser-cli :as browser-cli]
+            [bitecho.cap.datalog :as read-index]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -17,7 +18,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as read-index]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]

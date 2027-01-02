@@ -65,9 +65,9 @@
    :max-fx-op-pairs 23
    :max-fx-unregistered-families 0
    :max-kernel-clock-rng 0
-   :max-dup-names-ge2 134
+   :max-dup-names-ge2 132
    :max-re-export-aliases 19
-   :max-diag-writes 447
+   :max-diag-writes 438
    :max-dropped-effect-calls 0
    :max-underscore-state-keys 7
    :max-pointer-table-writers 0
@@ -99,10 +99,10 @@
    :max-quorum-counters-outside-verify-threshold 0
    :max-record-table-instances 1
    :max-unverified-order-calls 0
-   :max-distinct-domain-tags 180
+   :max-distinct-domain-tags 176
    :max-unregistered-verb-calls 0
-   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W2b Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
-   :max-relocation-neutral-p4-sexprs 182526
+   ;; BIP-081 W1/W5/W6/W7/W8 / BIP-082 W3a Ratchet v3.2 ceilings & floors (§4.1–§4.9, exact zero slack)
+   :max-relocation-neutral-p4-sexprs 180277
    :max-fx-host-families 9
    :max-fx-ops-per-family 5
    :max-registered-topics 10
@@ -210,7 +210,7 @@
 
 (def ^:const current-bip-wave
   "Current active BIP wave identifier for §4.3 exception expiry and §4.8 shim sunset checks."
-  "BIP-082-W2b")
+  "BIP-082-W3a")
 
 (defn parse-bip-wave
   "Parses `\"BIP-081-W2\"` -> `[81 2]` or `\"BIP-081\"` -> `[81 0]` for total ordering."
@@ -323,7 +323,7 @@
                               "tree-v1->chunk-manifest-v1"
                               "validate-tree-v1"
                               "tree-v1-cid"}}
-   :record->entity-envelope {:ns 'bitecho.index.entity-envelope :names #{"record->entity-envelope"}}
+   :record->entity-envelope {:ns 'bitecho.cap.datalog :names #{"record->entity-envelope" "project-entity-datoms"}}
    :principal/prove {:ns 'bitecho.primitive.principal :names #{"prove"}}
    :grant/issue-grant {:ns 'bitecho.primitive.grant :names #{"issue-grant"}}
    :create-runtime {:ns 'bitecho.shell.driver :names #{"create-driver"}}
@@ -648,8 +648,6 @@
                                     :artifact-list :artifact-cid :artifact-path
                                     :storage-path :storage-list
                                     :capability-resolve :capability :capability-list :ok}
-   "src/bitecho/index/artifact_browser.cljc" #{:cid :pointer}
-   "src/bitecho/index/tracker.cljc" #{:gap :issue}
    "src/bitecho/primitive/envelope.cljc" #{:validator :peer :subnet :broadcast
                                            :receive-gossip :data :vote
                                            :env2 :env2-wire :env2-consensus
@@ -1784,7 +1782,17 @@
                                    parsed-files)
          fx-cov (compute-full-fx-emitter-consumer-coverage emitted-all-pairs shell-dispatcher-kws)
          lc-cov (compute-light-node-lifecycle-coverage)
-         prim-callers (apply merge-with + (map :primitive-callers file-metrics))
+         plugin-src-paths (ratchet/list-source-paths ["plugins/tracker/src"
+                                                      "plugins/artifact-browser/src"
+                                                      "plugins/rolodex-backup/src"])
+         plugin-parsed (mapv (fn [p] [p (ratchet/read-parsed-forms p)]) plugin-src-paths)
+         plugin-prim-callers (->> plugin-parsed
+                                  (map (fn [[_ fs]]
+                                         (let [[ns-sym alias->ns] (or (extract-ns-aliases fs) [nil {}])]
+                                           (scan-primitive-callers ns-sym alias->ns fs target-primitives))))
+                                  (apply merge-with +))
+         prim-callers (apply merge-with + (cond-> (mapv :primitive-callers file-metrics)
+                                            (some? plugin-prim-callers) (conj plugin-prim-callers)))
          zero-prims (vec (sort (for [[k v] prim-callers :when (zero? v)] k)))
          mut-breakdown (apply merge-with + (map :mutable-cells file-metrics))
          leg-breakdown (apply merge-with + (map :legacy-effect-shapes file-metrics))
@@ -1869,8 +1877,17 @@
                                      :when (:host-interop? (get ns->info ns-s))]
                                  [ns-s]))
          p4-union-sexprs (reduce + 0 (map #(:sexprs (get ns->info %)) p4-union-nses))
-         all-reach-prod (reduce into #{} (map #(ratchet/reachable-namespaces ns-graph %) v32-all-prod-entrypoints))
-         reach-prim-callers (scan-reachable-primitive-callers src-parsed all-reach-prod)
+         reach-parsed (into (vec src-parsed) plugin-parsed)
+         reach-meta (mapv (fn [[p fs]]
+                            (let [[ns-sym reqs] (ratchet/extract-ns-requires fs)]
+                              {:path p :ns-sym ns-sym :requires reqs}))
+                          reach-parsed)
+         reach-known (set (keep :ns-sym reach-meta))
+         reach-graph (into {} (keep (fn [{:keys [ns-sym requires]}]
+                                      (when ns-sym [ns-sym (set (filter reach-known requires))])))
+                           reach-meta)
+         all-reach-prod (reduce into #{} (map #(ratchet/reachable-namespaces reach-graph %) v32-all-prod-entrypoints))
+         reach-prim-callers (scan-reachable-primitive-callers reach-parsed all-reach-prod)
          fx-host-fams (count (disj (set (keys schema/effect-registry)) :fx/diagnose))
          fx-ops-by-fam (reduce (fn [m [ft op]]
                                  (if (and ft (not= :fx/diagnose ft) (some? op))
@@ -2022,6 +2039,110 @@
   "BIP-082-W2b: Exact frozen 1-file membership of Layer-3b `src/bitecho/sci/` (Blueprint §5 & §5.1)."
   #{"src/bitecho/sci/sandbox.cljc"})
 
+(def frozen-plugin-paths
+  "BIP-082-W3a: Exact canonical production source inventory under `plugins/*/src/` (Blueprint §5).
+   Every `.cljc` file MUST be 100% pure Sans-IO; ONLY `tracker_fold.clj` is permitted as the JVM CLI `-main` runner."
+  #{"plugins/tracker/src/bitecho/plugin/tracker.cljc"
+    "plugins/tracker/src/bitecho/plugin/tracker_fold.clj"
+    "plugins/artifact-browser/src/bitecho/plugin/artifact_browser.cljc"
+    "plugins/rolodex-backup/src/bitecho/plugin/rolodex_backup.cljc"})
+
+(def ^:private core-no-plugin-exact-paths
+  #{"src/bitecho/fressian.cljc"
+    "src/bitecho/schema.cljc"
+    "src/bitecho/kernel.cljc"
+    "src/bitecho/shell.cljc"
+    "src/bitecho/crypto.cljc"})
+
+(def ^:private core-no-plugin-prefixes
+  ["src/bitecho/util/"
+   "src/bitecho/crypto/"
+   "src/bitecho/primitive/"
+   "src/bitecho/codec/"
+   "src/bitecho/sci/"
+   "src/bitecho/cap/"])
+
+(defn core-stratum-no-plugin-file?
+  "BIP-082-W3a: True iff `path` is a core stratum forbidden from requiring `bitecho.plugin.*`."
+  [path]
+  (or (contains? core-no-plugin-exact-paths path)
+      (boolean (some #(str/starts-with? path %) core-no-plugin-prefixes))))
+
+(defn audit-core-no-plugin-requires
+  "BIP-082-W3a: Returns sorted `[path plugin-ns-sym]` leaks if a core stratum file requires `bitecho.plugin.*`."
+  [path forms]
+  (if-not (core-stratum-no-plugin-file? path)
+    []
+    (let [[_ reqs] (ratchet/extract-ns-requires forms)]
+      (->> reqs
+           (filter #(str/starts-with? (name %) "bitecho.plugin."))
+           sort
+           (mapv #(vector path %))))))
+
+(defn- scan-plugin-io-or-interop-hits
+  [path forms]
+  (let [hits (volatile! [])]
+    (doseq [form forms]
+      (walk-code
+       form
+       (fn [x]
+         (cond
+           (and (symbol? x) (contains? #{"js" "Math"} (namespace x)))
+           (vswap! hits conj [path x])
+
+           (and (symbol? x) (#{"setTimeout" "setInterval" "alength" "aget" "aset"} (name x)))
+           (vswap! hits conj [path x])
+
+           (and (seq? x) (symbol? (first x))
+                (#{"swap!" "reset!" "deref" "slurp" "spit"} (name (first x)))
+                (not (and (= "deref" (name (first x))) (vector? (second x)))))
+           (vswap! hits conj [path (first x)])))))
+    @hits))
+
+(defn audit-plugin-file
+  "BIP-082-W3a: Honest Purity & Anti-Gaming Scanner over `plugins/**/src/`.
+   - Every `.cljc` file MUST have `0` mutable cells, `0` wall-clock/RNG, `0` I/O, `0` host interop,
+     and `0` `bitecho.shell.*` / `*-main` requires.
+   - ONLY `plugins/tracker/src/bitecho/plugin/tracker_fold.clj` is permitted as a non-`.cljc` JVM CLI `-main` runner."
+  [path forms]
+  (let [cli-runner? (= path "plugins/tracker/src/bitecho/plugin/tracker_fold.clj")
+        cljc? (str/ends-with? path ".cljc")]
+    (cond
+      cli-runner?
+      (let [defs (:fn-names (collect-fn-def-names forms))]
+        {:ok? (contains? defs "-main")
+         :path path
+         :kind :jvm-cli-runner
+         :has-main? (contains? defs "-main")})
+
+      (not cljc?)
+      {:ok? false
+       :path path
+       :kind :forbidden-non-cljc-plugin
+       :reason :non-cljc-plugin-file-forbidden}
+
+      :else
+      (let [[_ reqs] (ratchet/extract-ns-requires forms)
+            bad-reqs (->> reqs
+                          (filter #(let [nm (name %)]
+                                     (or (str/starts-with? nm "bitecho.shell.")
+                                         (= nm "bitecho.shell")
+                                         (= nm "bitecho.main")
+                                         (str/ends-with? nm "-main"))))
+                          sort vec)
+            mut (:total (scan-mutable-cells forms) 0)
+            clk (count (scan-kernel-clock-rng path forms))
+            io-hits (count (scan-plugin-io-or-interop-hits path forms))
+            host-interop? (file-has-host-interop-or-handles? forms)]
+        {:ok? (and (empty? bad-reqs) (zero? mut) (zero? clk) (zero? io-hits) (not host-interop?))
+         :path path
+         :kind :pure-cljc-plugin
+         :bad-requires bad-reqs
+         :mutable-cells mut
+         :clock-rng clk
+         :io-calls io-hits
+         :host-interop? host-interop?}))))
+
 (defn- allowed-strata-bitecho-require?
   [stratum sym]
   (let [nm (name sym)]
@@ -2144,8 +2265,8 @@
        sort vec))
 
 (defn audit-repo-end-architecture-w1
-  "Runs all BIP-082-W1/W2a/W2b End-Architecture DAG, Frozen-5 Primitives, 6 Stateless Codecs,
-   Unified Metered SCI Sandbox, Zero-Skew, and Ops-Script invariants."
+  "Runs all BIP-082-W1/W2a/W2b/W3a End-Architecture DAG, Frozen-5 Primitives, 6 Stateless Codecs,
+   Unified Metered SCI Sandbox, Retired index/backup Strata, Pure Plugins, Zero-Skew, and Ops-Script invariants."
   []
   (let [ms-keys (audit-zero-wallclock-skew-policy crypto/protocol-skew-policy)
         shell-res (audit-shell-cljc-contract (ratchet/read-parsed-forms "src/bitecho/shell.cljc"))
@@ -2153,6 +2274,19 @@
         prim-paths (filterv #(str/starts-with? % "src/bitecho/primitive/") src-paths)
         codec-paths (filterv #(str/starts-with? % "src/bitecho/codec/") src-paths)
         sci-paths (filterv #(str/starts-with? % "src/bitecho/sci/") src-paths)
+        retired-src-paths (filterv #(or (str/starts-with? % "src/bitecho/index/")
+                                        (str/starts-with? % "src/bitecho/backup/")
+                                        (= % "src/bitecho/shell/tracker_fold.clj"))
+                                   src-paths)
+        all-plugin-files (ratchet/list-source-paths ["plugins"])
+        plugin-src-paths (filterv #(re-find #"^plugins/[^/]+/src/" %) all-plugin-files)
+        plugin-violations (->> plugin-src-paths
+                               (map #(audit-plugin-file % (ratchet/read-parsed-forms %)))
+                               (remove :ok?) vec)
+        core-plugin-leaks (->> src-paths
+                               (filter core-stratum-no-plugin-file?)
+                               (mapcat #(audit-core-no-plugin-requires % (ratchet/read-parsed-forms %)))
+                               vec)
         prim-ns->deps (into {} (keep #(let [[s r] (ratchet/extract-ns-requires (ratchet/read-parsed-forms %))]
                                         (when s [s (set r)]))) prim-paths)
         prim-dag (audit-primitive-dag-acyclic prim-ns->deps)
@@ -2162,6 +2296,8 @@
                                (remove :ok?) vec)
         del-nses (:deleted-nses (ratchet/load-wave-manifest))
         rd #(with-open [r (io/reader %)] (str/join "\n" (line-seq r)))
+        tracker-script-ok? (str/includes? (rd (io/file "scripts/tracker-fold.sh"))
+                                          "exec clojure -M -m bitecho.plugin.tracker-fold")
         script-hits (vec (for [^java.io.File f (file-seq (io/file "scripts")) :when (.isFile f)
                                hit (audit-script-deleted-nses del-nses (rd f))]
                            [(.getPath f) hit]))]
@@ -2169,9 +2305,17 @@
                (= frozen-primitive-paths (set prim-paths))
                (= frozen-codec-paths (set codec-paths))
                (= frozen-sci-paths (set sci-paths))
+               (empty? retired-src-paths)
+               (= frozen-plugin-paths (set plugin-src-paths))
+               (empty? plugin-violations)
+               (empty? core-plugin-leaks)
+               tracker-script-ok?
                (:ok? prim-dag) (empty? strata-violations) (empty? script-hits))
      :skew-ms-keys ms-keys :shell-contract shell-res :primitive-dag prim-dag
      :codec-paths codec-paths :sci-paths sci-paths
+     :retired-src-paths retired-src-paths :plugin-src-paths plugin-src-paths
+     :plugin-violations plugin-violations :core-plugin-leaks core-plugin-leaks
+     :tracker-script-ok? tracker-script-ok?
      :strata-violations strata-violations :script-deleted-ns-hits script-hits}))
 
 (defn- parse-src [s] (e/parse-string-all s ratchet/parse-opts))
@@ -2327,7 +2471,7 @@
                  [domain-path domain-kw] (gen/elements [["src/bitecho/primitive/envelope.cljc" :peer]
                                                         ["src/bitecho/primitive/principal.cljc" :pubkey]
                                                         ["src/bitecho/primitive/grant.cljc" :cap-ech]
-                                                        ["src/bitecho/index/tracker.cljc" :gap]
+                                                        ["src/bitecho/cap/witness.cljc" :batch]
                                                         ["src/bitecho/host/core.cljc" :os]])]
                 (let [scan #(:legacy-kind-maps (scan-legacy-effect-shapes %1 (parse-src %2)))
                       demo "src/bitecho/shell/demo.clj"
@@ -2595,14 +2739,23 @@
         (is (:ok? r4) (pr-str r4))))))
 
 (defspec ^{:fast true
-           :doc "BIP-082-W1/W2a/W2b R4: End-Architecture Layer-DAG, Frozen-5 Primitives, 6 Stateless Codecs, Unified Metered SCI Sandbox, & Zero Wall-Clock Skew Gate verifies live repo invariants and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, upward/impure primitive/codec/sci code, top-level/extra volatiles in sci/*, random-bytes in codec/*, and cyclic primitive DAGs."}
+           :doc "BIP-082-W1/W2a/W2b/W3a R4: End-Architecture Layer-DAG, Frozen-5 Primitives, 6 Stateless Codecs, Unified Metered SCI Sandbox, Pure Plugins, Retired index/backup Strata, & Zero Wall-Clock Skew Gate verifies live repo invariants and catches synthetic *-ms skew keys, illegal shell.cljc requires/volatiles/extra atoms, upward/impure primitive/codec/sci/plugin code, core->plugin requires, rogue non-.cljc plugin files, and cyclic primitive DAGs."}
   prop-bip082-w1-end-architecture-dag-and-zero-wallclock-skew 40
   (prop/for-all [bad-ms-k (gen/elements [:pointer/default-skew-ms :relay/max-skew-ms :http-read-auth/max-skew-ms])
                  bad-shell-req (gen/elements ["bitecho.hub.common" "bitecho.shell.jvm" "bitecho.rpc.pipeline"])
                  stratum-dir (gen/elements ["primitive" "codec" "sci"])
+                 plugin-ns (gen/elements ["bitecho.plugin.tracker" "bitecho.plugin.artifact-browser" "bitecho.plugin.rolodex-backup"])
+                 core-file (gen/elements ["src/bitecho/fressian.cljc" "src/bitecho/schema.cljc" "src/bitecho/kernel.cljc"
+                                          "src/bitecho/shell.cljc" "src/bitecho/cap/datalog.cljc"
+                                          "src/bitecho/primitive/pointer.cljc" "src/bitecho/codec/dns.cljc"
+                                          "src/bitecho/sci/sandbox.cljc" "src/bitecho/util/window.cljc"])
+                 plugin-impure (gen/elements ["(atom 0)" "(volatile! 0)" "(System/currentTimeMillis)"
+                                              "(crypto/random-bytes 24)" "(js/Date.now)" "(Math/floor 1.5)"
+                                              "(slurp \"x\")" "(java.time.Instant/now)"])
                  upward-req (gen/elements ["bitecho.kernel" "bitecho.shell" "bitecho.hub.storage" "bitecho.rpc.pipeline"
                                            "bitecho.economy.escrow" "bitecho.transport.peer-rpc" "bitecho.transport.plugin-rpc"
-                                           "bitecho.cap.witness" "bitecho.bech32m" "bitecho.basalt.core"])]
+                                           "bitecho.cap.witness" "bitecho.bech32m" "bitecho.basalt.core"
+                                           "bitecho.plugin.tracker"])]
                 (let [live (audit-repo-end-architecture-w1)
                       bad-pol (audit-zero-wallclock-skew-policy (assoc crypto/protocol-skew-policy bad-ms-k 60000))
                       bad-sh-req (audit-shell-cljc-contract
@@ -2636,6 +2789,21 @@
                       codec-rng (audit-end-arch-strata-file
                                  "src/bitecho/codec/webauthn.cljc"
                                  (parse-src "(ns bitecho.codec.webauthn (:require [bitecho.crypto :as crypto])) (defn f [] (crypto/random-bytes 32))"))
+                      clean-plugin (audit-plugin-file
+                                    "plugins/tracker/src/bitecho/plugin/tracker.cljc"
+                                    (parse-src "(ns bitecho.plugin.tracker (:require [bitecho.schema :as schema])) (defn fold [xs] (count xs))"))
+                      dirty-plugin (audit-plugin-file
+                                    "plugins/rolodex-backup/src/bitecho/plugin/rolodex_backup.cljc"
+                                    (parse-src (str "(ns bitecho.plugin.rolodex-backup (:require [bitecho.crypto :as crypto])) (defn f [] " plugin-impure ")")))
+                      rogue-clj-plugin (audit-plugin-file
+                                        "plugins/artifact-browser/src/bitecho/plugin/rogue.clj"
+                                        (parse-src "(ns bitecho.plugin.rogue) (defn -main [] nil)"))
+                      cli-runner-ok (audit-plugin-file
+                                     "plugins/tracker/src/bitecho/plugin/tracker_fold.clj"
+                                     (parse-src "(ns bitecho.plugin.tracker-fold) (defn -main [& _] nil)"))
+                      core-leak (audit-core-no-plugin-requires
+                                 core-file
+                                 (parse-src (str "(ns bitecho.demo (:require [" plugin-ns " :as p]))")))
                       good-dag (audit-primitive-dag-acyclic
                                 {'bitecho.primitive.principal #{}
                                  'bitecho.primitive.grant #{'bitecho.primitive.principal}
@@ -2649,6 +2817,8 @@
                        (:ok? clean-strata) (not (:ok? bad-strata-req)) (not (:ok? bad-strata-impure))
                        (:ok? sci-local-vol) (not (:ok? sci-top-vol)) (not (:ok? sci-two-vols))
                        (not (:ok? codec-local-vol)) (not (:ok? codec-rng))
+                       (:ok? clean-plugin) (not (:ok? dirty-plugin)) (not (:ok? rogue-clj-plugin)) (:ok? cli-runner-ok)
+                       (= [[core-file (symbol plugin-ns)]] core-leak)
                        (:ok? good-dag) (not (:ok? cyclic-dag)) (= ["bitecho.rpc.envelope-v2"] bad-scr)))))
 
 (defspec ^{:fast true

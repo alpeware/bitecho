@@ -24,21 +24,27 @@
                  (str/replace "_" "-"))]
     (symbol norm)))
 
+(def ^:private default-test-roots
+  ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"])
+
 (defn discover-test-namespaces
-  "Discovers `bitecho.*-test` namespaces from `test/bitecho/**/*_test.{clj,cljc}`
+  "Discovers `bitecho.*-test` namespaces from `{test,plugins/*/test}/bitecho/**/*_test.{clj,cljc}`
    without requiring or loading any of them."
-  ([] (discover-test-namespaces "test"))
-  ([test-root]
-   (let [base (io/file test-root "bitecho")]
-     (if-not (.exists base)
-       []
-       (->> (file-seq base)
-            (filter #(.isFile ^java.io.File %))
-            (filter #(re-matches #".*_test\.cljc?$" (.getName ^java.io.File %)))
-            (map #(file->ns-sym test-root %))
-            distinct
-            (sort-by name)
-            vec)))))
+  ([] (discover-test-namespaces default-test-roots))
+  ([test-root-or-roots]
+   (let [roots (if (string? test-root-or-roots) [test-root-or-roots] test-root-or-roots)]
+     (->> roots
+          (mapcat (fn [test-root]
+                    (let [base (io/file test-root "bitecho")]
+                      (if-not (.exists base)
+                        []
+                        (->> (file-seq base)
+                             (filter #(.isFile ^java.io.File %))
+                             (filter #(re-matches #".*_test\.cljc?$" (.getName ^java.io.File %)))
+                             (map #(file->ns-sym test-root %)))))))
+          distinct
+          (sort-by name)
+          vec))))
 
 (defn -main
   "CLI entrypoint for the headless `:fast` cloud-VM test group runner."

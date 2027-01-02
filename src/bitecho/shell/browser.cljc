@@ -9,8 +9,7 @@
    - IndexedDB persistence with memory fallback (sanitizing sensitive keys).
    - Async WebCrypto boundary implementing ICryptoBoundary.
    - Deterministic multi-peer browser subnet simulation."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
@@ -26,10 +25,11 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.plugin.rolodex-backup :as backup]
+            [bitecho.plugin.tracker :as tracker-dashboard]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.pointer :as core-record]

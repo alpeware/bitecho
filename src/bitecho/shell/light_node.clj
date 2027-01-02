@@ -2,8 +2,7 @@
   "Light-node boundary shell for Bitecho.
    Handles CLI invocation, JSONL STDIN/STDOUT serve loop, state persistence
    with atomic rename (0600 permissions), and WebRTC DataChannel agent connections."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.codec.stun :as stun-proto]
             [bitecho.config :as config]
@@ -24,6 +23,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.pointer :as core-record]

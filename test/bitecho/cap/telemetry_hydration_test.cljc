@@ -1,4 +1,4 @@
-(ns bitecho.index.telemetry-hydration-test
+(ns bitecho.cap.telemetry-hydration-test
   "Canonical telemetry retention, stall accumulation, Datalog telemetry hydration, and attribution test suite (graduated from D71 & Waves 11b–11c)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
@@ -8,7 +8,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.ops :as ops]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as read-index]
             [bitecho.observability.core :as obs]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.primitive.blob :as data]
@@ -213,7 +212,7 @@
 ;; Graduated from wave11c_datalog_telemetry_hydration_test.cljc
 ;; =============================================================================
 
-(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* read-index/read-index-ops] (f))))
+(use-fixtures :each (fn [f] (binding [hub-common/*read-index-ops* cap-dl/read-index-ops] (f))))
 
 (def ^:private base-ts 1797000000000)
 
@@ -277,9 +276,9 @@
                                                :raw-ip ip6}]}
                       norm (tarchive/digest->telemetry-facts digest {:subnet-id "bitecho.org/observability"})
                       rendered (pr-str (:facts norm))
-                      ri1 (-> (read-index/init-read-index)
-                              (read-index/hydrate-telemetry-digests [norm])
-                              (read-index/upsert-telemetry-digest
+                      ri1 (-> (cap-dl/init-read-index)
+                              (cap-dl/hydrate-telemetry-digests [norm])
+                              (cap-dl/upsert-telemetry-digest
                                {:telemetry/key ["digest" "direct" "bitecho.org/observability" "latest"]
                                 :telemetry/node-id (str "direct-" ip4)
                                 :telemetry/kind :digest
@@ -289,7 +288,7 @@
                                 :telemetry/head-epoch 10
                                 :client-ip ip4
                                 :secret-token "must-not-enter"}))
-                      db-rows (read-index/db->mode-b-datoms (:db ri1) 512)
+                      db-rows (cap-dl/db->mode-b-datoms (:db ri1) 512)
                       db-str (pr-str db-rows)]
                   (and (true? (:ok? norm))
                        (pos? (long (:redacted-ip-count norm)))
@@ -322,10 +321,10 @@
                                    rollup-v2 (assoc rollup-v1
                                                     :telemetry/observed-ms obs2
                                                     :telemetry/last-sample-ms (+ base-ts obs2))
-                                   ri1 (reduce (fn [acc _] (read-index/upsert-telemetry-daily-rollup acc rollup-v1))
-                                               (read-index/init-read-index)
+                                   ri1 (reduce (fn [acc _] (cap-dl/upsert-telemetry-daily-rollup acc rollup-v1))
+                                               (cap-dl/init-read-index)
                                                (range reps))
-                                   ri2 (read-index/upsert-telemetry-daily-rollup ri1 rollup-v2)
+                                   ri2 (cap-dl/upsert-telemetry-daily-rollup ri1 rollup-v2)
                                    rows1 (dq/q (:db ri1)
                                                {:find ['?obs]
                                                 :where [['?e :telemetry/kind :daily-rollup]
@@ -367,8 +366,8 @@
                    :finalized-epoch 99
                    :downtime-events stalls
                    :daily-rollups rollups})
-            ri (-> (read-index/init-read-index)
-                   (read-index/hydrate-telemetry-digests [norm]))
+            ri (-> (cap-dl/init-read-index)
+                   (cap-dl/hydrate-telemetry-digests [norm]))
             stall-q (dq/q (:db ri)
                           {:find ['?e]
                            :where [['?e :telemetry/kind :stall]
@@ -382,7 +381,7 @@
                            {:allow-partial? true :allow-full-scan? true})
             ;; Push 25 more distinct stalls directly to prove index-level eviction too
             ri-more (reduce (fn [acc i]
-                              (read-index/upsert-telemetry-stall-event
+                              (cap-dl/upsert-telemetry-stall-event
                                acc
                                {:telemetry/key ["stall" "ns2" (+ base-ts (* i 100000)) (+ base-ts (* i 100000) 65000) "event-loop-stall"]
                                 :telemetry/node-id "ns2"
@@ -414,8 +413,8 @@
 
 (deftest prop-honest-sla-and-time-travel-slicing-test
   (testing "Coverage ratio stays in [0.0, 1.0], unobserved returns nil availability, deploy-ms excluded"
-    (let [empty-sla (read-index/query-telemetry-sla (read-index/init-read-index)
-                                                    {:node-id "ns1" :window-ms (* 7 day-ms)})]
+    (let [empty-sla (cap-dl/query-telemetry-sla (cap-dl/init-read-index)
+                                                {:node-id "ns1" :window-ms (* 7 day-ms)})]
       (is (and (true? (:ok? empty-sla))
                (= 0 (:observed-ms empty-sla))
                (= 0.0 (:coverage-ratio empty-sla))
@@ -429,8 +428,8 @@
                             :downtime-events [{:cause :event-loop-stall
                                                :started-ms (+ base-ts 1000)
                                                :ended-ms (+ base-ts 66000)}]})
-          stall-only-ri (read-index/hydrate-telemetry-digests (read-index/init-read-index) [stall-only-norm])
-          stall-only-sla (read-index/query-telemetry-sla stall-only-ri {:node-id "ns-stall-only" :window-ms day-ms})]
+          stall-only-ri (cap-dl/hydrate-telemetry-digests (cap-dl/init-read-index) [stall-only-norm])
+          stall-only-sla (cap-dl/query-telemetry-sla stall-only-ri {:node-id "ns-stall-only" :window-ms day-ms})]
       (is (and (= 0 (:observed-ms stall-only-sla))
                (= 0.0 (:coverage-ratio stall-only-sla))
                (nil? (:availability stall-only-sla))
@@ -467,11 +466,11 @@
                                                            :max-stall-ms 0
                                                            :first-sample-ms (+ base-ts day-ms)
                                                            :last-sample-ms (+ base-ts (* 2 day-ms))}]})
-                                   ri (read-index/hydrate-telemetry-digests (read-index/init-read-index) [norm])
-                                   sla-7d (read-index/query-telemetry-sla ri {:node-id "ns1" :window-ms (* 7 day-ms)})
-                                   sla-d1 (read-index/query-telemetry-sla ri {:node-id "ns1"
-                                                                              :since-ms base-ts
-                                                                              :until-ms (+ base-ts day-ms)})
+                                   ri (cap-dl/hydrate-telemetry-digests (cap-dl/init-read-index) [norm])
+                                   sla-7d (cap-dl/query-telemetry-sla ri {:node-id "ns1" :window-ms (* 7 day-ms)})
+                                   sla-d1 (cap-dl/query-telemetry-sla ri {:node-id "ns1"
+                                                                          :since-ms base-ts
+                                                                          :until-ms (+ base-ts day-ms)})
                                    expected-unplanned (+ eff-stall eff-crash)
                                    expected-avail (/ (double (max 0 (- obs-d1 expected-unplanned))) (double obs-d1))]
                                (and (<= 0.0 (:coverage-ratio sla-7d) 1.0)
@@ -499,20 +498,20 @@
                                   :first-sample-ms base-ts
                                   :last-sample-ms (+ base-ts day-ms)}]})
           st0 {:petnames {"alice" "pk-alice"}}
-          ri0 (-> (read-index/ensure-read-index st0)
-                  (read-index/hydrate-telemetry-digests [norm])
-                  (read-index/with-source-refs st0))
+          ri0 (-> (cap-dl/ensure-read-index st0)
+                  (cap-dl/hydrate-telemetry-digests [norm])
+                  (cap-dl/with-source-refs st0))
           st1 (-> st0
                   (assoc :read-index ri0)
                   (assoc :petnames {"alice" "pk-alice" "bob" "pk-bob"}))
-          ri1 (read-index/ensure-read-index st1)
+          ri1 (cap-dl/ensure-read-index st1)
           tel-q (dq/q (:db ri1)
                       {:find ['?n '?d]
                        :where [['?e :telemetry/kind :daily-rollup]
                                ['?e :telemetry/node-id '?n]
                                ['?e :telemetry/day-utc '?d]]}
                       {:allow-partial? true :allow-full-scan? true})
-          pet-q (read-index/query-petname-by-pubkey ri1 "pk-bob")]
+          pet-q (cap-dl/query-petname-by-pubkey ri1 "pk-bob")]
       (is (= "bob" pet-q))
       (is (= [["ns1" "2026-12-21"]] (:results tel-q))))))
 
@@ -629,9 +628,9 @@
                      :epoch-finalized 313214
                      :witness-epoch 313215
                      :digest digest}])
-          sla (read-index/query-telemetry-sla (:read-index rec-st)
-                                              {:node-id "ns1" :window-ms day-ms})
-          ri-str (pr-str (read-index/db->mode-b-datoms (get-in rec-st [:read-index :db]) 512))]
+          sla (cap-dl/query-telemetry-sla (:read-index rec-st)
+                                          {:node-id "ns1" :window-ms day-ms})
+          ri-str (pr-str (cap-dl/db->mode-b-datoms (get-in rec-st [:read-index :db]) 512))]
       (is (true? (get rec-resp "ok")) (pr-str rec-resp))
       (is (= 3 (get rec-resp "indexed_telemetry_count")))
       (is (true? (get dl-resp "ok")) (pr-str dl-resp))

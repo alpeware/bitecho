@@ -1,10 +1,10 @@
 (ns bitecho.marketplace-datalog-bounty-sci-test
   "Strict TDD generative & unit tests for HIVE-BIP-004 Step 3 marketplace live-gap improvements:
-   1. Cross-subnet capability projection & Datalog demand query (`bitecho.index.datalog`)
+   1. Cross-subnet capability projection & Datalog demand query (`bitecho.cap.datalog`)
    2. Generalized bounty SCI predicate bridge & conservation settlement (`bitecho.economy.escrow`)."
-  (:require [bitecho.economy.burn :as burn]
+  (:require [bitecho.cap.datalog :as didx]
+            [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.index.datalog :as didx]
             [bitecho.schema :as schema]
             [bitecho.sci.sandbox]
             [clojure.string :as str]

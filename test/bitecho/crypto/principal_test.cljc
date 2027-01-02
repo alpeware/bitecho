@@ -3,8 +3,7 @@
    (Principal-ID decoupling: `SHA-256(\"bitecho-pid-v1|\" || alg_tag_u8 || canonical_pk_bytes)` ->
    63-char Bech32m `echp1...`, SPKI stripping, self-certifying proofs, multisig 0x04,
    and rotation-continuity records)."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.circles.vault :as vault]
             [bitecho.codec.webauthn :as webauthn]
@@ -24,6 +23,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.federation :as hub-fed]
             #?(:clj [bitecho.hub.wire-ingress :as hub-wire])
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]

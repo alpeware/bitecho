@@ -5,14 +5,14 @@
    - Generative test.check roundtrip & tamper fail-closed invariants
    - Poly1305-authenticated counted fallback for legacy CLJS-written >32B keystores,
      E2EE storage backups, and encrypted circle descriptors."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.core.circle :as circle]
+  (:require [bitecho.core.circle :as circle]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             #?(:cljs [bitecho.crypto.sealed :as sealed])
             [bitecho.fressian :as fressian]
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as pointer]
             [bitecho.primitive.principal :as principal]

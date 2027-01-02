@@ -4,8 +4,7 @@
    and transport (`UDP` via `node:dgram` + RFC 4571 `TCP` / `HTTP CONNECT` via `node:net`) parity
    with the JVM `bitecho.shell.light-node` shell, backed by `bitecho.light-node.core`,
    `bitecho.fressian`, and `datachannel.api`."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.witness :as witness]
             [bitecho.codec.bootstrap :as boot-codec]
             [bitecho.codec.stun :as stun-proto]
@@ -31,6 +30,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as light-rt]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as admit]
             [bitecho.primitive.grant :as grant]
@@ -1416,15 +1416,15 @@
       nil)))
 
 (defn pack-node-encrypted-backup
-  "Node.js Light encrypted backup packer backed by `bitecho.backup.core` (Row 6)."
-  [{:keys [key-provider state subnet-id slot seq now-ms]}]
-  (backup/pack-encrypted-backup {:key-provider key-provider
-                                 :state state
-                                 :subnet-id (or subnet-id "bitecho.org/infra")
-                                 :slot slot
-                                 :seq (or seq (inc (schema/long0 (:backup-seq state))))
-                                 :node-role :nodejs
-                                 :now-ms (or now-ms (.now js/Date))}))
+  "Node.js Light encrypted backup packer backed by `bitecho.plugin.rolodex-backup` (Row 6)."
+  [{:keys [state subnet-id seq nonce-bytes now-ms] :as opts}]
+  (backup/pack-encrypted-backup
+   (assoc opts
+          :subnet-id (or subnet-id "bitecho.org/infra")
+          :seq (or seq (inc (schema/long0 (:backup-seq state))))
+          :nonce-bytes (or nonce-bytes (crypto/random-bytes 24))
+          :node-role :nodejs
+          :now-ms (or now-ms (.now js/Date)))))
 
 (defn restore-node-encrypted-backup
   "Node.js Light encrypted backup restore via `ln-shared/restore-encrypted-backup` (Row 6)."

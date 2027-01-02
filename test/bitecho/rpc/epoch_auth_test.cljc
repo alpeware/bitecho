@@ -1,6 +1,7 @@
 (ns bitecho.rpc.epoch-auth-test
   "Canonical epoch-anchored freshness, poll auth, HTTP auth, and epoch expiry/faucet bucket test suite (graduated from S2 & Waves 10a–10c)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as datalog]
             [bitecho.core.infra :as infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
@@ -13,7 +14,6 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.index.datalog :as datalog]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.pointer :as rc]
             [bitecho.transport.peer-rpc :as peer-rpc]

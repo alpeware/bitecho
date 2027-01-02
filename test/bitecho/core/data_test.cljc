@@ -3,6 +3,7 @@
    (Blob content-addressed store, pinning/LRU/hot-RAM cache-miss effects, and
    Pointer canonical signing, path-prefix ACLs, typed proofs, leader-term fencing, and tombstones)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as read-index]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
@@ -16,7 +17,6 @@
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.session :as hub-session]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.datalog :as read-index]
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as chunk-const]

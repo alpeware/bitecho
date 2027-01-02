@@ -13,8 +13,8 @@ long has each stage taken.
   Each agent writes only their own log — zero multi-writer forks. Newly admitted seats (`tracker/optional-actor-paths`, currently `"prism"`) tolerate only strict HTTP `404` prior to their first post-soak publish and before `tracker/optional-actor-expiry-ms` (`2026-12-18T00:00:00Z`), emitting a counted `:warning` diagnostic (`:optional-actor-log-absent`); non-`404` fetch errors, expiry, any disappearance after first publish, or signature/`SHA-256` mismatches fail closed.
 - Folded snapshot: `plans/tracker.edn` + `plans/tracker.md`. **Canonical paths only** —
   never nested variants (`plans/tracker/tracker.edn` is wrong).
-- Tool: `scripts/tracker-fold.sh` → `bitecho.shell.tracker-fold` → pure
-  `bitecho.index.tracker` (`fold-actor-logs`, `tracker->db` / `query-tracker` Datalog,
+- Tool: `scripts/tracker-fold.sh` → `bitecho.plugin.tracker-fold` → pure
+  `bitecho.plugin.tracker` (`fold-actor-logs`, `tracker->db` / `query-tracker` Datalog,
   `actionable-queue`, `render-markdown`), alongside live CLI Datalog queries (`bitecho-light-node ctl query --datalog '<edn>'`) and the read-only browser live fold (`tracker-live-fold`). The former local Python fold was retired
   2026-12-14 after exact parity (133 items / 86 closed / sweep 80) and the
   `valid-states` fix merged (`1a8be3a`). Do not resurrect local fold scripts.

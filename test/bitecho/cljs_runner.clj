@@ -26,12 +26,21 @@
         (delete-tree! child)))
     (.delete f)))
 
+(def ^:private cljs-src-roots
+  ["src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src"])
+
+(def ^:private cljs-test-roots
+  ["test" "plugins/tracker/test" "plugins/artifact-browser/test" "plugins/rolodex-backup/test"])
+
 (defn- cljs-test-ns-file-exists? [ns-sym]
   (let [rel (-> (name ns-sym)
                 (str/replace "." "/")
                 (str/replace "-" "_"))]
-    (or (.exists (io/file "test" (str rel ".cljc")))
-        (.exists (io/file "test" (str rel ".cljs"))))))
+    (boolean
+     (some (fn [root]
+             (or (.exists (io/file root (str rel ".cljc")))
+                 (.exists (io/file root (str rel ".cljs")))))
+           cljs-test-roots))))
 
 (defn- run-node-script! [script-path fast?]
   (let [node-bin (resolve-node-bin)
@@ -50,7 +59,7 @@
     (do
       (println "\n=== Compiling ClojureScript tests for Node.js ===")
       (try
-        (cljs/build (cljs/inputs "src" "test")
+        (cljs/build (apply cljs/inputs (into cljs-src-roots cljs-test-roots))
                     {:main 'bitecho.cljs-test-runner
                      :output-to "target/cljs-test/test.js"
                      :target :nodejs
@@ -109,7 +118,7 @@
             (do
               (println "\n=== Compiling ClojureScript tests for Node.js (:fast mode, include-excluded) ===")
               (try
-                (cljs/build (cljs/inputs "src" "test")
+                (cljs/build (apply cljs/inputs (into cljs-src-roots cljs-test-roots))
                             {:main 'bitecho.cljs-test-runner
                              :output-to "target/cljs-test/test.js"
                              :target :nodejs
@@ -132,7 +141,7 @@
               (println (str "\n=== Compiling targeted ClojureScript tests for Node.js ("
                             (count target-nses) " namespace(s)) ==="))
               (try
-                (cljs/build (cljs/inputs "src" "test" "target/cljs-test-fast")
+                (cljs/build (apply cljs/inputs (conj (into cljs-src-roots cljs-test-roots) "target/cljs-test-fast"))
                             {:main 'bitecho.cljs-targeted-runner
                              :output-to out-js
                              :target :nodejs

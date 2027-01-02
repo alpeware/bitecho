@@ -9,13 +9,13 @@
       `:status :settled` capability descriptor (`seq + 1`) on `bounty-settle`.
    5. `bounty-publish` & `bounty-list` CLI and MCP parity."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as read-index]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as read-index]
             #?(:clj [bitecho.light-node.cli :as cli])
             #?(:clj [bitecho.light-node.mcp :as mcp])
             [bitecho.primitive.pointer :as record]

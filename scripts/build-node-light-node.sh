@@ -24,7 +24,7 @@ SORTED_CP="$("${SCRIPT_DIR}/lib/sorted-classpath.sh" ${BITECHO_CLJ_OPTS:-} -M:bu
 echo "Compiling bitecho.node-main via ClojureScript (:target :nodejs, :optimizations :advanced)..."
 java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
-(b/build (b/inputs "src")
+(b/build (b/inputs "src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src")
          {:main (quote bitecho.node-main)
           :output-to "dist/bitecho-light-node.cjs"
           :output-dir "target/cljs-node/out"
@@ -94,7 +94,7 @@ normalize_bundle "dist/bitecho-light-node.cjs"
 echo "Verifying deterministic reproducibility via second build..."
 java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
-(b/build (b/inputs "src")
+(b/build (b/inputs "src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src")
          {:main (quote bitecho.node-main)
           :output-to "target/cljs-nod2/bitecho-light-node.cjs"
           :output-dir "target/cljs-nod2/out"

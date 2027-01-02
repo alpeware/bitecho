@@ -1,21 +1,21 @@
-(ns bitecho.shell.tracker-fold
-  "Thin JVM steward fold & Datalog query shell wiring `bitecho.index.tracker`
-   (retiring ad-hoc `fold-tracker.py` per Axiom seq 1754).
+(ns bitecho.plugin.tracker-fold
+  "Thin JVM steward fold & Datalog query CLI runner wiring `bitecho.plugin.tracker`
+   (`BIP-082-W3a`, Blueprint §5).
 
    Hard invariants:
    - Fetches per-actor logs from `tracker/canonical-actor-paths` via `/artifact/v1/pointer`
      + `/artifact/v1/blob/<cid>`, verifying `SHA-256 == CID` fail-closed.
    - Delegates folding, Datalog querying, and Markdown rendering strictly to pure
-     `bitecho.index.tracker/build-steward-snapshot` and `tracker/query-tracker`.
+     `bitecho.plugin.tracker/build-steward-snapshot` and `tracker/query-tracker`.
    - When `--publish` is explicitly passed, publishes ONLY to canonical
      `tracker/canonical-snapshot-edn-path` (`plans/tracker.edn`) and
      `tracker/canonical-snapshot-md-path` (`plans/tracker.md`)."
-  (:require [bitecho.core.infra :as core-infra]
+  (:require [bitecho.cap.datalog :as entity-env]
+            [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
-            [bitecho.index.entity-envelope :as entity-env]
-            [bitecho.index.tracker :as tracker]
+            [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.schema :as schema]
             [bitecho.shell.discovery :as discovery]
@@ -40,8 +40,7 @@
    (build-read-auth-headers read-auth-identity subnet url-str now-ms nil))
   ([read-auth-identity subnet url-str now-ms opts]
    (when (and (map? read-auth-identity)
-              (string? (:pubkey-hex read-auth-identity))
-              (not (str/blank? (:pubkey-hex read-auth-identity)))
+              (schema/non-blank-str? (:pubkey-hex read-auth-identity))
               (fn? (:signer read-auth-identity)))
      (let [path (.getPath (URL. (str url-str)))
            nonce (str "tf-" now-ms "-" (java.util.UUID/randomUUID))
@@ -56,8 +55,7 @@
          :nonce nonce})))))
 
 (defn- load-read-auth-identity-readonly!
-  "Opens an existing encrypted keystore under `state-dir` read-only (never mutating
-   or creating files) to obtain `{:pubkey-hex :signer}` for `X-Bitecho-Read-Sig`."
+  "Opens an existing encrypted keystore under `state-dir` read-only to obtain `{:pubkey-hex :signer}`."
   [state-dir passphrase-file]
   (when (schema/non-blank-str? state-dir)
     (let [candidates [(io/file state-dir "identity" "keystore.enc.edn")
@@ -77,8 +75,7 @@
              :signer #(kp/sign provider %)}))))))
 
 (defn- http-get-bytes!
-  ([url-str]
-   (http-get-bytes! url-str nil))
+  ([url-str] (http-get-bytes! url-str nil))
   ([url-str extra-headers]
    (let [^java.net.HttpURLConnection conn (.openConnection (URL. url-str))]
      (.setConnectTimeout conn 10000)
@@ -97,8 +94,7 @@
            (throw (ex-info (str "HTTP " status " for " url-str)
                            {:status status :url url-str :body err-body}))))))))
 
-(defn- make-http-get-bytes-fn
-  [subnet read-auth-identity]
+(defn- make-http-get-bytes-fn [subnet read-auth-identity]
   (if read-auth-identity
     (fn [url-str]
       (let [ep (or (:epoch read-auth-identity)
@@ -110,11 +106,8 @@
     http-get-bytes!))
 
 (defn fetch-blob-bytes-verified!
-  "Fetches `/artifact/v1/blob/<cid>?subnet=<subnet>` via `get-bytes-fn`, verifies
-   `SHA-256 == cid` fail-closed, and if the blob is a canonical BIP-017a v1 chunk
-   manifest (`chunk-const/try-parse-chunk-manifest-bytes`), transparently fetches
-   and verifies every chunk (`SHA-256 == ch-cid`, `alength == ch-size`) plus
-   assembled `total_bytes` and `total_sha256` fail-closed."
+  "Fetches `/artifact/v1/blob/<cid>?subnet=<subnet>` via `get-bytes-fn`, verifying `SHA-256 == cid`
+   and transparently assembling BIP-017a v1 chunk manifests fail-closed."
   [base subnet cid get-bytes-fn label]
   (let [enc-sub (URLEncoder/encode (str subnet) "UTF-8")
         fetch-one (fn [target-cid]
@@ -157,9 +150,7 @@
   60000)
 
 (defn resolve-storage-rpc-bundle
-  "Returns the bundle path to use for signed Storage RPC fetches when `--state-dir`
-   is provided and either `--bundle`, `default-light-node-bundle`, or
-   `~/.local/share/bitecho/bitecho-light-node.cjs` exists; otherwise returns `nil`."
+  "Returns the bundle path to use for signed Storage RPC fetches when `--state-dir` is provided."
   [{:keys [state-dir bundle]}]
   (when (schema/non-blank-str? state-dir)
     (let [home (System/getProperty "user.home")
@@ -167,12 +158,10 @@
                         (.getPath (io/file home ".local" "share" "bitecho" "bitecho-light-node.cjs")))
           candidates (if (schema/non-blank-str? bundle)
                        [bundle]
-                       (cond-> [default-light-node-bundle]
-                         home-bundle (conj home-bundle)))]
+                       (cond-> [default-light-node-bundle] home-bundle (conj home-bundle)))]
       (first (filter #(.exists (io/file %)) candidates)))))
 
-(defn- not-found-storage-rpc-receipt?
-  [parsed out err]
+(defn- not-found-storage-rpc-receipt? [parsed out err]
   (if (map? parsed)
     (let [err-code (str/lower-case (str (or (get parsed "error") (get parsed "reason") "")))
           diag-reason (str/lower-case (str (get-in parsed ["diagnose" "reason"])))
@@ -196,18 +185,13 @@
                (str/includes? combined "artifact-not-found")
                (str/includes? combined "http 404"))))))
 
-(defn- exec-process-with-timeout!
-  "Executes `cmd` via `ProcessBuilder` with a bounded `timeout-ms`, draining stdout and
-   stderr concurrently and forcibly destroying the child process on timeout (Axiom M2)."
-  [cmd timeout-ms path label]
+(defn- exec-process-with-timeout! [cmd timeout-ms path label]
   (let [pb (ProcessBuilder. ^java.util.List (mapv str cmd))
         proc (.start pb)
         out-fut (future (slurp (.getInputStream proc)))
         err-fut (future (slurp (.getErrorStream proc)))]
     (if (.waitFor proc (long timeout-ms) TimeUnit/MILLISECONDS)
-      {:exit (.exitValue proc)
-       :out @out-fut
-       :err @err-fut}
+      {:exit (.exitValue proc) :out @out-fut :err @err-fut}
       (do
         (.destroyForcibly proc)
         (try (.waitFor proc 1000 TimeUnit/MILLISECONDS) (catch Exception _ nil))
@@ -217,15 +201,7 @@
                         {:label label :path path :timeout-ms timeout-ms :reason :storage-rpc-timeout}))))))
 
 (defn make-storage-rpc-fetch-fn
-  "FIX-TRACKER-FOLD-STORAGE-RPC: Builds a `(fn [path label] -> {:cid :seq :bytes})`
-   fetcher backed by signed Storage RPC (`node <bundle> ctl artifact-get --state-dir ...
-   --subnet-id ... --path ... --out <tmpfile> --sync [--relay-url ...]`).
-   - Enforces a bounded subprocess timeout (`:timeout-ms`, default 60,000 ms, Axiom M2).
-   - Verifies `SHA-256 == CID` fail-closed on the fetched bytes.
-   - Throws `java.io.FileNotFoundException` on 404 / `missing-artifact` / `pointer-not-found`
-     so callers preserve `optional-actor-tolerated?` and `fetch-prior-actor-cids` semantics cleanly.
-   - Never masks HTTP 401/402/403 or payment/auth errors as 404 (fail-closed).
-   - Accepts optional `:sh-fn` and `:timeout-ms` for unit tests."
+  "Builds a `(fn [path label] -> {:cid :seq :bytes})` fetcher backed by signed Storage RPC."
   [{:keys [bundle state-dir keystore-passphrase-file subnet relay-url sh-fn timeout-ms]}]
   (let [eff-timeout (long (or timeout-ms default-storage-rpc-timeout-ms))]
     (fn [path label]
@@ -274,20 +250,13 @@
                 (when (not= actual-cid expected-cid)
                   (throw (ex-info (str "SHA-256 mismatch for " label ": expected " expected-cid ", got " actual-cid)
                                   {:label label :path path :expected expected-cid :actual actual-cid})))
-                {:cid expected-cid
-                 :seq (get parsed "seq")
-                 :bytes bs})))
+                {:cid expected-cid :seq (get parsed "seq") :bytes bs})))
           (finally
             (.delete tmp)))))))
 
 (defn fetch-prior-actor-cids
-  "Fetches `:actor-log-cids` from the published canonical snapshot
-   (`plans/tracker.edn`). Returns `{}` only when the snapshot pointer returns
-   HTTP 404 (`FileNotFoundException`, never published yet); network errors,
-   corrupt pointers/EDN, or SHA-256 mismatches fail closed.
-   Accepts either a custom `get-bytes-fn` or an opts map `{:fetch-artifact-fn ... :get-bytes-fn ...}`."
-  ([relay-url subnet]
-   (fetch-prior-actor-cids relay-url subnet http-get-bytes!))
+  "Fetches `:actor-log-cids` from the published canonical snapshot (`plans/tracker.edn`)."
+  ([relay-url subnet] (fetch-prior-actor-cids relay-url subnet http-get-bytes!))
   ([relay-url subnet get-bytes-or-opts]
    (let [opts (if (map? get-bytes-or-opts)
                 get-bytes-or-opts
@@ -305,9 +274,7 @@
                           (URLEncoder/encode (str subnet) "UTF-8")
                           "&path="
                           (URLEncoder/encode tracker/canonical-snapshot-edn-path "UTF-8"))
-             ptr-bytes (try
-                         (get-bytes-fn ptr-url)
-                         (catch java.io.FileNotFoundException _ nil))]
+             ptr-bytes (try (get-bytes-fn ptr-url) (catch java.io.FileNotFoundException _ nil))]
          (if-not ptr-bytes
            {}
            (let [ptr-edn (fressian/read-edn-bounded (String. ^bytes ptr-bytes "UTF-8"))
@@ -319,11 +286,7 @@
                (or (:actor-log-cids (fressian/read-edn-bounded (String. ^bytes bs "UTF-8"))) {})))))))))
 
 (defn fetch-actor-log!
-  "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`.
-   For optional actors tolerated by `tracker/optional-actor-tolerated?`, an HTTP 404
-   (unpublished pointer prior to first publish and `optional-actor-expiry-ms`) returns
-   `{:actor <kw> :optional-absent? true}` cleanly instead of throwing; if previously seen,
-   expired, or published, full verification or `FileNotFoundException` applies fail-closed."
+  "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`."
   ([relay-url subnet actor path]
    (fetch-actor-log! relay-url subnet actor path
                      {:prior-cids (fetch-prior-actor-cids relay-url subnet)
@@ -335,16 +298,13 @@
          prior-cids (or (:prior-cids opts) {})
          now-ms (:now-ms opts)
          actor-str (name actor)
-         prior-seen? (boolean (or (get prior-cids (keyword actor-str))
-                                  (get prior-cids actor-str)))
+         prior-seen? (boolean (or (get prior-cids (keyword actor-str)) (get prior-cids actor-str)))
          tolerated? (tracker/optional-actor-tolerated? actor-str now-ms prior-seen?)]
      (if-let [fetch-artifact-fn (:fetch-artifact-fn opts)]
        (let [art (try
                    (fetch-artifact-fn path (str "actor " actor))
                    (catch java.io.FileNotFoundException e
-                     (if tolerated?
-                       nil
-                       (throw e))))]
+                     (if tolerated? nil (throw e))))]
          (if-not art
            {:actor (keyword actor-str) :optional-absent? true}
            {:actor (keyword actor-str)
@@ -360,9 +320,7 @@
              ptr-bytes (try
                          (get-bytes-fn ptr-url)
                          (catch java.io.FileNotFoundException e
-                           (if tolerated?
-                             nil
-                             (throw e))))]
+                           (if tolerated? nil (throw e))))]
          (if-not ptr-bytes
            {:actor (keyword actor-str) :optional-absent? true}
            (let [ptr-edn (fressian/read-edn-bounded (String. ^bytes ptr-bytes "UTF-8"))
@@ -376,8 +334,7 @@
                 :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
                 :log (fressian/read-edn-bounded (String. ^bytes bs "UTF-8"))}))))))))
 
-(defn- parse-nat-long-flag
-  [flag v]
+(defn- parse-nat-long-flag [flag v]
   (when-not (schema/non-blank-str? v)
     (throw (ex-info (str "Missing value for flag " flag) {:flag flag :reason :missing-flag-value})))
   (let [n (try
@@ -390,8 +347,7 @@
                       {:flag flag :value v :reason :invalid-flag-value})))
     n))
 
-(defn- parse-prev-marker-epochs-flag
-  [v]
+(defn- parse-prev-marker-epochs-flag [v]
   (when-not (schema/non-blank-str? v)
     (throw (ex-info "Missing value for flag --prev-marker-epochs"
                     {:flag "--prev-marker-epochs" :reason :missing-flag-value})))
@@ -418,16 +374,35 @@
             (sorted-map)
             parsed)))
 
-(defn- require-flag-value
-  [flag v]
+(defn- require-flag-value [flag v]
   (when (nil? v)
     (throw (ex-info (str "Missing value for flag " flag) {:flag flag :reason :missing-flag-value})))
   v)
 
+(def cli-usage
+  "Canonical usage message printed by `--help` / `-h`."
+  (str/join "\n"
+            ["Usage: ./scripts/tracker-fold.sh [options]"
+             "  --help, -h                     Print this usage summary and exit 0"
+             "  --relay-url <url>              Relay base URL (default: https://ns1.bitecho.org)"
+             "  --subnet <id>                  Subnet ID (default: bitecho.org/dev)"
+             "  --steward <actor>              Steward seat keyword (default: axiom)"
+             "  --dry-run                      Fold and verify without publishing (default)"
+             "  --publish                      Publish plans/tracker.{edn,md} via light-node ctl"
+             "  --out-edn <path>               Write folded EDN snapshot to local path"
+             "  --out-md <path>                Write rendered Markdown view to local path"
+             "  --query <edn-vec>              Execute clj-datalog query against folded snapshot"
+             "  --state-dir <dir>              Light-node state dir for signed Storage RPC / read-auth"
+             "  --keystore-passphrase-file <p> Keystore passphrase file path"
+             "  --bundle <path>                Node.js light-node bundle path"
+             "  --burn <ech>                   Burn ECH for --publish (default: 100)"
+             "  --finalized-epoch <n>          Finalized chain epoch for Era-1 skew ceiling"
+             "  --max-chain-epoch <n>          Explicit max chain epoch override"
+             "  --prev-marker-epochs <edn-map> Monotonic high-water marker epochs per actor"]))
+
 (defn parse-args
-  "Parses CLI arguments for `bitecho.shell.tracker-fold/-main` (fail-closed on unknown,
-   missing, or malformed values, including S5b-3 `--finalized-epoch`, `--max-chain-epoch`,
-   and `--prev-marker-epochs`)."
+  "Parses CLI arguments for `bitecho.plugin.tracker-fold/-main` (fail-closed on unknown,
+   missing, or malformed values)."
   [args]
   (loop [xs args
          opts {:relay-url "https://ns1.bitecho.org"
@@ -440,6 +415,7 @@
       opts
       (let [[k v & more] xs]
         (case k
+          ("--help" "-h") (recur (rest xs) (assoc opts :help? true))
           "--relay-url" (recur more (assoc opts :relay-url (require-flag-value k v)))
           "--subnet" (recur more (assoc opts :subnet (require-flag-value k v)))
           "--steward" (recur more (assoc opts :steward (keyword (require-flag-value k v))))
@@ -476,98 +452,92 @@
     (str/trim (:out res))))
 
 (defn -main
-  "Fetches all canonical actor logs, folds via `bitecho.index.tracker/build-steward-snapshot`,
+  "Fetches all canonical actor logs, folds via `bitecho.plugin.tracker/build-steward-snapshot`,
    optionally executes a Datalog query or publishes strictly to `plans/tracker.{edn,md}`."
   [& args]
-  (let [opts (parse-args args)
-        now-ms (System/currentTimeMillis)
-        rpc-bundle (resolve-storage-rpc-bundle opts)
-        _ (when (and (string? (:state-dir opts))
-                     (not (str/blank? (:state-dir opts)))
-                     (nil? rpc-bundle))
-            (binding [*out* *err*]
-              (println "WARN tracker-fold: --state-dir provided but no light-node bundle found (checked --bundle, dist/bitecho-light-node.cjs, ~/.local/share/bitecho/bitecho-light-node.cjs); falling back to raw HTTP read-auth")))
-        fetch-opts (if rpc-bundle
-                     {:fetch-artifact-fn (make-storage-rpc-fetch-fn (assoc opts :bundle rpc-bundle))}
-                     (let [read-auth-id (load-read-auth-identity-readonly! (:state-dir opts) (:keystore-passphrase-file opts))]
-                       {:get-bytes-fn (make-http-get-bytes-fn (:subnet opts) read-auth-id)}))
-        prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts) fetch-opts)
-        fetched (mapv (fn [[actor path]]
-                        (fetch-actor-log! (:relay-url opts)
-                                          (:subnet opts)
-                                          actor
-                                          path
-                                          (assoc fetch-opts
-                                                 :prior-cids prior-cids
-                                                 :now-ms now-ms)))
-                      (sort-by key tracker/canonical-actor-paths))
-        absent-actors (set (keep #(when (:optional-absent? %) (:actor %)) fetched))
-        present (vec (remove :optional-absent? fetched))
-        actor-logs (mapv :log present)
-        actor-cids (into (sorted-map) (map (juxt :actor :cid)) present)
-        pointer-envelopes (mapv (fn [{:keys [actor path cid]}]
-                                  (entity-env/record->entity-envelope
-                                   {:pointer/subnet (:subnet opts)
-                                    :pointer/path path
-                                    :pointer/target cid
-                                    :pointer/owner actor}
-                                   {:subnet (:subnet opts)}))
-                                present)
-        built (tracker/build-steward-snapshot actor-logs
-                                              actor-cids
-                                              (cond-> {:steward (:steward opts)
-                                                       :now-ms now-ms
-                                                       :pinned-pubkeys tracker/canonical-actor-pubkeys
-                                                       :optional-absent-actors absent-actors}
-                                                (some? (:finalized-epoch opts)) (assoc :finalized-epoch (:finalized-epoch opts))
-                                                (some? (:max-chain-epoch opts)) (assoc :max-chain-epoch (:max-chain-epoch opts))
-                                                (some? (:prev-marker-epochs opts)) (assoc :prev-marker-epochs (:prev-marker-epochs opts))))
-        snap (:snapshot built)
-        md (:markdown built)
-        edn-str (with-out-str (pprint/pprint snap))
-        _ (when (seq (remove #(= :warning (:severity %)) (:diagnostics built)))
-            (throw (ex-info (str "Tracker fold diagnostics (fail-closed, nothing written/published): "
-                                 (pr-str (:diagnostics built)))
-                            {:diagnostics (:diagnostics built)})))
-        warnings (filterv #(= :warning (:severity %)) (:diagnostics built))
-        mixed-era? (boolean (some #(= :tracker-mixed-era-fold (:reason %)) warnings))
-        _ (doseq [w warnings]
-            (binding [*out* *err*]
-              (println "WARN tracker-fold:" (pr-str w))))
-        edn-sha (crypto/sha256-hex (.getBytes edn-str "UTF-8"))
-        md-sha (crypto/sha256-hex (.getBytes md "UTF-8"))]
-    (when-let [p (:out-edn opts)]
-      (io/make-parents p)
-      (spit p edn-str))
-    (when-let [p (:out-md opts)]
-      (io/make-parents p)
-      (spit p md))
-    (println (pr-str {:ok true
-                      :canonical-edn-path tracker/canonical-snapshot-edn-path
-                      :canonical-md-path tracker/canonical-snapshot-md-path
-                      :edn-sha256 edn-sha
-                      :md-sha256 md-sha
-                      :counts (:counts snap)
-                      :open-bips-ok? (get-in built [:open-bips-result :ok?])
-                      :open-bips-count (count (get-in built [:open-bips-result :results]))
-                      :actionable-count (count (get-in snap [:next-queue :actionable]))
-                      :awaiting-count (count (get-in snap [:next-queue :awaiting-simon-go]))
-                      :diagnostics-count (count (:diagnostics built))
-                      :warning-count (count warnings)
-                      :mixed-era? mixed-era?
-                      :optional-absent-actors (vec (sort-by name absent-actors))
-                      :pointer-envelope-count (count pointer-envelopes)
-                      :actor-log-cids actor-cids}))
-    (when-let [q-str (:query opts)]
-      (let [q-vec (fressian/read-edn-bounded q-str)
-            qres (tracker/query-tracker snap q-vec)]
-        (println "DATALOG_QUERY_RESULT:" (pr-str qres))))
-    (when (:publish? opts)
-      (when-not (and (:bundle opts) (:state-dir opts))
-        (throw (ex-info "--publish requires --bundle and --state-dir" opts)))
-      (let [tmp-edn (or (:out-edn opts) "/tmp/tracker-fold-canonical.edn")
-            tmp-md (or (:out-md opts) "/tmp/tracker-fold-canonical.md")]
-        (spit tmp-edn edn-str)
-        (spit tmp-md md)
-        (println "PUBLISHED_EDN:" (publish-file! opts tracker/canonical-snapshot-edn-path tmp-edn))
-        (println "PUBLISHED_MD:" (publish-file! opts tracker/canonical-snapshot-md-path tmp-md))))))
+  (let [opts (parse-args args)]
+    (if (:help? opts)
+      (println cli-usage)
+      (let [now-ms (System/currentTimeMillis)
+            rpc-bundle (resolve-storage-rpc-bundle opts)
+            _ (when (and (schema/non-blank-str? (:state-dir opts)) (nil? rpc-bundle))
+                (binding [*out* *err*]
+                  (println "WARN tracker-fold: --state-dir provided but no light-node bundle found (checked --bundle, dist/bitecho-light-node.cjs, ~/.local/share/bitecho/bitecho-light-node.cjs); falling back to raw HTTP read-auth")))
+            fetch-opts (if rpc-bundle
+                         {:fetch-artifact-fn (make-storage-rpc-fetch-fn (assoc opts :bundle rpc-bundle))}
+                         (let [read-auth-id (load-read-auth-identity-readonly! (:state-dir opts) (:keystore-passphrase-file opts))]
+                           {:get-bytes-fn (make-http-get-bytes-fn (:subnet opts) read-auth-id)}))
+            prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts) fetch-opts)
+            fetched (mapv (fn [[actor path]]
+                            (fetch-actor-log! (:relay-url opts) (:subnet opts) actor path
+                                              (assoc fetch-opts :prior-cids prior-cids :now-ms now-ms)))
+                          (sort-by key tracker/canonical-actor-paths))
+            absent-actors (set (keep #(when (:optional-absent? %) (:actor %)) fetched))
+            present (vec (remove :optional-absent? fetched))
+            actor-logs (mapv :log present)
+            actor-cids (into (sorted-map) (map (juxt :actor :cid)) present)
+            pointer-envelopes (mapv (fn [{:keys [actor path cid]}]
+                                      (entity-env/record->entity-envelope
+                                       {:pointer/subnet (:subnet opts)
+                                        :pointer/path path
+                                        :pointer/target cid
+                                        :pointer/owner actor}
+                                       {:subnet (:subnet opts)}))
+                                    present)
+            built (tracker/build-steward-snapshot actor-logs actor-cids
+                                                  (cond-> {:steward (:steward opts)
+                                                           :now-ms now-ms
+                                                           :pinned-pubkeys tracker/canonical-actor-pubkeys
+                                                           :optional-absent-actors absent-actors}
+                                                    (some? (:finalized-epoch opts)) (assoc :finalized-epoch (:finalized-epoch opts))
+                                                    (some? (:max-chain-epoch opts)) (assoc :max-chain-epoch (:max-chain-epoch opts))
+                                                    (some? (:prev-marker-epochs opts)) (assoc :prev-marker-epochs (:prev-marker-epochs opts))))
+            snap (:snapshot built)
+            md (:markdown built)
+            edn-str (with-out-str (pprint/pprint snap))
+            _ (when (seq (remove #(= :warning (:severity %)) (:diagnostics built)))
+                (throw (ex-info (str "Tracker fold diagnostics (fail-closed, nothing written/published): "
+                                     (pr-str (:diagnostics built)))
+                                {:diagnostics (:diagnostics built)})))
+            warnings (filterv #(= :warning (:severity %)) (:diagnostics built))
+            mixed-era? (boolean (some #(= :tracker-mixed-era-fold (:reason %)) warnings))
+            _ (doseq [w warnings]
+                (binding [*out* *err*]
+                  (println "WARN tracker-fold:" (pr-str w))))
+            edn-sha (crypto/sha256-hex (.getBytes edn-str "UTF-8"))
+            md-sha (crypto/sha256-hex (.getBytes md "UTF-8"))]
+        (when-let [p (:out-edn opts)]
+          (io/make-parents p)
+          (spit p edn-str))
+        (when-let [p (:out-md opts)]
+          (io/make-parents p)
+          (spit p md))
+        (println (pr-str {:ok true
+                          :canonical-edn-path tracker/canonical-snapshot-edn-path
+                          :canonical-md-path tracker/canonical-snapshot-md-path
+                          :edn-sha256 edn-sha
+                          :md-sha256 md-sha
+                          :counts (:counts snap)
+                          :open-bips-ok? (get-in built [:open-bips-result :ok?])
+                          :open-bips-count (count (get-in built [:open-bips-result :results]))
+                          :actionable-count (count (get-in snap [:next-queue :actionable]))
+                          :awaiting-count (count (get-in snap [:next-queue :awaiting-simon-go]))
+                          :diagnostics-count (count (:diagnostics built))
+                          :warning-count (count warnings)
+                          :mixed-era? mixed-era?
+                          :optional-absent-actors (vec (sort-by name absent-actors))
+                          :pointer-envelope-count (count pointer-envelopes)
+                          :actor-log-cids actor-cids}))
+        (when-let [q-str (:query opts)]
+          (let [q-vec (fressian/read-edn-bounded q-str)
+                qres (tracker/query-tracker snap q-vec)]
+            (println "DATALOG_QUERY_RESULT:" (pr-str qres))))
+        (when (:publish? opts)
+          (when-not (and (:bundle opts) (:state-dir opts))
+            (throw (ex-info "--publish requires --bundle and --state-dir" opts)))
+          (let [tmp-edn (or (:out-edn opts) "/tmp/tracker-fold-canonical.edn")
+                tmp-md (or (:out-md opts) "/tmp/tracker-fold-canonical.md")]
+            (spit tmp-edn edn-str)
+            (spit tmp-md md)
+            (println "PUBLISHED_EDN:" (publish-file! opts tracker/canonical-snapshot-edn-path tmp-edn))
+            (println "PUBLISHED_MD:" (publish-file! opts tracker/canonical-snapshot-md-path tmp-md))))))))

@@ -2,8 +2,7 @@
   "Gate G-D3 (Rule 1 Strict TDD): Generative `clojure.test.check` & unit tests for
    cross-platform pure helpers lifted into `bitecho.shell.server-shared` and
    `bitecho.light-node.runtime` during mechanical shell collapse."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.browser-cli :as browser-cli]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.browser-ui :as browser-ui]
@@ -45,6 +44,7 @@
             #?(:cljs [bitecho.node-main :as node-main])
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.blob :as cache]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.grant :as grant]

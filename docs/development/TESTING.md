@@ -29,7 +29,7 @@ Commands below assume repository root [`deps.edn`](../../deps.edn). Never invoke
 
 ### Targeted High-Signal Namespace Groups
 - **Tracker & Process Docs:**
-  `clojure -M:test -n bitecho.index.tracker-test -n bitecho.d41-bip015-governance-and-docs-test`
+  `clojure -M:test -n bitecho.plugin.tracker-test -n bitecho.d41-bip015-governance-and-docs-test`
 - **Crypto, Keys, & PQC Identity:**
   `clojure -M:test -n bitecho.crypto-test -n bitecho.crypto-salsa20-parity-test -n bitecho.crypto.principal-test -n bitecho.window3-prf-mldsa65-seat-test`
 - **Storage, Circles, & Auto-Updater:**

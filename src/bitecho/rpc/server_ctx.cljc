@@ -17,7 +17,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
-            [bitecho.index.datalog :as read-index]
             [bitecho.primitive.envelope :as admit]
             [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
@@ -715,10 +714,10 @@
                 :else
                 (let [q (:q parsed)
                       map-q? (map? q)
-                      ri (when-not map-q? (read-index/ensure-read-index (or subnet-st {})))
+                      ri (when-not map-q? (cap-dl/ensure-read-index (or subnet-st {})))
                       datoms (if map-q?
                                (vec (cfg-or-sub config subnet-st :mode-b-datoms []))
-                               (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
+                               (cap-dl/db->mode-b-datoms (:db ri) (when-not paid? 512)))
                       scan-q (if map-q? q {:where []})
                       proofs-by-cid (cfg-or-sub config subnet-st :mode-b-proofs-by-cid {})
                       qc (cfg-or-sub config subnet-st :chain-state-qc nil)

@@ -6,8 +6,7 @@
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.tracker :as tracker]
-            [bitecho.index.tracker-dashboard :as tracker-dashboard]
+            [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.pointer :as data]
             [bitecho.primitive.principal :as principal]
             [bitecho.schema :as schema]
@@ -267,10 +266,10 @@
   [entries {:keys [now-ms prev-seqs parsed-q]}]
   (let [req-actors (set (keep (fn [[a _]] (let [k (keyword a)] (when-not (tracker/optional-actor-tolerated? k now-ms (some? (get prev-seqs k))) k)))
                               tracker/canonical-actor-paths))
-        fold-res (tracker-dashboard/live-fold-pinned-actor-logs
+        fold-res (tracker/live-fold-pinned-actor-logs
                   entries (cond-> {:now-ms now-ms :prev-seqs prev-seqs} (some? parsed-q) (assoc :query parsed-q)))
         af (:actor-freshness fold-res)
-        next-seqs (tracker-dashboard/advance-actor-high-water-seqs prev-seqs af)
+        next-seqs (tracker/advance-actor-high-water-seqs prev-seqs af)
         freshness-out (into {}
                             (map (fn [[a f]]
                                    [(name a)

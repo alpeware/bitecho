@@ -174,7 +174,7 @@
                       {:error (:error res) :diagnose (:diagnose res)})))))
 
 (def ^:dynamic *read-index-ops*
-  "Optional pure read-index adapter map (e.g. `bitecho.index.datalog/read-index-ops`)."
+  "Optional pure read-index adapter map (e.g. `bitecho.cap.datalog/read-index-ops`)."
   nil)
 
 (defn resolve-read-index-ops

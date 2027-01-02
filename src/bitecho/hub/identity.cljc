@@ -5,8 +5,7 @@
    - Mounts into `bitecho.kernel` via `bitecho.schema/mount` (`step-identity-hub`, `mount-identity-hub`) matching
      the locked S6-1 r2 / S6-2 r1 / S6-3 r2 template (ingress guard + subtracted `diag-delta-effects` +
      `:privkey-bytes` stripping per `Axiom 2895 L1`)."
-  (:require [bitecho.backup.core :as backup]
-            [bitecho.basalt.core :as basalt]
+  (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.p2p-ring :as p2p-ring]
             [bitecho.crypto :as crypto]
@@ -17,6 +16,7 @@
             [bitecho.hub.common :as common]
             [bitecho.hub.messaging :as hub-msg]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.plugin.rolodex-backup :as backup]
             [bitecho.primitive.envelope :as envelope]
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]

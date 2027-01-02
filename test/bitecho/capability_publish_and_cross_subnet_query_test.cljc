@@ -8,12 +8,12 @@
      wires read-index/query-cross-subnet-capabilities into light-node handle-command
      with counted denied diagnostics and backwards-compatible legacy mode."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as read-index]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as read-index]
             [bitecho.test-envelope-helpers :as env2-h]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.test.check.clojure-test :refer [defspec]]

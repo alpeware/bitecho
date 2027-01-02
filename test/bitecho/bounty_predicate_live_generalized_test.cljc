@@ -8,6 +8,7 @@
    2. `light_node/core` generalized `bounty-create` / `bounty-settle`, capability projection
       + `read-index/query-bounties`, CLI (`cli.cljc`/`args.cljc`), and MCP `bitecho_escrow`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as read-index]
             #?(:clj [bitecho.core.mesh :as mesh])
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -18,7 +19,6 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
-            [bitecho.index.datalog :as read-index]
             #?(:clj [bitecho.light-node.cli :as cli])
             #?(:clj [bitecho.light-node.mcp :as mcp])
             [bitecho.primitive.principal :as principal]

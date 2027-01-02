@@ -11,7 +11,7 @@
             [bitecho.primitive.blob :as chunk-const]
             [bitecho.primitive.pointer :as data]
             [bitecho.shell.light-node-shared :as shared]
-            #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            #?(:clj [bitecho.plugin.tracker-fold :as tracker-fold])
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]

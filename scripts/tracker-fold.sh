@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Canonical BitEcho network tracker steward fold & Datalog query runner.
-# Retires ad-hoc fold-tracker.py onto pure .cljc bitecho.index.tracker,
+# Retires ad-hoc fold-tracker.py onto pure .cljc bitecho.plugin.tracker,
 # strictly pinned to plans/tracker.edn and plans/tracker.md (Axiom seq 1754).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,4 +27,4 @@ for arg in "$@"; do
 done
 
 cd "${ROOT_DIR}"
-exec clojure -M -m bitecho.shell.tracker-fold "$@"
+exec clojure -M -m bitecho.plugin.tracker-fold "$@"

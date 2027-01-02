@@ -25,11 +25,12 @@
 (defn uber [_]
   (clean nil)
   (let [basis (b/create-basis {:project "deps.edn"})
-        src-dirs (filterv #(.exists (io/file %)) ["src" "resources"])]
+        code-dirs ["src" "plugins/tracker/src" "plugins/artifact-browser/src" "plugins/rolodex-backup/src"]
+        src-dirs (filterv #(.exists (io/file %)) (conj code-dirs "resources"))]
     (b/copy-dir {:src-dirs src-dirs
                  :target-dir class-dir})
     (b/compile-clj {:basis basis
-                    :src-dirs ["src"]
+                    :src-dirs code-dirs
                     :class-dir class-dir
                     :ns-compile ['bitecho.main]
                     :java-cmd java-cmd

@@ -1,6 +1,7 @@
 (ns bitecho.shell.relay-defense-and-pointers-test
   "Canonical relay defense, shell wiring, FD diagnostics, vault CTL, pointer readthrough, persistence resilience, delta storage pointers, and chain-state VDAC snapshot test suite (graduated from D61, D63–D66, D70, D72, D87)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as read-index]
             [bitecho.circles.vault :as vault]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -14,7 +15,6 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.datalog :as read-index]
             [bitecho.kernel :as kernel]
             [bitecho.light-node.cli :as cli]
             [bitecho.primitive.blob :as cache]
